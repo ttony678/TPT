@@ -1,0 +1,478 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Trading journal - Review desk mockup (round 3)</title>
+<style>
+:root{
+  --bg:#f5f6f8;--card:#fff;--ink:#16191d;--mute:#5d6672;--line:#e1e4e8;
+  --win:#0f7a45;--loss:#b3261e;--neutral:#5d6672;--accent:#2b5bd7;
+  --chip:#eef0f3;--warn-bg:#fff4d6;--warn-ink:#6b4e00;--ok:#0f7a45;--bad:#b3261e;
+}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#0f1114;--card:#181b20;--ink:#eceff3;--mute:#9aa3ae;--line:#2a2f36;
+  --win:#4cc38a;--loss:#ff7b72;--neutral:#9aa3ae;--accent:#7aa2ff;--chip:#242932;
+  --warn-bg:#3a2f0b;--warn-ink:#f1d98a;--ok:#4cc38a;--bad:#ff7b72}
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding-bottom:calc(72px + env(safe-area-inset-bottom))}
+header.top{position:sticky;top:0;z-index:5;background:var(--card);border-bottom:1px solid var(--line);padding:10px 14px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header.top h1{font-size:17px;margin:0}
+.sync{margin-left:auto;font-size:12px;color:var(--mute)}
+.sync b{color:var(--warn-ink);background:var(--warn-bg);padding:1px 6px;border-radius:6px;font-weight:600}
+nav.tabs{display:flex;gap:4px}
+nav.tabs button,nav.bottom button{font:inherit;border:0;background:none;color:var(--mute);cursor:pointer}
+nav.tabs button{padding:6px 12px;border-radius:8px;font-size:14px}
+nav.tabs button.on{background:var(--chip);color:var(--ink);font-weight:600}
+nav.bottom{display:none;position:fixed;bottom:0;left:0;right:0;background:var(--card);border-top:1px solid var(--line);padding:6px 0 calc(6px + env(safe-area-inset-bottom));z-index:6}
+nav.bottom button{flex:1;padding:10px 0;font-size:13px}
+nav.bottom button.on{color:var(--accent);font-weight:700}
+main{max-width:1000px;margin:0 auto;padding:14px}
+.banner{background:var(--warn-bg);color:var(--warn-ink);border-radius:10px;padding:8px 12px;font-size:13px;margin-bottom:12px}
+.note{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:13px;color:var(--mute);margin:10px 0}
+.note b{color:var(--ink)}
+.filters{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+.filters button{font:inherit;font-size:13px;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:6px 11px;border-radius:999px;cursor:pointer}
+.filters button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.filters .sp{flex:1}
+.filters .viewtoggle{display:flex}
+.pin{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--mute);margin:6px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:10px}
+.grid.compact{grid-template-columns:1fr;gap:0;background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;display:flex;gap:12px;cursor:pointer;text-align:left}
+.card:hover{border-color:var(--accent)}
+.compact .card{border:0;border-bottom:1px solid var(--line);border-radius:0;padding:8px 12px;align-items:center}
+.compact .card:last-child{border-bottom:0}
+.compact .thumb{display:none}
+.compact .chips.rev{display:none}
+.thumb{flex:0 0 64px;height:64px;border-radius:8px;background:repeating-linear-gradient(45deg,var(--chip),var(--chip) 6px,var(--line) 6px,var(--line) 12px);display:flex;align-items:center;justify-content:center;font-size:10px;color:var(--mute);text-align:center;padding:2px}
+.thumb.none{background:var(--chip)}
+.cbody{flex:1;min-width:0}
+.row1{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.sym{font-weight:700}
+.side{font-size:12px;font-weight:600;padding:1px 7px;border-radius:6px;background:var(--chip);margin-left:6px;text-transform:uppercase}
+.pnl{font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}
+.pos{color:var(--win)}.neg{color:var(--loss)}.zero{color:var(--neutral)}
+.sub{font-size:12px;color:var(--mute);margin-top:2px}
+.chips{display:flex;gap:5px;flex-wrap:wrap;margin-top:6px}
+.chip{font-size:11px;padding:2px 8px;border-radius:999px;background:var(--chip);color:var(--ink);white-space:nowrap}
+.chip.st{border:1px solid var(--line);background:transparent}
+.chip.ne{background:var(--warn-bg);color:var(--warn-ink)}
+.chip.good{background:color-mix(in srgb,var(--ok) 18%,transparent);color:var(--ok)}
+.chip.badc{background:color-mix(in srgb,var(--bad) 18%,transparent);color:var(--bad)}
+.chip.muted{color:var(--mute)}
+.empty{padding:28px 14px;text-align:center;color:var(--mute);background:var(--card);border:1px dashed var(--line);border-radius:12px}
+h2{font-size:15px;margin:18px 0 8px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}
+.back{font:inherit;border:0;background:none;color:var(--accent);cursor:pointer;padding:4px 0;font-size:14px}
+.dhead{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}
+.dhead .big{font-size:28px;font-weight:800;font-variant-numeric:tabular-nums}
+.dhead h2{font-size:20px;margin:0}
+.picker{font:inherit;font-size:13px;padding:5px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);max-width:100%}
+.pr{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:8px;margin-top:10px}
+.pr div{background:var(--chip);border-radius:8px;padding:6px 10px;font-size:12px;color:var(--mute)}
+.pr div b{display:block;font-size:15px;color:var(--ink);font-variant-numeric:tabular-nums}
+.imgs{display:flex;gap:10px;overflow-x:auto;scroll-snap-type:x mandatory;padding-bottom:6px}
+.img{flex:0 0 min(86%,360px);scroll-snap-align:start}
+.img .ph{aspect-ratio:16/10;border-radius:10px;background:repeating-linear-gradient(45deg,var(--chip),var(--chip) 8px,var(--line) 8px,var(--line) 16px);display:flex;align-items:center;justify-content:center;text-align:center;font-size:12px;color:var(--mute);padding:8px}
+.img .lab{font-size:13px;margin-top:6px}
+.img .fn{font-size:11px;color:var(--mute);word-break:break-all}
+dl.terms{display:grid;grid-template-columns:110px 1fr;gap:6px 12px;margin:0;font-size:14px}
+dl.terms dt{color:var(--mute)}
+dl.terms dd{margin:0}
+.quote{border-left:3px solid var(--line);padding-left:10px;color:var(--ink);margin:8px 0 0;font-size:14px}
+ol.tl{list-style:none;margin:0;padding:0 0 0 14px;border-left:2px solid var(--line)}
+ol.tl li{position:relative;padding:0 0 12px 12px;font-size:14px}
+ol.tl li::before{content:"";position:absolute;left:-21px;top:5px;width:10px;height:10px;border-radius:50%;background:var(--accent)}
+ol.tl li.und::before{background:var(--mute)}
+ol.tl .t{font-size:12px;color:var(--mute)}
+.day{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--mute);margin:14px 0 6px}
+.msg{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 12px;display:grid;grid-template-columns:auto 1fr;gap:4px 12px;align-items:center}
+.msg.ex{border-style:dashed}
+.exlab{background:var(--warn-bg);color:var(--warn-ink);font-size:11px;font-weight:700;padding:2px 8px;border-radius:6px;display:inline-block}
+.pill{font-size:12px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);display:inline-block;margin-right:6px}
+.pill.sent{color:var(--ok);border-color:var(--ok)}
+.pill.fail{color:var(--bad);border-color:var(--bad)}
+.err{grid-column:1/-1;font-size:12px;color:var(--bad);font-family:ui-monospace,Menlo,monospace}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px}
+.sc{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}
+.sc h3{margin:0 0 2px;font-size:16px}
+.sc .n{font-size:12px;color:var(--mute);margin-bottom:8px}
+.sc.dim{opacity:.75}
+.kv{display:grid;grid-template-columns:1fr auto;gap:3px 10px;font-size:14px}
+.kv span:nth-child(odd){color:var(--mute)}
+.kv span:nth-child(even){font-variant-numeric:tabular-nums;text-align:right}
+.bar{display:flex;align-items:center;gap:8px;font-size:13px;margin:4px 0}
+.bar .nm{width:150px;flex:0 0 150px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bar .tr{flex:1;height:10px;background:var(--chip);border-radius:5px;position:relative}
+.bar .fill{position:absolute;top:0;bottom:0;border-radius:5px}
+.bar .v{width:64px;text-align:right;font-variant-numeric:tabular-nums}
+table.rb{width:100%;border-collapse:collapse;font-size:14px}
+table.rb td,table.rb th{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left}
+table.rb th{font-size:12px;color:var(--mute);font-weight:600}
+.mrow{background:var(--card);border:1px dashed var(--line);border-radius:12px;padding:10px 12px;margin-bottom:8px;cursor:pointer}
+.mrow:hover{border-color:var(--accent)}
+.mhead{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;font-size:15px}
+.mlines{display:grid;gap:6px;margin-bottom:14px;font-size:13px}
+.lk{display:inline-block;min-width:92px;color:#6b7280}
+.msec{margin-bottom:14px}
+.msec:last-child{margin-bottom:0}
+.lk2{font-size:12px;font-weight:700;margin-bottom:6px;text-transform:uppercase;letter-spacing:.04em;color:#6b7280}
+.dl{display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:13px;flex-wrap:wrap}
+.dl .dn{min-width:92px}
+.dl .pill{margin-right:0}
+.dl .dt{color:#6b7280}
+pre.mpre{font-size:13px;padding:10px}
+.pill.pend{color:var(--warn-ink);background:var(--warn-bg);border-color:var(--warn-ink)}
+.nul{color:var(--mute);font-family:ui-monospace,Menlo,monospace;font-size:12px}
+table.sch td:first-child{font-family:ui-monospace,Menlo,monospace;font-size:13px}
+table.sch td{font-size:13px}
+pre.pub{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin:0;font:14px/1.5 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-word}
+.call{background:var(--warn-bg);color:var(--warn-ink);padding:0 3px;border-radius:3px}
+.err2{color:var(--bad);font-family:ui-monospace,Menlo,monospace;font-size:12px}
+@media (max-width:700px){
+  nav.tabs{display:none}
+  nav.bottom{display:flex}
+  .filters .viewtoggle{display:none}
+  .grid{grid-template-columns:1fr}
+  .sync{margin-left:0;width:100%}
+  dl.terms{grid-template-columns:90px 1fr}
+  .bar .nm{width:100px;flex-basis:100px}
+}
+</style>
+</head>
+<body>
+
+<header class="top">
+  <h1>Trading journal</h1>
+  <nav class="tabs" id="toptabs">
+    <button data-v="trades">Trades</button>
+    <button data-v="detail">Trade detail</button>
+    <button data-v="messages">Messages</button>
+    <button data-v="stats">Stats</button>
+  </nav>
+  <div class="sync">Synced at: <b>no sync yet (mockup)</b> &middot; Bitunix only &middot; read-only</div>
+</header>
+
+<main id="app"></main>
+
+<nav class="bottom" id="bottomtabs">
+  <button data-v="trades">Trades</button>
+  <button data-v="messages">Messages</button>
+  <button data-v="stats">Stats</button>
+</nav>
+
+<script>
+/* All trade figures below are copied from the setup files in
+   custom.bitunix/setups/completed/. Nothing here is invented.
+   Entry fill times are not recorded in the setup files, so the timeline says so. */
+var TRADES = [
+ { id:"xag-short-20261202", sym:"XAGUSDT", side:"short", created:"Dec 2, 13:19 PT", status:"closed_exit",
+   entry:44.57, close:45.96, pnl:-31.11, cat:null,
+   review:{direction:"wrong", exit:"right", note:"4h FVG I expected to hold failed immediately; price went straight over it. Daily close above 45 fired the exit, but price dumped to 43.22 overnight, through the 44.12 TP, then came back above 46."},
+   images:[{file:"xag-short-20261202-review-4h-fvg.jpg", role:"review", label:"4h FVG that failed, price went straight over it"}],
+   terms:[["Trigger","Market entry on the user's word, Dec 2 13:19 PT"],["Target","44.12 (TP attached at entry)"],["Exit","1d close over 45.00"],["Stop","none"],["Size","22 XAG"],["Leverage","50x, CROSS"],["Note","$20 margin at 50x: qty 22 XAG ($980.54 notional at 44.57 fill, whole XAG). Exit evaluated on the Bitunix perp. Max wait 2 weeks."]],
+   events:[
+    {t:"Dec 2, 13:19 PT", e:"Created, market short filled at 44.57. TP 44.12 attached."},
+    {t:"Dec 2 (daily check)", e:"Perp close 44.31, no exit."},
+    {t:"Overnight, per review note", e:"Price dumped to 43.22, then came back above 46."},
+    {t:"Dec 3, 16:03 PT", e:"Exit (1d close over 45) hit, closed at 45.96. Realized -31.11."},
+    {t:"Dec 3, 21:46 PT", e:"Review image added."}]},
+ { id:"xrp-short-1d-20261130", sym:"XRPUSDT", side:"short", created:"Nov 30, 16:25 PT", status:"closed_tp",
+   entry:0.9268, close:0.8624, pnl:67.81, cat:null,
+   review:{direction:"right", exit:"right", note:"Retraced to about the halfway point of the breakout candle, as expected; thesis allowed price back up to the broken trend, then it continued to TP."},
+   images:[{file:"xrp-short-1d-20261130-creation-uptrend-ray.png", role:"creation", label:"1d XRPUSDT chart, rising ray from Nov 21 low 0.8601 through Nov 29 low 0.9148 (original anchors)"},
+           {file:"xrp-short-1d-20261130-creation-uptrend-ray-reanchored.png", role:"creation", label:"1d XRPUSDT chart Dec 2, ray re-anchored through Nov 30 low 0.9223 (current anchors)"}],
+   terms:[["Trigger","1d close below the line (rising ray, log scale: 0.8601 at Nov 21 low to 0.9223 at Nov 30 low)"],["Target","0.863"],["Exit","1d close over 0.9605"],["Stop","none"],["Size","1066 XRP"],["Leverage","50x, CROSS"],["Note","$20 margin at 50x. Anchors updated Dec 2 on the user's word (new chart; old anchor2 was the Nov 29 low 0.9148). Max wait 1 week."]],
+   events:[
+    {t:"Nov 30, 16:25 PT", e:"Created. Waiting for a 1d close below the ray."},
+    {t:"Entry fill, time not recorded", e:"Short filled at 0.9268.", und:true},
+    {t:"Dec 2, 10:29 PT", e:"Ray re-anchored to the Nov 30 low 0.9223, anchor check verified."},
+    {t:"Dec 3, 04:31 PT", e:"TP 0.863 filled at 0.8624. Realized +67.81."},
+    {t:"Dec 3, 22:17 PT", e:"Creation images added."}]},
+ { id:"btc-short-1d-20261130", sym:"BTCUSDT", side:"short", created:"Nov 30, 09:00 PT", status:"closed_exit",
+   entry:58156.7, close:59463.1, pnl:-23.11, cat:null, review:null,
+   images:[{file:"btc-short-1d-20261130-creation-uptrend-ray.png", role:"creation", label:"4h BTC chart, rising ray from 55158.58 through 58241.91"}],
+   terms:[["Trigger","4h close below the line (rising ray 55158.58 to 58241.91)"],["Target","55300"],["Exit","1d close above the daily-lows ray (same two lows, log scale)"],["Stop","none"],["Size","0.017 BTC"],["Leverage","50x, CROSS"],["Note","$20 margin at 50x: qty 0.0170 BTC ($1000 notional at ~58921). Trigger changed from 1d to 4h close and exit changed to the daily-lows ray on the user's word Nov 30. Max wait 2 weeks."]],
+   events:[
+    {t:"Nov 30, 09:00 PT", e:"Created on the user's word."},
+    {t:"Nov 30, 10:29 PT", e:"Trigger changed from 1d to 4h close below the line."},
+    {t:"Nov 30, 10:37 PT", e:"Exit changed to 1d close above the daily-lows ray."},
+    {t:"Entry fill, time not recorded", e:"Short filled at 58156.7.", und:true},
+    {t:"Nov 30, 16:02 PT", e:"1d exit hit at 59463.1 (recorded as \"Exit ? (1d)\"). Realized -23.11."},
+    {t:"Dec 3, 22:17 PT", e:"Creation image added."}]},
+ { id:"btc-short-20261128", sym:"BTCUSDT", side:"short", created:"Nov 28, 10:07 PT", status:"closed_exit",
+   entry:58705.0, close:59971.1, pnl:-22.46, cat:null, review:null,
+   images:[{file:"btc-short-20261128-creation-uptrend-ray.jpg", role:"creation", label:"4h BTCUSDT chart, rising ray from 55158.58 through 57300.05"}],
+   terms:[["Trigger","4h close below the line (rising ray 55158.58 to 57300.05)"],["Target","57750 (added Nov 29 04:43 PT)"],["Exit","4h close over 59500 (added Nov 29 04:46 PT)"],["Stop","none"],["Size","0.017 BTC"],["Leverage","50x, CROSS"],["Note","$20 margin at 50x. Size rounded 0.016998 to 0.0170 after the first entry attempt failed (Bitunix 10002, qty step 0.0001). Max wait 2 days."]],
+   events:[
+    {t:"Nov 28, 10:07 PT", e:"Created on the user's word."},
+    {t:"Nov 29, ~04:05 PT", e:"First entry attempt failed: Bitunix 10002 Parameter error. Size rounded to 0.0170."},
+    {t:"Entry fill, time not recorded", e:"Short filled at 58705.0.", und:true},
+    {t:"Nov 29, 04:43 PT", e:"TP 57750 added."},
+    {t:"Nov 29, 04:46 PT", e:"Exit 4h close over 59500 added."},
+    {t:"Nov 29, 08:01 PT", e:"Exit 59500 (4h) hit at 59971.1. Realized -22.46."},
+    {t:"Dec 3, 22:17 PT", e:"Creation image added."}]},
+ { id:"ltc-long-entry4557-20261127", sym:"LTCUSDT", side:"long", created:"Nov 27, 21:44 PT", status:"expired",
+   entry:null, close:null, pnl:null, cat:null, review:null, images:[],
+   terms:[["Trigger","4h close above 45.57"],["Target","46.90"],["Exit","4h close below 44.05"],["Stop","none"],["Size","21.94 LTC"],["Leverage","50x, CROSS"],["Note","$20 margin at 50x: qty 21.94 LTC computed at the 45.57 trigger (notional $1000). Max wait 2 days."]],
+   events:[
+    {t:"Nov 27, 21:44 PT", e:"Created on the user's word. Waiting for a 4h close above 45.57."},
+    {t:"Expiry time not recorded", e:"Status expired. Never entered.", und:true}]}
+];
+
+var state = {view:"trades", filter:"all", compact:false, detail:0};
+var app = document.getElementById("app");
+
+function neverEntered(t){ return t.entry===null; }
+function isOpen(t){ return false; } /* no active setups today */
+function money(n){ return (n>0?"+":n<0?"-":"")+Math.abs(n).toFixed(2); }
+function pcls(n){ return n>0?"pos":n<0?"neg":"zero"; }
+function fmtp(n){ return n===null?"":String(n); }
+function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+
+/* Outcome rule: win > +1, loss < -1, scratch |pnl| <= T, T = scratch threshold setting (default 1, approved by the user). */
+function outcome(t){ if(t.pnl===null) return null; if(t.pnl>1) return "win"; if(t.pnl<-1) return "loss"; return "scratch"; }
+
+function chipsFor(t){
+  var h = '<span class="chip st">'+t.status+'</span>';
+  if(neverEntered(t)) h += '<span class="chip ne">Never entered</span>';
+  h += '<span class="chip '+(t.cat?'':'muted')+'">category: '+(t.cat||"none")+'</span>';
+  return h;
+}
+function reviewChips(t){
+  if(!t.review) return '<span class="chip muted">review: none</span>';
+  var d=t.review.direction, e=t.review.exit;
+  return '<span class="chip '+(d==="right"?"good":"badc")+'">direction '+d+'</span>'+
+         '<span class="chip '+(e==="right"?"good":"badc")+'">exit '+e+'</span>';
+}
+
+function cardHTML(t,i){
+  var th = t.images.length ? '<div class="thumb" title="Placeholder for the first image">'+esc(t.images[0].role)+' image<br>(placeholder)</div>' : '<div class="thumb none">no image</div>';
+  var pnl = t.pnl===null ? '<span class="pnl zero">Never entered</span>' : '<span class="pnl '+pcls(t.pnl)+'">'+money(t.pnl)+'</span>';
+  var px = t.entry===null ? 'Trigger 4h close above 45.57 &middot; no fills' : 'Entry '+fmtp(t.entry)+' &rarr; Exit '+fmtp(t.close);
+  return '<div class="card" data-i="'+i+'" role="button" tabindex="0">'+th+
+   '<div class="cbody"><div class="row1"><div><span class="sym">'+t.sym+'</span><span class="side">'+t.side+'</span></div>'+pnl+'</div>'+
+   '<div class="sub">'+px+' &middot; created '+t.created+'</div>'+
+   '<div class="chips">'+chipsFor(t)+'</div><div class="chips rev">'+reviewChips(t)+'</div></div></div>';
+}
+
+function viewTrades(){
+  var F = [["all","All"],["thesis","Thesis"],["reps","Reps"],["open","Open"],["closed","Closed"],["never","Never entered"]];
+  var h = '<div class="filters">'+F.map(function(f){return '<button data-f="'+f[0]+'" class="'+(state.filter===f[0]?"on":"")+'">'+f[1]+'</button>';}).join("")+
+          '<span class="sp"></span><span class="viewtoggle"><button data-c="0" class="'+(state.compact?"":"on")+'">Cards</button><button data-c="1" class="'+(state.compact?"on":"")+'">Compact list</button></span></div>';
+  var list = TRADES.map(function(t,i){return {t:t,i:i};}).filter(function(x){
+    var t=x.t, f=state.filter;
+    if(f==="all") return true;
+    if(f==="thesis"||f==="reps") return t.cat===f;
+    if(f==="open") return isOpen(t);
+    if(f==="closed") return !isOpen(t) && !neverEntered(t);
+    if(f==="never") return neverEntered(t);
+  });
+  h += '<div class="pin">Open trades (pinned)</div>';
+  var open = list.filter(function(x){return isOpen(x.t);});
+  h += open.length ? '<div class="grid">'+open.map(function(x){return cardHTML(x.t,x.i);}).join("")+'</div>' : '<div class="sub" style="margin-bottom:10px">No open trades right now.</div>';
+  h += '<div class="pin">Newest first</div>';
+  var rest = list.filter(function(x){return !isOpen(x.t);});
+  h += rest.length ? '<div class="grid'+(state.compact?" compact":"")+'">'+rest.map(function(x){return cardHTML(x.t,x.i);}).join("")+'</div>'
+    : '<div class="empty">'+(state.filter==="thesis"||state.filter==="reps" ? 'No trades categorized "'+state.filter+'" yet. No setup file has a category today.' : 'Nothing matches this filter.')+'</div>';
+  h += '<div class="note"><b>Test trades are hidden.</b> Rule: margin is size x entry price / leverage. A trade with margin under $20 is a test trade and is hidden from Trades and not counted in Stats; trades at or around $20 margin or more are shown. Result today: 20 test setups hidden, 5 shown. Tests stay uncategorized.</div>';
+  return h;
+}
+
+function viewDetail(){
+  var t = TRADES[state.detail];
+  var h = '<button class="back" data-go="trades">&larr; Trades</button> ';
+  h += '<select class="picker" id="pick">'+TRADES.map(function(x,i){return '<option value="'+i+'"'+(i===state.detail?" selected":"")+'>'+x.sym+' '+x.side+' ('+x.id+')</option>';}).join("")+'</select>';
+  h += '<div class="panel" style="margin-top:10px"><div class="dhead"><div><h2>'+t.sym+' '+t.side+'</h2><div class="sub">'+t.id+' &middot; created '+t.created+'</div></div>';
+  h += t.pnl===null ? '<div class="big zero" style="font-size:22px">Never entered</div>' : '<div class="big '+pcls(t.pnl)+'">'+money(t.pnl)+'<span class="sub"> USDT</span></div>';
+  h += '</div><div class="chips">'+chipsFor(t)+reviewChips(t)+(outcome(t)?'<span class="chip">'+outcome(t)+'</span>':'')+'</div>';
+  if(t.entry!==null) h += '<div class="pr"><div>Entry price<b>'+t.entry+'</b></div><div>Exit price<b>'+t.close+'</b></div><div>Realized P&amp;L<b class="'+pcls(t.pnl)+'">'+money(t.pnl)+'</b></div></div>';
+  else h += '<div class="pr"><div>Status<b>'+t.status+'</b></div><div>Entry price<b>none</b></div><div>Exit price<b>none</b></div></div>';
+  h += '</div>';
+
+  h += '<h2>Images</h2>';
+  if(t.images.length){
+    h += '<div class="imgs">'+t.images.map(function(im){return '<div class="img"><div class="ph">Image placeholder<br>(real file lives next to the setup JSON)</div><div class="lab"><span class="chip">'+im.role+'</span> '+esc(im.label)+'</div><div class="fn">'+im.file+'</div></div>';}).join("")+'</div>';
+  } else h += '<div class="empty">No images for this setup.</div>';
+
+  h += '<h2>Review</h2><div class="panel">';
+  if(t.review){
+    h += '<div class="chips" style="margin-top:0"><span class="chip '+(t.review.direction==="right"?"good":"badc")+'">direction '+t.review.direction+'</span><span class="chip '+(t.review.exit==="right"?"good":"badc")+'">exit '+t.review.exit+'</span></div><p class="quote">'+esc(t.review.note)+'</p>';
+  } else h += '<span class="sub">No review yet.</span>';
+  h += '</div>';
+
+  h += '<h2>Terms</h2><div class="panel"><dl class="terms">'+t.terms.map(function(r){return '<dt>'+r[0]+'</dt><dd>'+esc(r[1])+'</dd>';}).join("")+'</dl></div>';
+
+  h += '<h2>Events</h2><div class="panel"><ol class="tl">'+t.events.map(function(ev){return '<li'+(ev.und?' class="und"':'')+'><div class="t">'+ev.t+'</div>'+esc(ev.e)+'</li>';}).join("")+'</ol></div>';
+  return h;
+}
+
+/* ---- Messages view (round 3). EXAMPLE DATA ONLY: no outbox exists yet.
+   Trade figures are copied from setups/completed/xag-short-20261202.json and
+   xrp-short-1d-20261130.json. Delivery rows (status, sent_at, error) are illustrative. ---- */
+var MSGS = [
+ { id:4, kind:"exit", setup_id:"xag-short-20261202", ticker:"XAG", direction:"short", venue:"bitunix",
+   entry_price:44.57, close_price:45.96, realized_pnl:-31.11, created_at:"2026-12-03 16:03 PT", reason:"Exit condition · 1d close over 45.00",
+   body:[["XAG short closed (L)"],[""],["Entry: 44.57"],["Close: 45.96"],["Reason: exit condition hit"],[""],["Bitunix"]],
+   deliveries:[{channel:"discord",status:"sent",sent_at:"2026-12-03 16:03 PT",error:null},
+               {channel:"telegram",status:"sent",sent_at:"2026-12-03 16:03 PT",error:null}] },
+ { id:3, kind:"exit", setup_id:"xrp-short-1d-20261130", ticker:"XRP", direction:"short", venue:"bitunix",
+   entry_price:0.9268, close_price:0.8624, realized_pnl:67.81, created_at:"2026-12-03 04:31 PT", reason:"TP hit · TP 0.8630 hit",
+   body:[["XRP short closed (W)"],[""],["Entry: 0.9268"],["Close: 0.8624"],["Reason: take profit hit"],[""],["Bitunix"]],
+   deliveries:[{channel:"discord",status:"sent",sent_at:"2026-12-03 04:31 PT",error:null},
+               {channel:"telegram",status:"failed",sent_at:null,error:"example error text, e.g. HTTP 429 Too Many Requests, retry_after 5"}] },
+ { id:2, kind:"digest", setup_id:null, ticker:null, direction:null, venue:null,
+   entry_price:null, close_price:null, realized_pnl:null, created_at:"2026-12-02 20:00 PT", reason:"8pm holdings",
+   body:[["Holding at 8:00 PM PT"],[""],["XAG short"],["Entry: 44.57"],["Target: 44.12"],["Exit: 1d close over 45"],[""],["Bitunix"]],
+   deliveries:[{channel:"discord",status:"sent",sent_at:"2026-12-02 20:00 PT",error:null},
+               {channel:"telegram",status:"pending",sent_at:null,error:null}] },
+ { id:1, kind:"entry", setup_id:"xag-short-20261202", ticker:"XAG", direction:"short", venue:"bitunix",
+   entry_price:44.57, close_price:null, realized_pnl:null, created_at:"2026-12-02 13:19 PT", reason:"Market short on the user's word, 1d close above 45.00 exits",
+   body:[["XAG short opened"],[""],["Entry: 44.57"],["Target: 44.12"],["Exit: 1d close over 45"],["Leverage: 50x"],[""],["Bitunix"]],
+   deliveries:[{channel:"discord",status:"sent",sent_at:"2026-12-02 13:19 PT",error:null},
+               {channel:"telegram",status:"sent",sent_at:"2026-12-02 13:19 PT",error:null}] }
+];
+state.msg = 0;
+
+function pillFor(d){
+  var c = d.status==="sent"?"sent":d.status==="failed"?"fail":"pend";
+  return '<span class="pill '+c+'">'+d.channel+': '+d.status+'</span>';
+}
+function nv(v){ return v===null ? '<span class="nul">NULL</span>' : esc(v); }
+function msgPub(m){
+  return '<pre class="pub">'+m.body.map(function(l){ return l[1] ? '<span class="call">'+esc(l[0])+'</span>' : esc(l[0]); }).join("\n")+'</pre>';
+}
+
+function viewMessages(){
+  var h = '<div class="banner"><b>EXAMPLE DATA ONLY.</b> The outbox does not exist yet, so nothing below is a real message. Trade figures come from the real XAG and XRP setup files; ids, delivery status, send times and errors are illustrative. Retry is done by telling Muse in chat; there is no Retry button and nothing is editable here.</div>';
+
+  h += '<h2>Outbox schema (proposed, SQLite)</h2><div class="cards">'+
+   '<div class="sc"><h3>messages</h3><div class="n">one row per published message</div><table class="rb sch">'+
+   '<tr><th>column</th><th>type</th><th>notes</th></tr>'+
+   '<tr><td>id</td><td>INTEGER PK</td><td></td></tr>'+
+   '<tr><td>kind</td><td>TEXT</td><td>entry | exit | digest</td></tr>'+
+   '<tr><td>setup_id</td><td>TEXT</td><td>NULL for a digest</td></tr>'+
+   '<tr><td>ticker</td><td>TEXT</td><td>NULL for a digest</td></tr>'+
+   '<tr><td>direction</td><td>TEXT</td><td>long | short, NULL for a digest</td></tr>'+
+   '<tr><td>venue</td><td>TEXT</td><td>bitunix, NULL for a digest</td></tr>'+
+   '<tr><td>entry_price</td><td>REAL</td><td>NULL for a digest</td></tr>'+
+   '<tr><td>close_price</td><td>REAL</td><td>exit only, else NULL</td></tr>'+
+   '<tr><td>realized_pnl</td><td>REAL</td><td>exit only, else NULL (USDT)</td></tr>'+
+   '<tr><td>created_at</td><td>TEXT</td><td>ISO 8601 with offset</td></tr>'+
+   '<tr><td>body</td><td>TEXT</td><td>exact published text, stored as sent (proposed addition, needed to show it back)</td></tr></table></div>'+
+   '<div class="sc"><h3>deliveries</h3><div class="n">one row per message per channel</div><table class="rb sch">'+
+   '<tr><th>column</th><th>type</th><th>notes</th></tr>'+
+   '<tr><td>id</td><td>INTEGER PK</td><td></td></tr>'+
+   '<tr><td>message_id</td><td>INTEGER FK</td><td>messages.id</td></tr>'+
+   '<tr><td>channel</td><td>TEXT</td><td>discord | telegram</td></tr>'+
+   '<tr><td>status</td><td>TEXT</td><td>sent | failed | pending</td></tr>'+
+   '<tr><td>sent_at</td><td>TEXT</td><td>NULL until sent</td></tr>'+
+   '<tr><td>error</td><td>TEXT</td><td>NULL unless failed</td></tr>'+
+   '<tr><td colspan="3" class="sub">UNIQUE (message_id, channel)</td></tr></table></div></div>';
+  h += '<div class="note">A digest covers several positions, so its structured columns stay NULL and the positions live in <b>body</b> only. Open point: add a small message_positions table if the journal should query digests by position.</div>';
+
+  h += '<h2>Messages <span class="exlab">EXAMPLES, NOT REAL DATA</span></h2>';
+  h += '<div class="mlist">'+MSGS.map(function(m,i){
+    var head = (m.kind==="entry"?"LIVE":m.kind.toUpperCase())+' &middot; '+(m.ticker===null ? '1 holding' : m.ticker+' '+m.direction);
+    var deliv = m.deliveries.map(function(d){
+      var nm = d.channel.charAt(0).toUpperCase()+d.channel.slice(1);
+      var line = '<div class="dl"><span class="dn">'+nm+'</span><span class="pill '+(d.status==="sent"?"sent":d.status==="failed"?"fail":"pend")+'">'+d.status+'</span><span class="dt">'+(d.sent_at?'sent_at '+d.sent_at:'not sent yet')+'</span></div>';
+      if(d.error) line += '<div class="dl derr"><span class="dn"></span><span class="err2">error: '+esc(d.error)+'</span></div>';
+      return line;
+    }).join("");
+    return '<div class="mrow" data-m="'+i+'" role="button" tabindex="0">'+
+      '<div class="mhead"><b>'+head+'</b></div>'+
+      '<div class="mlines"><div><span class="lk">Reason</span>'+esc(m.reason)+'</div>'+
+        (m.kind==="exit" && m.realized_pnl!==null ? '<div><span class="lk">Realized</span><b class="'+pcls(m.realized_pnl)+'">'+(m.realized_pnl>0?"+":"-")+'$'+Math.abs(m.realized_pnl).toFixed(2)+'</b></div>' : '')+
+        '<div><span class="lk">Time</span>'+m.created_at+'</div>'+
+        '<div><span class="lk">Setup</span>'+(m.setup_id?m.setup_id:'<span class="nul">NULL</span> (digest)')+'</div>'+
+        '<div><span class="lk">Message id</span>#'+m.id+'</div></div>'+
+      '<div class="msec"><div class="lk2">Delivery</div>'+deliv+'</div>'+
+      '<div class="msec"><div class="lk2">Published text</div><pre class="pub mpre">'+m.body.map(function(l){return esc(l[0]);}).join("\n")+'</pre></div>'+
+      '<div class="msec"><span class="chip muted">EXAMPLE</span></div>'+
+      '</div>';
+  }).join("")+'</div>';
+  h += '<div class="note">Tap a row for the full record, the exact published text and the per-channel delivery. The journal shows message text as stored and never reformats it.</div>';
+  return h;
+}
+
+function viewMsgDetail(){
+  var m = MSGS[state.msg];
+  var h = '<button class="back" data-go="messages">&larr; Messages</button> <span class="exlab">EXAMPLE, NOT REAL DATA</span>';
+  h += '<div class="panel" style="margin-top:10px"><div class="dhead"><div><h2>Message #'+m.id+' &middot; '+m.kind+'</h2><div class="sub">created_at '+m.created_at+'</div></div></div></div>';
+
+  h += '<h2>messages record</h2><div class="panel"><dl class="terms">'+
+    [["id",m.id],["kind",m.kind],["setup_id",m.setup_id],["ticker",m.ticker],["direction",m.direction],["venue",m.venue],["entry_price",m.entry_price],["close_price",m.close_price],["realized_pnl",m.realized_pnl],["created_at",m.created_at]]
+    .map(function(r){ return '<dt>'+r[0]+'</dt><dd>'+nv(r[1])+'</dd>'; }).join("")+'</dl></div>';
+
+  h += '<h2>Published text (body)</h2>'+msgPub(m);
+  h += '<div class="note"><b>Decided:</b> position size and realized P&amp;L do not go out in published messages. The text carries the outcome, instrument, reason, entry and close prices and venue only. The journal still stores size and realized_pnl (see the record above) for its own use.</div>';
+  h += '<div class="note">Plain text, no markup, so it reads the same on Telegram and Discord. Blank lines between sections and a headline block come from the monitor report; it is shorter and has no state lines, Bar line, current price or setup ids.</div>';
+
+  h += '<h2>deliveries records</h2><div class="panel"><table class="rb"><tr><th>channel</th><th>status</th><th>sent_at</th><th>error</th></tr>'+
+    m.deliveries.map(function(d){ return '<tr><td>'+d.channel+'</td><td>'+pillFor(d)+'</td><td>'+nv(d.sent_at)+'</td><td class="'+(d.error?'err2':'')+'">'+nv(d.error)+'</td></tr>'; }).join("")+'</table>'+
+    '<div class="sub" style="margin-top:6px">Delivery status, times and errors here are illustrative. A failed channel is read-only; retry is from chat.</div></div>';
+
+  if(m.kind==="digest") h += '<div class="note"><b>Digest rule:</b> sent at 8:00 PM PT only when at least one position is holding, and it lists holding positions only. It is not the monitor heartbeat. This example is Dec 2, 8 PM, when XAG short was the one position known to be held (XRP short has no recorded fill time, so it is left out rather than guessed). No current price or unrealized P&amp;L is shown: the setup files do not record one.</div>';
+  return h;
+}
+
+function viewStats(){
+  var done = TRADES.filter(function(t){return t.pnl!==null;});
+  var wins=0,losses=0,scr=0,tot=0;
+  done.forEach(function(t){var o=outcome(t); if(o==="win")wins++; else if(o==="loss")losses++; else scr++; tot+=t.pnl;});
+  var n = done.length, avg = n? tot/n : 0;
+  function card(name, setups, withPnl, w, l, s, total, a, dim){
+    var wr = withPnl ? Math.round(w/withPnl*100)+'% ('+w+' of '+withPnl+')' : 'no data (0 of 0)';
+    return '<div class="sc'+(dim?" dim":"")+'"><h3>'+name+'</h3><div class="n">n = '+withPnl+' trades with realized P&amp;L ('+setups+' setups)</div>'+
+     '<div class="kv"><span>Trades</span><span>'+withPnl+'</span><span>Wins</span><span>'+w+'</span><span>Losses</span><span>'+l+'</span><span>Scratches</span><span>'+s+'</span>'+
+     '<span>Win rate</span><span>'+wr+'</span><span>Total P&amp;L</span><span class="'+(withPnl?pcls(total):"")+'">'+(withPnl?money(total):"--")+'</span><span>Average P&amp;L</span><span class="'+(withPnl?pcls(a):"")+'">'+(withPnl?money(a):"--")+'</span></div></div>';
+  }
+  var h = '<div class="note" style="margin-top:0">Small samples: n is shown on every card and is not enough to read a pattern. Test trades (20 hidden setups) are excluded. Trades with no realized P&amp;L (1: LTC never entered) are excluded from win rate.</div>';
+  h += '<div class="cards">'+card("Thesis",0,0,0,0,0,0,0,true)+card("Reps",0,0,0,0,0,0,0,true)+card("Uncategorized",TRADES.length,n,wins,losses,scr,tot,avg,false)+'</div>';
+  h += '<div class="note"><b>Outcome rule:</b> win = realized P&amp;L above +$1, loss = below -$1, scratch = |realized P&amp;L| at or below the scratch threshold. <b>Scratch threshold: $1.00</b> (default). It is a setting the user can change, not a fixed number. P&amp;L is the monitor\'s recorded realized P&amp;L as-is. Fees are not in the journal.</div>';
+
+  h += '<h2>Review breakdown</h2><div class="cards"><div class="sc"><h3>Direction</h3><div class="n">n = 2 reviewed trades (of 5 shown setups)</div>'+
+       '<div class="kv"><span>Right</span><span>1</span><span>Wrong</span><span>1</span><span>Not reviewed</span><span>3</span></div></div>'+
+       '<div class="sc"><h3>Exit</h3><div class="n">n = 2 reviewed trades</div>'+
+       '<div class="kv"><span>Too tight</span><span>0</span><span>Right</span><span>2</span><span>Too wide</span><span>0</span><span>Not reviewed</span><span>3</span></div></div></div>';
+  h += '<div class="note">Reviews exist only for xrp-short-1d-20261130 and xag-short-20261202. Direction can be right and the trade still lose money (see XAG: direction wrong, exit right, -31.11).</div>';
+
+  var mx = Math.max.apply(null, done.map(function(t){return Math.abs(t.pnl);}));
+  h += '<h2>P&amp;L by trade</h2><div class="panel">'+done.map(function(t){
+    var w = Math.round(Math.abs(t.pnl)/mx*50);
+    var style = t.pnl>=0 ? 'left:50%;width:'+w+'%;background:var(--win)' : 'left:'+(50-w)+'%;width:'+w+'%;background:var(--loss)';
+    return '<div class="bar"><span class="nm">'+t.sym.replace("USDT","")+' '+t.side+' '+t.created.split(",")[0]+'</span><span class="tr"><span class="fill" style="'+style+'"></span></span><span class="v '+pcls(t.pnl)+'">'+money(t.pnl)+'</span></div>';
+  }).join("")+'<div class="sub" style="margin-top:6px">Total '+money(tot)+' across n = '+n+'. The LTC setup never entered and has no bar.</div></div>';
+  return h;
+}
+
+function render(){
+  var v = state.view;
+  app.innerHTML = v==="trades"?viewTrades(): v==="detail"?viewDetail(): v==="messages"?viewMessages(): v==="msgdetail"?viewMsgDetail(): viewStats();
+  document.querySelectorAll("#toptabs button").forEach(function(b){b.classList.toggle("on", b.dataset.v===v || (v==="msgdetail" && b.dataset.v==="messages"));});
+  document.querySelectorAll("#bottomtabs button").forEach(function(b){b.classList.toggle("on", b.dataset.v===v || (v==="detail" && b.dataset.v==="trades") || (v==="msgdetail" && b.dataset.v==="messages"));});
+  window.scrollTo(0,0);
+}
+
+document.addEventListener("click", function(e){
+  var el;
+  if((el=e.target.closest("[data-v]"))){ state.view=el.dataset.v; render(); return; }
+  if((el=e.target.closest("[data-go]"))){ state.view=el.dataset.go; render(); return; }
+  if((el=e.target.closest("[data-f]"))){ state.filter=el.dataset.f; render(); return; }
+  if((el=e.target.closest("[data-c]"))){ state.compact=el.dataset.c==="1"; render(); return; }
+  if((el=e.target.closest(".mrow"))){ state.msg=parseInt(el.dataset.m,10); state.view="msgdetail"; render(); return; }
+  if((el=e.target.closest(".card"))){ state.detail=parseInt(el.dataset.i,10); state.view="detail"; render(); return; }
+});
+document.addEventListener("change", function(e){
+  if(e.target.id==="pick"){ state.detail=parseInt(e.target.value,10); var y=window.scrollY; render(); window.scrollTo(0,y); }
+});
+document.addEventListener("keydown", function(e){
+  if(e.key==="Enter" && e.target.classList && (e.target.classList.contains("card")||e.target.classList.contains("mrow"))) e.target.click();
+});
+render();
+</script>
+</body>
+</html>

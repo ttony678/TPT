@@ -85,13 +85,21 @@ The roles the assistant plays, kept separate: the Trade Assistant chat writes se
 
 ```
 TPT/
-  README.md            # this file
-  journal/             # the read-only journal web app (planned)
-  outbox/              # watcher, digest, publishers, sync jobs (planned)
-  docs/                # design docs, decision records (planned)
+  README.md                                              # this file
+  goals/trading-setup-monitoring-and-paper-trading/      # the trading core: monitor, tests, prompts, crons
+  custom-connectors/custom.bitunix/                      # Bitunix checker, signer
+  custom-connectors/custom.ibkr/                         # IBKR checker, gateway tickle
+  custom-skills/local-trading/                           # the skill (the rulebook)
+  journal/                                               # the read-only journal web app (planned)
+  outbox/                                                # watcher, digest, publishers, sync jobs (planned)
+  docs/                                                  # design docs, decision records (planned)
+
+Files keep their workspace-relative paths, so the code runs unchanged for
+anyone who clones TPT into ~/workspace. The monitor builds its checker and
+setup paths from $HOME/workspace, and the skill references the same paths.
 ```
 
-Current state (Dec 6, 2026): the journal is designed (Direction B, "Review desk"; mockup reviewed in a Space) and not yet built. The outbox, publishers, and sync jobs are not yet built. The trading core (monitor, checkers, skill, tests) is live and trading, and currently lives in the author's local git repo, not in this repo. Publishing the core here is the step that makes the Mirroring section below fully work; until then this README describes it and the core's home is recorded in the repo layout note above.
+Current state (Dec 6, 2026): the trading core is copied here from the author's local git repo, at the same workspace-relative paths, so it runs as-is. The journal is designed (Direction B, "Review desk"; mockup reviewed in a Space) and not yet built. The outbox, publishers, and sync jobs are not yet built.
 
 ## Mirroring this system (for a friend's assistant)
 
