@@ -1,0 +1,17 @@
+# Runtime state: per-user data, never checked in.
+# Setup files (active and completed) are the user's trade state, like a
+# database. They live on the deployment VM, never in this repo.
+**/setups/
+**/hidden_files/
+# Python bytecode.
+__pycache__/
+*.pyc
+# Credentials and local secrets.
+*.pem
+*.key
+.env
+credentials.json
+# The outbox database and run logs (live on the deployment VM).
+*.db
+*.sqlite3
+*.log

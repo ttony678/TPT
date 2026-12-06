@@ -21,6 +21,7 @@ If the assistant vanished, the monitor would keep trading the existing setups ex
 - **The report format is frozen.** It changes only on the user's word, and any proposed change comes as at least three options to pick from.
 - **The journal is read-only and public.** No login, no write paths, no secrets in the app. It is a mirror.
 - **Secrets never live in this repo.** Exchange keys, webhook URLs, and bot tokens live in secure storage on the machines that use them.
+- **Runtime state is gitignored.** Setup files, run logs, the outbox database, and credentials live on the deployment VM, never in this repo. A friend's copy starts with zero setups and creates their own.
 - **Correctness first.** Speed and resilience are layered on top later.
 
 ## Components
