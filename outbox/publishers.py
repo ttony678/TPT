@@ -1,0 +1,105 @@
+"""Publishers: Discord and Telegram behind one interface.
+
+Each publisher posts one message's exact body text to one channel and
+returns nothing on success, raising PublisherError on failure. The body
+is sent exactly as stored in the outbox (plain text, no reformatting, no
+markup), so it reads the same on both channels. No size and no realized
+P&L are ever in the body; the watcher builds the body that way.
+
+Publishers stay OFF until credentials arrive. A publisher with no
+credentials is not constructed (configured_channels() lists only the
+channels that have credentials), so the worker simply has nothing to
+send. Credentials come from the environment only, are never logged, and
+are never in the repo.
+
+Discord: one POST to a per-channel webhook URL.
+Telegram: one POST to a BotFather bot's sendMessage, the bot added to a
+channel or group as admin. The chat ID is the target channel or group.
+"""
+
+import json
+import os
+import urllib.error
+import urllib.request
+
+from outbox import config
+
+
+class PublisherError(Exception):
+    """A publish attempt failed (network, HTTP error, bad response)."""
+
+
+class Publisher:
+    """One channel. Subclasses implement send(body)."""
+
+    channel = None
+
+    def send(self, body):
+        raise NotImplementedError
+
+
+def _post_json(url, payload, timeout=30):
+    """POST a JSON payload. Returns the parsed response, or raises
+    PublisherError with the HTTP status and any error text."""
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={
+        "Content-Type": "application/json",
+        "User-Agent": "tpt-outbox/1.0",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:500]
+        raise PublisherError("HTTP %s: %s" % (e.code, detail))
+    except (urllib.error.URLError, OSError) as e:
+        raise PublisherError("network error: %s" % e)
+    try:
+        return json.loads(raw) if raw else {}
+    except ValueError:
+        return {"raw": raw}
+
+
+class DiscordPublisher(Publisher):
+    channel = "discord"
+
+    def __init__(self, webhook_url):
+        if not webhook_url:
+            raise ValueError("Discord webhook URL is required")
+        self.webhook_url = webhook_url
+
+    def send(self, body):
+        _post_json(self.webhook_url, {"content": body})
+
+
+class TelegramPublisher(Publisher):
+    channel = "telegram"
+
+    def __init__(self, bot_token, chat_id):
+        if not bot_token or not chat_id:
+            raise ValueError("Telegram bot token and chat ID are required")
+        self.bot_token = bot_token
+        self.chat_id = chat_id
+
+    def send(self, body):
+        url = "https://api.telegram.org/bot%s/sendMessage" % self.bot_token
+        resp = _post_json(url, {"chat_id": self.chat_id, "text": body})
+        if resp.get("ok") is False:
+            raise PublisherError("Telegram error: %s" % resp.get("description"))
+
+
+def configured_publishers():
+    """Publishers that have credentials, keyed by channel. Empty when no
+    credentials are configured (publishers stay OFF)."""
+    out = {}
+    if config.DISCORD_WEBHOOK_URL:
+        out["discord"] = DiscordPublisher(config.DISCORD_WEBHOOK_URL)
+    if config.TELEGRAM_BOT_TOKEN and config.TELEGRAM_CHAT_ID:
+        out["telegram"] = TelegramPublisher(config.TELEGRAM_BOT_TOKEN,
+                                            config.TELEGRAM_CHAT_ID)
+    return out
+
+
+def configured_channels():
+    """Channel names that have credentials (and therefore get delivery rows)."""
+    return sorted(configured_publishers().keys())

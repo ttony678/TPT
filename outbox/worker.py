@@ -1,0 +1,76 @@
+"""Outbox worker: read pending deliveries, send each via its publisher,
+and record the delivery state.
+
+The worker only sends to channels that have credentials (publishers
+configured). When no publisher is configured it has nothing to send and
+exits quietly; publishers stay OFF until credentials arrive. A delivery
+already marked sent is never resent. A failed delivery stays failed
+(error recorded); retry is from chat, never automatic and never from a
+button in the app.
+
+The body is sent exactly as stored in the outbox. The worker never
+reformats it and never adds size or P&L.
+
+Run: python3 worker.py [--dry-run] [--limit N]
+  --dry-run prints what would be sent without sending or updating.
+"""
+
+import argparse
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from journal import lib
+from outbox import config, db, publishers
+
+
+def run(outbox_db, dry_run=False, limit=None):
+    """Send pending deliveries. Returns (sent, failed) counts."""
+    conn = db.connect(outbox_db)
+    pubs = publishers.configured_publishers()
+    if not pubs:
+        print("no publishers configured, nothing to send")
+        return 0, 0
+    pending = db.pending_deliveries(conn)
+    if limit is not None:
+        pending = pending[:limit]
+    sent, failed = 0, 0
+    for row in pending:
+        channel = row["channel"]
+        pub = pubs.get(channel)
+        if pub is None:
+            print("SKIP delivery %s: no publisher for %s" % (row["delivery_id"], channel))
+            continue
+        body = row["body"]
+        if dry_run:
+            print("WOULD SEND #%s via %s: %s" % (
+                row["id"], channel, body.splitlines()[0] if body else ""))
+            sent += 1
+            continue
+        try:
+            pub.send(body)
+        except publishers.PublisherError as e:
+            db.mark_failed(conn, row["delivery_id"], str(e))
+            print("FAILED #%s via %s: %s" % (row["id"], channel, e))
+            failed += 1
+        else:
+            db.mark_sent(conn, row["delivery_id"], lib.pt_now().isoformat())
+            print("SENT #%s via %s" % (row["id"], channel))
+            sent += 1
+    return sent, failed
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--outbox-db", default=config.OUTBOX_DB)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--limit", type=int, default=None)
+    args = ap.parse_args(argv)
+    sent, failed = run(args.outbox_db, dry_run=args.dry_run, limit=args.limit)
+    print("done: sent=%d failed=%d" % (sent, failed))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,166 @@
+"""Outbox SQLite database: schema and helpers.
+
+One outbox lives on the agent VM only. Two tables:
+
+- messages: one row per publishable event (entry, exit, 8pm digest).
+  The body is the exact published text, stored as sent. Size and realized
+  P&L never go into the body, but realized_pnl is stored here for the
+  journal's own use (Realized line, Stats).
+- deliveries: one row per message per channel (discord, telegram).
+
+Schema note: the design doc's schema appendix has no `reason` column,
+but the Messages tab log card renders a Reason line on its own line, and
+that reason is not derivable from the body (the body carries only a short
+"Reason: ..." phrase for exits, and no reason at all for entries). So the
+messages table carries a `reason` TEXT column, fixed at insert time, so
+the journal renders what was published without re-deriving it from the
+setup file. The design doc appendix should gain this column too.
+
+Dedup: a setup enters once and exits once, so (setup_id, kind) is unique
+for entry/exit rows (setup_id NOT NULL there). A digest has NULL setup_id
+and is deduped by the digest job checking for today's digest before insert.
+Inserts use INSERT OR IGNORE so a re-run never double-inserts.
+"""
+
+import sqlite3
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    setup_id TEXT,
+    ticker TEXT,
+    direction TEXT,
+    venue TEXT,
+    entry_price REAL,
+    close_price REAL,
+    realized_pnl REAL,
+    created_at TEXT NOT NULL,
+    reason TEXT,
+    body TEXT NOT NULL,
+    UNIQUE(setup_id, kind)
+);
+
+CREATE TABLE IF NOT EXISTS deliveries (
+    id INTEGER PRIMARY KEY,
+    message_id INTEGER NOT NULL REFERENCES messages(id),
+    channel TEXT NOT NULL,
+    status TEXT NOT NULL,
+    sent_at TEXT,
+    error TEXT,
+    UNIQUE(message_id, channel)
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_deliveries_status ON deliveries(status);
+"""
+
+CHANNELS = ("discord", "telegram")
+
+
+def connect(path):
+    """Open the outbox DB, creating it and the schema if needed."""
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.executescript(SCHEMA)
+    conn.commit()
+    return conn
+
+
+def connect_ro(path):
+    """Open the outbox DB read-only (for the journal app)."""
+    conn = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def insert_message(conn, kind, setup_id, ticker, direction, venue,
+                   entry_price, close_price, realized_pnl, created_at,
+                   reason, body, channels=()):
+    """Insert a message row plus one pending delivery row per channel.
+
+    Returns the message id, or None when the (setup_id, kind) row already
+    exists (dedup: a re-run never double-inserts).
+    """
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO messages "
+        "(kind, setup_id, ticker, direction, venue, entry_price, "
+        " close_price, realized_pnl, created_at, reason, body) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (kind, setup_id, ticker, direction, venue, entry_price,
+         close_price, realized_pnl, created_at, reason, body))
+    if cur.rowcount == 0:
+        conn.commit()
+        return None
+    msg_id = cur.lastrowid
+    for ch in channels:
+        conn.execute(
+            "INSERT OR IGNORE INTO deliveries (message_id, channel, status) "
+            "VALUES (?, ?, 'pending')", (msg_id, ch))
+    conn.commit()
+    return msg_id
+
+
+def get_message(conn, msg_id):
+    """One message row with its deliveries, or None."""
+    row = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+    if row is None:
+        return None
+    d = dict(row)
+    d["deliveries"] = [dict(r) for r in conn.execute(
+        "SELECT * FROM deliveries WHERE message_id = ? ORDER BY channel",
+        (msg_id,))]
+    return d
+
+
+def list_messages(conn, limit=200):
+    """All messages newest first, each with its deliveries."""
+    rows = conn.execute(
+        "SELECT * FROM messages ORDER BY created_at DESC, id DESC LIMIT ?",
+        (limit,)).fetchall()
+    out = []
+    for row in rows:
+        d = dict(row)
+        d["deliveries"] = [dict(r) for r in conn.execute(
+            "SELECT * FROM deliveries WHERE message_id = ? ORDER BY channel",
+            (d["id"],))]
+        out.append(d)
+    return out
+
+
+def pending_deliveries(conn):
+    """Pending deliveries with their message, oldest first."""
+    rows = conn.execute(
+        "SELECT d.id AS delivery_id, d.channel, m.* FROM deliveries d "
+        "JOIN messages m ON m.id = d.message_id "
+        "WHERE d.status = 'pending' ORDER BY m.created_at, m.id").fetchall()
+    return [dict(r) for r in rows]
+
+
+def mark_sent(conn, delivery_id, sent_at):
+    conn.execute("UPDATE deliveries SET status = 'sent', sent_at = ?, error = NULL "
+                 "WHERE id = ?", (sent_at, delivery_id))
+    conn.commit()
+
+
+def mark_failed(conn, delivery_id, error):
+    conn.execute("UPDATE deliveries SET status = 'failed', error = ? WHERE id = ?",
+                 (error, delivery_id))
+    conn.commit()
+
+
+def digest_exists_for_date(conn, pt_date):
+    """True when a digest row already exists for the given PT date (YYYY-MM-DD)."""
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM messages WHERE kind = 'digest' "
+        "AND substr(created_at, 1, 10) = ?", (pt_date,)).fetchone()
+    return row["n"] > 0
+
+
+def message_exists(conn, setup_id, kind):
+    """True when an entry/exit row already exists for this setup."""
+    row = conn.execute(
+        "SELECT COUNT(*) AS n FROM messages WHERE setup_id = ? AND kind = ?",
+        (setup_id, kind)).fetchone()
+    return row["n"] > 0

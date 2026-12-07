@@ -1,0 +1,399 @@
+"""Shared pure trade helpers for the journal and the outbox jobs.
+
+This module has no I/O and no dependencies beyond the standard library.
+It is the single implementation of the subtle rules, so the journal app
+(on the journal host) and the outbox jobs (on the agent VM) never drift:
+
+- effective leverage and margin, including the pre-default era (the
+  account was 50x before the 5x global default was set on Nov 26, 2026)
+- the test-trade rule (margin under the threshold is a test, hidden)
+- the outcome rule (win / loss / scratch)
+- the published message bodies (entry, exit, digest) and the log-card
+  reason strings, matching the mockup's format
+
+No em dashes anywhere in user-facing text.
+"""
+
+import json
+import os
+import re
+from datetime import datetime, timezone
+
+# Test-trade threshold (USD margin). The five real trades compute to
+# 19.61-20.00 margin (qty rounded to whole coins, so the notional is just
+# under $1000); the permutation tests compute to $5 or less at their real
+# leverage. $10 sits in the middle of that gap and implements the design
+# doc's "at or around $20 margin" (a strict < $20 reading would hide the
+# five, which is wrong). Named, not hardcoded in callers.
+TEST_MARGIN_THRESHOLD_USD = 10.0
+
+# Scratch threshold (USD). |realized P&L| at or below this is a scratch.
+# The default; the journal reads scratch_band_usd from its config and the
+# mockup names it a setting, not a fixed number.
+DEFAULT_SCRATCH_BAND_USD = 1.0
+
+# The account's leverage before the global Bitunix default was set
+# (Nov 26, 2026, bitunix-defaults.json). Documented in the xrp-long
+# setup note: "the account's 50x default". Setups created before the
+# defaults file existed, with no declared or recorded leverage, used it.
+PRE_DEFAULT_LEVERAGE = 50
+
+# Statuses that mean a position was actually opened and then closed.
+CLOSED_WITH_POSITION = ("closed_tp", "closed_exit", "closed_other")
+# Terminal statuses where no position was ever opened.
+NEVER_ENTERED_STATUSES = ("expired", "discarded", "closed_past_target")
+
+
+def base_symbol(symbol):
+    """Short ticker for display and headlines: XAGUSDT -> XAG, BTCUSDT -> BTC.
+
+    Strips a trailing USDT (or USD) and a trailing .P (perp) suffix.
+    """
+    if not symbol:
+        return ""
+    s = str(symbol)
+    if s.endswith(".P"):
+        s = s[:-2]
+    if s.endswith("USDT"):
+        s = s[:-4]
+    elif s.endswith("USD"):
+        s = s[:-3]
+    return s
+
+
+def format_price(price):
+    """Format a price with trailing zeros stripped: 45.0 -> "45",
+    0.8630 -> "0.863", 58156.7 -> "58156.7". Returns "" for None."""
+    if price is None:
+        return ""
+    if isinstance(price, str):
+        try:
+            price = float(price)
+        except ValueError:
+            return price
+    if price == int(price):
+        return str(int(price))
+    return ("%f" % price).rstrip("0").rstrip(".")
+
+
+def money(n):
+    """Signed dollars with two decimals: +67.81, -31.11, 0.00."""
+    if n is None:
+        return ""
+    return ("+" if n > 0 else "-" if n < 0 else "") + "%.2f" % abs(n)
+
+
+def outcome(realized_pnl, scratch_band=DEFAULT_SCRATCH_BAND_USD):
+    """win / loss / scratch / None (no realized P&L).
+
+    win: realized P&L above +scratch_band. loss: below -scratch_band.
+    scratch: |realized P&L| at or below the band.
+    """
+    if realized_pnl is None:
+        return None
+    if realized_pnl > scratch_band:
+        return "win"
+    if realized_pnl < -scratch_band:
+        return "loss"
+    return "scratch"
+
+
+def outcome_letter(realized_pnl, scratch_band=DEFAULT_SCRATCH_BAND_USD):
+    """Headline letter: W for a win, L for a loss, S for a scratch, "" if none."""
+    o = outcome(realized_pnl, scratch_band)
+    return {"win": "W", "loss": "L", "scratch": "S"}.get(o, "")
+
+
+def _parse_created(setup):
+    """Parse a setup's created timestamp to an aware datetime, or None."""
+    raw = setup.get("created")
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def effective_leverage(setup, defaults=None, defaults_mtime=None):
+    """The leverage a setup's entry used.
+
+    Order: the setup's declared leverage, then the position's recorded
+    leverage (written by the monitor at entry), then the global default
+    for setups created after the defaults file existed, then the
+    account's pre-default leverage (50x) for setups created before it.
+    Returns None when nothing determines it.
+    """
+    if setup.get("leverage") is not None:
+        return setup["leverage"]
+    if setup.get("position_leverage") is not None:
+        return setup["position_leverage"]
+    created = _parse_created(setup)
+    if defaults is not None and defaults.get("leverage") is not None:
+        if defaults_mtime is None or created is None or created >= defaults_mtime:
+            return defaults["leverage"]
+    if created is not None and defaults_mtime is not None and created < defaults_mtime:
+        return PRE_DEFAULT_LEVERAGE
+    if defaults is not None and defaults.get("leverage") is not None:
+        return defaults["leverage"]
+    return None
+
+
+def entry_price_for_margin(setup):
+    """The price the margin was computed at: the entry fill when the
+    setup entered, else the trigger or limit price it was sized at."""
+    if setup.get("entry_price") is not None:
+        return setup["entry_price"]
+    if setup.get("trigger_price") is not None:
+        return setup["trigger_price"]
+    if setup.get("limit_price") is not None:
+        return setup["limit_price"]
+    return None
+
+
+def margin_usd(setup, defaults=None, defaults_mtime=None):
+    """The margin (USD) a setup was sized with.
+
+    Uses position_margin_usd when the setup records it (ground truth),
+    else size x price / leverage. Price is the entry fill, else the
+    trigger or limit price. Returns None when it cannot be determined.
+    """
+    if setup.get("position_margin_usd") is not None:
+        try:
+            return float(setup["position_margin_usd"])
+        except (TypeError, ValueError):
+            pass
+    size = setup.get("size")
+    price = entry_price_for_margin(setup)
+    lev = effective_leverage(setup, defaults, defaults_mtime)
+    if size is None or price is None or lev is None:
+        return None
+    try:
+        return float(size) * float(price) / float(lev)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def is_test_trade(setup, defaults=None, defaults_mtime=None,
+                  threshold=TEST_MARGIN_THRESHOLD_USD):
+    """True when a setup is a test trade: its margin is under the
+    threshold. Setups whose margin cannot be determined are NOT tests
+    (fail open, so a real trade is never hidden by a data gap)."""
+    m = margin_usd(setup, defaults, defaults_mtime)
+    if m is None:
+        return False
+    return m < threshold
+
+
+def is_open_setup(setup):
+    """True when a setup currently holds a position."""
+    return setup.get("status") == "in_trade"
+
+
+def never_entered(setup):
+    """True when a setup never opened a position."""
+    return setup.get("entry_price") is None
+
+
+def exit_description(setup):
+    """Human-readable exit: "1d close over 45" (short) or
+    "1d close below 0.9605" (long). Returns "" when the setup has no exit."""
+    ex = setup.get("exit")
+    if not ex:
+        return ""
+    price = ex.get("price")
+    tf = ex.get("timeframe") or setup.get("timeframe") or ""
+    direction = (setup.get("direction") or "").lower()
+    word = "over" if direction == "short" else "below"
+    if tf:
+        return "%s close %s %s" % (tf, word, format_price(price))
+    return "close %s %s" % (word, format_price(price))
+
+
+def entry_reason(setup):
+    """The log-card Reason for an entry, derived from the setup's entry.
+
+    Uses the setup's own trigger wording when it has one, else the entry
+    type. A market entry (no entry type) is on the user's word.
+    """
+    direction = (setup.get("direction") or "").lower()
+    if setup.get("trigger"):
+        return str(setup["trigger"])
+    if setup.get("line"):
+        tf = setup.get("line_timeframe") or setup.get("timeframe") or ""
+        word = "below" if direction == "short" else "above"
+        return "%s close %s the line" % (tf, word) if tf else "close %s the line" % word
+    if setup.get("trigger_price") is not None:
+        tf = setup.get("timeframe") or ""
+        word = "over" if direction == "long" else "below"
+        return "%s close %s %s" % (tf, word, format_price(setup["trigger_price"])) if tf \
+            else "close %s %s" % (word, format_price(setup["trigger_price"]))
+    if setup.get("limit_price") is not None:
+        return "Limit fill at %s" % format_price(setup["limit_price"])
+    base = "Market %s on the user's word" % direction
+    ex = exit_description(setup)
+    if ex:
+        # "1d close over 45" -> "1d close above 45 exits" in reason wording
+        ex_word = ex.replace("over", "above")
+        return "%s, %s exits" % (base, ex_word)
+    return base
+
+
+def exit_reason(setup):
+    """The log-card Reason for an exit, from the close status."""
+    status = setup.get("status")
+    if status == "closed_tp":
+        target = setup.get("target")
+        return "TP hit - TP %s hit" % format_price(target) if target is not None \
+            else "TP hit"
+    if status == "closed_exit":
+        ex = exit_description(setup)
+        return "Exit condition - %s" % ex if ex else "Exit condition"
+    if status == "closed_other":
+        cr = setup.get("close_reason")
+        return "Closed - %s" % cr if cr else "Closed"
+    return "Closed"
+
+
+def exit_reason_short(setup):
+    """The short reason phrase in the published exit body."""
+    status = setup.get("status")
+    if status == "closed_tp":
+        return "take profit hit"
+    if status == "closed_exit":
+        return "exit condition hit"
+    return "closed"
+
+
+def venue_display(venue):
+    """Bitunix -> Bitunix, bitunix -> Bitunix."""
+    if not venue:
+        return ""
+    return str(venue).capitalize()
+
+
+def build_entry_body(setup):
+    """Published entry text, as a list of lines (blank lines are "").
+
+    No size and no P&L go out. The text carries the outcome, instrument,
+    reason (via the entry/TP/exit lines), entry and target prices, leverage,
+    and venue only.
+    """
+    sym = base_symbol(setup.get("symbol"))
+    direction = (setup.get("direction") or "").lower()
+    lines = ["%s %s opened" % (sym, direction), "",
+             "Entry: %s" % format_price(setup.get("entry_price"))]
+    if setup.get("target") is not None:
+        lines.append("Target: %s" % format_price(setup.get("target")))
+    ex = exit_description(setup)
+    if ex:
+        lines.append("Exit: %s" % ex)
+    lev = effective_leverage(setup)
+    if lev is not None:
+        lines.append("Leverage: %sx" % format_price(lev))
+    lines += ["", venue_display(setup.get("venue"))]
+    return lines
+
+
+def build_exit_body(setup):
+    """Published exit text, as a list of lines. No size and no realized
+    P&L go out; the headline carries only the outcome letter (W/L/S)."""
+    sym = base_symbol(setup.get("symbol"))
+    direction = (setup.get("direction") or "").lower()
+    letter = outcome_letter(setup.get("realized_pnl"))
+    head = "%s %s closed" % (sym, direction)
+    if letter:
+        head += " (%s)" % letter
+    lines = [head, "",
+             "Entry: %s" % format_price(setup.get("entry_price")),
+             "Close: %s" % format_price(setup.get("close_price")),
+             "Reason: %s" % exit_reason_short(setup),
+             "", venue_display(setup.get("venue"))]
+    return lines
+
+
+def build_digest_body(holdings):
+    """Published 8pm holdings text, as a list of lines.
+
+    holdings is a list of setup dicts currently in_trade. No current
+    price and no unrealized P&L (the setup files do not record one).
+    """
+    lines = ["Holding at 8:00 PM PT", ""]
+    venue = ""
+    for setup in holdings:
+        sym = base_symbol(setup.get("symbol"))
+        direction = (setup.get("direction") or "").lower()
+        lines.append("%s %s" % (sym, direction))
+        lines.append("Entry: %s" % format_price(setup.get("entry_price")))
+        if setup.get("target") is not None:
+            lines.append("Target: %s" % format_price(setup.get("target")))
+        ex = exit_description(setup)
+        if ex:
+            lines.append("Exit: %s" % ex)
+        lines.append("")
+        venue = venue_display(setup.get("venue")) or venue
+    if lines and lines[-1] == "":
+        lines.pop()
+    lines += ["", venue] if venue else []
+    return lines
+
+
+def body_text(lines):
+    """Join body lines into the exact published text."""
+    return "\n".join(lines)
+
+
+def load_bitunix_defaults(path):
+    """Read the global Bitunix defaults file. Returns (defaults dict or
+    None, mtime as an aware datetime or None). Missing or unparseable
+    means no default, matching the monitor's rule."""
+    if not path or not os.path.exists(path):
+        return None, None
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return None, None
+    except (OSError, ValueError):
+        return None, None
+    mtime = datetime.fromtimestamp(os.path.getmtime(path), tz=timezone.utc)
+    return data, mtime
+
+
+def pt_now():
+    """Current time in America/Los_Angeles, as an aware datetime."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("America/Los_Angeles"))
+    except Exception:
+        # Fallback: fixed PST offset (the monitor's display uses fixed PST).
+        from datetime import timedelta
+        return datetime.now(timezone(timedelta(hours=-8)))
+
+
+def format_pt(dt):
+    """Format an aware datetime as PT, e.g. "Dec 3, 16:03 PT"."""
+    if dt is None:
+        return ""
+    try:
+        from zoneinfo import ZoneInfo
+        pt = dt.astimezone(ZoneInfo("America/Los_Angeles"))
+    except Exception:
+        pt = dt
+    return pt.strftime("%b %-d, %H:%M PT") if os.name != "nt" else pt.strftime("%b %d, %H:%M PT")
+
+
+def parse_iso(raw):
+    """Parse an ISO 8601 timestamp to an aware datetime, or None."""
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
