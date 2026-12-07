@@ -46,7 +46,7 @@ The monitor also emits a heartbeat at the 20:01 run ("alive, N watching, M in tr
 
 ### Skill (the rulebook)
 
-`local-trading/SKILL.md` is a document, not code. It states how the state machine works, what the report looks like, and how a setup gets created (the section 9 flow: one batched ask for the missing pieces, defaults do the work, a thesis-exit guard before writing a thesis setup). The code implements the skill; when the two disagree, the code is fixed to match the skill.
+`skill.md` is a document, not code. It states how the state machine works, what the report looks like, and how a setup gets created (the section 9 flow: one batched ask for the missing pieces, defaults do the work, a thesis-exit guard before writing a thesis setup). The code implements the skill; when the two disagree, the code is fixed to match the skill.
 
 ### Venue access (the pipes to the exchanges)
 
@@ -84,23 +84,27 @@ The roles the assistant plays, kept separate: the Trade Assistant chat writes se
 
 ## Repo layout
 
-```
-TPT/
-  README.md                                              # this file
-  goals/trading-setup-monitoring-and-paper-trading/      # the trading core: monitor, tests, prompts, crons
-  custom-connectors/custom.bitunix/                      # Bitunix checker, signer
-  custom-connectors/custom.ibkr/                         # IBKR checker, gateway tickle
-  custom-skills/local-trading/                           # the skill (the rulebook)
-  journal/                                               # the read-only journal web app (planned)
-  outbox/                                                # watcher, digest, publishers, sync jobs (planned)
-  docs/                                                  # design docs, decision records (planned)
+- `README.md` — this map.
+- `skill.md` — the trading rulebook (the single source of truth).
+- `monitor/` — the deterministic monitor and its tests.
+  - `monitor/monitor.py` — the monitor loop.
+  - `monitor/tests/` — the unit tests.
+  - `monitor/crons/` — the schedule definitions (monitor every 30 min, decorate reminder, ssh-config guard).
+  - `monitor/hidden_files/` — runtime state (gitignored): run logs, the ignore-ibkr flag, the Bitunix defaults.
+- `bitunix/` — the Bitunix venue: checker and signer.
+  - `bitunix/check_setup.py`, `bitunix/bitunix.py`
+  - `bitunix/setups/` — setup files (gitignored, runtime state).
+- `ibkr/` — the IBKR venue: checker and gateway tickle.
+  - `ibkr/check_setup.py`, `ibkr/tickle.py`
+  - `ibkr/setups/` — setup files (gitignored).
+- `docs/` — reference, journal design, and build history.
+  - `docs/trading-skill-reference.md`
+  - `docs/trading-journal-design-round1.md`, `docs/journal-mockup-b.html`
+  - `docs/prompts/` — the build prompts, one per change.
+- `journal/` — the read-only journal web app (planned).
+- `outbox/` — watcher, digest, publishers, sync (planned).
 
-Files keep their workspace-relative paths, so the code runs unchanged for
-anyone who clones TPT into ~/workspace. The monitor builds its checker and
-setup paths from $HOME/workspace, and the skill references the same paths.
-```
-
-Current state (Dec 6, 2026): the trading core is copied here from the author's local git repo, at the same workspace-relative paths, so it runs as-is. The journal is designed (Direction B, "Review desk"; mockup reviewed in a Space) and not yet built. The outbox, publishers, and sync jobs are not yet built.
+Current state (Dec 6, 2026): the trading core is copied here from the author's local git repo, at repo paths (skill.md, monitor/, bitunix/, ibkr/, docs/) mapped from the live workspace layout, so it runs as-is for anyone who clones this repo into ~/workspace. The journal is designed (Direction B, "Review desk"; mockup reviewed in a Space) and not yet built. The outbox, publishers, and sync jobs are not yet built.
 
 ## Mirroring this system (for a friend's assistant)
 
