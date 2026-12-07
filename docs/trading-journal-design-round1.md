@@ -119,3 +119,39 @@ Trade-offs: best for the stated purpose once categories fill in. Today every num
 6. **Backfill categories:** should the old trades get `category` and `review` through chat decoration, or stay uncategorized and only new trades count in Stats?
 7. **Unentered setups:** show expired/discarded/past-target setups in Trades (as "never entered") or hide them behind a filter?
 8. **IBKR:** no IBKR setups exist yet. Reserve the venue filter and futures units (points) now, or add them when the first one appears?
+
+## Outbox schema (implementation only, NOT rendered in the UI)
+
+Decided Dec 6: the Messages tab shows only the message log. The schema below is the implementation reference for the outbox SQLite database. It does not appear anywhere in the journal UI.
+
+**messages** (one row per published message)
+
+| column | type | notes |
+|---|---|---|
+| id | INTEGER PK | |
+| kind | TEXT | entry \| exit \| digest |
+| setup_id | TEXT | NULL for a digest |
+| ticker | TEXT | NULL for a digest |
+| direction | TEXT | long \| short, NULL for a digest |
+| venue | TEXT | bitunix, NULL for a digest |
+| entry_price | REAL | NULL for a digest |
+| close_price | REAL | exit only, else NULL |
+| realized_pnl | REAL | exit only, else NULL (USDT) |
+| created_at | TEXT | ISO 8601 with offset |
+| reason | TEXT | log-card Reason, fixed at insert time (not derivable from the body: the body carries only a short "Reason: ..." phrase for exits and no reason for entries) |
+| body | TEXT | exact published text, stored as sent (needed to show it back) |
+
+**deliveries** (one row per message per channel)
+
+| column | type | notes |
+|---|---|---|
+| id | INTEGER PK | |
+| message_id | INTEGER FK | messages.id |
+| channel | TEXT | discord \| telegram |
+| status | TEXT | sent \| failed \| pending |
+| sent_at | TEXT | NULL until sent |
+| error | TEXT | NULL unless failed |
+
+UNIQUE (message_id, channel).
+
+A digest covers several positions, so its structured columns stay NULL and the positions live in **body** only. Open point: add a small message_positions table if the journal should query digests by position.

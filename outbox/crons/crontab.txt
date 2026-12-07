@@ -1,0 +1,32 @@
+# Outbox crons (system crontab on the agent VM)
+#
+# These are deterministic scripts, not agent tasks, so they run in the
+# system crontab (not the agent cron system the monitor uses). All times
+# are America/Los_Angeles.
+#
+# NOT INSTALLED YET. To install, review this file, then:
+#   crontab -l > /tmp/cron-current.txt   (keep a backup)
+#   cat outbox/crons/crontab.txt >> /tmp/cron-current.txt
+#   crontab /tmp/cron-current.txt
+#   crontab -l   (verify)
+#
+# Logs go to the monitor's hidden_files dir, next to the run logs.
+
+TZ=America/Los_Angeles
+
+# Watcher: after each monitor run (monitor runs :01/:31), read the
+# handoff and insert new entry/exit rows. Idempotent and deduped, so a
+# late or repeated run is safe.
+10,40 * * * * python3 /home/hatch/tpt/outbox/watcher.py >> /home/hatch/workspace/goals/trading-setup-monitoring-and-paper-trading/hidden_files/outbox-watcher.log 2>&1
+
+# Worker: send pending deliveries (Discord/Telegram). Does nothing when
+# no publisher is configured. Never resends a sent delivery.
+*/5 * * * * python3 /home/hatch/tpt/outbox/worker.py >> /home/hatch/workspace/goals/trading-setup-monitoring-and-paper-trading/hidden_files/outbox-worker.log 2>&1
+
+# Digest: 8:00 PM holdings digest, only when positions are open.
+# Not the 20:01 monitor heartbeat.
+0 20 * * * python3 /home/hatch/tpt/outbox/digest.py >> /home/hatch/workspace/goals/trading-setup-monitoring-and-paper-trading/hidden_files/outbox-digest.log 2>&1
+
+# Sync: copy setups, images, defaults, and the outbox mirror to the
+# journal host, after the watcher has run.
+15,45 * * * * python3 /home/hatch/tpt/outbox/sync.py >> /home/hatch/workspace/goals/trading-setup-monitoring-and-paper-trading/hidden_files/outbox-sync.log 2>&1

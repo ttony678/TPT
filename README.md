@@ -59,18 +59,18 @@ The agent VM reaches the signer host over SSH. An hourly guard restores the SSH 
 
 ### Outbox (the publishing queue)
 
-A SQLite database on the agent VM, two tables: `messages` (one row per publishable event: entry, exit, 8pm holdings digest, with the structured fields and the exact published text) and `deliveries` (one row per message per channel: status, attempts, sent time, error). The journal reads a mirror of this database; it never writes to it.
+A SQLite database on the agent VM, two tables: `messages` (one row per publishable event: entry, exit, 8pm holdings digest, with the structured fields, the log-card reason, and the exact published text) and `deliveries` (one row per message per channel: status, sent time, error). The journal reads a mirror of this database; it never writes to it.
 
 ### Watcher, digest, publishers, sync (the journal-side jobs)
 
-- **Watcher.** After each monitor run, reads `last-run.json` and inserts a row for each new entry or exit. Dedup by a seen list, so nothing is published twice.
+- **Watcher.** After each monitor run, reads `last-run.json` and inserts a row for each new entry or exit. Dedup by a UNIQUE constraint on (setup_id, kind) with INSERT OR IGNORE, so nothing is published twice and a re-run is safe. A --backfill mode inserts any missing rows from the setup files.
 - **Digest.** At 20:00, inserts a holdings row only when positions are actually open. This is not the 20:01 heartbeat; the heartbeat stays in the monitor chat.
 - **Publishers.** Discord (per-channel webhook, one POST) and Telegram (a BotFather bot added to a channel or group as admin, one POST), behind one interface so a channel can be added or removed as a config change. Each reads the outbox, posts, and records delivery state. There is no Retry button anywhere; a failed delivery is retried from chat.
 - **Sync.** Copies the setup files, images, and an outbox mirror from the agent VM to the journal host. The journal shows a "synced at" time.
 
 ### Journal app (the read-only mirror)
 
-A web app on the journal host, public URL, no login. Four tabs: Trades (active and closed, with "Never entered" for setups that never filled), Trade detail (terms, images, review, entry and exit events), Message log (the outbox: schema, published text, per-channel delivery state), Stats (win rate and P&L by thesis vs reps). Read-only in every sense: no edit controls, no retry buttons, no write endpoints.
+A web app on the journal host, public URL, no login. Four tabs: Trades (active and closed, with "Never entered" for setups that never filled), Trade detail (terms, images, review, entry and exit events), Message log (the outbox: log cards with reason and realized P&L, published text, per-channel delivery state; no schema is shown), Stats (win rate and P&L by thesis vs reps). Read-only in every sense: no edit controls, no retry buttons, no write endpoints.
 
 Decisions baked into the design: test trades (anything under $20 margin) are hidden, not counted; only the $20-margin trades are backfilled with categories and reviews; a scratch is |realized P&L| at or below $1, and that threshold is a setting, not a hardcoded number; entry and exit prices are shown, fees live elsewhere and are not in the journal's P&L; size and P&L do not go out in published messages, but they stay visible in the journal itself.
 
@@ -101,10 +101,24 @@ The roles the assistant plays, kept separate: the Trade Assistant chat writes se
   - `docs/trading-skill-reference.md`
   - `docs/trading-journal-design-round1.md`, `docs/journal-mockup-b.html`
   - `docs/prompts/` — the build prompts, one per change.
-- `journal/` — the read-only journal web app (planned).
-- `outbox/` — watcher, digest, publishers, sync (planned).
+- `journal/` — the read-only journal web app.
+  - `journal/app.py` — the stdlib-only HTTP server (Trades, Trade detail, Messages, Stats, images).
+  - `journal/render.py` — server-side views matching the Direction B mockup.
+  - `journal/lib.py` — the shared trade helpers (leverage, margin, test-trade rule, outcome, message bodies).
+  - `journal/store.py`, `journal/config.py` — data loading and settings.
+  - `journal/tests/` — tests through the real HTTP server.
+- `outbox/` — watcher, digest, publishers, sync.
+  - `outbox/db.py` — the outbox SQLite schema (messages + deliveries).
+  - `outbox/watcher.py` — reads the monitor handoff, inserts entry/exit rows (plus --backfill).
+  - `outbox/digest.py` — the 20:00 holdings digest, only when positions are open.
+  - `outbox/worker.py` — sends pending deliveries via the publishers.
+  - `outbox/publishers.py` — Discord and Telegram behind one interface, off without credentials.
+  - `outbox/sync.py` — copies setups, images, the Bitunix defaults, and the outbox mirror to the journal host.
+  - `outbox/config.py` — paths and settings (env-overridable).
+  - `outbox/crons/` — the schedule definitions for the agent VM.
+  - `outbox/tests/` — tests for the outbox jobs.
 
-Current state (Dec 6, 2026): the trading core is copied here from the author's local git repo, at repo paths (skill.md, monitor/, bitunix/, ibkr/, docs/) mapped from the live workspace layout, so it runs as-is for anyone who clones this repo into ~/workspace. The journal is designed (Direction B, "Review desk"; mockup reviewed in a Space) and not yet built. The outbox, publishers, and sync jobs are not yet built.
+Current state (Dec 6, 2026): the trading core is copied here from the author's local git repo, at repo paths (skill.md, monitor/, bitunix/, ibkr/, docs/) mapped from the live workspace layout, so it runs as-is for anyone who clones this repo into ~/workspace. The journal is built (Direction B, "Review desk"; `journal/` is a read-only stdlib-only web app, `outbox/` holds the watcher, digest, worker, publishers, and sync; 128 tests pass). The outbox jobs run on the agent VM; the journal host and public hostname are still to be settled before the first deploy, and the Discord/Telegram publishers stay off until credentials arrive.
 
 ## Mirroring this system (for a friend's assistant)
 
