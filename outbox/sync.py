@@ -4,6 +4,9 @@ journal host, read-only.
 - Setup files and images: rsync from the Bitunix setups dir (active and
   completed/) to the journal data dir's setups/. Files are never edited
   on the journal host; the sync is one-way.
+- Bitunix defaults (bitunix-defaults.json): copied to the journal data
+  dir, so the journal can resolve leverage and margin for setups that do
+  not declare one (same rule as the monitor: declared, then the default).
 - Outbox .db: copied with SQLite's backup API to a temp file first, so
   the copy is consistent even if the watcher writes during the sync,
   then rsynced to the journal data dir as outbox.db. The journal app
@@ -68,7 +71,8 @@ def count_setups(setups_dir):
     return n_json, n_img
 
 
-def sync(setups_dir, outbox_db, host, data_dir, dry_run=False, dest=None):
+def sync(setups_dir, outbox_db, host, data_dir, dry_run=False, dest=None,
+         defaults_file=None):
     """Sync to the journal host (host:data_dir) or a local dest dir.
     Returns the sync metadata dict."""
     n_json, n_img = count_setups(setups_dir)
@@ -91,6 +95,19 @@ def sync(setups_dir, outbox_db, host, data_dir, dry_run=False, dest=None):
     # 1. Setup files + images (rsync, one-way, deletes mirror removals).
     _run(["rsync", "-a", "--delete", setups_dir + "/",
           setups_target if dest else setups_target], dry_run)
+
+    # 1b. Bitunix defaults, so the journal can resolve leverage/margin.
+    if defaults_file and os.path.exists(defaults_file):
+        if dest:
+            if not dry_run:
+                shutil.copyfile(defaults_file,
+                                os.path.join(dest, "bitunix-defaults.json"))
+            print("copy %s -> %s" % (defaults_file, os.path.join(dest, "bitunix-defaults.json")))
+        else:
+            _run(["rsync", "-a", defaults_file,
+                  "%s:%s/bitunix-defaults.json" % (host, data_dir)], dry_run)
+    else:
+        print("no defaults file, skipping")
 
     # 2. Outbox .db via the backup API, then rsync the temp copy.
     tmp = None
@@ -139,6 +156,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--setups-dir", default=config.BITUNIX_SETUPS_DIR)
     ap.add_argument("--outbox-db", default=config.OUTBOX_DB)
+    ap.add_argument("--defaults-file", default=config.BITUNIX_DEFAULTS)
     ap.add_argument("--host", default=config.JOURNAL_HOST)
     ap.add_argument("--data-dir", default=config.JOURNAL_DATA_DIR)
     ap.add_argument("--dest", default=None,
@@ -146,7 +164,8 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
     sync(args.setups_dir, args.outbox_db, args.host, args.data_dir,
-         dry_run=args.dry_run, dest=args.dest)
+         dry_run=args.dry_run, dest=args.dest,
+         defaults_file=args.defaults_file)
     return 0
 
 
