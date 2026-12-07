@@ -1,6 +1,6 @@
 # Build prompt: WAIT includes price entries + IBKR skip flag
 
-Two features for `~/workspace/goals/trading-setup-monitoring-and-paper-trading/bin/monitor.py`, settled with Nov 25, 2026. Do not place any live orders and do not modify any live setup file during verification. Do not edit the skill (`~/workspace/custom-skills/local-trading/SKILL.md`) unless a wording change is required by the feature; if so, say so in your reply and make the minimal skill edit that matches the implemented behavior.
+Two features for `~/workspace/goals/trading-setup-monitoring-and-paper-trading/bin/monitor.py`, settled with the user, Nov 25, 2026. Do not place any live orders and do not modify any live setup file during verification. Do not edit the skill (`~/workspace/custom-skills/local-trading/SKILL.md`) unless a wording change is required by the feature; if so, say so in your reply and make the minimal skill edit that matches the implemented behavior.
 
 ## Feature 1: Price entries waiting on a candle close go in WAIT
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check a Bitunix (crypto) line setup against the latest closed candle.
 
-STANDING RULE (the user, Nov 25, 2026): crypto triggers and exits evaluate on
+STANDING RULE (Nov 25, 2026): crypto triggers and exits evaluate on
 SPOT prices, the price the user charts on TradingView, NOT on the futures
 price of the venue. The venue (Bitunix futures) is only used for
 execution (entry/exit orders) and position/P&L, never for the trigger
@@ -10,7 +10,7 @@ Nov 25 bar closed 59400.0 on Bitunix futures (over the line at 59371.0)
 while spot closed 59347.8 (under the line), so the monitor entered a
 long the user's chart never confirmed.
 
-PERP EXCEPTION (the user, Dec 2, 2026): a setup may declare
+PERP EXCEPTION (Dec 2, 2026): a setup may declare
 "bar_source": "perp" (XAGUSDT, whose spot does not exist on Bitunix:
 the spot kline and last-price endpoints both return
 {"code": "2", "msg": "result.parameter.error"}). A perp setup evaluates
@@ -323,8 +323,7 @@ def format_report_window(open_utc, close_utc, timeframe):
     the line short: the bar just closed, so the end is the close
     instant and the start is the interval before it. Same-day bars
     show just the times ("1:30 PM - 2:00 PM"); multi-day bars show
-    both times ("4:00 PM - 4:00 PM"). 1w is a special case (Nov
-    28): numeric dates, the time once (the close time), ':00' dropped,
+    both times ("4:00 PM - 4:00 PM"). 1w is a special case (Nov 28): numeric dates, the time once (the close time), ':00' dropped,
     no spaces around the dash or before AM/PM. Same month:
     "11/22-29, 4PM". Different month: "11/29-12/6, 4PM". No " PT"
     suffix here; the monitor appends it."""

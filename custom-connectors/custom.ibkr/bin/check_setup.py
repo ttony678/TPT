@@ -573,8 +573,7 @@ def format_report_window(open_utc, close_utc, timeframe):
     the line short: the bar just closed, so the end is the close
     instant and the start is the interval before it. Same-day bars
     show just the times ("1:30 PM - 2:00 PM"); multi-day bars show
-    both times ("3:00 PM - 2:00 PM"). 1w is a special case (Nov
-    28): numeric dates, the time once (the close time), ':00' dropped,
+    both times ("3:00 PM - 2:00 PM"). 1w is a special case (Nov 28): numeric dates, the time once (the close time), ':00' dropped,
     no spaces around the dash or before AM/PM. Same month:
     "11/23-27, 2PM". Different month: "11/30-12/4, 2PM". (For a CME 1w
     the open time differs from the close time, 3 PM vs 2 PM PT, and the
