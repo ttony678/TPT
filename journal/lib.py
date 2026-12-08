@@ -268,19 +268,12 @@ def exit_reason_short(setup):
     return "closed"
 
 
-def venue_display(venue):
-    """Bitunix -> Bitunix, bitunix -> Bitunix."""
-    if not venue:
-        return ""
-    return str(venue).capitalize()
-
-
 def build_entry_body(setup):
     """Published entry text, as a list of lines (blank lines are "").
 
     No size and no P&L go out. The text carries the outcome, instrument,
-    reason (via the entry/TP/exit lines), entry and target prices, leverage,
-    and venue only.
+    reason (via the entry/TP/exit lines), entry and target prices, and
+    leverage only. No venue line.
     """
     sym = base_symbol(setup.get("symbol"))
     direction = (setup.get("direction") or "").lower()
@@ -294,13 +287,13 @@ def build_entry_body(setup):
     lev = effective_leverage(setup)
     if lev is not None:
         lines.append("Leverage: %sx" % format_price(lev))
-    lines += ["", venue_display(setup.get("venue"))]
     return lines
 
 
 def build_exit_body(setup):
     """Published exit text, as a list of lines. No size and no realized
-    P&L go out; the headline carries only the outcome letter (W/L/S)."""
+    P&L go out; the headline carries only the outcome letter (W/L/S).
+    No venue line."""
     sym = base_symbol(setup.get("symbol"))
     direction = (setup.get("direction") or "").lower()
     letter = outcome_letter(setup.get("realized_pnl"))
@@ -310,8 +303,7 @@ def build_exit_body(setup):
     lines = [head, "",
              "Entry: %s" % format_price(setup.get("entry_price")),
              "Close: %s" % format_price(setup.get("close_price")),
-             "Reason: %s" % exit_reason_short(setup),
-             "", venue_display(setup.get("venue"))]
+             "Reason: %s" % exit_reason_short(setup)]
     return lines
 
 
@@ -320,9 +312,9 @@ def build_digest_body(holdings):
 
     holdings is a list of setup dicts currently in_trade. No current
     price and no unrealized P&L (the setup files do not record one).
+    No venue line.
     """
     lines = ["Holding at 8:00 PM PT", ""]
-    venue = ""
     for setup in holdings:
         sym = base_symbol(setup.get("symbol"))
         direction = (setup.get("direction") or "").lower()
@@ -334,10 +326,8 @@ def build_digest_body(holdings):
         if ex:
             lines.append("Exit: %s" % ex)
         lines.append("")
-        venue = venue_display(setup.get("venue")) or venue
     if lines and lines[-1] == "":
         lines.pop()
-    lines += ["", venue] if venue else []
     return lines
 
 
