@@ -245,6 +245,19 @@ def main():
         check("sync mirror readable", len(db.list_messages(mirror, limit=500)),
               entered + closed)
         mirror.close()
+
+        # --- sync: remote run issues the ownership fix for the journal app ---
+        # rsync -a preserves root ownership, which the journal app (user
+        # `apps`) cannot read; the sync must chown the data dir after
+        # copying, or the journal 502s once a real outbox.db lands.
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            sync_mod.sync(setups, outbox2, host="no-such-host",
+                          data_dir="/opt/journal/data", dry_run=True)
+        check("sync chown for journal app",
+              "chown -R apps:apps /opt/journal/data" in buf.getvalue(), True)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
