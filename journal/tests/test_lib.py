@@ -96,6 +96,11 @@ def main():
     check("xag entry body headline", lib.build_entry_body(xag)[0], "XAG short opened")
     check("xag entry body no size", "22" not in "\n".join(lib.build_entry_body(xag)), True)
     check("digest body headline", lib.build_digest_body([xag])[0], "Holding at 8:00 PM PT")
+    # No venue line in any published body (Tony Dec 7): the venue stays
+    # in the journal record and the setup file, never in the message.
+    check("entry body no venue", "Bitunix" not in "\n".join(lib.build_entry_body(xag)), True)
+    check("exit body no venue", "Bitunix" not in "\n".join(lib.build_exit_body(xag)), True)
+    check("digest body no venue", "Bitunix" not in "\n".join(lib.build_digest_body([xag])), True)
 
     print("\n%d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0
