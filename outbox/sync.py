@@ -147,6 +147,13 @@ def sync(setups_dir, outbox_db, host, data_dir, dry_run=False, dest=None,
                 tmpmeta = f.name
             _run(["rsync", "-a", tmpmeta, meta_target], dry_run)
             os.unlink(tmpmeta)
+    # 4. Fix ownership on the journal host so the journal app (user
+    # `apps`) can read the synced files. rsync -a preserves the source
+    # ownership (root) and modes, which the app cannot read; without
+    # this the journal 502s once a real outbox.db lands.
+    if not dest:
+        _run(["ssh", host, "chown", "-R", "apps:apps", data_dir], dry_run)
+
     print("synced: %d setups, %d images, outbox=%s" % (
         n_json, n_img, meta["outbox"]))
     return meta
