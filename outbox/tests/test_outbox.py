@@ -159,21 +159,48 @@ def main():
         check("watcher run idempotent", ins, 0)
 
         # --- digest: holdings open -> insert; none open -> skip ---
+        # price_fn stubbed to None so no network is touched here.
         outbox4 = os.path.join(tmp, "outbox4.db")
         t = lib.parse_iso("2026-12-06T20:00:00-08:00")
-        check("digest inserted", digest_mod.run(outbox4, setups, [], t), True)
-        check("digest skipped second time", digest_mod.run(outbox4, setups, [], t), False)
+        check("digest inserted",
+              digest_mod.run(outbox4, setups, [], t,
+                             price_fn=lambda s: None), True)
+        check("digest skipped second time",
+              digest_mod.run(outbox4, setups, [], t,
+                             price_fn=lambda s: None), False)
         conn4 = db.connect(outbox4)
         d = db.list_messages(conn4)[0]
         check("digest kind", d["kind"], "digest")
         check("digest body headline", d["body"].splitlines()[0], "Holding at 8:00 PM PT")
         check("digest body has holding", "BTC long" in d["body"], True)
         check("digest body no unrealized", "nrealized" not in d["body"].lower(), True)
+        check("digest body no current without price",
+              "Current:" not in d["body"], True)
+        # A live price renders as a Current line under Entry.
+        outbox4b = os.path.join(tmp, "outbox4b.db")
+        check("digest inserted with price",
+              digest_mod.run(outbox4b, setups, [], t,
+                             price_fn=lambda s: 91234.5), True)
+        d2 = db.list_messages(db.connect(outbox4b))[0]
+        check("digest body has current", "Current: 91234.5" in d2["body"], True)
+        check("digest current under entry",
+              d2["body"].splitlines().index("Current: 91234.5")
+              > d2["body"].splitlines().index("Entry: 90000"), True)
+        # A price outage never blocks the digest: fail open, no line.
+        outbox4c = os.path.join(tmp, "outbox4c.db")
+        def _boom(s):
+            raise RuntimeError("price feed down")
+        check("digest inserted when price fails",
+              digest_mod.run(outbox4c, setups, [], t, price_fn=_boom), True)
+        d3 = db.list_messages(db.connect(outbox4c))[0]
+        check("digest body no current when price fails",
+              "Current:" not in d3["body"], True)
         # No holdings: an empty setups dir gives no digest.
         empty = os.path.join(tmp, "empty-setups")
         os.makedirs(empty)
         check("digest none when no holdings",
-              digest_mod.run(os.path.join(tmp, "outbox5.db"), empty, [], t), False)
+              digest_mod.run(os.path.join(tmp, "outbox5.db"), empty, [], t,
+                             price_fn=lambda s: None), False)
 
         # --- worker: no publishers -> nothing sent ---
         check("worker no publishers", worker.run(outbox3), (0, 0))

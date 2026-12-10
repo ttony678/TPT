@@ -310,8 +310,11 @@ def build_exit_body(setup):
 def build_digest_body(holdings):
     """Published 8pm holdings text, as a list of lines.
 
-    holdings is a list of setup dicts currently in_trade. No current
-    price and no unrealized P&L (the setup files do not record one).
+    holdings is a list of setup dicts currently in_trade. Each may
+    carry an optional "current_price" (attached by the digest job);
+    when present it renders as a Current line under Entry, matching
+    the monitor's live-block order (Entry, Current, Target, Exit).
+    No unrealized P&L (the setup files do not record one).
     No venue line.
     """
     lines = ["Holding at 8:00 PM PT", ""]
@@ -320,6 +323,9 @@ def build_digest_body(holdings):
         direction = (setup.get("direction") or "").lower()
         lines.append("%s %s" % (sym, direction))
         lines.append("Entry: %s" % format_price(setup.get("entry_price")))
+        if setup.get("current_price") is not None:
+            lines.append("Current: %s"
+                         % format_price(setup.get("current_price")))
         if setup.get("target") is not None:
             lines.append("Target: %s" % format_price(setup.get("target")))
         ex = exit_description(setup)
