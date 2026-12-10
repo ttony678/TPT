@@ -3,8 +3,11 @@ only when at least one position is actually open.
 
 This is not the 20:01 monitor heartbeat; the heartbeat stays in the
 monitor chat. The digest lists the holding positions only, with entry,
-target, and exit per position. No current price and no unrealized P&L:
-the setup files do not record one.
+current price, target, and exit per position. The current price is
+fetched live from the setup's declared bar source (spot by default,
+perp when the setup declares it); a price outage never blocks the
+digest, the Current line is simply omitted for that holding. No
+unrealized P&L: the setup files do not record one.
 
 Holdings are the active setup files with status in_trade. The digest
 time is the run time (20:00 PT); the body headline is fixed at
@@ -23,9 +26,25 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from bitunix import check_setup
 from journal import lib
 from outbox import config, db
 from outbox.watcher import load_all_setups
+
+
+def fetch_current_price(setup):
+    """Live price for a holding, from its declared bar source.
+
+    Best-effort: returns None on any fetch failure so a price outage
+    never blocks the digest; the Current line is simply omitted.
+    """
+    try:
+        return check_setup.last_price_for_source(
+            setup.get("symbol"), check_setup.bar_source_for(setup))
+    except Exception as e:
+        print("current price unavailable for %s: %s"
+              % (setup.get("symbol"), e))
+        return None
 
 
 def open_holdings(setups_dir):
@@ -36,9 +55,16 @@ def open_holdings(setups_dir):
     return holdings
 
 
-def run(outbox_db, setups_dir, channels, digest_time, dry_run=False):
+def run(outbox_db, setups_dir, channels, digest_time, dry_run=False,
+        price_fn=None):
     """Insert today's digest when positions are open. Returns True when a
-    digest row was inserted (or would be, in dry-run)."""
+    digest row was inserted (or would be, in dry-run).
+
+    price_fn(setup) returns the live price or None; it defaults to the
+    real fetch. Tests pass a stub so no network is touched.
+    """
+    if price_fn is None:
+        price_fn = fetch_current_price
     holdings = open_holdings(setups_dir)
     if not holdings:
         print("no open positions, no digest")
@@ -49,7 +75,23 @@ def run(outbox_db, setups_dir, channels, digest_time, dry_run=False):
         print("digest already exists for %s, skipping" % pt_date)
         return False
     created_at = digest_time.isoformat()
-    body = lib.body_text(lib.build_digest_body(holdings))
+    # Attach the live price to in-memory copies only; the setup files
+    # are never written. A holding without a price keeps its block
+    # without a Current line. Any price failure is fail-open: it must
+    # never block the digest.
+    priced = []
+    for s in holdings:
+        s2 = dict(s)
+        try:
+            p = price_fn(s2)
+        except Exception as e:
+            print("current price unavailable for %s: %s"
+                  % (s2.get("symbol"), e))
+            p = None
+        if p is not None:
+            s2["current_price"] = p
+        priced.append(s2)
+    body = lib.body_text(lib.build_digest_body(priced))
     names = ", ".join("%s %s" % (lib.base_symbol(s.get("symbol")),
                                  (s.get("direction") or "").lower())
                       for s in holdings)

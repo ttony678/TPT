@@ -101,6 +101,16 @@ def main():
     check("entry body no venue", "Bitunix" not in "\n".join(lib.build_entry_body(xag)), True)
     check("exit body no venue", "Bitunix" not in "\n".join(lib.build_exit_body(xag)), True)
     check("digest body no venue", "Bitunix" not in "\n".join(lib.build_digest_body([xag])), True)
+    # Current price in the digest (Tony Dec 9): under Entry, matching
+    # the monitor's live-block order; omitted when no price is present.
+    xag_now = dict(xag)
+    xag_now["current_price"] = 45.2
+    digest_now = lib.build_digest_body([xag_now])
+    check("digest body has current", "Current: 45.2" in "\n".join(digest_now), True)
+    check("digest current under entry",
+          digest_now.index("Current: 45.2") > digest_now.index("Entry: 44.57"), True)
+    check("digest body no current without price",
+          "Current:" not in "\n".join(lib.build_digest_body([xag])), True)
 
     print("\n%d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0
