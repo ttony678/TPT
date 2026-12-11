@@ -8,7 +8,8 @@ file means no default (current behavior: only set what the setup declares).
 
 Run from the trading goal dir:
     python3 tests/test_bitunix_defaults.py
-These tests monkey-patch monitor.bitunix_signer (no live signer, no orders).
+These tests run the real BitunixBroker.ensure_account on a fake signer
+injected into the RunContext (no live signer, no orders).
 """
 import json
 import os
@@ -16,20 +17,10 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness import bitunix_broker, inject_broker, load_monitor, make_ctx
 
-import monitor
-
-
-class FakeCtx:
-    """Minimal stand-in for RunContext: only what ensure_bitunix_account uses."""
-
-    def __init__(self, defaults):
-        self.bitunix_defaults = defaults
-        self.log_lines = []
-
-    def log(self, line):
-        self.log_lines.append(line)
+monitor = load_monitor()
 
 
 class FakeSigner:
@@ -58,15 +49,12 @@ DEFAULTS = {"leverage": 5, "margin_mode": "CROSS"}
 
 
 def run_ensure(setup, get_data, defaults, fail_on=None):
-    """Run ensure_bitunix_account with a fake ctx + signer; return (ctx, signer)."""
-    ctx = FakeCtx(defaults)
+    """Run ensure_bitunix_account with a real ctx + fake signer; return
+    (ctx, signer)."""
+    ctx = make_ctx(bitunix_defaults=defaults)
     signer = FakeSigner(get_data, fail_on=fail_on)
-    old = monitor.bitunix_signer
-    monitor.bitunix_signer = signer
-    try:
-        monitor.ensure_bitunix_account(ctx, setup)
-    finally:
-        monitor.bitunix_signer = old
+    inject_broker(ctx, bitunix_broker(signer))
+    monitor.venue_broker(ctx, "bitunix").ensure_account(ctx, setup)
     return ctx, signer
 
 

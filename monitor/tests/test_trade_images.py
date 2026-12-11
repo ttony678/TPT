@@ -1,118 +1,33 @@
-#!/usr/bin/env python3
-"""Unit tests for images associated with trades (Dec 3, 2026).
-
-Motivation: the XAG short closed Dec 3 at -31.11 USDT and its review
-references a 4h FVG screenshot the user sent in chat; the XRP short's
-breakout-candle retrace is the same kind of record. Trades carry chart
-screenshots in the setup file's `images` list, the image files sit next
-to the setup file, and the monitor moves them to `completed/` with the
-JSON when the setup archives.
-
-Covered here:
-  1. Checker validation (both checkers): good and bad `images` values,
-     via the validator directly and wired through main() and
-     --anchor-check. Missing field is fine (old files carry no images).
-     No file-exists check in the checkers: a missing file must not
-     spam the monitor every 30 minutes.
-  2. The archive move: a listed image moves with the setup to
-     `completed/`; a missing listed image does not block the archive
-     (the JSON archives anyway and the missing file is noted in the run
-     log); a dry-run records the move as a would-action and moves
-     nothing.
-
-The checker main() tests run the real main() in-process with the fetch
-layer monkey-patched to canned bars (no live API), following the
-pattern of tests/test_checkers_no_target.py. The anchor-check tests
-use a price-entry setup (no line), which returns anchor_ok early with
-no fetch. The archive tests run the monitor in-process on a temp setup
-dir, driving a watching setup past max_wait so it expires (a terminal
-status that archives without any order flow).
-
-Run from the trading goal dir:
-    python3 tests/test_trade_images.py
-"""
-import contextlib
 import datetime as dt
-import importlib.util
-import io
 import json
 import os
 import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness import (load_checker, load_monitor, make_ctx, run_checker)
 
-import monitor
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-BITUNIX_CHECKER = os.path.join(
-    os.path.expanduser("~"), "workspace", "bitunix", "check_setup.py")
-IBKR_CHECKER = os.path.join(
-    os.path.expanduser("~"), "workspace", "ibkr", "check_setup.py")
+monitor = load_monitor()
+BITUNIX = load_checker("bitunix")
+IBKR = load_checker("ibkr")
 
 
-def load_module(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-BITUNIX = load_module("bitunix_checker_images", BITUNIX_CHECKER)
-IBKR = load_module("ibkr_checker_images", IBKR_CHECKER)
-
-
-def run_main(mod, setup, patches=None):
+def run_main(mod, setup, patches=None, expect_exit=None):
     """Run a checker's main() on `setup` (a dict) with `patches`
     applied. Returns (exit_code, parsed_json). Exit 0 is a normal run;
-    exit 1 is err() (SystemExit)."""
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump(setup, f)
-        path = f.name
-    saved_argv = sys.argv
-    saved = {}
-    try:
-        for name, fn in (patches or {}).items():
-            saved[name] = getattr(mod, name)
-            setattr(mod, name, fn)
-        sys.argv = ["check_setup.py", path]
-        buf = io.StringIO()
-        code = 0
-        with contextlib.redirect_stdout(buf):
-            try:
-                mod.main()
-            except SystemExit as e:
-                code = e.code
-        return code, json.loads(buf.getvalue())
-    finally:
-        for name, fn in saved.items():
-            setattr(mod, name, fn)
-        sys.argv = saved_argv
-        os.unlink(path)
+    a test that expects an error exit passes expect_exit=1."""
+    return run_checker(mod, setup, patches, expect_exit=expect_exit,
+                       return_code=True)
 
 
-def run_anchor_check(mod, setup):
+def run_anchor_check(mod, setup, expect_exit=None):
     """Run a checker's --anchor-check on `setup` (a dict). Returns
     (exit_code, parsed_json). No fetch patching needed for a price
-    entry (no line): it returns anchor_ok early."""
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump(setup, f)
-        path = f.name
-    saved_argv = sys.argv
-    try:
-        sys.argv = ["check_setup.py", "--anchor-check", path]
-        buf = io.StringIO()
-        code = None
-        with contextlib.redirect_stdout(buf):
-            try:
-                mod.main()
-            except SystemExit as e:
-                code = e.code
-        return code, json.loads(buf.getvalue())
-    finally:
-        sys.argv = saved_argv
-        os.unlink(path)
+    entry (no line): it returns anchor_ok early. A test that expects
+    a refusal passes expect_exit=1."""
+    return run_checker(mod, setup, None, expect_exit=expect_exit,
+                       anchor_check=True, return_code=True)
 
 
 def bitunix_price_setup(**overrides):
@@ -253,14 +168,16 @@ class CheckerWiringTests(unittest.TestCase):
 
     def test_bitunix_main_rejects_bad_role(self):
         code, out = run_main(BITUNIX, bitunix_price_setup(images=[
-            {"file": "x.jpg", "role": "screenshot"}]), BITUNIX_PATCHES)
+            {"file": "x.jpg", "role": "screenshot"}]), BITUNIX_PATCHES,
+            expect_exit=1)
         self.assertEqual(code, 1)
         self.assertEqual(out["status"], "error")
         self.assertIn("images[].role", out["reason"])
 
     def test_bitunix_main_rejects_bad_shape(self):
         code, out = run_main(BITUNIX, bitunix_price_setup(images=[
-            {"file": "sub/x.jpg", "role": "review"}]), BITUNIX_PATCHES)
+            {"file": "sub/x.jpg", "role": "review"}]), BITUNIX_PATCHES,
+            expect_exit=1)
         self.assertEqual(code, 1)
         self.assertEqual(out["status"], "error")
         self.assertIn("images[].file", out["reason"])
@@ -279,7 +196,8 @@ class CheckerWiringTests(unittest.TestCase):
 
     def test_bitunix_anchor_check_rejects_bad_role(self):
         code, out = run_anchor_check(BITUNIX, bitunix_price_setup(
-            images=[{"file": "x.jpg", "role": "photo"}]))
+            images=[{"file": "x.jpg", "role": "photo"}]),
+            expect_exit=1)
         self.assertEqual(code, 1)
         self.assertEqual(out["status"], "anchor_refused")
         self.assertIn("images[].role", out["reason"])
@@ -292,7 +210,8 @@ class CheckerWiringTests(unittest.TestCase):
 
     def test_ibkr_main_rejects_bad_role(self):
         code, out = run_main(IBKR, ibkr_price_setup(images=[
-            {"file": "x.jpg", "role": "screenshot"}]), IBKR_PATCHES)
+            {"file": "x.jpg", "role": "screenshot"}]), IBKR_PATCHES,
+            expect_exit=1)
         self.assertEqual(code, 1)
         self.assertEqual(out["status"], "error")
         self.assertIn("images[].role", out["reason"])
@@ -305,7 +224,8 @@ class CheckerWiringTests(unittest.TestCase):
 
     def test_ibkr_anchor_check_rejects_bad_shape(self):
         code, out = run_anchor_check(IBKR, ibkr_price_setup(images=[
-            {"file": "x.jpg", "role": "review", "label": 42}]))
+            {"file": "x.jpg", "role": "review", "label": 42}]),
+            expect_exit=1)
         self.assertEqual(code, 1)
         self.assertEqual(out["status"], "anchor_refused")
         self.assertIn("images[].label", out["reason"])
@@ -318,21 +238,6 @@ class CheckerWiringTests(unittest.TestCase):
 
 
 # ------------------------------------------------------------------- archive
-
-class _StubCtx:
-    """Minimal stand-in for the monitor's RunContext: only log() and
-    would() are used by move_setup_images."""
-
-    def __init__(self):
-        self.logs = []
-        self.woulds = []
-
-    def log(self, msg):
-        self.logs.append(msg)
-
-    def would(self, sid, action):
-        self.woulds.append((sid, action))
-
 
 class ArchiveMoveTests(unittest.TestCase):
     """A listed image moves to completed/ with the setup; a missing
@@ -442,16 +347,16 @@ class ArchiveMoveTests(unittest.TestCase):
 
     def test_dry_run_records_would_action_and_moves_nothing(self):
         self._write_setup(with_image_file=True)
-        ctx = _StubCtx()
+        ctx = make_ctx()
         path = os.path.join(self.bitunix_dir, "aaa-btc-short-test.json")
         with open(path) as f:
             setup = json.load(f)
         monitor.move_setup_images(path, setup, True, ctx,
                                   "aaa-btc-short-test")
-        self.assertEqual(ctx.woulds, [(
-            "aaa-btc-short-test",
-            "move image aaa-btc-short-test-review-4h-fvg.jpg "
-            "to completed/")])
+        self.assertEqual(ctx.dry_run_actions, [{
+            "setup_id": "aaa-btc-short-test",
+            "action": "move image aaa-btc-short-test-review-4h-fvg.jpg "
+                      "to completed/"}])
         self.assertTrue(os.path.isfile(os.path.join(
             self.bitunix_dir, "aaa-btc-short-test-review-4h-fvg.jpg")))
         self.assertFalse(os.path.exists(os.path.join(
@@ -460,7 +365,7 @@ class ArchiveMoveTests(unittest.TestCase):
 
     def test_bad_filename_is_skipped_not_followed(self):
         self._write_setup(with_image_file=True)
-        ctx = _StubCtx()
+        ctx = make_ctx()
         path = os.path.join(self.bitunix_dir, "aaa-btc-short-test.json")
         with open(path) as f:
             setup = json.load(f)
@@ -470,7 +375,7 @@ class ArchiveMoveTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(
             self.bitunix_dir, "completed", "escape.jpg")))
         self.assertTrue(any("not a plain filename" in m
-                            for m in ctx.logs))
+                            for m in ctx.log_lines))
 
 
 if __name__ == "__main__":

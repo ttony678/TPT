@@ -1,0 +1,815 @@
+#!/usr/bin/env python3
+"""Unit tests for the line-limit entry type (Dec 9, 2026).
+
+A line-limit setup carries a trend line (anchors + timeframe) and a
+direction, like a line setup. Instead of entering on a candle close
+beyond the line, the system places a LIMIT order exactly on the line's
+value at the current (forming) bar and moves it when a new bar opens.
+The limit fills on any touch, including a wick. If price is already
+at the line when the setup is created, the limit fills immediately on
+the next run (the fill is detected the same way as a plain limit). It
+inherits max_wait (expiration), target, exit, and stop exactly like
+the other entry types. Bitunix only. The line value is the ray at the
+current bar's open, so it is stable while a bar is forming and steps
+only on a new bar: a 4h line adjusts at most once per 4h bar (every
+8 monitor polls), 1h every 2 polls, 30m every poll.
+
+Checker (Bitunix check_setup.py):
+  - reports `no_trigger` with `line_limit_price` (the ray value at
+    the current bar's open, rounded to 4 decimals) and still evaluates
+    the exit.
+  - anchor_check verifies the `line_limit` line's anchors, same as a
+    line trigger's. The 1d line rule does NOT apply (it is about
+    close-based triggers being noise; a line-limit has no close
+    trigger).
+  - `line`, `limit_price`, `trigger_price`, and `line_limit` are
+    mutually exclusive; more than one is an error.
+
+Monitor (monitor.py):
+  - `entry_type` returns "line_limit".
+  - A watching setup with no order_id places a limit at the checker's
+    line_limit_price (pairing check, placement guard, cap, account
+    state first, same guards as do_entry).
+  - A watching setup with an open order moves the limit (cancel +
+    replace) when the line value at the current bar differs from the
+    stored line_limit_price; no move when it is unchanged (which is
+    every poll inside a bar, since the checker value only steps on a
+    new bar).
+  - Fill detection is the plain limit flow: order FILLED + a position
+    open -> in_trade (fill price recorded, exit watermark seeded).
+  - Cancelled on the exchange -> trigger_failed, no auto-retry.
+  - max_wait expiry cancels the open limit and expires the setup.
+  - Waiting renders as a limit (state line @<price>, block
+    "Limit: <price>"), the existing limit format, no report-format
+    change.
+
+All exchange calls are mocked/faked; no real orders, no live state.
+
+Run from the trading goal dir:
+    python3 tests/test_line_limit.py
+"""
+import datetime as dt
+import json
+import math
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness import (RecordingSigner, bitunix_broker, inject_broker, load_checker, load_monitor, make_ctx,
+                      run_checker as harness_run_checker)
+
+monitor = load_monitor()
+import entry  # noqa: E402  (Dec 10 Entry abstraction; lib/ on sys.path via monitor)
+BITUNIX = load_checker("bitunix")
+
+
+def utc(y, m, d, hh, mm):
+    return dt.datetime(y, m, d, hh, mm, tzinfo=dt.timezone.utc)
+
+
+# ---------------------------------------------------------------- Checker
+
+def line_limit_setup(**overrides):
+    """A long BTC line-limit setup on 4h, flat line at 47000."""
+    setup = {
+        "id": "btc-long-ll-test", "symbol": "BTCUSDT", "venue": "bitunix",
+        "direction": "long", "timeframe": "4h", "line_timeframe": "4h",
+        "chart_feed": "BITUNIX:BTCUSDT", "anchor_check": "ok",
+        "line_limit": {"kind": "ray", "scale": "log",
+                       "anchor1": {"price": 47000.0,
+                                   "time_utc": "2026-12-09 00:00"},
+                       "anchor2": {"price": 47000.0,
+                                   "time_utc": "2026-12-09 04:00"},
+                       "log_slope_per_bar": 0.0},
+        "target": 50000, "stop": "none", "size": 0.02,
+        "exit": {"price": 46000, "timeframe": "1d"},
+        "created": "2026-12-09T10:00:00-08:00", "category": "reps",
+    }
+    setup.update(overrides)
+    return setup
+
+
+def bitunix_bars(close=48000.0):
+    """Three 4h bars, newest first (newest opens 2026-12-09 08:00 UTC)."""
+    base = dt.datetime(2026, 12, 9, 8, 0, tzinfo=dt.timezone.utc)
+    return [{"open_utc": base - dt.timedelta(hours=4 * i),
+             "open": close, "high": close + 100.0, "low": close - 100.0,
+             "close": close} for i in range(3)]
+
+
+def run_checker(setup, patches=None, anchor_check=False):
+    """Run the Bitunix checker's main() on `setup` with `patches` applied
+    (module attribute -> replacement). Returns the parsed JSON output.
+    Raises AssertionError if main() exits with an error."""
+    return harness_run_checker(BITUNIX, setup, patches,
+                               anchor_check=anchor_check)
+
+
+def run_checker_error(setup, patches=None, anchor_check=False):
+    """Run the checker expecting an error exit; returns the error JSON."""
+    return harness_run_checker(BITUNIX, setup, patches, expect_exit=1,
+                               anchor_check=anchor_check)
+
+
+def std_patches():
+    # "now" is fixed inside the 16:00 4h bar (18:01 UTC, Dec 9), so
+    # checker runs are deterministic; per-test patches override it.
+    return {
+        "fetch_bars": lambda s, tf, src="spot", limit=10, end_time_s=None:
+            bitunix_bars(),
+        "last_price_for_source": lambda s, src: 48050.0,
+        "_utcnow": lambda: utc(2026, 12, 9, 18, 1),
+    }
+
+
+class TestCurrentBarOpen(unittest.TestCase):
+    def test_4h_floors_within_bar(self):
+        # Two instants inside the same 4h bar floor to the same open.
+        self.assertEqual(BITUNIX.current_bar_open(utc(2026, 12, 9, 18, 1), "4h"),
+                         utc(2026, 12, 9, 16, 0))
+        self.assertEqual(BITUNIX.current_bar_open(utc(2026, 12, 9, 19, 59), "4h"),
+                         utc(2026, 12, 9, 16, 0))
+
+    def test_4h_steps_at_roll(self):
+        self.assertEqual(BITUNIX.current_bar_open(utc(2026, 12, 9, 20, 0), "4h"),
+                         utc(2026, 12, 9, 20, 0))
+
+    def test_1h_and_30m_floor(self):
+        self.assertEqual(BITUNIX.current_bar_open(utc(2026, 12, 9, 18, 31), "1h"),
+                         utc(2026, 12, 9, 18, 0))
+        self.assertEqual(BITUNIX.current_bar_open(utc(2026, 12, 9, 18, 31), "30m"),
+                         utc(2026, 12, 9, 18, 30))
+        self.assertEqual(BITUNIX.current_bar_open(utc(2026, 12, 9, 18, 1), "30m"),
+                         utc(2026, 12, 9, 18, 0))
+
+    def test_1d_floors_to_midnight(self):
+        self.assertEqual(BITUNIX.current_bar_open(utc(2026, 12, 9, 18, 1), "1d"),
+                         utc(2026, 12, 9, 0, 0))
+
+    def test_1w_floors_to_monday(self):
+        # 2026-12-09 is a Wednesday; the week opened Monday 2026-12-07.
+        self.assertEqual(BITUNIX.current_bar_open(utc(2026, 12, 9, 18, 1), "1w"),
+                         utc(2026, 12, 7, 0, 0))
+        # Monday 00:00 is its own bar open.
+        self.assertEqual(BITUNIX.current_bar_open(utc(2026, 12, 7, 0, 0), "1w"),
+                         utc(2026, 12, 7, 0, 0))
+
+    def test_line_value_at_current_bar_is_integer_position(self):
+        # A sloped line's value at the current bar is the ray at the
+        # integer bar position, not a fractional interpolation: with
+        # anchor2 at 04:00 and slope 0.001 per 4h bar, the 16:00 bar
+        # (3 bars after anchor2) is 47000 * exp(0.003), and the 20:00
+        # bar (4 bars) is 47000 * exp(0.004).
+        cfg = {"anchor2": {"price": 47000.0, "time_utc": "2026-12-09 04:00"},
+               "log_slope_per_bar": 0.001}
+        bar_open = BITUNIX.current_bar_open(utc(2026, 12, 9, 18, 1), "4h")
+        self.assertEqual(bar_open, utc(2026, 12, 9, 16, 0))
+        self.assertAlmostEqual(
+            BITUNIX.line_value_at_instant(cfg, 4 * 3600, bar_open),
+            47000.0 * math.exp(0.003), places=6)
+        bar_open = BITUNIX.current_bar_open(utc(2026, 12, 9, 20, 0), "4h")
+        self.assertAlmostEqual(
+            BITUNIX.line_value_at_instant(cfg, 4 * 3600, bar_open),
+            47000.0 * math.exp(0.004), places=6)
+
+
+class TestCheckerLineLimit(unittest.TestCase):
+    def test_flat_line_reports_no_trigger_with_price(self):
+        out = run_checker(line_limit_setup(), std_patches())
+        self.assertEqual(out["status"], "no_trigger")
+        self.assertEqual(out.get("line_limit_price"), 47000.0)
+        self.assertEqual(out.get("now_price"), 48050.0)
+
+    def test_sloped_line_reports_current_bar_price(self):
+        # The reported price is the ray at the CURRENT BAR's open, not
+        # at the instant "now": with "now" fixed at 18:01 inside the
+        # 16:00 4h bar, the value is the ray 3 bars after anchor2.
+        setup = line_limit_setup()
+        setup["line_limit"]["log_slope_per_bar"] = 0.001
+        out = run_checker(setup, std_patches())
+        self.assertEqual(out["status"], "no_trigger")
+        self.assertEqual(out.get("line_limit_price"),
+                         round(47000.0 * math.exp(0.003), 4))
+
+    def test_line_limit_price_stable_within_bar(self):
+        # Two evaluations at different instants inside the same 4h bar
+        # report the IDENTICAL line_limit_price.
+        setup = line_limit_setup()
+        setup["line_limit"]["log_slope_per_bar"] = 0.001
+        patches_a = std_patches()
+        patches_a["_utcnow"] = lambda: utc(2026, 12, 9, 16, 1)
+        patches_b = std_patches()
+        patches_b["_utcnow"] = lambda: utc(2026, 12, 9, 19, 59)
+        out_a = run_checker(setup, patches_a)
+        out_b = run_checker(setup, patches_b)
+        self.assertEqual(out_a.get("line_limit_price"),
+                         out_b.get("line_limit_price"))
+        self.assertEqual(out_a.get("line_limit_price"),
+                         round(47000.0 * math.exp(0.003), 4))
+
+    def test_line_limit_price_steps_on_bar_roll(self):
+        # The next 4h bar reports a DIFFERENT line_limit_price.
+        setup = line_limit_setup()
+        setup["line_limit"]["log_slope_per_bar"] = 0.001
+        patches_a = std_patches()
+        patches_a["_utcnow"] = lambda: utc(2026, 12, 9, 19, 59)
+        patches_b = std_patches()
+        patches_b["_utcnow"] = lambda: utc(2026, 12, 9, 20, 0)
+        out_a = run_checker(setup, patches_a)
+        out_b = run_checker(setup, patches_b)
+        self.assertNotEqual(out_a.get("line_limit_price"),
+                            out_b.get("line_limit_price"))
+        self.assertEqual(out_b.get("line_limit_price"),
+                         round(47000.0 * math.exp(0.004), 4))
+
+    def test_exit_still_evaluated(self):
+        # Exit price 46000 on 1d; bars close at 45500 (below it for a
+        # long) -> exit_hit True, even though there is no trigger.
+        patches = std_patches()
+        patches["fetch_bars"] = lambda s, tf, src="spot", limit=10, \
+            end_time_s=None: bitunix_bars(close=45500.0)
+        out = run_checker(line_limit_setup(), patches)
+        self.assertEqual(out["status"], "no_trigger")
+        self.assertTrue(out.get("exit_hit"))
+        self.assertEqual(out.get("exit_price"), 46000.0)
+
+    def test_1d_rule_does_not_apply(self):
+        # A 1d setup with a line-limit on 1h is NOT refused: the 1d
+        # line rule is about close-based triggers being noise, and a
+        # line-limit has no close trigger.
+        setup = line_limit_setup(timeframe="1d", line_timeframe="1h")
+        out = run_checker(setup, std_patches())
+        self.assertEqual(out["status"], "no_trigger")
+        self.assertIn("line_limit_price", out)
+
+    def test_dispatch_line_limit_plus_line_errors(self):
+        setup = line_limit_setup()
+        setup["line"] = dict(setup["line_limit"])
+        out = run_checker_error(setup, std_patches())
+        self.assertEqual(out["status"], "error")
+        self.assertIn("multiple entry types", out["reason"])
+        self.assertIn("line_limit", out["reason"])
+
+    def test_dispatch_line_limit_plus_limit_price_errors(self):
+        setup = line_limit_setup(limit_price=47000.0)
+        out = run_checker_error(setup, std_patches())
+        self.assertEqual(out["status"], "error")
+        self.assertIn("multiple entry types", out["reason"])
+
+    def test_dispatch_line_plus_limit_price_message_unchanged(self):
+        # The legacy line + limit_price message is exact and unchanged.
+        setup = line_limit_setup()
+        setup.pop("line_limit")
+        setup["line"] = {"kind": "ray", "scale": "log",
+                         "anchor1": {"price": 47000.0,
+                                     "time_utc": "2026-12-09 00:00"},
+                         "anchor2": {"price": 47000.0,
+                                     "time_utc": "2026-12-09 04:00"},
+                         "log_slope_per_bar": 0.0}
+        setup["limit_price"] = 47000.0
+        out = run_checker_error(setup, std_patches())
+        self.assertEqual(out["reason"],
+                         "setup has both line and limit_price; never both")
+
+
+class TestCheckerLineLimitAnchorCheck(unittest.TestCase):
+    def anchor_bars(self):
+        # Bars whose OHLC matches the anchors to the cent: anchor1
+        # 46000 at 2026-12-09 00:00 UTC, anchor2 47000 at 04:00 UTC.
+        return [
+            {"open_utc": utc(2026, 12, 9, 4, 0), "open": 47000.0,
+             "high": 47000.0, "low": 47000.0, "close": 47000.0},
+            {"open_utc": utc(2026, 12, 9, 0, 0), "open": 46000.0,
+             "high": 46000.0, "low": 46000.0, "close": 46000.0},
+        ]
+
+    def test_anchor_check_verifies_line_limit(self):
+        setup = line_limit_setup()
+        setup["line_limit"]["anchor1"] = {"price": 46000.0,
+                                          "time_utc": "2026-12-09 00:00"}
+        patches = {
+            "fetch_bars": lambda s, tf, src="spot", limit=10,
+            end_time_s=None: self.anchor_bars(),
+            "last_price_for_source": lambda s, src: 48050.0,
+        }
+        out = run_checker(setup, patches, anchor_check=True)
+        self.assertEqual(out["status"], "anchor_ok")
+
+    def test_anchor_check_refuses_mismatched_anchor(self):
+        setup = line_limit_setup()
+        setup["line_limit"]["anchor1"] = {"price": 46000.0,
+                                          "time_utc": "2026-12-09 00:00"}
+        setup["line_limit"]["anchor2"] = {"price": 47001.0,
+                                          "time_utc": "2026-12-09 04:00"}
+        patches = {
+            "fetch_bars": lambda s, tf, src="spot", limit=10,
+            end_time_s=None: self.anchor_bars(),
+            "last_price_for_source": lambda s, src: 48050.0,
+        }
+        out = run_checker(setup, patches, anchor_check=True)
+        self.assertEqual(out["status"], "anchor_refused")
+
+
+# ---------------------------------------------------------------- Monitor
+
+def ll_setup_file(**overrides):
+    """A line-limit setup file dict (long BTC, 4h line, flat at 47000)."""
+    setup = {
+        "id": "btc-long-ll", "venue": "bitunix", "symbol": "BTCUSDT",
+        "direction": "long", "timeframe": "4h", "line_timeframe": "4h",
+        "line_limit": {"kind": "ray", "scale": "log",
+                       "anchor1": {"price": 47000.0,
+                                   "time_utc": "2026-12-09 00:00"},
+                       "anchor2": {"price": 47000.0,
+                                   "time_utc": "2026-12-09 04:00"},
+                       "log_slope_per_bar": 0.0},
+        "chart_feed": "BITUNIX:BTCUSDT", "status": "watching",
+        "target": 50000, "exit": {"price": 46000, "timeframe": "1d"},
+        "stop": "none", "size": 0.02, "size_unit": "BTC",
+        "created": "2026-12-09T10:00:00-08:00",
+        "max_wait": "2 days", "category": "reps",
+    }
+    setup.update(overrides)
+    return setup
+
+
+def ll_checker_out(line_limit_price=47000.0, now_price=48000.0):
+    return {"status": "no_trigger", "line_limit_price": line_limit_price,
+            "now_price": now_price, "close": now_price,
+            "watermark": {"trigger": {"stored": None, "newest_open_utc": None},
+                          "exit": {"stored": None,
+                                   "newest_open_utc": "2026-12-09T00:00:00Z"}},
+            "exit_bar_utc": "2026-12-09 00:00"}
+
+
+VENUE_ACCOUNT = {
+    "GET /api/v1/futures/account": {
+        "code": 0, "data": {"marginCoin": "USDT", "marginMode": "CROSS",
+                            "leverage": 5}},
+    "GET /iserver/accounts": {
+        "accounts": ["DUA190049"], "isPaper": True,
+        "selectedAccount": "DUA190049"},
+}
+
+
+def limit_setup_file(**overrides):
+    """A plain limit setup file dict (long BTC, limit 47000, no order yet)."""
+    setup = {
+        "id": "btc-long-limit", "venue": "bitunix", "symbol": "BTCUSDT",
+        "direction": "long", "timeframe": "4h",
+        "limit_price": 47000.0,
+        "chart_feed": None, "anchor_check": "not_applicable",
+        "target": 50000, "exit": {"price": 46000, "timeframe": "1d"},
+        "stop": "none", "size": 0.02, "size_unit": "BTC",
+        "status": "watching",
+        "created": "2026-12-09T10:00:00-08:00",
+        "max_wait": "2 days", "category": "reps",
+    }
+    setup.update(overrides)
+    return setup
+
+
+class MonitorLineLimitTest(unittest.TestCase):
+    def setUp(self):
+        self._old_checker = monitor._CHECKER_MOCK
+        self._old_venue = monitor._VENUE_MOCK
+        self.tmp = tempfile.TemporaryDirectory()
+        self.setup_dir = os.path.join(self.tmp.name, "setups")
+        self.out_dir = os.path.join(self.tmp.name, "out")
+        bitunix_dir = os.path.join(self.setup_dir, "bitunix", "setups")
+        ibkr_dir = os.path.join(self.setup_dir, "ibkr", "setups")
+        os.makedirs(bitunix_dir)
+        os.makedirs(ibkr_dir)
+        self.bitunix_dir = bitunix_dir
+
+    def tearDown(self):
+        monitor._CHECKER_MOCK = self._old_checker
+        monitor._VENUE_MOCK = self._old_venue
+        self.tmp.cleanup()
+
+    def write_setup(self, setup):
+        with open(os.path.join(self.bitunix_dir, setup["id"] + ".json"),
+                  "w", encoding="utf-8") as f:
+            json.dump(setup, f)
+
+    def run_monitor(self, now_utc):
+        return monitor.run(
+            now_utc, dry_run=True,
+            setup_dir=self.setup_dir, out_dir=self.out_dir,
+            ignore_ibkr_file=os.path.join(self.tmp.name, "no-such-flag"),
+            bitunix_defaults_file=os.path.join(self.tmp.name,
+                                               "no-such-defaults"))
+
+    def test_entry_type_line_limit(self):
+        self.assertEqual(monitor.entry_type(ll_setup_file()), "line_limit")
+        # Existing types unchanged.
+        self.assertEqual(monitor.entry_type({"line": {}}), "line")
+        self.assertEqual(monitor.entry_type({"limit_price": 1.0}), "limit")
+        self.assertEqual(monitor.entry_type({"trigger_price": 1.0}), "price")
+        self.assertEqual(monitor.entry_type({}), "market")
+
+    def test_entry_type_multiple_raises(self):
+        with self.assertRaises(monitor.SetupError):
+            monitor.entry_type({"line": {}, "line_limit": {}})
+
+    def test_placement_at_line_value(self):
+        self.write_setup(ll_setup_file())
+        monitor._CHECKER_MOCK = {
+            "btc-long-ll": ll_checker_out(47000.0, 48000.0),
+            "btc-long-ll:anchor-check": {"status": "anchor_ok"},
+        }
+        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
+        actions = [a["action"] for a in handoff["dry_run_actions"]]
+        placed = [a for a in actions if a.startswith("place limit order")]
+        self.assertEqual(len(placed), 1)
+        self.assertIn("@ 47000.0 GTC", placed[0])
+        self.assertIn("BUY 0.02 BTCUSDT", placed[0])
+        report = handoff["report"] or ""
+        self.assertIn("**WAIT:** BTC long @47000", report)
+        self.assertIn("Limit: 47000", report)
+        self.assertIn("Current: 48000", report)
+        self.assertIn("Exit: 1d close below 46000", report)
+
+    def test_no_move_when_line_unchanged(self):
+        # Two polls inside the same 4h bar (18:01 and 18:31): the
+        # checker value is unchanged, so the limit is not moved on
+        # either run. This is the within-bar stability case: the
+        # line-limit adjusts only when a new bar opens, so a 4h line
+        # moves at most once per 8 polls.
+        self.write_setup(ll_setup_file(order_id="ord-1",
+                                       line_limit_price=47000.0))
+        monitor._CHECKER_MOCK = {
+            "btc-long-ll": ll_checker_out(47000.0, 48000.0),
+        }
+        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        monitor._VENUE_MOCK["GET /api/v1/futures/trade/get_order_detail"] = {
+            "code": 0, "data": {"status": "NEW_"}}
+        for t in (utc(2026, 12, 9, 18, 1), utc(2026, 12, 9, 18, 31)):
+            handoff = self.run_monitor(t)
+            actions = [a["action"] for a in handoff["dry_run_actions"]]
+            self.assertEqual([a for a in actions
+                              if a.startswith("cancel order")], [])
+            self.assertEqual([a for a in actions
+                              if a.startswith("place limit order")], [])
+        report = handoff["report"] or ""
+        self.assertIn("**WAIT:** BTC long @47000", report)
+
+    def test_no_move_when_price_differs_only_beyond_4_decimals(self):
+        # The checker rounds line_limit_price to 4 decimals; the
+        # monitor rounds too, so a stored price that differs only
+        # beyond 4 decimals does not cancel and re-place on every
+        # poll (item 7: the move decision must not depend on the
+        # checker's rounding alone).
+        self.write_setup(ll_setup_file(order_id="ord-1",
+                                       line_limit_price=47000.00004))
+        monitor._CHECKER_MOCK = {
+            "btc-long-ll": ll_checker_out(47000.0, 48000.0),
+        }
+        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        monitor._VENUE_MOCK["GET /api/v1/futures/trade/get_order_detail"] = {
+            "code": 0, "data": {"status": "NEW_"}}
+        handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
+        actions = [a["action"] for a in handoff["dry_run_actions"]]
+        self.assertEqual([a for a in actions
+                          if a.startswith("cancel order")], [])
+        self.assertEqual([a for a in actions
+                          if a.startswith("place limit order")], [])
+
+    def test_ibkr_line_limit_refused_at_validation(self):
+        # A line-limit setup on IBKR is refused by entry_type
+        # (validation), not mid-flow: the setup is stopped with an
+        # error, unchanged, and no order is placed.
+        setup = ll_setup_file(venue="ibkr")
+        with open(os.path.join(self.setup_dir, "ibkr", "setups",
+                               setup["id"] + ".json"),
+                  "w", encoding="utf-8") as f:
+            json.dump(setup, f)
+        monitor._CHECKER_MOCK = {}
+        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
+        self.assertEqual(len(handoff["errors"]), 1)
+        self.assertEqual(handoff["errors"][0]["setup_id"], "btc-long-ll")
+        self.assertIn("Bitunix only", handoff["errors"][0]["detail"])
+        self.assertNotIn("parity", handoff["errors"][0]["detail"])
+        actions = [a["action"] for a in handoff["dry_run_actions"]]
+        self.assertEqual([a for a in actions
+                          if a.startswith("place limit order")], [])
+        self.assertEqual(handoff["setups_changed"], [])
+
+    def test_move_when_line_moves(self):
+        self.write_setup(ll_setup_file(order_id="ord-1",
+                                       line_limit_price=47000.0))
+        monitor._CHECKER_MOCK = {
+            "btc-long-ll": ll_checker_out(47100.0, 48000.0),
+        }
+        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        monitor._VENUE_MOCK["GET /api/v1/futures/trade/get_order_detail"] = {
+            "code": 0, "data": {"status": "NEW_"}}
+        handoff = self.run_monitor(utc(2026, 12, 9, 18, 31))
+        actions = [a["action"] for a in handoff["dry_run_actions"]]
+        cancels = [a for a in actions if a.startswith("cancel order")]
+        self.assertEqual(len(cancels), 1)
+        self.assertIn("ord-1", cancels[0])
+        self.assertIn("re-place at 47100.0", cancels[0])
+        placed = [a for a in actions if a.startswith("place limit order")]
+        self.assertEqual(len(placed), 1)
+        self.assertIn("@ 47100.0 GTC", placed[0])
+        report = handoff["report"] or ""
+        self.assertIn("**WAIT:** BTC long @47100", report)
+        self.assertIn("Limit: 47100", report)
+
+    def test_fill_flips_to_in_trade(self):
+        self.write_setup(ll_setup_file(order_id="ord-1",
+                                       line_limit_price=47000.0))
+        monitor._CHECKER_MOCK = {
+            "btc-long-ll": ll_checker_out(47000.0, 48000.0),
+        }
+        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        monitor._VENUE_MOCK["GET /api/v1/futures/trade/get_order_detail"] = {
+            "code": 0, "data": {"status": "FILLED"}}
+        monitor._VENUE_MOCK["GET /api/v1/futures/position/get_pending_positions"] = {
+            "code": 0, "data": [{"positionId": "pos-1",
+                                 "avgOpenPrice": 47000.0,
+                                 "qty": "0.02", "side": "BUY"}]}
+        handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
+        report = handoff["report"] or ""
+        self.assertIn("**LIVE:** BTC long", report)
+        changed = [(c["setup_id"], c["old_status"], c["new_status"])
+                   for c in handoff["setups_changed"]]
+        self.assertIn(("btc-long-ll", "watching", "in_trade"), changed)
+
+    def test_cancelled_order_trigger_failed(self):
+        self.write_setup(ll_setup_file(order_id="ord-1",
+                                       line_limit_price=47000.0))
+        monitor._CHECKER_MOCK = {
+            "btc-long-ll": ll_checker_out(47000.0, 48000.0),
+        }
+        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        monitor._VENUE_MOCK["GET /api/v1/futures/trade/get_order_detail"] = {
+            "code": 0, "data": {"status": "CANCELED"}}
+        handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
+        report = handoff["report"] or ""
+        self.assertIn("**SKIP:** BTC long", report)
+        self.assertIn("Trigger: 4h limit on the line", report)
+        changed = [(c["setup_id"], c["old_status"], c["new_status"])
+                   for c in handoff["setups_changed"]]
+        self.assertIn(("btc-long-ll", "watching", "trigger_failed"), changed)
+
+    def test_expiry_cancels_open_limit(self):
+        # Created Dec 6 10:00 PT, max_wait 2 days -> expired by Dec 9.
+        self.write_setup(ll_setup_file(
+            order_id="ord-1", line_limit_price=47000.0,
+            created="2026-12-06T10:00:00-08:00"))
+        monitor._CHECKER_MOCK = {
+            "btc-long-ll": ll_checker_out(47000.0, 48000.0),
+        }
+        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
+        actions = [a["action"] for a in handoff["dry_run_actions"]]
+        cancels = [a for a in actions if a.startswith("cancel order")]
+        self.assertEqual(len(cancels), 1)
+        self.assertIn("ord-1", cancels[0])
+        self.assertIn("max_wait expiry", cancels[0])
+        report = handoff["report"] or ""
+        self.assertIn("**SKIP:** BTC long", report)
+        self.assertIn("Reason: Expired", report)
+        changed = [(c["setup_id"], c["old_status"], c["new_status"])
+                   for c in handoff["setups_changed"]]
+        self.assertIn(("btc-long-ll", "watching", "expired"), changed)
+
+    def test_placement_guard_past_target(self):
+        # Now price already at/beyond the target: close as
+        # closed_past_target, no order placed.
+        self.write_setup(ll_setup_file())
+        monitor._CHECKER_MOCK = {
+            "btc-long-ll": ll_checker_out(47000.0, 50100.0),
+            "btc-long-ll:anchor-check": {"status": "anchor_ok"},
+        }
+        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
+        actions = [a["action"] for a in handoff["dry_run_actions"]]
+        self.assertEqual([a for a in actions
+                          if a.startswith("place limit order")], [])
+        report = handoff["report"] or ""
+        self.assertIn("**SKIP:** BTC long", report)
+        self.assertIn("Reason: TP exceeded", report)
+        changed = [(c["setup_id"], c["old_status"], c["new_status"])
+                   for c in handoff["setups_changed"]]
+        self.assertIn(("btc-long-ll", "watching", "closed_past_target"),
+                      changed)
+
+    def test_pairing_refusal_stays_watching_with_error(self):
+        self.write_setup(ll_setup_file())
+        monitor._CHECKER_MOCK = {
+            "btc-long-ll": ll_checker_out(47000.0, 48000.0),
+            "btc-long-ll:anchor-check": {"status": "anchor_refused"},
+        }
+        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
+        actions = [a["action"] for a in handoff["dry_run_actions"]]
+        self.assertEqual([a for a in actions
+                          if a.startswith("place limit order")], [])
+        report = handoff["report"] or ""
+        self.assertIn("**ERROR:** BTC long", report)
+        self.assertNotIn("**WAIT:**", report)
+
+    def test_plain_limit_placement_calls_account_state(self):
+        # Plain limit, no order_id yet: the monitor's placement path
+        # runs the account-state check first (Bitunix only), with the
+        # setup's declared effective values; placement still proceeds.
+        # (Dec 9 fix: plain limit now enforces the default identically
+        # to trigger and line-limit entries.)
+        self.write_setup(limit_setup_file(leverage=10,
+                                          margin_mode="ISOLATED"))
+        monitor._CHECKER_MOCK = {
+            "btc-long-limit": {"status": "no_trigger", "timeframe": "4h",
+                               "now_price": 48000.0},
+            # Pairing check for the plain-limit retry (item 1): a
+            # no-line limit setup has nothing to verify, anchor_ok.
+            "btc-long-limit:anchor-check": {"status": "anchor_ok"},
+        }
+        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        signer = RecordingSigner({"marginMode": "CROSS", "leverage": 5})
+        old = monitor._BROKER_MOCK
+        monitor._BROKER_MOCK = {"bitunix": bitunix_broker(signer)}
+        try:
+            handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
+        finally:
+            monitor._BROKER_MOCK = old
+        # The check read the account and set both values (they differ
+        # from the setup's declared 10x ISOLATED).
+        reads = [c for c in signer.calls
+                 if c[0] == "GET" and "get_leverage_margin_mode" in c[1]]
+        self.assertEqual(len(reads), 1)
+        mode = signer.posts("change_margin_mode")
+        self.assertEqual(len(mode), 1)
+        self.assertEqual(mode[0][3]["marginMode"], "ISOLATED")
+        self.assertEqual(mode[0][3]["symbol"], "BTCUSDT")
+        lev = signer.posts("change_leverage")
+        self.assertEqual(len(lev), 1)
+        self.assertEqual(lev[0][3]["leverage"], 10)
+        self.assertEqual(lev[0][3]["symbol"], "BTCUSDT")
+        # Placement still proceeds (dry-run place action recorded).
+        actions = [a["action"] for a in handoff["dry_run_actions"]]
+        placed = [a for a in actions if a.startswith("place limit order")]
+        self.assertEqual(len(placed), 1)
+        self.assertIn("@ 47000.0 GTC", placed[0])
+        self.assertIn("BUY 0.02 BTCUSDT", placed[0])
+
+    def test_plain_limit_placement_honors_default(self):
+        # Setup declares no leverage/margin mode; the global 5x Cross
+        # default is honored (account is 50x Cross, so leverage is set
+        # to 5 and the margin mode is left alone). Placement proceeds.
+        self.write_setup(limit_setup_file())
+        monitor._CHECKER_MOCK = {
+            "btc-long-limit": {"status": "no_trigger", "timeframe": "4h",
+                               "now_price": 48000.0},
+            # Pairing check for the plain-limit retry (item 1): a
+            # no-line limit setup has nothing to verify, anchor_ok.
+            "btc-long-limit:anchor-check": {"status": "anchor_ok"},
+        }
+        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        defaults_path = os.path.join(self.tmp.name, "bitunix-defaults.json")
+        with open(defaults_path, "w", encoding="utf-8") as f:
+            json.dump({"leverage": 5, "margin_mode": "CROSS"}, f)
+        signer = RecordingSigner({"marginMode": "CROSS", "leverage": 50})
+        old = monitor._BROKER_MOCK
+        monitor._BROKER_MOCK = {"bitunix": bitunix_broker(signer)}
+        try:
+            handoff = monitor.run(
+                utc(2026, 12, 9, 18, 1), dry_run=True,
+                setup_dir=self.setup_dir, out_dir=self.out_dir,
+                ignore_ibkr_file=os.path.join(self.tmp.name, "no-such-flag"),
+                bitunix_defaults_file=defaults_path)
+        finally:
+            monitor._BROKER_MOCK = old
+        lev = signer.posts("change_leverage")
+        self.assertEqual(len(lev), 1)
+        self.assertEqual(lev[0][3]["leverage"], 5)
+        self.assertEqual(signer.posts("change_margin_mode"), [])
+        actions = [a["action"] for a in handoff["dry_run_actions"]]
+        self.assertEqual(len([a for a in actions
+                              if a.startswith("place limit order")]), 1)
+
+
+class LineLimitReplaceTest(unittest.TestCase):
+    """Direct unit tests for the cancel+replace (re-place) path in
+    process_line_limit_watching (item 9b): the account-state check
+    runs before the cancel, a failed re-place mirrors the
+    initial-placement failure accounting, and a successful re-place
+    resets entry_attempts. Calls the flow directly with a fake
+    signer (monitor.run in dry-run returns early from cancel/place,
+    so the path is unreachable there)."""
+
+    def setUp(self):
+        self._old_checker = monitor._CHECKER_MOCK
+        self.addCleanup(setattr, monitor, "_CHECKER_MOCK",
+                        self._old_checker)
+
+    def run_replace(self, setup, ll_price, place_error=None):
+        signer = RecordingSigner(place_error=place_error)
+        monitor._CHECKER_MOCK = {
+            setup["id"]: ll_checker_out(ll_price, 48000.0)}
+        ctx = monitor.RunContext(utc(2026, 12, 9, 18, 1), dry_run=False)
+        ctx.bitunix_defaults = {}
+        ctx.ibkr_paused = False
+        inject_broker(ctx, bitunix_broker(signer))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, setup["id"] + ".json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(setup, f)
+            ctx.setup_paths = {setup["id"]: path}
+            status = entry.LineLimitEntry().watch(ctx, setup)
+        return ctx, signer, status
+
+    def test_place_bitunix_limit_requires_price(self):
+        # price is a required argument (item 9a): no default, so a
+        # caller cannot silently place a line-limit at a missing
+        # limit_price (KeyError footgun).
+        setup = ll_setup_file()
+        ctx = monitor.RunContext(utc(2026, 12, 9, 18, 1), dry_run=True)
+        with self.assertRaises(TypeError):
+            bitunix_broker(RecordingSigner()).place_limit(ctx, setup)
+        # The thin module adapter keeps the same required argument.
+        with self.assertRaises(TypeError):
+            monitor.place_bitunix_limit(ctx, setup)
+
+    def test_cancel_verify_raises_when_cancel_does_not_take(self):
+        # The cancel-verify step (item 11): if the order detail still
+        # reads NEW_ after the cancel POST, cancel_bitunix_order
+        # raises instead of proceeding to re-place on a live order.
+        class StubbornSigner:
+            def __init__(self):
+                self.calls = []
+
+            def __call__(self, method, path, params=None, data=None,
+                         timeout=30):
+                self.calls.append((method, path))
+                if "get_order_detail" in path:
+                    return {"code": 0, "data": {"status": "NEW_"}}
+                return {"code": 0, "data": {}}
+
+        ctx = make_ctx(utc(2026, 12, 9, 18, 1), dry_run=False)
+        setup = ll_setup_file(order_id="ord-1")
+        brk = bitunix_broker(StubbornSigner())
+        with self.assertRaises(RuntimeError) as cm:
+            brk.cancel_order(ctx, setup, "ord-1", "test")
+        self.assertIn("cancel did not take", str(cm.exception))
+
+    def test_replace_success_resets_attempts(self):
+        # A prior failure left entry_attempts at 2; a successful
+        # re-place resets it to 0, mirroring the initial placement.
+        setup = ll_setup_file(order_id="ord-1", line_limit_price=47000.0,
+                              entry_attempts=2)
+        ctx, signer, status = self.run_replace(setup, 47100.0)
+        self.assertEqual(status, "watching")
+        self.assertEqual(setup["order_id"], "ord-2")
+        self.assertEqual(setup["line_limit_price"], 47100.0)
+        self.assertEqual(setup["entry_attempts"], 0)
+
+    def test_account_state_checked_before_cancel(self):
+        setup = ll_setup_file(order_id="ord-1", line_limit_price=47000.0)
+        ctx, signer, status = self.run_replace(setup, 47100.0)
+        self.assertEqual(status, "watching")
+        get_i = signer.index_of("GET", "get_leverage_margin_mode")
+        cancel_i = signer.index_of("POST", "cancel_orders")
+        self.assertGreaterEqual(get_i, 0)
+        self.assertGreaterEqual(cancel_i, 0)
+        self.assertLess(get_i, cancel_i)
+
+    def test_replace_failure_retryable_uses_shared_accounting(self):
+        # First failure: ERROR item, entry_attempts 1, order cleared
+        # so the next run retries from scratch.
+        setup = ll_setup_file(order_id="ord-1", line_limit_price=47000.0,
+                              entry_attempts=0)
+        ctx, signer, status = self.run_replace(setup, 47100.0,
+                                               place_error="boom")
+        self.assertEqual(status, "watching")
+        self.assertNotIn("order_id", setup)
+        self.assertNotIn("line_limit_price", setup)
+        self.assertEqual(setup["entry_attempts"], 1)
+        self.assertEqual(setup["last_entry_error"], "boom")
+        self.assertEqual(len(ctx.error_items), 1)
+        self.assertIn("Line-limit re-place failed (attempt 1 of 3)",
+                      ctx.error_items[0]["reason"])
+
+    def test_replace_failure_third_gives_trigger_failed(self):
+        # Third failure: SKIP only, trigger_failed, same as the
+        # initial-placement path.
+        setup = ll_setup_file(order_id="ord-1", line_limit_price=47000.0,
+                              entry_attempts=2)
+        ctx, signer, status = self.run_replace(setup, 47100.0,
+                                               place_error="boom")
+        self.assertEqual(status, "trigger_failed")
+        self.assertEqual(setup["entry_attempts"], 3)
+        self.assertEqual(setup["last_entry_error"], "boom")
+        self.assertEqual(len(ctx.error_items), 0)
+        self.assertEqual(len(ctx.skipped), 1)
+        self.assertIn("Entry failed: boom", ctx.skipped[0]["reason"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

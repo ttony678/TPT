@@ -15,7 +15,6 @@ Run from the trading goal dir:
 """
 import contextlib
 import datetime as dt
-import importlib.util
 import io
 import json
 import os
@@ -23,48 +22,18 @@ import sys
 import tempfile
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-BITUNIX_CHECKER = os.path.join(
-    os.path.expanduser("~"), "workspace", "bitunix", "check_setup.py")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness import load_checker, run_checker
 
-
-def load_module(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-BITUNIX = load_module("bitunix_checker", BITUNIX_CHECKER)
+BITUNIX = load_checker("bitunix")
 
 
 def run_anchor_check(setup, patches=None):
     """Run the checker's --anchor-check on `setup` (a dict) with `patches`
     applied (module attribute name -> replacement). Returns
     (exit_code, parsed_json). Exit 0 is anchor_ok, 1 is anchor_refused."""
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump(setup, f)
-        path = f.name
-    saved_argv = sys.argv
-    saved = {}
-    try:
-        for name, fn in (patches or {}).items():
-            saved[name] = getattr(BITUNIX, name)
-            setattr(BITUNIX, name, fn)
-        sys.argv = ["check_setup.py", "--anchor-check", path]
-        buf = io.StringIO()
-        code = None
-        with contextlib.redirect_stdout(buf):
-            try:
-                BITUNIX.main()
-            except SystemExit as e:
-                code = e.code
-        return code, json.loads(buf.getvalue())
-    finally:
-        for name, fn in saved.items():
-            setattr(BITUNIX, name, fn)
-        sys.argv = saved_argv
-        os.unlink(path)
+    return run_checker(BITUNIX, setup, patches, anchor_check=True,
+                       return_code=True)
 
 
 # Flat-line setup (both anchors at the same price, slope 0), so the line

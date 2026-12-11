@@ -1,85 +1,21 @@
-"""Unit tests for advancing the exit watermark each run (Nov 27).
-
-The hazard: the exit watermark was seeded at entry and never advanced, so
-the checker re-walked every bar since entry on each run. Raising an exit
-level was then evaluated against old post-entry bars that closed below
-the new level, and the exit fired on the first such bar. On Nov 27 01:29
-The user tightened the BTC/ETH/ADA exits (BTC 60400 -> 61650, ETH 1680 ->
-1725, ADA 0.1480 -> 0.1520) and the Trader agent caught it, re-seeding
-each watermark manually to 2026-11-27T09:00:00Z. The durable fix is to
-make the watermark advance: after each run where an in_trade setup's exit
-is evaluated and does NOT fire, the monitor advances the exit watermark
-to the newest closed bar on the exit timeframe, so a changed exit level
-applies only to bars closing after the change.
-
-Run from the trading goal dir:
-    python3 tests/test_exit_watermark_advance.py
-"""
-import contextlib
 import datetime as dt
-import importlib.util
-import io
-import json
 import os
 import sys
-import tempfile
 import unittest
-from types import SimpleNamespace
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-MONITOR_DIR = os.path.dirname(HERE)
-MONITOR = os.path.join(MONITOR_DIR, "monitor.py")
-BITUNIX_CHECKER = os.path.join(
-    os.path.expanduser("~"), "workspace", "bitunix", "check_setup.py")
-IBKR_CHECKER = os.path.join(
-    os.path.expanduser("~"), "workspace", "ibkr", "check_setup.py")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness import (load_checker, load_monitor, make_ctx,
+                      run_checker)
 
-
-def load_module(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-MON = load_module("monitor", MONITOR)
-BITUNIX = load_module("bitunix_checker", BITUNIX_CHECKER)
-IBKR = load_module("ibkr_checker", IBKR_CHECKER)
-
-
-def run_checker(mod, setup, patches):
-    """Run a checker's main() on `setup` (a dict) with `patches` applied.
-    Returns the parsed JSON output dict."""
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump(setup, f)
-        path = f.name
-    saved_argv = sys.argv
-    saved = {}
-    try:
-        for name, fn in patches.items():
-            saved[name] = getattr(mod, name)
-            setattr(mod, name, fn)
-        sys.argv = ["check_setup.py", path]
-        buf = io.StringIO()
-        try:
-            with contextlib.redirect_stdout(buf):
-                mod.main()
-        except SystemExit as e:
-            raise AssertionError(
-                "checker exited (%s); output: %s" % (e.code, buf.getvalue()))
-        return json.loads(buf.getvalue())
-    finally:
-        for name, fn in saved.items():
-            setattr(mod, name, fn)
-        sys.argv = saved_argv
-        os.unlink(path)
+monitor = load_monitor()
+BITUNIX = load_checker("bitunix")
+IBKR = load_checker("ibkr")
 
 
 def fake_ctx():
-    return SimpleNamespace(
-        live=[],
-        venues={"bitunix": SimpleNamespace(status="ok"),
-                "ibkr": SimpleNamespace(status="ok")})
+    # A real RunContext (a superset of the old SimpleNamespace fake);
+    # the evaluate functions only read live and venues.
+    return make_ctx()
 
 
 def in_trade_setup(symbol="ADAUSDT", venue="Bitunix", exit_price=0.152,
@@ -106,10 +42,10 @@ def checker_out_no_hit(newest_open="2026-11-27T09:30:00Z"):
 
 # ------------------------------------------------------- advance function
 
-class AdvanceExitWatermarkTests(unittest.TestCase):
+class SetExitWatermarkTests(unittest.TestCase):
     def test_advances_to_newest_closed_bar(self):
         setup = in_trade_setup(watermarks={"30m": "2026-11-27T09:00:00Z"})
-        got = MON.advance_exit_watermark(
+        got = monitor.set_exit_watermark(
             setup, checker_out_no_hit("2026-11-27T09:30:00Z"))
         self.assertEqual(got, "2026-11-27T09:30:00Z")
         self.assertEqual(setup["watermarks"]["30m"], "2026-11-27T09:30:00Z")
@@ -122,23 +58,23 @@ class AdvanceExitWatermarkTests(unittest.TestCase):
             "1h": "2026-11-27T08:00:00Z"})
         out = checker_out_no_hit("2026-11-27T09:00:00Z")
         out["watermark"]["exit"]["timeframe"] = "1h"
-        got = MON.advance_exit_watermark(setup, out)
+        got = monitor.set_exit_watermark(setup, out)
         self.assertEqual(got, "2026-11-27T09:00:00Z")
         self.assertEqual(setup["watermarks"]["1h"], "2026-11-27T09:00:00Z")
         self.assertEqual(setup["watermarks"]["30m"], "2026-11-27T09:00:00Z")
 
     def test_no_exit_watermark_returns_none_and_changes_nothing(self):
         setup = in_trade_setup(watermarks={"30m": "2026-11-27T09:00:00Z"})
-        got = MON.advance_exit_watermark(setup, {"exit_hit": False})
+        got = monitor.set_exit_watermark(setup, {"exit_hit": False})
         self.assertIsNone(got)
         self.assertEqual(setup["watermarks"]["30m"], "2026-11-27T09:00:00Z")
 
     def test_falls_back_to_exit_bar_utc(self):
         # No watermark block, but exit_bar_utc present (space-separated,
-        # normalized to ISO with Z, mirroring seed_exit_watermark: the
+        # normalized to ISO with Z, mirroring set_exit_watermark: the
         # input has no seconds, so the output has none either).
         setup = in_trade_setup(watermarks={"30m": "2026-11-27T09:00:00Z"})
-        got = MON.advance_exit_watermark(
+        got = monitor.set_exit_watermark(
             setup, {"exit_hit": False, "exit_bar_utc": "2026-11-27 09:30"})
         self.assertEqual(got, "2026-11-27T09:30Z")
         self.assertEqual(setup["watermarks"]["30m"], "2026-11-27T09:30Z")
@@ -148,7 +84,7 @@ class AdvanceExitWatermarkTests(unittest.TestCase):
         # exit watermark writes the same key, which is harmless for an
         # in_trade setup because the trigger is done.
         setup = in_trade_setup(watermarks={"30m": "2026-11-27T09:00:00Z"})
-        MON.advance_exit_watermark(
+        monitor.set_exit_watermark(
             setup, checker_out_no_hit("2026-11-27T09:30:00Z"))
         self.assertEqual(setup["watermarks"]["30m"], "2026-11-27T09:30:00Z")
 
@@ -161,7 +97,7 @@ class EvaluateAdvancesTests(unittest.TestCase):
         ctx = fake_ctx()
         position = {"positionId": "1", "unrealizedPNL": 0.05,
                     "leverage": 50, "marginMode": "CROSS"}
-        status = MON.evaluate_exit_bitunix(
+        status = monitor.evaluate_exit_bitunix(
             ctx, setup, checker_out_no_hit("2026-11-27T09:30:00Z"), position)
         self.assertEqual(status, "in_trade")
         self.assertEqual(setup["watermarks"]["30m"], "2026-11-27T09:30:00Z")
@@ -172,7 +108,7 @@ class EvaluateAdvancesTests(unittest.TestCase):
         setup = in_trade_setup(symbol="MES", venue="IBKR", exit_price=7200,
                                watermarks={"30m": "2026-11-27T09:00:00Z"})
         ctx = fake_ctx()
-        status = MON.evaluate_exit_ibkr(
+        status = monitor.evaluate_exit_ibkr(
             ctx, setup, checker_out_no_hit("2026-11-27T09:30:00Z"), 12.5)
         self.assertEqual(status, "in_trade")
         self.assertEqual(setup["watermarks"]["30m"], "2026-11-27T09:30:00Z")

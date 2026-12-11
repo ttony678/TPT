@@ -86,10 +86,32 @@ otherwise read /root/.ssh/config, which VM replacements wipe.
 import datetime as dt
 import json
 import math
+import os
 import subprocess
 import sys
 import urllib.parse
 from zoneinfo import ZoneInfo
+
+
+def _instrument_lib_dir():
+    """The shared lib/ dir holding instrument.py, derived from this
+    file's own location (never a hard-coded absolute path). Live
+    layout: <workspace>/ibkr/bin ->
+    <workspace>/monitor/lib.
+    Clean (TPT) layout: <root>/ibkr -> <root>/lib."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    workspace = os.path.dirname(os.path.dirname(os.path.dirname(here)))
+    for cand in (os.path.join(workspace, "goals",
+                              "monitor",
+                              "lib"),
+                 os.path.join(os.path.dirname(here), "lib")):
+        if os.path.exists(os.path.join(cand, "instrument.py")):
+            return cand
+    raise ImportError("instrument.py not found relative to %s" % here)
+
+
+sys.path.insert(0, _instrument_lib_dir())
+import instrument  # noqa: E402  (shared Instrument abstraction, Dec 10)
 
 ET = ZoneInfo("America/New_York")
 PT = ZoneInfo("America/Los_Angeles")
@@ -128,67 +150,30 @@ def gateway_get(path):
 
     Raises RuntimeError on SSH failure, non-JSON output, or a gateway
     error body. A 401 (session expired) returns an empty body, which
-    fails JSON parsing and is reported as such.
+    fails JSON parsing and is reported as such. Owned by the instrument
+    module (Dec 10).
     """
-    url = GATEWAY + path
-    cmd = ["ssh", "-F", "/home/hatch/.ssh/config",
-           "-o", "ConnectTimeout=15", "hobby-vm",
-           "curl -sk '%s'" % url]
-    try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("ssh to hobby-vm timed out")
-    if p.returncode != 0:
-        raise RuntimeError("ssh to hobby-vm failed: %s" % (p.stderr or "").strip()[:200])
-    out = (p.stdout or "").strip()
-    if not out:
-        raise RuntimeError("gateway returned empty body (session expired? re-auth required)")
-    try:
-        d = json.loads(out)
-    except json.JSONDecodeError:
-        raise RuntimeError("gateway returned non-JSON: %s" % out[:200])
-    if isinstance(d, dict) and d.get("error"):
-        raise RuntimeError("gateway error: %s" % d["error"])
-    return d
+    return instrument.gateway_get(path)
+
+
+def _gw(path):
+    """Late-bound gateway_get (resolved at call time, so a patched
+    gateway_get on this module is honored by the instrument)."""
+    return gateway_get(path)
+
+
+def _now_utc():
+    """This module's clock (dt is patchable by tests)."""
+    return dt.datetime.now(dt.timezone.utc)
 
 
 def resolve_front_month(symbol):
     """Resolve `symbol` (e.g. MES) to (conid, multiplier) for the
     front-month future, via secdef. Picks the first listed month whose
-    maturityDate is today or later.
+    maturityDate is today or later. Owned by the instrument (Dec 10).
     """
-    search = gateway_get("/iserver/secdef/search?symbol=%s" % urllib.parse.quote(symbol))
-    if not isinstance(search, list):
-        raise RuntimeError("secdef/search returned unexpected shape")
-    underlying = None
-    months = None
-    for entry in search:
-        if (entry.get("symbol") or "").upper() != symbol.upper():
-            continue
-        for sec in entry.get("sections") or []:
-            if sec.get("secType") == "FUT" and "CME" in (sec.get("exchange") or ""):
-                underlying = entry.get("conid")
-                months = (sec.get("months") or "").split(";")
-                break
-        if underlying:
-            break
-    if not underlying or not months:
-        raise RuntimeError("no CME FUT found for symbol %s" % symbol)
-    today = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
-    for month in months:
-        month = month.strip()
-        if not month:
-            continue
-        info = gateway_get(
-            "/iserver/secdef/info?conid=%s&secType=FUT&month=%s&exchange=CME"
-            % (underlying, month))
-        if not isinstance(info, list) or not info:
-            continue
-        c = info[0]
-        mat = str(c.get("maturityDate") or "")
-        if mat and mat >= today:
-            return int(c["conid"]), float(c.get("multiplier") or 0)
-    raise RuntimeError("no front-month future found for %s (months %s)" % (symbol, months))
+    return instrument.resolve_front_month(
+        symbol, get=_gw, today=_now_utc().strftime("%Y%m%d"))
 
 
 def fetch_1h_bars(conid, period="5d"):
@@ -197,32 +182,11 @@ def fetch_1h_bars(conid, period="5d"):
     Returns (bars, now_price) where bars is a list of dicts with
     open_ts (epoch seconds), open, high, low, close, for CLOSED bars
     only, oldest first; now_price is the forming bar's close (or the
-    last closed close if there is no forming bar).
+    last closed close if there is no forming bar). Owned by the
+    instrument (Dec 10).
     """
-    d = gateway_get(
-        "/iserver/marketdata/history?conid=%d&period=%s&bar=1h&outsideRth=true"
-        % (conid, period))
-    rows = d.get("data") or []
-    if not rows:
-        raise RuntimeError("gateway history returned no bars")
-    now = dt.datetime.now(dt.timezone.utc)
-    bars = []
-    now_price = None
-    for b in rows:
-        t = dt.datetime.fromtimestamp(int(b["t"]) / 1000, tz=dt.timezone.utc)
-        if t + dt.timedelta(hours=1) <= now:
-            bars.append({
-                "open_ts": int(t.timestamp()),
-                "open": float(b["o"]),
-                "high": float(b["h"]),
-                "low": float(b["l"]),
-                "close": float(b["c"]),
-            })
-        else:
-            now_price = float(b["c"])  # forming bar: current price
-    if now_price is None and bars:
-        now_price = bars[-1]["close"]
-    return bars, now_price
+    return instrument.fetch_1h_bars(conid, period=period, get=_gw,
+                                    now=_now_utc())
 
 
 def fetch_30m_bars(conid, period="1d"):
@@ -237,40 +201,10 @@ def fetch_30m_bars(conid, period="1d"):
     now_price is the last fine bar's close. The 17:00-18:00 ET halt
     leaves two empty buckets, which are simply absent; callers take
     the newest bucket in the list, which skips the halt correctly.
+    Owned by the instrument (Dec 10).
     """
-    d = gateway_get(
-        "/iserver/marketdata/history?conid=%d&period=%s&bar=30m&outsideRth=true"
-        % (conid, period))
-    rows = d.get("data") or []
-    if not rows:
-        raise RuntimeError("gateway history returned no bars")
-    now = dt.datetime.now(dt.timezone.utc)
-    buckets = {}
-    last_close = None
-    for b in rows:
-        t = dt.datetime.fromtimestamp(int(b["t"]) / 1000, tz=dt.timezone.utc)
-        last_close = float(b["c"])
-        bucket_start = t.replace(
-            minute=(0 if t.minute < 30 else 30), second=0, microsecond=0)
-        cur = buckets.get(bucket_start)
-        if cur is None:
-            buckets[bucket_start] = {
-                "open_ts": int(bucket_start.timestamp()),
-                "open": float(b["o"]),
-                "high": float(b["h"]),
-                "low": float(b["l"]),
-                "close": float(b["c"]),
-            }
-        else:
-            cur["high"] = max(cur["high"], float(b["h"]))
-            cur["low"] = min(cur["low"], float(b["l"]))
-            cur["close"] = float(b["c"])
-    bars = [buckets[s] for s in sorted(buckets)
-            if s + dt.timedelta(minutes=30) <= now]
-    now_price = last_close
-    if now_price is None and bars:
-        now_price = bars[-1]["close"]
-    return bars, now_price
+    return instrument.fetch_30m_bars(conid, period=period, get=_gw,
+                                     now=_now_utc())
 
 
 def fetch_1d_bars(conid, period="1y"):
@@ -286,43 +220,45 @@ def fetch_1d_bars(conid, period="1y"):
     low, close) or None if there is no forming bar. A bar is closed
     once its session has ended (17:00 ET the day after the bar
     opens). The gateway caps 1d history at ~300 rows (~14 months).
+    Owned by the instrument (Dec 10).
     """
-    d = gateway_get(
-        "/iserver/marketdata/history?conid=%d&period=%s&bar=1d&outsideRth=true"
-        % (conid, period))
-    rows = d.get("data") or []
-    if not rows:
-        raise RuntimeError("gateway history returned no bars")
-    now = dt.datetime.now(dt.timezone.utc)
-    bars = []
-    now_price = None
-    forming_bar = None
-    for b in rows:
-        t = dt.datetime.fromtimestamp(int(b["t"]) / 1000, tz=dt.timezone.utc)
-        # Session end for this bar: 17:00 ET the day after it opens.
-        open_et = t.astimezone(ET)
-        session_end_et = dt.datetime.combine(
-            open_et.date() + dt.timedelta(days=1), dt.time(17, 0), tzinfo=ET)
-        if now >= session_end_et.astimezone(dt.timezone.utc):
-            bars.append({
-                "open_ts": int(t.timestamp()),
-                "open": float(b["o"]),
-                "high": float(b["h"]),
-                "low": float(b["l"]),
-                "close": float(b["c"]),
-            })
-        else:
-            now_price = float(b["c"])  # forming bar: current price
-            forming_bar = {
-                "open_ts": int(t.timestamp()),
-                "open": float(b["o"]),
-                "high": float(b["h"]),
-                "low": float(b["l"]),
-                "close": float(b["c"]),
-            }
-    if now_price is None and bars:
-        now_price = bars[-1]["close"]
-    return bars, now_price, forming_bar
+    return instrument.fetch_1d_bars(conid, period=period, get=_gw,
+                                    now=_now_utc())
+
+
+class _CheckerFeed:
+    """The instrument's data feed: this module's own functions, looked
+    up at call time (so tests patching resolve_front_month /
+    fetch_*_bars on this module still apply)."""
+    @staticmethod
+    def resolve_front_month(symbol):
+        return resolve_front_month(symbol)
+
+    @staticmethod
+    def fetch_1h_bars(*a, **k):
+        return fetch_1h_bars(*a, **k)
+
+    @staticmethod
+    def fetch_30m_bars(*a, **k):
+        return fetch_30m_bars(*a, **k)
+
+    @staticmethod
+    def fetch_1d_bars(*a, **k):
+        return fetch_1d_bars(*a, **k)
+
+
+_FEED = _CheckerFeed
+
+# The ET session grid (4h buckets, report-bar hierarchy, grid labels,
+# session close) is symbol-independent across CME futures; this checker
+# is MES-only (CHART_FEED_FOR_SYMBOL), so MES answers the grid.
+_GRID = instrument.CMEInstrument("MES", feed=_FEED)
+
+
+def _settlement_instrument(symbol):
+    """The CME instrument for a setup's symbol, for its settlement time
+    (per-symbol). Used only on the gated settlement path."""
+    return instrument.CMEInstrument(symbol, feed=_FEED)
 
 
 # Bar-index line math (Nov 25, 2026). A line's slope is per BAR INDEX
@@ -332,24 +268,10 @@ def fetch_1d_bars(conid, period="1y"):
 # holidays. Timestamp-hour counting overstates the slope by the number
 # of non-trading hours (verified live: 154 hours vs 102 bars for the
 # MES ray, a 126-point error). Never count timestamp hours here.
-def count_bars_between(bars, anchor_ts, target_ts):
-    """Number of bars with open_ts in (anchor_ts, target_ts].
-
-    The anchor bar itself is excluded (the line starts AT the anchor);
-    the target bar is included (the line value is evaluated AT that
-    bar). `bars` is a list of dicts with open_ts, oldest first.
-    """
-    return sum(1 for b in bars if anchor_ts < b["open_ts"] <= target_ts)
-
-
-def count_4h_between(bars_4h, anchor_ts, target_ts):
-    """Number of 4h buckets with start in (anchor_ts, target_ts]."""
-    n = 0
-    for bk in bars_4h:
-        s = bk["start_et"].astimezone(dt.timezone.utc).timestamp()
-        if anchor_ts < s <= target_ts:
-            n += 1
-    return n
+# The counting itself lives on the instrument module (Dec 10), next to
+# the shared Line class; same functions, same results.
+count_bars_between = instrument.count_bars_between
+count_4h_between = instrument.count_4h_between
 
 
 def covering_1h(conid, anchor_ts, bars=None):
@@ -441,11 +363,8 @@ def line_value_at(line_cfg, line_bars, line_tf, t):
     instead, so this helper is only called when the timeframes
     differ.
     """
-    a2 = line_cfg["anchor2"]
-    a2_price = float(a2["price"])
-    slope = line_cfg["log_slope_per_bar"]
-    a2_time = dt.datetime.strptime(a2["time_utc"], "%Y-%m-%d %H:%M")
-    a2_time = a2_time.replace(tzinfo=dt.timezone.utc).timestamp()
+    ray = instrument.Line.from_cfg(line_cfg)
+    a2_time = ray.a2_ts
     t_ts = int(t.timestamp())
     # The line bar containing t: the last bar with open_ts <= t_ts.
     idx = None
@@ -470,7 +389,7 @@ def line_value_at(line_cfg, line_bars, line_tf, t):
         f = 0.0
     f = max(0.0, min(1.0, f))
     N = W + f
-    return a2_price * math.exp(slope * N)
+    return ray.value_at_bars(N)
 
 
 def fetch_line_bars(conid, line_tf, anchor_ts):
@@ -497,30 +416,11 @@ def fetch_line_bars(conid, line_tf, anchor_ts):
     } for bk in buckets]
 
 
-# 4h bucket boundaries in ET, anchored to the 6pm session start.
-FOUR_H_HOURS_ET = (18, 22, 2, 6, 10, 14)
-
-
-def four_h_bucket_start(bar_start_et):
-    """Start of the 4h bucket containing this 1h bar (ET-aware).
-
-    Buckets start at 18:00, 22:00, 02:00, 06:00, 10:00, 14:00 ET.
-    A bar at 01:00 ET belongs to the 22:00 bucket of the previous day.
-    """
-    h = bar_start_et.hour
-    starts = sorted(FOUR_H_HOURS_ET)
-    day = bar_start_et.date()
-    for s in reversed(starts):
-        if h >= s:
-            return dt.datetime.combine(day, dt.time(s, 0), tzinfo=ET)
-    # Before 02:00 ET, the bucket started at 22:00 the previous day.
-    return dt.datetime.combine(day - dt.timedelta(days=1), dt.time(22, 0), tzinfo=ET)
-
-
-def four_h_expected_bars(bucket_start_et):
-    """Expected 1h bars in a 4h bucket: 4, except the 14:00 ET bucket
-    (14:00-17:00, ends at the 17:00 halt) which holds 3."""
-    return 3 if bucket_start_et.hour == 14 else 4
+# 4h bucket boundaries in ET, anchored to the 6pm session start, and the
+# bucket helpers: owned by the instrument's ET session grid (Dec 10).
+FOUR_H_HOURS_ET = instrument.FOUR_H_HOURS_ET
+four_h_bucket_start = instrument.four_h_bucket_start
+four_h_expected_bars = instrument.four_h_expected_bars
 
 
 def aggregate_4h(bars_1h):
@@ -605,21 +505,7 @@ def resolve_report_bar_mes(close_utc):
     day 18:00 ET; the 1w bar opens Monday 18:00 ET; the 4h window is
     the bucket ending at the close (the 14:00 ET bucket holds 3 bars,
     14:00-17:00 ET)."""
-    close_et = close_utc.astimezone(ET)
-    if close_et.weekday() == 4 and close_et.hour == 17 and close_et.minute == 0:
-        open_et = (close_et - dt.timedelta(days=4)).replace(
-            hour=18, minute=0, second=0, microsecond=0)
-        return "1w", open_et.astimezone(dt.timezone.utc), close_utc
-    if close_et.hour == 17 and close_et.minute == 0:
-        open_et = (close_et - dt.timedelta(days=1)).replace(
-            hour=18, minute=0, second=0, microsecond=0)
-        return "1d", open_et.astimezone(dt.timezone.utc), close_utc
-    if close_et.hour in (22, 2, 6, 10, 14, 17) and close_et.minute == 0:
-        start_et = four_h_bucket_start(close_et - dt.timedelta(minutes=1))
-        return "4h", start_et.astimezone(dt.timezone.utc), close_utc
-    if close_et.minute == 0:
-        return "1h", close_utc - dt.timedelta(hours=1), close_utc
-    return "30m", close_utc - dt.timedelta(minutes=30), close_utc
+    return _GRID.report_bar_for_close(close_utc)
 
 
 def bar_identity_1h(bar, timeframe="1h"):
@@ -631,7 +517,7 @@ def bar_identity_1h(bar, timeframe="1h"):
             bar["open_ts"], tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "window_local": window,
         "label": label,
-        "grid": "cme_futures / 18:00 ET anchor",
+        "grid": _GRID.grid_label(),
         "source_bars": 1,
         "expected_bars": 1,
         "complete": True,
@@ -647,7 +533,7 @@ def bar_identity_30m(bar):
             bar["open_ts"], tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "window_local": window,
         "label": label,
-        "grid": "cme_futures / 30m clock grid",
+        "grid": _GRID.grid_label("30m"),
         "source_bars": 1,
         "expected_bars": 1,
         "complete": True,
@@ -669,7 +555,7 @@ def bar_identity_4h(bucket, now):
         "open_utc": start_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "window_local": window,
         "label": label,
-        "grid": "cme_futures / 18:00 ET anchor",
+        "grid": _GRID.grid_label(),
         "source_bars": bucket["count"],
         "expected_bars": expected,
         "complete": complete,
@@ -687,7 +573,7 @@ def bar_identity_1d(bar):
         "open_utc": open_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "window_local": window,
         "label": label,
-        "grid": "cme_futures / 18:00 ET anchor",
+        "grid": _GRID.grid_label(),
         "source_bars": 1,
         "expected_bars": 1,
         "complete": True,
@@ -1160,6 +1046,9 @@ def main():
         a2_time = dt.datetime.strptime(a2["time_utc"], "%Y-%m-%d %H:%M")
         a2_time = a2_time.replace(tzinfo=dt.timezone.utc).timestamp()
         slope = line["log_slope_per_bar"]
+        # The shared ray (instrument.Line); this checker supplies the
+        # CME bar-index counting (bars that printed), the Line the math.
+        ray = instrument.Line.from_cfg(line)
         if timeframe not in TRIGGER_TIMEFRAMES:
             err("trigger timeframe %s not supported yet (%s)" % (
                 timeframe, ", ".join(TRIGGER_TIMEFRAMES)),
@@ -1180,9 +1069,8 @@ def main():
             recent_bars = [{"open_utc": dt.datetime.fromtimestamp(
                 b["open_ts"], tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "close": b["close"]} for b in bars_tf[-3:]]
-            cur_open = now.replace(
-                minute=(0 if now.minute < 30 else 30), second=0, microsecond=0)
-            trigger_close_dt = last_closed_start + dt.timedelta(minutes=30)
+            cur_open = _GRID.current_bar_open(now, "30m")
+            trigger_close_dt = _GRID.bar_close(last_closed_start, "30m")
         elif timeframe == "1h":
             # Last closed 1h bar, taken from the data (not computed by
             # clock): the 17:00-18:00 ET halt leaves a gap, so a
@@ -1199,8 +1087,8 @@ def main():
             recent_bars = [{"open_utc": dt.datetime.fromtimestamp(
                 b["open_ts"], tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "close": b["close"]} for b in bars_1h[-3:]]
-            cur_open = now.replace(minute=0, second=0, microsecond=0)
-            trigger_close_dt = last_closed_start + dt.timedelta(hours=1)
+            cur_open = _GRID.current_bar_open(now, "1h")
+            trigger_close_dt = _GRID.bar_close(last_closed_start, "1h")
         elif timeframe == "1d":
             # Native daily bars (bar=1d). The close is the settlement
             # (MES 4:00 PM ET), the session ends 17:00 ET. The last
@@ -1222,7 +1110,8 @@ def main():
             evaluated_on_settlement = False
             now_et = now.astimezone(ET)
             if (SETTLEMENT_EXCEPTION_ACTIVE and forming_1d is not None
-                    and now.astimezone(ET).hour == 16):
+                    and now.astimezone(ET).hour
+                    == _settlement_instrument(symbol).settlement_hour_et()):
                 # Between the 16:00 ET settlement and the 17:00 ET
                 # session end: use the forming bar's settlement close.
                 closed_bar = forming_1d
@@ -1243,9 +1132,11 @@ def main():
             # the settlement, the close instant is the settlement
             # time (16:00 ET) instead.
             if evaluated_on_settlement:
-                trigger_close_dt = last_closed_start + dt.timedelta(hours=22)
+                trigger_close_dt = _settlement_instrument(
+                    symbol).settlement_after_open(last_closed_start)
             else:
-                trigger_close_dt = last_closed_start + dt.timedelta(hours=23)
+                trigger_close_dt = _GRID.session_close_after_open(
+                    last_closed_start)
             out["evaluated_on_settlement"] = evaluated_on_settlement
         else:  # 4h
             bars_4h = aggregate_4h(bars_1h)
@@ -1263,8 +1154,7 @@ def main():
             recent_bars = [{"open_utc": bk["start_et"].astimezone(
                 dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "close": bk["close"]} for bk in bars_4h[-3:]]
-            cur_open = four_h_bucket_start(
-                now.astimezone(ET)).astimezone(dt.timezone.utc)
+            cur_open = _GRID.current_bar_open(now, "4h")
             # Bucket close is the close of its last 1h bar (the 14:00
             # ET bucket holds 3 bars, so it closes 17:00 ET, not 18:00).
             trigger_close_dt = last_closed_start + dt.timedelta(
@@ -1304,8 +1194,8 @@ def main():
             # just incomplete). During the halt hour the forming bar does
             # not exist, so forming_line may be one slope step low then;
             # it is informational only.
-            line_value = float(a2["price"]) * math.exp(slope * bars_n)
-            forming_line = float(a2["price"]) * math.exp(slope * forming_n)
+            line_value = ray.value_at_bars(bars_n)
+            forming_line = ray.value_at_bars(forming_n)
         else:
             # Decoupled: the line lives on line_tf, the trigger fires
             # on timeframe closes. Interpolate the ray value at the
@@ -1385,8 +1275,8 @@ def main():
             recent_bars = [{"open_utc": dt.datetime.fromtimestamp(
                 b["open_ts"], tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "close": b["close"]} for b in bars_1h[-3:]]
-            cur_open = now.replace(minute=0, second=0, microsecond=0)
-            trigger_close_dt = last_closed_start + dt.timedelta(hours=1)
+            cur_open = _GRID.current_bar_open(now, "1h")
+            trigger_close_dt = _GRID.bar_close(last_closed_start, "1h")
             evaluated_on_settlement = False
         elif timeframe == "4h":
             bars_4h = aggregate_4h(bars_1h)
@@ -1404,8 +1294,7 @@ def main():
             recent_bars = [{"open_utc": bk["start_et"].astimezone(
                 dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "close": bk["close"]} for bk in bars_4h[-3:]]
-            cur_open = four_h_bucket_start(
-                now.astimezone(ET)).astimezone(dt.timezone.utc)
+            cur_open = _GRID.current_bar_open(now, "4h")
             trigger_close_dt = last_closed_start + dt.timedelta(
                 hours=bucket["count"])
             evaluated_on_settlement = False
@@ -1415,7 +1304,8 @@ def main():
                 err("no 1d bars available", setup=setup.get("id"))
             evaluated_on_settlement = False
             if (SETTLEMENT_EXCEPTION_ACTIVE and forming_1d is not None
-                    and now.astimezone(ET).hour == 16):
+                    and now.astimezone(ET).hour
+                    == _settlement_instrument(symbol).settlement_hour_et()):
                 closed_bar = forming_1d
                 last_closed_start = dt.datetime.fromtimestamp(
                     closed_bar["open_ts"], tz=dt.timezone.utc)
@@ -1424,7 +1314,8 @@ def main():
                     b["open_ts"], tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "close": b["close"]} for b in bars_1d[-3:]]
                 cur_open = now.replace(minute=0, second=0, microsecond=0)
-                trigger_close_dt = last_closed_start + dt.timedelta(hours=22)
+                trigger_close_dt = _settlement_instrument(
+                    symbol).settlement_after_open(last_closed_start)
                 evaluated_on_settlement = True
             else:
                 closed_bar = bars_1d[-1]
@@ -1435,7 +1326,8 @@ def main():
                     b["open_ts"], tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "close": b["close"]} for b in bars_1d[-3:]]
                 cur_open = now.replace(minute=0, second=0, microsecond=0)
-                trigger_close_dt = last_closed_start + dt.timedelta(hours=23)
+                trigger_close_dt = _GRID.session_close_after_open(
+                    last_closed_start)
             out["evaluated_on_settlement"] = evaluated_on_settlement
         else:
             err("trigger timeframe %s not supported yet" % timeframe,
@@ -1649,6 +1541,7 @@ def main():
             a2_time = dt.datetime.strptime(a2["time_utc"], "%Y-%m-%d %H:%M")
             a2_time = a2_time.replace(tzinfo=dt.timezone.utc).timestamp()
             slope = exit_line_cfg["log_slope_per_bar"]
+            exit_ray = instrument.Line.from_cfg(exit_line_cfg)
 
             def exit_line_at(open_dt):
                 # Bar-index counting, same as the trigger: count the
@@ -1659,7 +1552,7 @@ def main():
                     n = count_4h_between(exit_bars, a2_time, target_ts)
                 else:
                     n = count_bars_between(exit_bars, a2_time, target_ts)
-                return float(a2["price"]) * math.exp(slope * n)
+                return exit_ray.value_at_bars(n)
 
             def line_hit(b):
                 open_dt = dt.datetime.fromisoformat(

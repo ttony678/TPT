@@ -1,0 +1,791 @@
+#!/usr/bin/env python3
+"""Instrument abstraction for the trading core (Dec 10, 2026).
+
+An Instrument encapsulates everything the checkers and the monitor need
+to know about a tradable market, so they ask the instrument instead of
+branching on the venue string:
+
+- venue / symbol / bar_source
+- the bar grid (current_bar_open, bar_close) and the day close
+- the session (is_in_session)
+- bar fetching (fetch_bars, last_price) and symbol resolution
+- tick size, supported close-trigger timeframes, units, labels
+- the path of the instrument's checker script
+
+Two concrete instruments:
+
+- CryptoInstrument (venue "bitunix"): 24/7 on a fixed UTC grid
+  (30m/1h/4h/1d epoch-aligned, 1d closes 00:00 UTC, 1w closes Monday
+  00:00 UTC). Bars from Bitunix spot (default) or perp (a setup that
+  declares bar_source "perp"); symbol resolves directly; units USDT.
+- CMEInstrument (venue "ibkr", CME futures such as MES): ET session
+  grid anchored to the 18:00 ET session start (4h buckets at 18/22/2/
+  6/10/14 ET, aggregated from 1h bars because native bar=4h does not
+  align); the 1d close is the SETTLEMENT (MES 16:00 ET), not the 17:00
+  ET session end; 1w is not built; symbol resolves via
+  resolve_front_month to (conid, multiplier); units paper.
+
+Stocks are NOT built: instrument_for raises a clear error for an IBKR
+symbol that is not a known CME future rather than mis-resolving it.
+
+Execution (signer, gateway orders, positions, TP/SL) is NOT here: that
+is the future Broker abstraction. A future pipeline of sequential entry
+conditions also builds on this module; nothing here merges entry types.
+
+Network I/O is injectable. The HTTP/gateway functions take the JSON
+getter as a parameter, and each instrument takes a `feed` (any object
+with the bar/price functions, e.g. a checker module) so a checker can
+route its fetches through the instrument while its own module-level
+functions stay patchable by tests. Standard library only.
+
+Import: both checkers (run as standalone subprocesses) and the monitor
+insert this directory into sys.path, derived from their own __file__,
+then `import instrument`.
+"""
+import datetime as dt
+import json
+import math
+import os
+import subprocess
+import urllib.parse
+import urllib.request
+from zoneinfo import ZoneInfo
+
+ET = ZoneInfo("America/New_York")
+UTC = dt.timezone.utc
+
+LIB_DIR = os.path.dirname(os.path.abspath(__file__))
+MONITOR_DIR = os.path.dirname(LIB_DIR)
+
+
+class InstrumentError(ValueError):
+    """An unresolvable setup: unknown venue, unsupported bar_source, or
+    an IBKR symbol that is not a CME future. A ValueError, so callers
+    that catch ValueError (the checkers' bar_source refusal) keep
+    working; the monitor converts it to its SetupError."""
+
+
+# --- Checker paths ---------------------------------------------------------
+
+def _checker_path(venue):
+    """Path of the venue's checker script, derived from this file's
+    location (never a hard-coded absolute path). Live (Muse) layout:
+    <workspace>/<goal-dir>/lib -> <workspace>/bitunix/
+    custom.<venue>/bin/check_setup.py. Clean (TPT) layout: <root>/lib
+    -> <root>/<venue>/check_setup.py. The first that exists wins; the
+    live layout path is returned when neither exists."""
+    workspace = os.path.dirname(os.path.dirname(MONITOR_DIR))
+    live = os.path.join(workspace, "bitunix",
+                        "custom.%s" % venue, "bin", "check_setup.py")
+    clean = os.path.join(os.path.dirname(LIB_DIR), venue, "check_setup.py")
+    for path in (live, clean):
+        if os.path.exists(path):
+            return path
+    return live
+
+
+# --- Bitunix public market data (crypto) -----------------------------------
+
+SPOT_HOST = "https://openapi.bitunix.com"
+FAPI_HOST = "https://fapi.bitunix.com"
+
+# Timeframe (lowercased) -> (spot interval param, seconds per bar).
+INTERVALS = {
+    "30m": ("30", 1800),
+    "1h": ("60", 3600),
+    "4h": ("240", 14400),
+    "1d": ("D", 86400),
+    "1w": ("W", 604800),
+}
+
+# Timeframe (lowercased) -> fapi kline interval param (strings; the spot
+# numeric minutes return empty data on the fapi host).
+PERP_INTERVALS = {
+    "30m": "30m",
+    "1h": "1h",
+    "4h": "4h",
+    "1d": "1d",
+    "1w": "1w",
+}
+
+BAR_SOURCES = ("spot", "perp")
+
+
+def http_get_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r)
+
+
+def spot_bars(symbol, timeframe, limit=10, end_time_s=None,
+              get=http_get_json):
+    """Last closed spot bars (open_utc datetime, OHLC floats), newest
+    first. Spot: numeric-minute interval, `ts` ISO open, endTime in
+    seconds, code is the string "0"."""
+    interval, _secs = INTERVALS[timeframe]
+    url = ("%s/api/spot/v1/market/kline/history?symbol=%s&interval=%s&limit=%d"
+           % (SPOT_HOST, symbol, interval, limit))
+    if end_time_s is not None:
+        url += "&endTime=%d" % end_time_s
+    d = get(url)
+    if d.get("code") != "0":
+        raise RuntimeError("spot kline error: %s" % json.dumps(d)[:300])
+    rows = d.get("data") or []
+    bars = []
+    for b in rows:
+        t = dt.datetime.fromisoformat(b["ts"].replace("Z", "+00:00"))
+        bars.append({
+            "open_utc": t,
+            "open": float(b["open"]),
+            "high": float(b["high"]),
+            "low": float(b["low"]),
+            "close": float(b["close"]),
+        })
+    return bars
+
+
+def spot_last_price(symbol, get=http_get_json):
+    d = get("%s/api/spot/v1/market/last_price?symbol=%s" % (SPOT_HOST, symbol))
+    if d.get("code") != "0":
+        raise RuntimeError("spot last_price error: %s" % json.dumps(d)[:300])
+    return float(d["data"])
+
+
+def perp_bars(symbol, timeframe, limit=10, end_time_s=None,
+              get=http_get_json):
+    """Last closed perp bars, same shape as spot_bars, newest first.
+    Fapi: string interval, `time` ms open, endTime in ms (converted
+    from seconds), code is the integer 0."""
+    interval = PERP_INTERVALS[timeframe]
+    url = ("%s/api/v1/futures/market/kline?symbol=%s&interval=%s&limit=%d"
+           % (FAPI_HOST, symbol, interval, limit))
+    if end_time_s is not None:
+        url += "&endTime=%d" % (end_time_s * 1000)
+    d = get(url)
+    if d.get("code") != 0:
+        raise RuntimeError("perp kline error: %s" % json.dumps(d)[:300])
+    rows = d.get("data") or []
+    bars = []
+    for b in rows:
+        t = dt.datetime.fromtimestamp(int(b["time"]) / 1000, tz=UTC)
+        bars.append({
+            "open_utc": t,
+            "open": float(b["open"]),
+            "high": float(b["high"]),
+            "low": float(b["low"]),
+            "close": float(b["close"]),
+        })
+    return bars
+
+
+def perp_last_price(symbol, get=http_get_json):
+    """Last perp price from the fapi tickers endpoint (returns ALL
+    symbols; filtered locally)."""
+    d = get("%s/api/v1/futures/market/tickers" % FAPI_HOST)
+    if d.get("code") != 0:
+        raise RuntimeError("perp tickers error: %s" % json.dumps(d)[:300])
+    for row in d.get("data") or []:
+        if row.get("symbol") == symbol:
+            return float(row["lastPrice"])
+    raise RuntimeError("perp tickers: no row for %s" % symbol)
+
+
+def bar_source_for(setup):
+    """The setup's declared bar source: "spot" (default) or "perp".
+    Anything else errors loudly; never inferred from the symbol."""
+    src = setup.get("bar_source") or "spot"
+    if src not in BAR_SOURCES:
+        raise InstrumentError(
+            "bar_source %r not supported (spot, perp)" % src)
+    return src
+
+
+class _DefaultCryptoFeed:
+    """Live Bitunix public endpoints (used when no feed is injected)."""
+    spot_bars = staticmethod(spot_bars)
+    perp_bars = staticmethod(perp_bars)
+    spot_last_price = staticmethod(spot_last_price)
+    perp_last_price = staticmethod(perp_last_price)
+
+
+# --- IBKR gateway market data (CME futures) --------------------------------
+
+GATEWAY = "https://localhost:5000/v1/portal"
+
+
+def gateway_get(path):
+    """GET a gateway path over SSH to hobby-vm. Returns parsed JSON.
+    Raises RuntimeError on SSH failure, non-JSON output, or a gateway
+    error body (a 401 returns an empty body, reported as such)."""
+    url = GATEWAY + path
+    cmd = ["ssh", "-F", "/home/hatch/.ssh/config",
+           "-o", "ConnectTimeout=15", "hobby-vm",
+           "curl -sk '%s'" % url]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("ssh to hobby-vm timed out")
+    if p.returncode != 0:
+        raise RuntimeError("ssh to hobby-vm failed: %s" % (p.stderr or "").strip()[:200])
+    out = (p.stdout or "").strip()
+    if not out:
+        raise RuntimeError("gateway returned empty body (session expired? re-auth required)")
+    try:
+        d = json.loads(out)
+    except json.JSONDecodeError:
+        raise RuntimeError("gateway returned non-JSON: %s" % out[:200])
+    if isinstance(d, dict) and d.get("error"):
+        raise RuntimeError("gateway error: %s" % d["error"])
+    return d
+
+
+def resolve_front_month(symbol, get=gateway_get, today=None):
+    """Resolve `symbol` (e.g. MES) to (conid, multiplier) for the
+    front-month CME future, via secdef. Picks the first listed month
+    whose maturityDate is today or later."""
+    search = get("/iserver/secdef/search?symbol=%s" % urllib.parse.quote(symbol))
+    if not isinstance(search, list):
+        raise RuntimeError("secdef/search returned unexpected shape")
+    underlying = None
+    months = None
+    for entry in search:
+        if (entry.get("symbol") or "").upper() != symbol.upper():
+            continue
+        for sec in entry.get("sections") or []:
+            if sec.get("secType") == "FUT" and "CME" in (sec.get("exchange") or ""):
+                underlying = entry.get("conid")
+                months = (sec.get("months") or "").split(";")
+                break
+        if underlying:
+            break
+    if not underlying or not months:
+        raise RuntimeError("no CME FUT found for symbol %s" % symbol)
+    if today is None:
+        today = dt.datetime.now(UTC).strftime("%Y%m%d")
+    for month in months:
+        month = month.strip()
+        if not month:
+            continue
+        info = get(
+            "/iserver/secdef/info?conid=%s&secType=FUT&month=%s&exchange=CME"
+            % (underlying, month))
+        if not isinstance(info, list) or not info:
+            continue
+        c = info[0]
+        mat = str(c.get("maturityDate") or "")
+        if mat and mat >= today:
+            return int(c["conid"]), float(c.get("multiplier") or 0)
+    raise RuntimeError("no front-month future found for %s (months %s)" % (symbol, months))
+
+
+def _history_rows(get, conid, period, bar):
+    d = get("/iserver/marketdata/history?conid=%d&period=%s&bar=%s&outsideRth=true"
+            % (conid, period, bar))
+    rows = d.get("data") or []
+    if not rows:
+        raise RuntimeError("gateway history returned no bars")
+    return rows
+
+
+def _bar(t, b):
+    return {"open_ts": int(t.timestamp()), "open": float(b["o"]),
+            "high": float(b["h"]), "low": float(b["l"]),
+            "close": float(b["c"])}
+
+
+def fetch_1h_bars(conid, period="5d", get=gateway_get, now=None):
+    """(bars, now_price): CLOSED 1h bars (open_ts, OHLC), oldest first;
+    now_price is the forming bar's close or the last closed close."""
+    rows = _history_rows(get, conid, period, "1h")
+    now = now or dt.datetime.now(UTC)
+    bars = []
+    now_price = None
+    for b in rows:
+        t = dt.datetime.fromtimestamp(int(b["t"]) / 1000, tz=UTC)
+        if t + dt.timedelta(hours=1) <= now:
+            bars.append(_bar(t, b))
+        else:
+            now_price = float(b["c"])  # forming bar: current price
+    if now_price is None and bars:
+        now_price = bars[-1]["close"]
+    return bars, now_price
+
+
+def fetch_30m_bars(conid, period="1d", get=gateway_get, now=None):
+    """(bars, now_price): closed clock-aligned 30m buckets aggregated
+    from the gateway's fine bars (it ignores bar=30m), oldest first;
+    now_price is the last fine bar's close."""
+    rows = _history_rows(get, conid, period, "30m")
+    now = now or dt.datetime.now(UTC)
+    buckets = {}
+    last_close = None
+    for b in rows:
+        t = dt.datetime.fromtimestamp(int(b["t"]) / 1000, tz=UTC)
+        last_close = float(b["c"])
+        bucket_start = t.replace(
+            minute=(0 if t.minute < 30 else 30), second=0, microsecond=0)
+        cur = buckets.get(bucket_start)
+        if cur is None:
+            buckets[bucket_start] = _bar(bucket_start, b)
+        else:
+            cur["high"] = max(cur["high"], float(b["h"]))
+            cur["low"] = min(cur["low"], float(b["l"]))
+            cur["close"] = float(b["c"])
+    bars = [buckets[s] for s in sorted(buckets)
+            if s + dt.timedelta(minutes=30) <= now]
+    now_price = last_close
+    if now_price is None and bars:
+        now_price = bars[-1]["close"]
+    return bars, now_price
+
+
+def fetch_1d_bars(conid, period="1y", get=gateway_get, now=None):
+    """(bars, now_price, forming_bar): CLOSED native daily bars (open
+    18:00 ET, close = settlement), oldest first. A bar is closed once
+    its session ended (17:00 ET the day after it opens)."""
+    rows = _history_rows(get, conid, period, "1d")
+    now = now or dt.datetime.now(UTC)
+    bars = []
+    now_price = None
+    forming_bar = None
+    for b in rows:
+        t = dt.datetime.fromtimestamp(int(b["t"]) / 1000, tz=UTC)
+        if now >= _session_end_after(t):
+            bars.append(_bar(t, b))
+        else:
+            now_price = float(b["c"])  # forming bar: current price
+            forming_bar = _bar(t, b)
+    if now_price is None and bars:
+        now_price = bars[-1]["close"]
+    return bars, now_price, forming_bar
+
+
+def _session_end_after(open_utc):
+    """17:00 ET the day after a daily bar opens (its session end)."""
+    open_et = open_utc.astimezone(ET)
+    return dt.datetime.combine(
+        open_et.date() + dt.timedelta(days=1), dt.time(17, 0),
+        tzinfo=ET).astimezone(UTC)
+
+
+class _DefaultCMEFeed:
+    """Live IBKR gateway (used when no feed is injected)."""
+    resolve_front_month = staticmethod(resolve_front_month)
+    fetch_1h_bars = staticmethod(fetch_1h_bars)
+    fetch_30m_bars = staticmethod(fetch_30m_bars)
+    fetch_1d_bars = staticmethod(fetch_1d_bars)
+
+
+# --- CME session grid ------------------------------------------------------
+
+# 4h bucket boundaries in ET, anchored to the 18:00 ET session start.
+FOUR_H_HOURS_ET = (18, 22, 2, 6, 10, 14)
+
+
+def four_h_bucket_start(bar_start_et):
+    """Start of the 4h bucket containing this ET instant. Buckets start
+    18:00, 22:00, 02:00, 06:00, 10:00, 14:00 ET; 01:00 ET belongs to the
+    previous day's 22:00 bucket."""
+    h = bar_start_et.hour
+    starts = sorted(FOUR_H_HOURS_ET)
+    day = bar_start_et.date()
+    for s in reversed(starts):
+        if h >= s:
+            return dt.datetime.combine(day, dt.time(s, 0), tzinfo=ET)
+    return dt.datetime.combine(day - dt.timedelta(days=1), dt.time(22, 0), tzinfo=ET)
+
+
+def four_h_expected_bars(bucket_start_et):
+    """1h bars in a 4h bucket: 4, except the 14:00 ET bucket (14:00-
+    17:00, ends at the halt) which holds 3."""
+    return 3 if bucket_start_et.hour == 14 else 4
+
+
+# CME futures this build supports, with their per-symbol facts. A
+# symbol not listed here is not a (supported) CME future: the factory
+# refuses it. Crude (NYMEX, settlement 14:30 ET) is NOT here: the
+# checker's conid resolution is CME-only, so MCL is not usable yet.
+CME_FUTURES = {
+    "MES": {"settlement_et": dt.time(16, 0), "tick_size": 0.25,
+            "chart_feed": "CME_MINI:MES1!"},
+}
+
+
+# --- Line math (shared) ----------------------------------------------------
+
+class Line:
+    """A parsed trend line: anchor2 price/time and log slope per bar.
+
+    The single ray-math path for both checkers: value = anchor2_price *
+    exp(slope * N), N the number of LINE bars from anchor2. The
+    instrument's grid decides how N is counted: crypto (24/7, no gaps)
+    counts by timestamp (`value_at`); CME counts the bars that actually
+    printed, skipping the halt/weekends (the IBKR checker counts them
+    and calls `value_at_bars`)."""
+    @classmethod
+    def from_cfg(cls, cfg):
+        a2 = cfg["anchor2"]
+        a2_time = dt.datetime.strptime(a2["time_utc"], "%Y-%m-%d %H:%M")
+        a2_time = a2_time.replace(tzinfo=dt.timezone.utc)
+        return cls(float(a2["price"]), a2_time, cfg["log_slope_per_bar"])
+
+    def __init__(self, a2_price, a2_time, slope):
+        self.a2_price = a2_price
+        self.a2_time = a2_time
+        self.slope = slope
+
+    @property
+    def a2_ts(self):
+        return self.a2_time.timestamp()
+
+    def value_at_bars(self, bars_n):
+        """The ray value N (possibly fractional) line bars from anchor2."""
+        return self.a2_price * math.exp(self.slope * bars_n)
+
+    def value_at(self, tf_secs, instant):
+        """Timestamp bar counting (exact on a gapless 24/7 grid)."""
+        bars_n = (instant - self.a2_time).total_seconds() / tf_secs
+        return self.value_at_bars(bars_n)
+
+
+def count_bars_between(bars, anchor_ts, target_ts):
+    """Number of bars with open_ts in (anchor_ts, target_ts]: the bars
+    that actually printed (CME bar-index counting; the anchor bar is
+    excluded, the target bar included)."""
+    return sum(1 for b in bars if anchor_ts < b["open_ts"] <= target_ts)
+
+
+def count_4h_between(bars_4h, anchor_ts, target_ts):
+    """Number of 4h buckets with start in (anchor_ts, target_ts]."""
+    n = 0
+    for bk in bars_4h:
+        s = bk["start_et"].astimezone(UTC).timestamp()
+        if anchor_ts < s <= target_ts:
+            n += 1
+    return n
+
+
+# --- Instruments -----------------------------------------------------------
+
+class Instrument:
+    """Base: the properties of a tradable market. Subclasses fill in
+    the grid, session, data, and labels. Labels, units, timeframes and
+    the checker path are classmethods, so the monitor can ask by venue
+    without a symbol (`instrument_class(venue).venue_label()`)."""
+    venue = None
+    VENUE_LABEL = None
+    REALIZED_UNIT = None
+    SUPPORTED_TIMEFRAMES = frozenset()
+
+    def __init__(self, symbol, bar_source=None, feed=None):
+        self.symbol = symbol
+        self.bar_source = bar_source
+        self.feed = feed
+
+    def __repr__(self):
+        return "%s(%r, bar_source=%r)" % (
+            type(self).__name__, self.symbol, self.bar_source)
+
+    # Properties shared by instances and the class.
+    @classmethod
+    def supported_timeframes(cls):
+        return set(cls.SUPPORTED_TIMEFRAMES)
+
+    @classmethod
+    def realized_unit(cls):
+        return cls.REALIZED_UNIT
+
+    @classmethod
+    def venue_label(cls):
+        return cls.VENUE_LABEL
+
+    @classmethod
+    def checker_path(cls):
+        return _checker_path(cls.venue)
+
+
+class CryptoInstrument(Instrument):
+    """Bitunix crypto: 24/7 on a fixed UTC grid, bars from spot (default)
+    or perp, symbol direct, units USDT."""
+    venue = "bitunix"
+    VENUE_LABEL = "Bitunix"
+    REALIZED_UNIT = "USDT"
+    SUPPORTED_TIMEFRAMES = frozenset(INTERVALS)
+    GRID_LABEL = "crypto / UTC"
+
+    def __init__(self, symbol, bar_source="spot", feed=None):
+        if bar_source not in BAR_SOURCES:
+            raise InstrumentError(
+                "bar_source %r not supported (spot, perp)" % bar_source)
+        super().__init__(symbol, bar_source, feed or _DefaultCryptoFeed)
+
+    # --- Bar grid ---
+    @staticmethod
+    def interval_seconds(timeframe):
+        return INTERVALS[timeframe][1]
+
+    def current_bar_open(self, instant, timeframe):
+        """Open of the bar containing `instant` on the UTC grid. 30m/1h/
+        4h/1d epoch-aligned (1d at midnight UTC); 1w Monday 00:00 UTC.
+        Stable while a bar forms; steps only when a new bar opens."""
+        secs = INTERVALS[timeframe][1]
+        if timeframe == "1w":
+            d = instant.date()
+            monday = d - dt.timedelta(days=d.weekday())
+            return dt.datetime(monday.year, monday.month, monday.day, tzinfo=UTC)
+        bar_open_s = int(instant.timestamp()) // secs * secs
+        return dt.datetime.fromtimestamp(bar_open_s, tz=UTC)
+
+    def bar_close(self, open_dt, timeframe):
+        return open_dt + dt.timedelta(seconds=INTERVALS[timeframe][1])
+
+    def day_close(self, date):
+        """The 1d bar for `date` closes at the next UTC midnight."""
+        return dt.datetime(date.year, date.month, date.day,
+                           tzinfo=UTC) + dt.timedelta(days=1)
+
+    def report_bar_for_close(self, close_utc):
+        """Most significant timeframe whose bar closes at close_utc.
+        Hierarchy 1w > 1d > 4h > 1h > 30m. Returns (tf, open, close)."""
+        if close_utc.weekday() == 0 and close_utc.hour == 0 and close_utc.minute == 0:
+            return "1w", close_utc - dt.timedelta(days=7), close_utc
+        if close_utc.hour == 0 and close_utc.minute == 0:
+            return "1d", close_utc - dt.timedelta(days=1), close_utc
+        if close_utc.hour in (0, 4, 8, 12, 16, 20) and close_utc.minute == 0:
+            return "4h", close_utc - dt.timedelta(hours=4), close_utc
+        if close_utc.minute == 0:
+            return "1h", close_utc - dt.timedelta(hours=1), close_utc
+        return "30m", close_utc - dt.timedelta(minutes=30), close_utc
+
+    def grid_label(self, timeframe=None):
+        return self.GRID_LABEL
+
+    # --- Session ---
+    def is_in_session(self, instant):
+        return True
+
+    # --- Data ---
+    def fetch_bars(self, timeframe, limit=10, end_time_s=None):
+        """Closed bars (open_utc, OHLC), newest first, from the declared
+        source. Never falls back from one source to the other."""
+        if self.bar_source == "perp":
+            return self.feed.perp_bars(self.symbol, timeframe, limit=limit,
+                                       end_time_s=end_time_s)
+        return self.feed.spot_bars(self.symbol, timeframe, limit=limit,
+                                   end_time_s=end_time_s)
+
+    def last_price(self):
+        if self.bar_source == "perp":
+            return self.feed.perp_last_price(self.symbol)
+        return self.feed.spot_last_price(self.symbol)
+
+    def chart_feed(self, overrides=None):
+        """The TradingView feed: BITUNIX:{symbol} (spot; an override map
+        entry wins) or BITUNIX:{symbol}.P (perp)."""
+        if self.bar_source == "perp":
+            return "BITUNIX:%s.P" % self.symbol
+        return (overrides or {}).get(self.symbol, "BITUNIX:%s" % self.symbol)
+
+    def resolve_symbol(self):
+        """The symbol itself (no lookup)."""
+        return self.symbol
+
+    def tick_size(self):
+        # Order prices are rounded to 4 decimals (the line-limit price).
+        return 0.0001
+
+
+class CMEInstrument(Instrument):
+    """IBKR CME futures (e.g. MES): ET session grid anchored to 18:00
+    ET, 1d close is the settlement, 1w not built, symbol resolves to
+    (conid, multiplier), units paper."""
+    venue = "ibkr"
+    VENUE_LABEL = "IBKR"
+    REALIZED_UNIT = "paper"
+    # Close triggers: 30m and 1h only (4h+ alignment unsolved; the setup
+    # workflow refuses them). The grid itself builds 30m/1h/4h/1d.
+    SUPPORTED_TIMEFRAMES = frozenset(("30m", "1h"))
+    GRID_TIMEFRAMES = ("30m", "1h", "4h", "1d")
+    GRID_LABEL = "cme_futures / 18:00 ET anchor"
+    GRID_LABEL_30M = "cme_futures / 30m clock grid"
+
+    def __init__(self, symbol, feed=None):
+        if symbol not in CME_FUTURES:
+            raise InstrumentError(
+                "IBKR symbol %r is not a supported CME future (%s); "
+                "stocks and other IBKR instruments are not built"
+                % (symbol, ", ".join(sorted(CME_FUTURES))))
+        super().__init__(symbol, None, feed or _DefaultCMEFeed)
+        self.spec = CME_FUTURES[symbol]
+        self._conid = None
+
+    # --- Bar grid ---
+    def current_bar_open(self, instant, timeframe):
+        """Open of the bar containing `instant` on the ET session grid:
+        30m/1h clock-aligned; 4h buckets at 18/22/2/6/10/14 ET; 1d at the
+        18:00 ET session start. 1w is not built."""
+        if timeframe == "30m":
+            u = instant.astimezone(UTC)
+            return u.replace(minute=(0 if u.minute < 30 else 30),
+                             second=0, microsecond=0)
+        if timeframe == "1h":
+            return instant.astimezone(UTC).replace(
+                minute=0, second=0, microsecond=0)
+        if timeframe == "4h":
+            return four_h_bucket_start(instant.astimezone(ET)).astimezone(UTC)
+        if timeframe == "1d":
+            et = instant.astimezone(ET)
+            day = et.date() if et.hour >= 18 else et.date() - dt.timedelta(days=1)
+            return dt.datetime.combine(day, dt.time(18, 0), tzinfo=ET).astimezone(UTC)
+        raise InstrumentError("timeframe %s not built for CME" % timeframe)
+
+    def bar_close(self, open_dt, timeframe):
+        """Close of the bar opening at `open_dt`. The 14:00 ET 4h bucket
+        closes at the 17:00 ET halt (3 bars); a 1d bar closes at the
+        17:00 ET session end the next day."""
+        if timeframe == "30m":
+            return open_dt + dt.timedelta(minutes=30)
+        if timeframe == "1h":
+            return open_dt + dt.timedelta(hours=1)
+        if timeframe == "4h":
+            start_et = open_dt.astimezone(ET)
+            return open_dt + dt.timedelta(hours=four_h_expected_bars(start_et))
+        if timeframe == "1d":
+            return _session_end_after(open_dt)
+        raise InstrumentError("timeframe %s not built for CME" % timeframe)
+
+    def day_close(self, date):
+        """The settlement time on `date` (MES 16:00 ET), not the 17:00
+        ET session end."""
+        return dt.datetime.combine(date, self.spec["settlement_et"],
+                                   tzinfo=ET).astimezone(UTC)
+
+    # A daily bar opens 18:00 ET; the session ends 17:00 ET the next
+    # day (23h later; no session spans a DST change, which happens on
+    # the weekend).
+    SESSION_HOURS = 23
+
+    def session_close_after_open(self, open_dt):
+        """The 17:00 ET session end of a daily bar opening at `open_dt`
+        (18:00 ET), as the checker has always computed it: open + 23h."""
+        return open_dt + dt.timedelta(hours=self.SESSION_HOURS)
+
+    def settlement_after_open(self, open_dt):
+        """The settlement instant of a daily bar opening at `open_dt`
+        (18:00 ET): open + (settlement - 18:00 + 24h); MES 16:00 ET is
+        open + 22h."""
+        s = self.spec["settlement_et"]
+        return open_dt + dt.timedelta(hours=s.hour - 18 + 24, minutes=s.minute)
+
+    def settlement_hour_et(self):
+        """The ET hour of the settlement (MES 16)."""
+        return self.spec["settlement_et"].hour
+
+    def report_bar_for_close(self, close_utc):
+        """Most significant timeframe whose bar closes at close_utc on
+        the ET session grid. Hierarchy 1w > 1d > 4h > 1h > 30m. 1w closes
+        Friday 17:00 ET (window only), 1d 17:00 ET, 4h at 22/2/6/10/14/17
+        ET. Returns (tf, open_utc, close_utc)."""
+        close_et = close_utc.astimezone(ET)
+        if close_et.weekday() == 4 and close_et.hour == 17 and close_et.minute == 0:
+            open_et = (close_et - dt.timedelta(days=4)).replace(
+                hour=18, minute=0, second=0, microsecond=0)
+            return "1w", open_et.astimezone(UTC), close_utc
+        if close_et.hour == 17 and close_et.minute == 0:
+            open_et = (close_et - dt.timedelta(days=1)).replace(
+                hour=18, minute=0, second=0, microsecond=0)
+            return "1d", open_et.astimezone(UTC), close_utc
+        if close_et.hour in (22, 2, 6, 10, 14, 17) and close_et.minute == 0:
+            start_et = four_h_bucket_start(close_et - dt.timedelta(minutes=1))
+            return "4h", start_et.astimezone(UTC), close_utc
+        if close_et.minute == 0:
+            return "1h", close_utc - dt.timedelta(hours=1), close_utc
+        return "30m", close_utc - dt.timedelta(minutes=30), close_utc
+
+    def grid_label(self, timeframe=None):
+        return self.GRID_LABEL_30M if timeframe == "30m" else self.GRID_LABEL
+
+    def is_session_end(self, instant):
+        """True when `instant` is the 17:00 ET session end."""
+        et = instant.astimezone(ET)
+        return et.hour == 17 and et.minute == 0
+
+    # --- Session ---
+    def is_in_session(self, instant):
+        """CME Globex (outsideRth, the full electronic session): Sunday
+        18:00 ET to Friday 17:00 ET, with the daily 17:00-18:00 ET halt.
+        Exchange holidays are not modeled."""
+        et = instant.astimezone(ET)
+        wd, h = et.weekday(), et.hour
+        if wd == 5:                      # Saturday
+            return False
+        if wd == 6:                      # Sunday: opens 18:00
+            return h >= 18
+        if wd == 4 and h >= 17:          # Friday: closes 17:00
+            return False
+        return h != 17                   # daily halt 17:00-18:00
+
+    # --- Data ---
+    def resolve_symbol(self):
+        """(conid, multiplier) for the front-month CME future."""
+        return self.feed.resolve_front_month(self.symbol)
+
+    def fetch_bars(self, timeframe, limit=None, end_time_s=None,
+                   conid=None, period=None):
+        """Gateway history in the checker's shape. 1h/30m return
+        (bars, now_price); 1d returns (bars, now_price, forming_bar);
+        bars are CLOSED, oldest first. `limit`/`end_time_s` are not
+        used by the gateway (it takes a period)."""
+        if conid is None:
+            conid = self.resolve_symbol()[0]
+        kw = {} if period is None else {"period": period}
+        if timeframe == "1h":
+            return self.feed.fetch_1h_bars(conid, **kw)
+        if timeframe == "30m":
+            return self.feed.fetch_30m_bars(conid, **kw)
+        if timeframe == "1d":
+            return self.feed.fetch_1d_bars(conid, **kw)
+        raise InstrumentError(
+            "timeframe %s has no native gateway fetch (4h is aggregated "
+            "from 1h; 1w is not built)" % timeframe)
+
+    def last_price(self, conid=None):
+        """Gateway last: the forming 1h bar's close."""
+        return self.fetch_bars("1h", conid=conid)[1]
+
+    def chart_feed(self, overrides=None):
+        return (overrides or {}).get(self.symbol, self.spec["chart_feed"])
+
+    def tick_size(self):
+        return self.spec["tick_size"]
+
+
+INSTRUMENT_CLASSES = {
+    "bitunix": CryptoInstrument,
+    "ibkr": CMEInstrument,
+}
+
+
+def instrument_class(venue):
+    """The Instrument class for a venue string. Raises InstrumentError
+    for an unknown venue."""
+    cls = INSTRUMENT_CLASSES.get(venue)
+    if cls is None:
+        raise InstrumentError("unrecognized venue: %r" % (venue,))
+    return cls
+
+
+def instrument_for(setup, feed=None):
+    """Resolve a setup dict to its Instrument, from setup['venue'],
+    setup['symbol'], and setup.get('bar_source'). Raises InstrumentError
+    (a ValueError) for an unknown venue, an unsupported bar_source, or
+    an IBKR symbol that is not a CME future."""
+    cls = instrument_class(setup.get("venue"))
+    symbol = setup.get("symbol")
+    if cls is CryptoInstrument:
+        return CryptoInstrument(symbol, bar_source_for(setup), feed=feed)
+    if setup.get("bar_source") is not None:
+        raise InstrumentError(
+            "bar_source %r not supported for IBKR (Bitunix only)"
+            % setup.get("bar_source"))
+    return CMEInstrument(symbol, feed=feed)

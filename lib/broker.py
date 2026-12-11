@@ -1,0 +1,751 @@
+"""Broker abstraction for the trading core (Dec 10, 2026).
+
+The execution-side counterpart to lib/instrument.py. An Instrument owns
+the market-data side (bars, grid, day close, session, symbol labels); a
+Broker owns execution: placing and cancelling orders, attaching TP/SL,
+closing, reading positions/orders/fills, and enforcing account state.
+A setup resolves to an Instrument (for bars) AND a Broker (for
+execution). The future Entry abstraction places orders through a Broker.
+
+Only the monitor uses this module (the checkers never place orders).
+
+Transport is injected: BitunixBroker takes a `signer` callable (the
+monitor's bitunix_signer, SSH to hobby-vm /opt/bitunix/bitunix.py) and
+IBKRBroker takes `gateway` / `post_with_reply` callables (the monitor's
+ibkr_gateway wrappers, SSH to the hobby-vm gateway). Tests inject fake
+transports (or a fake Broker on the RunContext); nothing here opens a
+network connection itself.
+
+`ops` is the monitor module (pure helpers such as direction_of, stop_of,
+find_by_position_id, and the SetupError class), passed in so the order
+payloads, guards, and errors stay byte-identical to the pre-Broker code.
+
+Standard library only.
+"""
+
+import json
+import time
+
+
+class BrokerPausedError(RuntimeError):
+    """Raised when an order would be placed on a paused venue (IBKR while
+    the ignore-ibkr flag is set). The monitor skips paused IBKR flows
+    upstream, so this is a backstop that should never fire; the Broker
+    never re-enables a paused venue."""
+
+
+class Position(dict):
+    """A unified position, returned by Broker.positions() and
+    Broker.find_position_for_entry().
+
+    It IS the venue's raw position row (a dict subclass), so code that
+    reads raw venue keys (positionId, avgOpenPrice, qty, unrealizedPNL,
+    leverage, marginMode) keeps reading exactly what it read before, and
+    it carries the unified attributes:
+    symbol, venue, side ('long'/'short'), qty, entry_price, current_price,
+    unrealized, leverage, margin_mode, position_id.
+    Bitunix: built from the get_pending_positions row. IBKR: built from the
+    ledger (venue-wide; IBKR has no per-setup position row)."""
+
+    def __init__(self, raw=None, *, symbol=None, venue=None, side=None,
+                 qty=None, entry_price=None, current_price=None,
+                 unrealized=None, leverage=None, margin_mode=None,
+                 position_id=None):
+        super().__init__(raw or {})
+        self.symbol = symbol
+        self.venue = venue
+        self.side = side
+        self.qty = qty
+        self.entry_price = entry_price
+        self.current_price = current_price
+        self.unrealized = unrealized
+        self.leverage = leverage
+        self.margin_mode = margin_mode
+        self.position_id = position_id
+
+    @staticmethod
+    def _num(v):
+        try:
+            return float(v) if v is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def from_bitunix(cls, row):
+        row = row if isinstance(row, dict) else {}
+        side = (row.get("side") or "").upper()
+        unreal = row.get("unrealizedPNL", row.get("unrealizedPnl"))
+        pid = row.get("positionId")
+        return cls(row, symbol=row.get("symbol"), venue="bitunix",
+                   side={"BUY": "long", "SELL": "short"}.get(side),
+                   qty=cls._num(row.get("qty")),
+                   entry_price=cls._num(row.get("avgOpenPrice")),
+                   current_price=cls._num(row.get("markPrice")),
+                   unrealized=cls._num(unreal),
+                   leverage=row.get("leverage"),
+                   margin_mode=row.get("marginMode"),
+                   position_id=str(pid) if pid is not None else None)
+
+    @classmethod
+    def from_ibkr_ledger(cls, ledger, symbol=None):
+        ledger = ledger if isinstance(ledger, dict) else {}
+        return cls(ledger, symbol=symbol, venue="ibkr",
+                   unrealized=cls._num(ledger.get("unrealizedpnl")))
+
+
+class Broker:
+    """Execution operations for one venue. Subclasses implement them; the
+    method names are the required interface (tests pin them)."""
+
+    venue = None
+
+    def __init__(self, ops, instrument=None):
+        self.ops = ops
+        self.instrument = instrument
+
+    # --- Orders ---
+    def place_market(self, ctx, setup):
+        raise NotImplementedError
+
+    def place_limit(self, ctx, setup, price):
+        raise NotImplementedError
+
+    def cancel_order(self, ctx, setup, order_id, reason):
+        raise NotImplementedError
+
+    def cancel_tpsl(self, ctx, setup):
+        raise NotImplementedError
+
+    def close_market(self, ctx, setup, position_id, qty):
+        raise NotImplementedError
+
+    # --- Positions ---
+    def positions(self, symbol=None):
+        raise NotImplementedError
+
+    def find_position_for_entry(self, setup):
+        raise NotImplementedError
+
+    def order_detail(self, order_id):
+        raise NotImplementedError
+
+    # --- Fills ---
+    def read_close_fill(self, ctx, setup, close_order_id):
+        raise NotImplementedError
+
+    # --- Account state ---
+    def ensure_account(self, ctx, setup):
+        raise NotImplementedError
+
+    def account_id(self, ctx):
+        raise NotImplementedError
+
+
+# --- Bitunix -----------------------------------------------------------------
+
+class BitunixBroker(Broker):
+    """Bitunix futures: signer-based (SSH to hobby-vm), HEDGE mode, closes
+    bind to positionId, TP/SL via tpPrice/slPrice fields on the entry
+    order, account state = leverage/margin mode (setup-level wins per
+    field, else the global 5x Cross default), close fill via history
+    positions (closePrice + realizedPNL)."""
+
+    venue = "bitunix"
+
+    def __init__(self, ops, instrument=None, signer=None):
+        super().__init__(ops, instrument)
+        # Default transport: the monitor's bitunix_signer, resolved at call
+        # time (so the monitor's venue-mock hook keeps working).
+        self.signer = signer or (lambda *a, **k: ops.bitunix_signer(*a, **k))
+
+    # --- raw reads ---
+    def _positions_raw(self, symbol=None):
+        params = {}
+        if symbol:
+            params["symbol"] = symbol
+        d = self.signer("GET", "/api/v1/futures/position/get_pending_positions",
+                        params=params)
+        data = d.get("data") if isinstance(d, dict) else None
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            return [data]
+        return []
+
+    def positions(self, symbol=None):
+        """Pending positions, as Position objects (raw rows preserved)."""
+        return [Position.from_bitunix(p) if isinstance(p, dict) else p
+                for p in self._positions_raw(symbol)]
+
+    def order_detail(self, order_id):
+        d = self.signer("GET", "/api/v1/futures/trade/get_order_detail",
+                        params={"orderId": order_id})
+        data = d.get("data") if isinstance(d, dict) else None
+        if isinstance(data, dict):
+            return data
+        raise RuntimeError("get_order_detail returned unexpected shape: %s"
+                           % json.dumps(d)[:200])
+
+    def pending_tpsl(self, symbol):
+        d = self.signer("GET", "/api/v1/futures/tpsl/get_pending_orders",
+                        params={"symbol": symbol})
+        data = d.get("data") if isinstance(d, dict) else None
+        if isinstance(data, list):
+            return data
+        return []
+
+    def history_positions(self, symbol):
+        """Closed positions for a symbol (the reconcile source): each with
+        positionId, closePrice, realizedPNL (net, includes fee/funding)."""
+        d = self.signer("GET",
+                        "/api/v1/futures/position/get_history_positions",
+                        params={"symbol": symbol})
+        data = d.get("data") if isinstance(d, dict) else None
+        if isinstance(data, dict):
+            lst = data.get("positionList")
+            if isinstance(lst, list):
+                return lst
+        return []
+
+    # --- position matching ---
+    def position_matches(self, setup, p):
+        """True if position p matches this setup (side + qty). A position
+        with no `side` field is not filtered on side (match on qty only)."""
+        if not isinstance(p, dict):
+            return False
+        direction = self.ops.direction_of(setup)
+        want_side = "BUY" if direction == "long" else "SELL"
+        pside = p.get("side")
+        if pside is not None and (pside or "").upper() != want_side:
+            return False
+        size = setup.get("size")
+        if size is not None and p.get("qty") is not None:
+            try:
+                if abs(float(p["qty"]) - float(size)) > 1e-9:
+                    return False
+            except (TypeError, ValueError):
+                return False
+        return True
+
+    def find_position_for_entry(self, setup):
+        """The position an entry order just opened: pending positions for
+        the symbol matched by side + qty (never positions[0]). None if zero
+        or more than one match (ambiguous: do not guess) or the read
+        fails."""
+        try:
+            positions = self.positions(setup["symbol"])
+        except RuntimeError:
+            return None
+        matches = [p for p in positions if self.position_matches(setup, p)]
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+    # --- orders ---
+    def _place(self, ctx, setup, data, desc, what="place_order"):
+        if ctx.dry_run:
+            ctx.would(setup["id"], desc)
+            return None
+        resp = self.signer("POST", "/api/v1/futures/trade/place_order",
+                           data=data)
+        data_out = resp.get("data") if isinstance(resp, dict) else None
+        oid = (data_out or {}).get("orderId") if isinstance(data_out, dict) else None
+        if not oid:
+            raise RuntimeError("%s returned no orderId: %s"
+                               % (what, json.dumps(resp)[:300]))
+        return str(oid)
+
+    def _attach_tpsl(self, setup, data):
+        if setup.get("target") is not None:
+            data["tpPrice"] = str(setup["target"])
+            data["tpStopType"] = "MARK_PRICE"
+            data["tpOrderType"] = "MARKET"
+        stop = self.ops.stop_of(setup)
+        if stop is not None:
+            data["slPrice"] = str(stop)
+            data["slStopType"] = "MARK_PRICE"
+            data["slOrderType"] = "MARKET"
+        return stop
+
+    def place_market(self, ctx, setup):
+        """Market entry (§5): side = direction, tradeSide OPEN, orderType
+        MARKET, qty = size, TP/SL attached via tpPrice/slPrice."""
+        symbol = setup["symbol"]
+        direction = self.ops.direction_of(setup)
+        data = {"symbol": symbol,
+                "side": "BUY" if direction == "long" else "SELL",
+                "tradeSide": "OPEN", "orderType": "MARKET",
+                "qty": str(setup.get("size"))}
+        stop = self._attach_tpsl(setup, data)
+        desc = ("place market order: %s %s %s, TP %s, stop %s"
+                % (data["side"], setup.get("size"), symbol,
+                   setup.get("target"), stop))
+        oid = self._place(ctx, setup, data, desc)
+        return "dry-run-order" if oid is None else oid
+
+    def place_limit(self, ctx, setup, price):
+        """Limit entry (§5) at `price` (REQUIRED; no default), effect GTC,
+        TP/SL attached via tpPrice/slPrice."""
+        symbol = setup["symbol"]
+        direction = self.ops.direction_of(setup)
+        data = {"symbol": symbol,
+                "side": "BUY" if direction == "long" else "SELL",
+                "tradeSide": "OPEN", "orderType": "LIMIT",
+                "price": str(price), "qty": str(setup.get("size")),
+                "effect": "GTC"}
+        stop = self._attach_tpsl(setup, data)
+        desc = ("place limit order: %s %s %s @ %s GTC, TP %s, stop %s"
+                % (data["side"], setup.get("size"), symbol,
+                   price, setup.get("target"), stop))
+        oid = self._place(ctx, setup, data, desc)
+        return "dry-run-order" if oid is None else oid
+
+    def close_market(self, ctx, setup, position_id, qty):
+        """Market close (§5): side = the POSITION side, tradeSide CLOSE,
+        orderType MARKET, qty, positionId."""
+        symbol = setup["symbol"]
+        direction = self.ops.direction_of(setup)
+        data = {"symbol": symbol, "side": self.ops.position_side(direction),
+                "tradeSide": "CLOSE", "orderType": "MARKET",
+                "qty": str(qty), "positionId": str(position_id)}
+        desc = ("close position: market close %s %s (position side %s, "
+                "positionId %s)" % (qty, symbol, data["side"], position_id))
+        oid = self._place(ctx, setup, data, desc, what="close order")
+        return "dry-run-close" if oid is None else oid
+
+    def cancel_order(self, ctx, setup, order_id, reason):
+        """Cancel (§5) and verify by re-reading the order detail (status
+        must be CANCELED). Returns True on a verified cancel; None in
+        dry-run (nothing was sent)."""
+        desc = "cancel order %s (%s)" % (order_id, reason)
+        if ctx.dry_run:
+            ctx.would(setup["id"], desc)
+            return None
+        self.signer("POST", "/api/v1/futures/trade/cancel_orders",
+                    data={"symbol": setup["symbol"],
+                          "orderList": [{"orderId": str(order_id)}]})
+        detail = self.order_detail(order_id)
+        if (detail.get("status") or "") != "CANCELED":
+            raise RuntimeError("cancel did not take: order %s status %s"
+                               % (order_id, detail.get("status")))
+        return True
+
+    def cancel_tpsl(self, ctx, setup):
+        """Cancel the pending TP/SL orders on an exit (a safety net: the TP
+        is bound to the position)."""
+        for o in self.pending_tpsl(setup["symbol"]):
+            oid = o.get("orderId")
+            if oid:
+                self.cancel_order(ctx, setup, oid, "TP/SL cancel on exit")
+
+    # --- fills ---
+    def read_close_fill(self, ctx, setup, close_order_id):
+        """The fill for a monitor-placed market close: the close order's
+        avgPrice (fast), overridden by the history position's closePrice and
+        net realizedPNL. Returns (fill, realized_or_None). Raises SetupError
+        if neither is available. Never the spot close."""
+        fill = None
+        try:
+            detail = self.order_detail(close_order_id)
+            if ((detail.get("status") or "") == "FILLED"
+                    and detail.get("avgPrice") is not None):
+                fill = float(detail["avgPrice"])
+        except (RuntimeError, ValueError, TypeError):
+            fill = None
+        realized = None
+        if setup.get("position_id"):
+            try:
+                hist = self.history_positions(setup["symbol"])
+                rec = self.ops.find_by_position_id(hist, setup.get("position_id"))
+                if rec is not None:
+                    if rec.get("closePrice") is not None:
+                        fill = float(rec["closePrice"])
+                    if rec.get("realizedPNL") is not None:
+                        realized = round(float(rec["realizedPNL"]), 2)
+            except (RuntimeError, ValueError, TypeError):
+                pass
+        if fill is None:
+            raise self.ops.SetupError(
+                "could not read the fill for close order %s; "
+                "will reconcile from history next run" % close_order_id)
+        return fill, realized
+
+    # --- account ---
+    def ensure_account(self, ctx, setup):
+        """Leverage / margin mode, set only the values that differ. The
+        setup's declared value wins per field, else the global default
+        (ctx.bitunix_defaults, the 5x Cross default); neither -> nothing is
+        set. A set refused because a position/order is open proceeds with
+        the current values (logged); any other failure is a SetupError."""
+        SetupError = self.ops.SetupError
+        symbol = setup["symbol"]
+        defaults = getattr(ctx, "bitunix_defaults", None) or {}
+        want_lev = setup.get("leverage")
+        if want_lev is None:
+            want_lev = defaults.get("leverage")
+        want_mode = setup.get("margin_mode")
+        if want_mode is None:
+            want_mode = defaults.get("margin_mode")
+        try:
+            cur = self.signer(
+                "GET", "/api/v1/futures/account/get_leverage_margin_mode",
+                params={"symbol": symbol, "marginCoin": "USDT"})
+        except RuntimeError as e:
+            raise SetupError("could not read leverage/margin mode: %s" % e)
+        data = cur.get("data") if isinstance(cur, dict) else None
+        if not isinstance(data, dict):
+            raise SetupError("leverage/margin mode returned unexpected shape")
+        if want_lev is None and want_mode is None:
+            return
+        if want_mode is not None and data.get("marginMode") != want_mode:
+            try:
+                self.signer("POST", "/api/v1/futures/account/change_margin_mode",
+                            data={"marginMode": want_mode, "symbol": symbol,
+                                  "marginCoin": "USDT"})
+            except RuntimeError as e:
+                if "position" in str(e).lower() or "order" in str(e).lower():
+                    ctx.log("%s: margin mode set failed (position/order open); "
+                            "proceeding with current values" % setup["id"])
+                else:
+                    raise SetupError("margin mode set failed: %s" % e)
+        if want_lev is not None and data.get("leverage") != want_lev:
+            try:
+                self.signer("POST", "/api/v1/futures/account/change_leverage",
+                            data={"symbol": symbol, "leverage": want_lev,
+                                  "marginCoin": "USDT"})
+            except RuntimeError as e:
+                if "position" in str(e).lower() or "order" in str(e).lower():
+                    ctx.log("%s: leverage set failed (position/order open); "
+                            "proceeding with current values" % setup["id"])
+                else:
+                    raise SetupError("leverage set failed: %s" % e)
+
+    def account_id(self, ctx):
+        """Bitunix has no account id (the signer uses the API key)."""
+        return None
+
+
+# --- IBKR --------------------------------------------------------------------
+
+class IBKRBroker(Broker):
+    """IBKR Client Portal: gateway-based (SSH to the hobby-vm gateway),
+    bracket orders (parentId linkage), paper account, TP/SL via the
+    bracket, ledger as the close source of truth, close fill via the close
+    order's average_price. PAUSED while the ignore-ibkr flag is set: the
+    monitor skips IBKR flows upstream, and this Broker refuses to place
+    orders when ctx.ibkr_paused is True. It never clears the flag."""
+
+    venue = "ibkr"
+
+    def __init__(self, ops, instrument=None, gateway=None,
+                 post_with_reply=None, sleep=None):
+        super().__init__(ops, instrument)
+        self.gateway = gateway or (lambda *a, **k: ops.ibkr_gateway(*a, **k))
+        self.post_with_reply = post_with_reply or (
+            lambda *a, **k: ops.ibkr_gateway_post_with_reply(*a, **k))
+        self.sleep = sleep or (lambda s: time.sleep(s))
+
+    def _refuse_if_paused(self, ctx, what):
+        if getattr(ctx, "ibkr_paused", False):
+            raise BrokerPausedError("IBKR is paused (ignore-ibkr flag set); "
+                                    "refusing to %s" % what)
+
+    # --- account ---
+    def account_id(self, ctx=None):
+        """The IBKR account id. Cached on ctx.account_id when a ctx is given
+        (resolved once per run)."""
+        if ctx is not None and getattr(ctx, "account_id", None) is not None:
+            return ctx.account_id
+        accounts = self.gateway("GET", "/iserver/accounts")
+        acct_id, _is_paper = self.ops.ibkr_account_from_response(accounts)
+        if ctx is not None:
+            ctx.account_id = acct_id
+        return acct_id
+
+    def ensure_account(self, ctx, setup):
+        """The paper-account readiness check as today: resolve the account
+        id (no leverage enforcement on IBKR)."""
+        self.account_id(ctx)
+
+    def ledger(self, ctx):
+        """The ledger dict (the close source of truth, §6)."""
+        return self.gateway("GET", "/portfolio/%s/ledger" % self.account_id(ctx))
+
+    # --- reads ---
+    def order_detail(self, order_id):
+        """Order status, normalized so `status` is always set (the gateway
+        reports it as `order_status`)."""
+        d = self.gateway("GET", "/iserver/account/order/status/%s" % order_id)
+        if (isinstance(d, dict) and d.get("status") is None
+                and d.get("order_status") is not None):
+            d = dict(d)
+            d["status"] = d["order_status"]
+        return d
+
+    def positions(self, symbol=None, ctx=None):
+        """IBKR has no per-setup position row; the ledger gives a venue-wide
+        unrealized total. Returns one aggregate Position when the ledger
+        shows a non-zero unrealized P&L, else []."""
+        led = self.ledger(ctx)
+        pos = Position.from_ibkr_ledger(led, symbol)
+        return [pos] if pos.unrealized else []
+
+    def find_position_for_entry(self, setup):
+        """IBKR fills are read from the entry order status, not a position
+        row (the ledger is venue-wide and cannot be attributed to a setup),
+        so there is no position to match: always None."""
+        return None
+
+    # --- contract resolution ---
+    def resolve_conid(self, ctx, symbol):
+        """(conid, multiplier) for the front-month CME future via secdef.
+        Cached on the context."""
+        cache = getattr(ctx, "_conid_cache", None)
+        if cache is None:
+            cache = ctx._conid_cache = {}
+        if symbol in cache:
+            return cache[symbol]
+        import urllib.parse
+        search = self.gateway("GET", "/iserver/secdef/search?symbol=%s"
+                              % urllib.parse.quote(symbol))
+        if not isinstance(search, list):
+            raise RuntimeError("secdef/search returned unexpected shape")
+        underlying, months = None, None
+        for entry in search:
+            if (entry.get("symbol") or "").upper() != symbol.upper():
+                continue
+            for sec in entry.get("sections") or []:
+                if sec.get("secType") == "FUT" and "CME" in (sec.get("exchange") or ""):
+                    underlying = entry.get("conid")
+                    months = (sec.get("months") or "").split(";")
+                    break
+            if underlying:
+                break
+        if not underlying or not months:
+            raise RuntimeError("no CME FUT found for symbol %s" % symbol)
+        front = None
+        for month in months:
+            month = month.strip()
+            if month:
+                front = month
+                break
+        if not front:
+            raise RuntimeError("no front month found for symbol %s" % symbol)
+        info = self.gateway(
+            "GET", "/iserver/secdef/info?conid=%s&secType=FUT&month=%s&exchange=CME"
+            % (underlying, front))
+        if not isinstance(info, list) or not info:
+            raise RuntimeError("secdef/info returned no contract for %s %s"
+                               % (symbol, front))
+        conid = info[0].get("conid")
+        mult = info[0].get("multiplier")
+        if not conid:
+            raise RuntimeError("secdef/info returned no conid for %s %s"
+                               % (symbol, front))
+        cache[symbol] = (conid, float(mult) if mult else 5.0)
+        return cache[symbol]
+
+    def _reread_bracket(self, conid, entry_order_type, entry_side):
+        """Re-read live orders and match the bracket just placed (bug 3
+        fallback). Returns (entry_order_id, tp_order_id) or (None, None)."""
+        try:
+            d = self.gateway("GET", "/iserver/account/orders")
+        except RuntimeError:
+            return None, None
+        orders = d.get("orders") if isinstance(d, dict) else None
+        if not isinstance(orders, list):
+            return None, None
+        want_type = "Market" if entry_order_type == "MKT" else "Limit"
+        live = [o for o in orders
+                if isinstance(o, dict)
+                and o.get("conid") == conid
+                and (o.get("orderType") or "") == want_type
+                and (o.get("side") or "").upper() == entry_side
+                and (o.get("status") or "") not in ("Inactive", "Cancelled",
+                                                    "Canceled")]
+        if not live:
+            return None, None
+        entry = max(live, key=lambda o: o.get("orderId") or 0)
+        entry_id = entry.get("orderId")
+        tp_id = None
+        for o in orders:
+            if (isinstance(o, dict) and o.get("parentId") == entry_id
+                    and (o.get("orderType") or "") == "Limit"):
+                tp_id = o.get("orderId")
+                break
+        return (str(entry_id) if entry_id is not None else None,
+                str(tp_id) if tp_id is not None else None)
+
+    # --- orders ---
+    def place_bracket(self, ctx, setup, entry_order_type, entry_price):
+        """Bracket entry (§6): one POST of [entry, TP, stop]. Entry MKT DAY
+        or LMT GTC at entry_price; TP LMT GTC and stop STP GTC as children
+        (parentId = entry cOID). Returns (entry_order_id, tp_order_id)."""
+        self._refuse_if_paused(ctx, "place a bracket")
+        ops = self.ops
+        symbol = setup["symbol"]
+        direction = ops.direction_of(setup)
+        size = setup.get("size", 1)
+        conid, _mult = self.resolve_conid(ctx, symbol)
+        coid = "%s-e%d" % (setup["id"], setup.get("entry_attempts", 0) + 1)
+        entry_side = "BUY" if direction == "long" else "SELL"
+        close_side = ops.closing_side(direction)
+        orders = []
+        entry = {"conid": conid, "orderType": entry_order_type,
+                 "side": entry_side,
+                 "tif": "DAY" if entry_order_type == "MKT" else "GTC",
+                 "quantity": size, "cOID": coid}
+        if entry_order_type == "LMT":
+            entry["price"] = entry_price
+        orders.append(entry)
+        if setup.get("target") is not None:
+            orders.append({"conid": conid, "orderType": "LMT",
+                           "side": close_side, "price": setup["target"],
+                           "tif": "GTC", "quantity": size, "parentId": coid})
+        stop = ops.stop_of(setup)
+        if stop is not None:
+            orders.append({"conid": conid, "orderType": "STP",
+                           "side": close_side, "price": stop, "tif": "GTC",
+                           "quantity": size, "parentId": coid})
+        desc = ("place bracket: %s %s %s %s, TP %s, stop %s (conid %s, cOID %s)"
+                % (entry_order_type, entry_side, size, symbol,
+                   setup.get("target"), stop, conid, coid))
+        if ctx.dry_run:
+            ctx.would(setup["id"], desc)
+            return ("dry-run-entry", "dry-run-tp")
+        resp = self.post_with_reply(
+            "/iserver/account/%s/orders" % self.account_id(ctx),
+            {"orders": orders})
+        entry_id, tp_id = None, None
+        if isinstance(resp, list):
+            for o in resp:
+                oid = o.get("order_id") or o.get("orderId")
+                if o.get("orderType") == entry_order_type and entry_id is None:
+                    entry_id = oid
+                if o.get("orderType") == "LMT" and o.get("parentId") == coid:
+                    tp_id = oid
+        elif isinstance(resp, dict):
+            entry_id = resp.get("order_id") or resp.get("orderId")
+        if not entry_id:
+            entry_id, tp_id = self._reread_bracket(conid, entry_order_type,
+                                                    entry_side)
+        if not entry_id:
+            raise RuntimeError("bracket POST returned no entry order id: %s"
+                               % json.dumps(resp)[:300])
+        return (str(entry_id), str(tp_id) if tp_id else None)
+
+    def place_market(self, ctx, setup):
+        """Market entry: a bracket with a MKT entry. Returns
+        (entry_order_id, tp_order_id) (the TP is a separate bracket
+        child on IBKR)."""
+        return self.place_bracket(ctx, setup, "MKT", None)
+
+    def place_limit(self, ctx, setup, price):
+        """Limit entry at `price` (REQUIRED): a bracket with a LMT entry.
+        Returns (entry_order_id, tp_order_id)."""
+        return self.place_bracket(ctx, setup, "LMT", price)
+
+    def close_market(self, ctx, setup, position_id=None, qty=None):
+        """Market close on exit: MKT on the closing side for the setup size
+        (IBKR has no positionId; position_id/qty are accepted for the
+        interface and unused, as before). Returns the close order id."""
+        ops = self.ops
+        symbol = setup["symbol"]
+        direction = ops.direction_of(setup)
+        size = setup.get("size", 1)
+        conid, _mult = self.resolve_conid(ctx, symbol)
+        coid = "%s-close" % setup["id"]
+        order = {"conid": conid, "orderType": "MKT",
+                 "side": ops.closing_side(direction), "tif": "DAY",
+                 "quantity": size, "cOID": coid}
+        desc = ("close position: market %s %s %s (conid %s)"
+                % (ops.closing_side(direction), size, symbol, conid))
+        if ctx.dry_run:
+            ctx.would(setup["id"], desc)
+            return "dry-run-close"
+        self._refuse_if_paused(ctx, "close a position")
+        resp = self.post_with_reply(
+            "/iserver/account/%s/orders" % self.account_id(ctx),
+            {"orders": [order]})
+        oid = None
+        if isinstance(resp, list):
+            for o in resp:
+                oid = o.get("order_id") or o.get("orderId") or oid
+        elif isinstance(resp, dict):
+            oid = resp.get("order_id") or resp.get("orderId")
+        if not oid:
+            raise RuntimeError("close order returned no order id: %s"
+                               % json.dumps(resp)[:300])
+        return str(oid)
+
+    def cancel_order(self, ctx, setup, order_id, reason):
+        """DELETE the order and verify by re-reading its status. Returns
+        True on a verified cancel; None in dry-run."""
+        desc = "cancel order %s (%s)" % (order_id, reason)
+        if ctx.dry_run:
+            ctx.would(setup["id"], desc)
+            return None
+        self.gateway("DELETE", "/iserver/account/%s/order/%s"
+                     % (self.account_id(ctx), order_id))
+        st = self.order_detail(order_id)
+        status = (st.get("status") or st.get("order_status") or "").lower()
+        if status not in ("cancelled", "canceled", "cancelled."):
+            raise RuntimeError("cancel did not take: order %s status %s"
+                               % (order_id, st.get("status")))
+        return True
+
+    def cancel_tpsl(self, ctx, setup):
+        """Cancel the TP bracket child before a market close. No-op without
+        a tp_order_id."""
+        tp_id = setup.get("tp_order_id")
+        if not tp_id:
+            return
+        self.cancel_order(ctx, setup, tp_id, "TP cancel on exit")
+
+    # --- fills ---
+    def read_close_fill(self, ctx, setup, close_order_id, attempts=3):
+        """The close order's average_price, retried briefly (attempts=3).
+        Returns (fill, None) — IBKR realized is computed from the fill.
+        Raises SetupError if it never reads FILLED. Never the spot close."""
+        last = None
+        for _ in range(attempts):
+            try:
+                st = self.order_detail(close_order_id)
+            except RuntimeError as e:
+                last = str(e)
+                self.sleep(1)
+                continue
+            if (st.get("status") or "").lower() == "filled":
+                avg = st.get("average_price")
+                if avg is not None:
+                    return float(avg), None
+                last = "FILLED but no average_price"
+            else:
+                last = "status %s" % (st.get("status") or st.get("order_status"))
+            self.sleep(1)
+        raise self.ops.SetupError(
+            "could not read the fill for close order %s (%s); "
+            "will reconcile next run" % (close_order_id, last))
+
+
+# --- Factory -----------------------------------------------------------------
+
+BROKERS = {"bitunix": BitunixBroker, "ibkr": IBKRBroker}
+
+
+def broker_for(setup, instrument=None, ops=None, **transport):
+    """Resolve a setup dict (and optionally its Instrument) to its Broker.
+    Bitunix -> BitunixBroker, IBKR -> IBKRBroker. Raises ValueError for an
+    unknown venue. `ops` is the monitor module (helpers + SetupError);
+    `transport` passes signer / gateway / post_with_reply / sleep overrides
+    (tests). The Instrument is held for symbol/tick context only; the
+    Broker does not duplicate its symbol logic."""
+    venue = setup.get("venue") if isinstance(setup, dict) else setup
+    cls = BROKERS.get(venue)
+    if cls is None:
+        raise ValueError("no Broker for venue %r (setup %s); known venues: %s"
+                         % (venue, (setup.get("id") if isinstance(setup, dict)
+                                    else "?"), ", ".join(sorted(BROKERS))))
+    if ops is None:
+        raise ValueError("broker_for needs ops (the monitor module)")
+    return cls(ops, instrument=instrument, **transport)
