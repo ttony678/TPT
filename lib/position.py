@@ -27,6 +27,7 @@ the local name for a live position payload.
 
 import checker as checker_runner  # lib/checker.py (aliased: `checker` is a path)
 import exit as exit_rules  # lib/exit.py (aliased: `exit` is a builtin)
+import placement  # lib/placement.py (partial-fill helpers for expire)
 import report  # lib/report.py
 import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
 from report import fmt_num
@@ -352,7 +353,14 @@ def expire(ctx, setup):
     setup: cancel a resting limit or line-limit order through the
     Broker, record the SKIP ("Expired"), and return "expired" (the
     orchestrator archives the setup). An in_trade position past max_wait
-    does not auto-close; max_wait ends the watch."""
+    does not auto-close; max_wait ends the watch. A PARTIAL position
+    (Item 4) is never silently archived: when the resting order is
+    partially filled, the remainder is cancelled so it cannot fill
+    further, the partial fill is recorded on the setup, the setup is
+    flagged NEEDS AGENT (report ERROR + handoff), and it stays
+    watching. The partial position is NOT auto-closed (an automatic
+    market close of a live position is a consequential action the user
+    has not approved)."""
     sid = setup["id"]
     etype = store.entry_type(setup)
     if etype in ("limit", "line_limit") and setup.get("order_id"):
@@ -360,6 +368,25 @@ def expire(ctx, setup):
         # Resolves the IBKR account id (as before, even in dry-run);
         # Bitunix has none and makes no call.
         brk.account_id(ctx)
+        detail = brk.order_detail(setup["order_id"])
+        if placement.is_partial_fill(detail, setup):
+            # A live partial position exists: cancel the remainder so
+            # it cannot fill further, then flag it and keep the setup
+            # visible. Do not archive, do not auto-close.
+            filled = placement.order_filled_qty(detail, setup["venue"])
+            if filled is not None:
+                setup["filled_qty"] = filled
+            if placement.old_order_state(
+                    ctx, setup, setup["order_id"]) == "live":
+                brk.cancel_order(ctx, setup, setup["order_id"],
+                                 "max_wait expiry (partial fill; "
+                                 "remainder)")
+            reason = ("Partial position exists (filled %s of %s); "
+                      "not expiring (NEEDS AGENT)"
+                      % (setup.get("filled_qty"), setup.get("size")))
+            report.collect_error(ctx, setup, reason)
+            ctx.error(sid, "partial position on expiry", reason)
+            return "watching"
         brk.cancel_order(ctx, setup, setup["order_id"],
                          "max_wait expiry")
     # SKIP with Reason "Expired": the setup reached a terminal

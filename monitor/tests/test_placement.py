@@ -88,7 +88,7 @@ class PlaceTests(unittest.TestCase):
         self.assertEqual(res.price, 7180.0)
         self.assertIn("btc-long-limit limit order placed @ 7180.0",
                       ctx.main_notes)
-        self.assertIn(("place_limit", "btc-long-limit", 7180.0), fb.calls)
+        self.assertIn(("place_limit", "btc-long-limit", 7180.0, None), fb.calls)
 
     def test_line_limit_records_price_never_tp(self):
         s = ter.ll_setup()
@@ -412,6 +412,126 @@ class MoveLimitReplacementTests(unittest.TestCase):
         self.assertNotIn("place_limit", fb.names())
 
 
+class PartialFillMoveTests(unittest.TestCase):
+    """Partial fill + line-limit move (Item 3): a move must never
+    increase total exposure beyond the setup size. The re-place is
+    sized to the unfilled remainder (filled quantity from the
+    exchange order detail); when the filled quantity cannot be
+    determined, the move is refused (NEEDS AGENT). The partial fill
+    is recorded on the setup (filled_qty) so the position is tracked,
+    not invisible."""
+
+    def test_partial_fill_moves_remainder_only(self):
+        # The XRP case: 64 XRP setup, 32 filled, the line moved to
+        # 0.7810. The re-place is 32, not 64 (total exposure stays
+        # 64: 32 held + 32 resting).
+        s = ter.ll_setup(id="xrp-short-ll", direction="short",
+                         symbol="XRPUSDT", size=64, size_unit="XRP",
+                         target=0.767, order_id="xrp-1",
+                         line_limit_price=0.7832)
+        fb = FakeBroker(place_result="xrp-2", order_details={
+            "xrp-1": {"status": "PART_FILLED", "qty": "64",
+                      "tradeQty": "32"}})
+        ctx = ctx_with(fb, setup=s)
+        res = placement.move_limit(ctx, s, 0.7810)
+        self.assertEqual((res.placed, res.status), (True, "watching"))
+        self.assertEqual((s["order_id"], s["line_limit_price"]),
+                         ("xrp-2", 0.7810))
+        self.assertEqual(s["filled_qty"], 32.0)
+        self.assertIn(("place_limit", "xrp-short-ll", 0.7810, 32.0),
+                      fb.calls)
+        names = fb.names()
+        self.assertLess(names.index("cancel_order"),
+                        names.index("place_limit"))
+
+    def test_partial_fill_undeterminable_refuses(self):
+        # PART_FILLED with no tradeQty: the filled quantity cannot
+        # be determined, so the move is refused (fail closed, never
+        # guess) and nothing is cancelled or placed.
+        s = ter.ll_setup(id="xrp-short-ll", direction="short",
+                         symbol="XRPUSDT", size=64, size_unit="XRP",
+                         target=0.767, order_id="xrp-1",
+                         line_limit_price=0.7832)
+        fb = FakeBroker(place_result="xrp-2", order_details={
+            "xrp-1": {"status": "PART_FILLED", "qty": "64"}})
+        ctx = ctx_with(fb, setup=s)
+        with self.assertRaises(store.SetupError) as cm:
+            placement.move_limit(ctx, s, 0.7810)
+        self.assertIn("cannot determine filled quantity", str(cm.exception))
+        self.assertEqual(s["order_id"], "xrp-1")
+        self.assertNotIn("cancel_order", fb.names())
+        self.assertNotIn("place_limit", fb.names())
+
+    def test_partial_fill_fully_filled_is_in_trade(self):
+        # PART_FILLED with the full size filled: the remainder is 0,
+        # so the setup is in_trade and nothing is placed.
+        s = ter.ll_setup(id="xrp-short-ll", direction="short",
+                         symbol="XRPUSDT", size=64, size_unit="XRP",
+                         target=0.767, order_id="xrp-1",
+                         line_limit_price=0.7832)
+        fb = FakeBroker(place_result="xrp-2", order_details={
+            "xrp-1": {"status": "PART_FILLED", "qty": "64",
+                      "tradeQty": "64"}})
+        ctx = ctx_with(fb, setup=s)
+        res = placement.move_limit(ctx, s, 0.7810)
+        self.assertEqual((res.placed, res.status), (False, "in_trade"))
+        self.assertNotIn("place_limit", fb.names())
+
+    def test_check_order_fill_records_partial(self):
+        # A PART_FILLED order is still watching, but the fill is
+        # recorded on the setup (filled_qty) so it is tracked.
+        s = ter.limit_setup(order_id="o-1")
+        fb = FakeBroker(order_details={
+            "o-1": {"status": "PART_FILLED", "qty": "0.02",
+                    "tradeQty": "0.01"}})
+        ctx = ctx_with(fb, setup=s)
+        self.assertEqual(placement.check_order_fill(
+            ctx, s, "o-1", "limit", lambda: {}), "watching")
+        self.assertEqual(s["filled_qty"], 0.01)
+
+    def test_partial_fill_past_target_flags_not_closes(self):
+        # The new line value is past the target AND a partial
+        # position exists: closing past-target would archive the
+        # setup and orphan the partial, so the move raises instead
+        # (NEEDS AGENT) and the old order is left resting.
+        s = ter.ll_setup(id="xrp-short-ll", direction="short",
+                         symbol="XRPUSDT", size=64, size_unit="XRP",
+                         target=0.767, order_id="xrp-1",
+                         line_limit_price=0.7832)
+        fb = FakeBroker(place_result="xrp-2", order_details={
+            "xrp-1": {"status": "PART_FILLED", "qty": "64",
+                      "tradeQty": "32"}})
+        ctx = ctx_with(fb, setup=s)
+        with self.assertRaises(store.SetupError) as cm:
+            placement.move_limit(ctx, s, 0.7660)
+        self.assertIn("partial position exists", str(cm.exception))
+        self.assertEqual(s["order_id"], "xrp-1")
+        self.assertNotIn("cancel_order", fb.names())
+        self.assertNotIn("place_limit", fb.names())
+
+    def test_partial_fill_moves_through_entry(self):
+        # End to end through the Entry: the checker moves the line,
+        # the order is partially filled, the move re-places the
+        # remainder only.
+        s = ter.ll_setup(id="xrp-short-ll", direction="short",
+                         symbol="XRPUSDT", size=64, size_unit="XRP",
+                         target=0.767, order_id="xrp-1",
+                         line_limit_price=0.7832)
+        fb = FakeBroker(place_result="xrp-2", order_details={
+            "xrp-1": {"status": "PART_FILLED", "qty": "64",
+                      "tradeQty": "32"}})
+        ctx = ctx_with(fb, setup=s)
+        out = ter.checker_out("no_trigger", 0.7800,
+                              line_limit_price=0.7810)
+        status = entry.LineLimitEntry().watch(ctx, s, out)
+        self.assertEqual(status, "watching")
+        self.assertEqual((s["order_id"], s["line_limit_price"]),
+                         ("xrp-2", 0.7810))
+        self.assertEqual(s["filled_qty"], 32.0)
+        self.assertIn(("place_limit", "xrp-short-ll", 0.7810, 32.0),
+                      fb.calls)
+
+
 class ReplaceLimitTests(unittest.TestCase):
     """Plain-limit replacement (Dec 10, polymorphic replacement):
     the retry / re-place path for a fixed `limit_price`. The TP guard
@@ -526,6 +646,77 @@ class FillTests(unittest.TestCase):
         self.assertEqual(r.as_dict(), {
             "placed": True, "status": "watching", "order_id": "o",
             "tp_order_id": None, "price": 1.5, "current": 2.0})
+
+
+class BadSetupFileTest(unittest.TestCase):
+    """Item 1: a setup file with valid JSON of the wrong shape must
+    be flagged and skipped, never crash the whole run. load_setup
+    raises SetupError when the parsed JSON is not a dict, and the
+    run loop's except lists catch SetupError at every load site."""
+
+    def test_load_setup_rejects_non_dict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, text in (("list.json", "[1, 2]"),
+                               ("string.json", '"hello"'),
+                               ("null.json", "null"),
+                               ("number.json", "42")):
+                path = os.path.join(tmp, name)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                with self.assertRaises(store.SetupError):
+                    store.load_setup(path)
+            good = os.path.join(tmp, "good.json")
+            with open(good, "w", encoding="utf-8") as f:
+                json.dump({"id": "x", "status": "watching"}, f)
+            self.assertEqual(store.load_setup(good)["id"], "x")
+
+    def test_bad_file_flagged_and_skipped_run_completes(self):
+        # A [1,2] file next to a good watching line trigger: the run
+        # completes, the bad file is flagged (NEEDS AGENT) and
+        # skipped, and the good setup processes normally.
+        with tempfile.TemporaryDirectory() as tmp:
+            setup_dir = os.path.join(tmp, "setups")
+            out_dir = os.path.join(tmp, "out")
+            bitunix_dir = os.path.join(setup_dir, "bitunix", "setups")
+            ibkr_dir = os.path.join(setup_dir, "ibkr", "setups")
+            os.makedirs(bitunix_dir)
+            os.makedirs(ibkr_dir)
+            with open(os.path.join(bitunix_dir, "bad-shape.json"),
+                      "w", encoding="utf-8") as f:
+                json.dump([1, 2], f)
+            good = ter.line_setup()
+            with open(os.path.join(bitunix_dir, good["id"] + ".json"),
+                      "w", encoding="utf-8") as f:
+                json.dump(good, f)
+            mock = {good["id"]: ter.checker_out("no_trigger", 48000.0),
+                    good["id"] + ":anchor-check": {"status": "anchor_ok"}}
+            old_brokers = monitor._BROKER_MOCK
+            try:
+                monitor._BROKER_MOCK = {"bitunix": FakeBroker()}
+                handoff = monitor.run(
+                    ter.utc(2026, 12, 9, 18, 1), dry_run=True,
+                    setup_dir=setup_dir, out_dir=out_dir,
+                    ignore_ibkr_file=os.path.join(tmp, "no-such-flag"),
+                    bitunix_defaults_file=os.path.join(tmp,
+                                                       "no-such-defaults"),
+                    checker_mock=mock, venue_mock=dict(ter.VENUE_ACCOUNT))
+            finally:
+                monitor._BROKER_MOCK = old_brokers
+            # The run completed and wrote its handoff.
+            self.assertTrue(os.path.exists(
+                os.path.join(out_dir, "last-run.json")))
+            # The bad file is flagged, once, and nothing else is.
+            self.assertEqual(len(handoff["errors"]), 1)
+            self.assertEqual(handoff["errors"][0]["setup_id"], "bad-shape")
+            self.assertIn("not a JSON object",
+                          handoff["errors"][0]["detail"])
+            # The good setup processed normally: still watching, in
+            # the report, no error, file untouched.
+            self.assertIn("**WAIT:** BTC long", handoff["report"] or "")
+            self.assertEqual(handoff["setups_changed"], [])
+            with open(os.path.join(bitunix_dir, good["id"] + ".json"),
+                      "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["status"], "watching")
 
 
 if __name__ == "__main__":

@@ -53,8 +53,9 @@ DEFAULTS = {"leverage": 5, "margin_mode": "CROSS"}
 
 def run_ensure(setup, get_data, defaults, fail_on=None):
     """Run BitunixBroker.ensure_account with a real ctx + fake signer; return
-    (ctx, signer)."""
-    ctx = make_ctx(bitunix_defaults=defaults)
+    (ctx, signer). Non-dry-run: the enforcement POSTs happen here (in
+    dry-run they are recorded as WOULD actions instead, Item 5)."""
+    ctx = make_ctx(dry_run=False, bitunix_defaults=defaults)
     signer = FakeSigner(get_data, fail_on=fail_on)
     inject_broker(ctx, bitunix_broker(signer))
     placement.broker_for_setup(ctx, {"venue": "bitunix"}).ensure_account(

@@ -357,7 +357,7 @@ def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
         for path in files:
             try:
                 sid = store.load_setup(path).get("id") or os.path.basename(path)[:-5]
-            except (OSError, ValueError):
+            except (OSError, ValueError, SetupError):
                 sid = os.path.basename(path)[:-5]
             ctx.setup_paths[sid] = path
 
@@ -400,7 +400,7 @@ def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
             continue
         try:
             st = store.load_setup(path).get("status")
-        except (OSError, ValueError):
+        except (OSError, ValueError, SetupError):
             continue
         if st == "in_trade":
             ctx.in_trade_count[venue] += 1
@@ -423,7 +423,7 @@ def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
             if vs.status in ("offline", "expired", "blind"):
                 try:
                     _st = store.load_setup(path)
-                except (OSError, ValueError):
+                except (OSError, ValueError, SetupError):
                     _st = {}
                 if _st.get("status") == "in_trade":
                     report.collect_unverified_live(ctx, _st, venue, path)
@@ -432,7 +432,7 @@ def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
             continue
         try:
             setup = store.load_setup(path)
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, SetupError) as e:
             ctx.error(os.path.basename(path)[:-5], "setup file unreadable",
                       str(e)[:300])
             continue
@@ -492,7 +492,11 @@ def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
                 dest = store.move_to_completed(path, dry_run)
                 ctx.log("%s: moved to %s" % (sid, dest))
                 store.move_setup_images(path, setup, dry_run, ctx, sid)
-        elif new_status != old_status or setup.get("watermarks") is not None:
+        elif new_status != old_status or setup.get("watermarks") is not None \
+                or setup.get("filled_qty") is not None:
+            # A partial fill is tracked on the setup (filled_qty,
+            # Item 3) even when the status does not change, so the
+            # file must be saved for it to persist.
             # Persist watermark/status changes (not in dry-run).
             if not dry_run:
                 store.save_setup(path, setup, dry_run)

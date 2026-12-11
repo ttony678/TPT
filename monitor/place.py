@@ -76,7 +76,7 @@ def _count_in_trade(setup_path):
             if store.load_setup(os.path.join(d, name)).get("status") \
                     == "in_trade":
                 n += 1
-        except (OSError, ValueError):
+        except (OSError, ValueError, store.SetupError):
             continue
     return n
 
@@ -105,7 +105,7 @@ def place_setup(path, now=None, dry_run=False, checker_mock=None,
 
     try:
         setup = store.load_setup(path)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, store.SetupError) as e:
         return finish(2, "error", "setup file unreadable: %s" % str(e)[:300])
     sid = setup.get("id") or os.path.basename(path)[:-5]
     setup["id"] = sid

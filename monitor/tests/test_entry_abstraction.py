@@ -130,7 +130,7 @@ class PlainLimitEntryTest(unittest.TestCase):
                                                             47500.0)):
             st = entry.PlainLimitEntry().watch(ctx, s)
             self.assertEqual(st, "watching")
-            self.assertIn(("place_limit", s["id"], 47000.0), fb.calls)
+            self.assertIn(("place_limit", s["id"], 47000.0, None), fb.calls)
             # Order open: detect_fill only, never a cancel/replace.
             fb.calls.clear()
             self.assertEqual(entry.PlainLimitEntry().watch(ctx, s),
@@ -156,7 +156,7 @@ class LineLimitEntryTest(unittest.TestCase):
             ctx, s, ter.checker_out("no_trigger", 47500.0,
                                     line_limit_price=47000.1234))
         self.assertEqual(st, "watching")
-        self.assertIn(("place_limit", s["id"], 47000.1234), fb.calls)
+        self.assertIn(("place_limit", s["id"], 47000.1234, None), fb.calls)
         self.assertEqual(s["line_limit_price"], 47000.1234)
 
     def test_adjust_only_when_rounded_value_changes(self):

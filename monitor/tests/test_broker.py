@@ -368,7 +368,10 @@ class BitunixBrokerTest(unittest.TestCase):
 
     def test_ensure_account_default_5x_cross_enforced(self):
         signer = RecordingSigner({"marginMode": "ISOLATED", "leverage": 50})
-        ctx = make_ctx(bitunix_defaults={"leverage": 5,
+        # Non-dry-run: the enforcement POSTs happen (Item 5: in
+        # dry-run they must not).
+        ctx = make_ctx(dry_run=False,
+                       bitunix_defaults={"leverage": 5,
                                          "margin_mode": "CROSS"})
         bitunix_broker(signer).ensure_account(ctx, bx_setup())
         self.assertEqual(signer.posts("change_margin_mode")[0][3]["marginMode"],
@@ -377,11 +380,39 @@ class BitunixBrokerTest(unittest.TestCase):
 
     def test_ensure_account_setup_level_wins(self):
         signer = RecordingSigner({"marginMode": "CROSS", "leverage": 5})
-        ctx = make_ctx(bitunix_defaults={"leverage": 5,
+        ctx = make_ctx(dry_run=False,
+                       bitunix_defaults={"leverage": 5,
                                          "margin_mode": "CROSS"})
         bitunix_broker(signer).ensure_account(ctx, bx_setup(leverage=10))
         self.assertEqual(signer.posts("change_margin_mode"), [])
         self.assertEqual(signer.posts("change_leverage")[0][3]["leverage"], 10)
+
+    def test_ensure_account_dry_run_posts_nothing(self):
+        # Item 5: dry-run must not mutate live leverage/margin mode.
+        # The account differs (ISOLATED/50 vs the 5x Cross default),
+        # so the changes are recorded as WOULD actions instead.
+        signer = RecordingSigner({"marginMode": "ISOLATED", "leverage": 50})
+        ctx = make_ctx(dry_run=True,
+                       bitunix_defaults={"leverage": 5,
+                                         "margin_mode": "CROSS"})
+        bitunix_broker(signer).ensure_account(ctx, bx_setup())
+        self.assertEqual(signer.posts("change_margin_mode"), [])
+        self.assertEqual(signer.posts("change_leverage"), [])
+        self.assertEqual([c for c in signer.calls if c[0] == "POST"], [])
+        actions = [a["action"] for a in ctx.dry_run_actions]
+        self.assertIn("set margin mode to CROSS", actions)
+        self.assertIn("set leverage to 5", actions)
+
+    def test_ensure_account_dry_run_noop_when_already_matching(self):
+        # Dry-run with the account already at the wanted state: no
+        # POSTs and no WOULD actions (nothing to do).
+        signer = RecordingSigner({"marginMode": "CROSS", "leverage": 5})
+        ctx = make_ctx(dry_run=True,
+                       bitunix_defaults={"leverage": 5,
+                                         "margin_mode": "CROSS"})
+        bitunix_broker(signer).ensure_account(ctx, bx_setup())
+        self.assertEqual([c for c in signer.calls if c[0] == "POST"], [])
+        self.assertEqual(ctx.dry_run_actions, [])
 
     def test_account_id_is_none(self):
         signer = RecordingSigner()
@@ -561,7 +592,7 @@ class FlowParityTest(unittest.TestCase):
         ctx = self.ctx_for(setup, fake, {setup["id"]: checker_out()})
         self.assertEqual(entry.PlainLimitEntry().watch(ctx, setup), "watching")
         self.assert_account_before_place(fake, "place_limit")
-        self.assertIn(("place_limit", setup["id"], 47000.0), fake.calls)
+        self.assertIn(("place_limit", setup["id"], 47000.0, None), fake.calls)
         self.assertEqual(setup["order_id"], "ord-2")
 
     def test_line_limit_retry_calls_ensure_account_before_place(self):
@@ -573,7 +604,7 @@ class FlowParityTest(unittest.TestCase):
         self.assertEqual(entry.LineLimitEntry().watch(ctx, setup),
                          "watching")
         self.assert_account_before_place(fake, "place_limit")
-        self.assertIn(("place_limit", setup["id"], 47123.4567), fake.calls)
+        self.assertIn(("place_limit", setup["id"], 47123.4567, None), fake.calls)
 
     def test_line_limit_move_ensures_account_before_cancel(self):
         setup = bx_setup(id="btc-long-ll", line_limit={"timeframe": "4h"},
@@ -677,6 +708,33 @@ class FlowParityTest(unittest.TestCase):
         self.assertTrue(store.max_wait_expired(setup, ctx.now))
         self.assertEqual(monitor.process_setup(ctx, setup, "x.json"), "expired")
         self.assertIn(("cancel_order", "o5", "max_wait expiry"), fake.calls)
+
+    def test_max_wait_expiry_with_partial_position_flags_not_archives(self):
+        # Item 4: an expiring limit whose order is partially filled
+        # must NOT be archived. The remainder is cancelled so it
+        # cannot fill further, the partial fill is recorded, and the
+        # setup stays watching with a NEEDS AGENT flag. The partial
+        # position is NOT auto-closed.
+        setup = bx_setup(id="btc-long-limit", limit_price=47000.0,
+                         order_id="o5", max_wait="1 day",
+                         created="2026-12-01T00:00:00Z")
+        setup.pop("line")
+        fake = FakeBroker("bitunix")
+        fake.order_details["o5"] = {"status": "PART_FILLED",
+                                    "qty": "0.02", "tradeQty": "0.01"}
+        ctx = self.ctx_for(setup, fake)
+        self.assertTrue(store.max_wait_expired(setup, ctx.now))
+        self.assertEqual(monitor.process_setup(ctx, setup, "x.json"),
+                         "watching")
+        self.assertEqual(setup.get("filled_qty"), 0.01)
+        self.assertIn(("cancel_order", "o5",
+                       "max_wait expiry (partial fill; remainder)"),
+                      fake.calls)
+        self.assertEqual(len(ctx.errors), 1)
+        self.assertEqual(ctx.errors[0]["setup_id"], "btc-long-limit")
+        self.assertIn("NEEDS AGENT", ctx.errors[0]["detail"])
+        self.assertEqual(len(ctx.error_items), 1)
+        self.assertEqual(ctx.skipped, [])
 
 
 if __name__ == "__main__":

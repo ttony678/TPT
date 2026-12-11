@@ -210,10 +210,20 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
                 vs.status = classify_down_error(e)
                 vs.detail = str(e)[:200]
         # Bar feed freshness (only if the API is reachable and setups exist).
+        # The probe file is the first setup that loads: a bad file (not
+        # a JSON object, Item 1) is skipped, not probed, so it cannot
+        # fail the freshness check for the whole venue.
         if vs.status == "ok":
             files = setup_files.get(venue) or []
-            if files:
-                first = files[0]
+            first = None
+            for path in files:
+                try:
+                    store.load_setup(path)
+                except (OSError, ValueError, SetupError):
+                    continue
+                first = path
+                break
+            if first is not None:
                 try:
                     probe = checker_runner.run_checker(venue, first,
                                         checker_mock=checker_mock)
