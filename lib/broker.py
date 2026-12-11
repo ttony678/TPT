@@ -336,13 +336,38 @@ class BitunixBroker(Broker):
                                % (order_id, detail.get("status")))
         return True
 
+    def cancel_tpsl_order(self, ctx, setup, order_id):
+        """Cancel one pending TP/SL order via the TPSL endpoint (§5) and
+        verify by re-reading the pending TP/SL list (the id must be gone).
+        The trade cancel endpoint does not take TPSL ids: a TPSL cancel
+        is POST /api/v1/futures/tpsl/cancel_order with {symbol, orderId}.
+        A successful response does not guarantee the cancel took (docs say
+        so explicitly), hence the re-read. Returns True on a verified
+        cancel; None in dry-run (nothing was sent)."""
+        desc = "cancel TP/SL order %s (TP/SL cancel on exit)" % order_id
+        if ctx.dry_run:
+            ctx.would(setup["id"], desc)
+            return None
+        self.signer("POST", "/api/v1/futures/tpsl/cancel_order",
+                    data={"symbol": setup["symbol"],
+                          "orderId": str(order_id)})
+        remaining = self.pending_tpsl(setup["symbol"])
+        still = [o for o in remaining
+                 if str(o.get("id") or o.get("orderId") or "")
+                 == str(order_id)]
+        if still:
+            raise RuntimeError("TP/SL cancel did not take: order %s still "
+                               "pending" % order_id)
+        return True
+
     def cancel_tpsl(self, ctx, setup):
         """Cancel the pending TP/SL orders on an exit (a safety net: the TP
-        is bound to the position)."""
+        is bound to the position). Rows carry the id in `id` (the pending
+        list has no `orderId` field; `orderId` is kept as a fallback)."""
         for o in self.pending_tpsl(setup["symbol"]):
-            oid = o.get("orderId")
+            oid = o.get("id") or o.get("orderId")
             if oid:
-                self.cancel_order(ctx, setup, oid, "TP/SL cancel on exit")
+                self.cancel_tpsl_order(ctx, setup, oid)
 
     # --- fills ---
     def read_close_fill(self, ctx, setup, close_order_id):

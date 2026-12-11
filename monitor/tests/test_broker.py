@@ -169,22 +169,132 @@ class BitunixBrokerTest(unittest.TestCase):
         self.assertLess(signer.index_of("POST", "cancel_orders"),
                         signer.index_of("GET", "get_order_detail"))
 
-    def test_cancel_tpsl_cancels_each_pending(self):
+    def test_cancel_tpsl_uses_id_field_and_tpsl_endpoint(self):
+        # Real pending-TPSL row shape (verified live Dec 10 on XRPUSDT):
+        # the id is in `id`, not `orderId`; the cancel goes to the TPSL
+        # endpoint, never the trade cancel endpoint.
+        calls = []
+        pending = [
+            {"id": "9141740667549212007", "positionId": "9141740667549212007",
+             "symbol": "XRPUSDT", "base": "XRP", "quote": "USDT",
+             "tpPrice": "0.767", "tpStopType": "MARK_PRICE",
+             "tpOrderType": "MARKET", "tpQty": "64"},
+            {"id": "sl1", "positionId": "p2", "symbol": "XRPUSDT",
+             "base": "XRP", "quote": "USDT", "slPrice": "0.79",
+             "slStopType": "MARK_PRICE", "slOrderType": "MARKET",
+             "slQty": "64"},
+            {}]
+
+        def signer(method, path, params=None, data=None, timeout=30):
+            calls.append((method, path, data))
+            if "tpsl/get_pending_orders" in path:
+                return {"code": 0, "data": list(pending)}
+            if "tpsl/cancel_order" in path:
+                pending[:] = [o for o in pending
+                              if str(o.get("id") or "")
+                              != str(data["orderId"])]
+                return {"code": 0, "data": {"orderId": data["orderId"]}}
+            return {"code": 0, "data": {}}
+
+        bitunix_broker(signer).cancel_tpsl(
+            make_ctx(dry_run=False),
+            bx_setup(symbol="XRPUSDT", target=0.767))
+        cancelled = [(c[0], c[1], c[2]) for c in calls if c[0] == "POST"]
+        self.assertEqual(cancelled, [
+            ("POST", "/api/v1/futures/tpsl/cancel_order",
+             {"symbol": "XRPUSDT", "orderId": "9141740667549212007"}),
+            ("POST", "/api/v1/futures/tpsl/cancel_order",
+             {"symbol": "XRPUSDT", "orderId": "sl1"})])
+        self.assertEqual([c for c in calls if "trade/cancel_orders" in c[1]],
+                         [])
+        self.assertEqual(pending, [{}])
+
+    def test_cancel_tpsl_orderId_fallback_shape(self):
+        # Rows carrying only `orderId` (no `id`) still cancel, via the
+        # TPSL endpoint.
+        calls = []
+        pending = [{"orderId": "tp1"}, {"orderId": "sl1"}]
+
+        def signer(method, path, params=None, data=None, timeout=30):
+            calls.append((method, path, data))
+            if "tpsl/get_pending_orders" in path:
+                return {"code": 0, "data": list(pending)}
+            if "tpsl/cancel_order" in path:
+                pending[:] = [o for o in pending
+                              if str(o.get("orderId") or "")
+                              != str(data["orderId"])]
+                return {"code": 0, "data": {"orderId": data["orderId"]}}
+            return {"code": 0, "data": {}}
+
+        bitunix_broker(signer).cancel_tpsl(make_ctx(dry_run=False), bx_setup())
+        cancelled = [c[2]["orderId"] for c in calls
+                     if "tpsl/cancel_order" in c[1]]
+        self.assertEqual(cancelled, ["tp1", "sl1"])
+        self.assertEqual(pending, [])
+
+    def test_cancel_tpsl_verify_raises_if_still_pending(self):
+        # A successful cancel response does not guarantee the cancel took:
+        # if the id is still pending on the re-read, raise.
+        def signer(method, path, params=None, data=None, timeout=30):
+            if "tpsl/get_pending_orders" in path:
+                return {"code": 0, "data": [{"id": "tp1"}]}
+            return {"code": 0, "data": {"orderId": "tp1"}}
+
+        with self.assertRaises(RuntimeError) as cm:
+            bitunix_broker(signer).cancel_tpsl(make_ctx(dry_run=False),
+                                               bx_setup())
+        self.assertIn("still pending", str(cm.exception))
+
+    def test_cancel_tpsl_dry_run_records_would(self):
+        # Dry-run: the pending read happens, no cancel is sent, one WOULD
+        # action per pending row.
         calls = []
 
         def signer(method, path, params=None, data=None, timeout=30):
             calls.append((method, path, data))
             if "tpsl/get_pending_orders" in path:
-                return {"code": 0, "data": [{"orderId": "tp1"},
-                                            {"orderId": "sl1"}, {}]}
-            if "get_order_detail" in path:
-                return {"code": 0, "data": {"status": "CANCELED"}}
+                return {"code": 0, "data": [{"id": "tp1"}, {"id": "sl1"}]}
             return {"code": 0, "data": {}}
 
-        bitunix_broker(signer).cancel_tpsl(make_ctx(dry_run=False), bx_setup())
-        cancelled = [c[2]["orderList"][0]["orderId"] for c in calls
-                     if "cancel_orders" in c[1]]
-        self.assertEqual(cancelled, ["tp1", "sl1"])
+        ctx = make_ctx(dry_run=True)
+        bitunix_broker(signer).cancel_tpsl(ctx, bx_setup())
+        self.assertEqual([c for c in calls if c[0] == "POST"], [])
+        self.assertEqual([a["action"] for a in ctx.dry_run_actions],
+                         ["cancel TP/SL order tp1 (TP/SL cancel on exit)",
+                          "cancel TP/SL order sl1 (TP/SL cancel on exit)"])
+
+    def test_exit_close_dry_run_cancels_tpsl_before_close(self):
+        # The monitor's exit-close path through the real broker, dry-run:
+        # cancel the pending TP/SL first, then the market close. Nothing
+        # is sent; both actions are recorded as WOULD, cancel first.
+        calls = []
+
+        def signer(method, path, params=None, data=None, timeout=30):
+            calls.append((method, path, data))
+            if "tpsl/get_pending_orders" in path:
+                return {"code": 0, "data": [
+                    {"id": "9141740667549212007", "symbol": "XRPUSDT",
+                     "tpPrice": "0.767"}]}
+            return {"code": 0, "data": {}}
+
+        ctx = make_ctx(dry_run=True)
+        inject_broker(ctx, bitunix_broker(signer))
+        setup = bx_setup(symbol="XRPUSDT", direction="short",
+                         status="in_trade", entry_price=0.79, size=64,
+                         target=0.767,
+                         exit={"price": 0.80, "timeframe": "1d"})
+        position = {"positionId": "9141740667549212007", "qty": "64",
+                    "unrealizedPNL": "0.04"}
+        checker_out = {"exit_hit": True, "exit_close": 0.782,
+                       "close": 0.782}
+        status = position_mgr.evaluate_exit_bitunix(ctx, setup, checker_out,
+                                                   position)
+        self.assertEqual(status, "closed_exit")
+        self.assertEqual([c for c in calls if c[0] == "POST"], [])
+        self.assertEqual([a["action"] for a in ctx.dry_run_actions], [
+            "cancel TP/SL order 9141740667549212007 (TP/SL cancel on exit)",
+            "close position: market close 64 XRPUSDT (position side SELL, "
+            "positionId 9141740667549212007)"])
 
     def test_close_market_binds_position(self):
         signer = RecordingSigner(order_id="c1")
