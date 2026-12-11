@@ -112,7 +112,7 @@ class Broker:
     def place_market(self, ctx, setup):
         raise NotImplementedError
 
-    def place_limit(self, ctx, setup, price):
+    def place_limit(self, ctx, setup, price, qty=None):
         raise NotImplementedError
 
     def cancel_order(self, ctx, setup, order_id, reason):
@@ -289,19 +289,22 @@ class BitunixBroker(Broker):
         oid = self._place(ctx, setup, data, desc)
         return "dry-run-order" if oid is None else oid
 
-    def place_limit(self, ctx, setup, price):
+    def place_limit(self, ctx, setup, price, qty=None):
         """Limit entry (§5) at `price` (REQUIRED; no default), effect GTC,
-        TP/SL attached via tpPrice/slPrice."""
+        TP/SL attached via tpPrice/slPrice. `qty` overrides the setup size
+        (a line-limit move re-places the unfilled remainder only; Item 3);
+        None means the full setup size."""
         symbol = setup["symbol"]
         direction = self.ops.direction_of(setup)
+        q = setup.get("size") if qty is None else qty
         data = {"symbol": symbol,
                 "side": "BUY" if direction == "long" else "SELL",
                 "tradeSide": "OPEN", "orderType": "LIMIT",
-                "price": str(price), "qty": str(setup.get("size")),
+                "price": str(price), "qty": str(q),
                 "effect": "GTC"}
         stop = self._attach_tpsl(setup, data)
         desc = ("place limit order: %s %s %s @ %s GTC, TP %s, stop %s"
-                % (data["side"], setup.get("size"), symbol,
+                % (data["side"], q, symbol,
                    price, setup.get("target"), stop))
         oid = self._place(ctx, setup, data, desc)
         return "dry-run-order" if oid is None else oid
@@ -428,28 +431,37 @@ class BitunixBroker(Broker):
             raise SetupError("leverage/margin mode returned unexpected shape")
         if want_lev is None and want_mode is None:
             return
+        # Dry-run must not mutate live account state: record the
+        # change the run WOULD make instead of POSTing it (Item 5).
+        # The GET above is a read, fine in dry-run; the POSTs are not.
         if want_mode is not None and data.get("marginMode") != want_mode:
-            try:
-                self.signer("POST", "/api/v1/futures/account/change_margin_mode",
-                            data={"marginMode": want_mode, "symbol": symbol,
-                                  "marginCoin": "USDT"})
-            except RuntimeError as e:
-                if "position" in str(e).lower() or "order" in str(e).lower():
-                    ctx.log("%s: margin mode set failed (position/order open); "
-                            "proceeding with current values" % setup["id"])
-                else:
-                    raise SetupError("margin mode set failed: %s" % e)
+            if ctx.dry_run:
+                ctx.would(setup["id"], "set margin mode to %s" % want_mode)
+            else:
+                try:
+                    self.signer("POST", "/api/v1/futures/account/change_margin_mode",
+                                data={"marginMode": want_mode, "symbol": symbol,
+                                      "marginCoin": "USDT"})
+                except RuntimeError as e:
+                    if "position" in str(e).lower() or "order" in str(e).lower():
+                        ctx.log("%s: margin mode set failed (position/order open); "
+                                "proceeding with current values" % setup["id"])
+                    else:
+                        raise SetupError("margin mode set failed: %s" % e)
         if want_lev is not None and data.get("leverage") != want_lev:
-            try:
-                self.signer("POST", "/api/v1/futures/account/change_leverage",
-                            data={"symbol": symbol, "leverage": want_lev,
-                                  "marginCoin": "USDT"})
-            except RuntimeError as e:
-                if "position" in str(e).lower() or "order" in str(e).lower():
-                    ctx.log("%s: leverage set failed (position/order open); "
-                            "proceeding with current values" % setup["id"])
-                else:
-                    raise SetupError("leverage set failed: %s" % e)
+            if ctx.dry_run:
+                ctx.would(setup["id"], "set leverage to %s" % want_lev)
+            else:
+                try:
+                    self.signer("POST", "/api/v1/futures/account/change_leverage",
+                                data={"symbol": symbol, "leverage": want_lev,
+                                      "marginCoin": "USDT"})
+                except RuntimeError as e:
+                    if "position" in str(e).lower() or "order" in str(e).lower():
+                        ctx.log("%s: leverage set failed (position/order open); "
+                                "proceeding with current values" % setup["id"])
+                    else:
+                        raise SetupError("leverage set failed: %s" % e)
 
     def account_id(self, ctx):
         """Bitunix has no account id (the signer uses the API key)."""
@@ -671,9 +683,15 @@ class IBKRBroker(Broker):
         child on IBKR)."""
         return self.place_bracket(ctx, setup, "MKT", None)
 
-    def place_limit(self, ctx, setup, price):
+    def place_limit(self, ctx, setup, price, qty=None):
         """Limit entry at `price` (REQUIRED): a bracket with a LMT entry.
-        Returns (entry_order_id, tp_order_id)."""
+        Returns (entry_order_id, tp_order_id). `qty` is not supported
+        (the line-limit replacement that sizes a re-place is Bitunix
+        only); a non-None qty is refused."""
+        if qty is not None:
+            raise self.ops.SetupError(
+                "IBKR place_limit does not take an explicit qty "
+                "(line-limit replacement is Bitunix only)")
         return self.place_bracket(ctx, setup, "LMT", price)
 
     def close_market(self, ctx, setup, position_id=None, qty=None):

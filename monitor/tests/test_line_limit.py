@@ -571,6 +571,11 @@ class MonitorLineLimitTest(unittest.TestCase):
             "btc-long-ll": ll_checker_out(47000.0, 48000.0),
         }
         self.venue_mock = dict(VENUE_ACCOUNT)
+        # expire reads the order detail to check for a partial fill
+        # (Item 4); the order is unfilled here.
+        self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
+            "code": 0, "data": {"status": "NEW_", "qty": "0.02",
+                                "tradeQty": "0"}}
         handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
         actions = [a["action"] for a in handoff["dry_run_actions"]]
         cancels = [a for a in actions if a.startswith("cancel order")]
@@ -583,6 +588,46 @@ class MonitorLineLimitTest(unittest.TestCase):
         changed = [(c["setup_id"], c["old_status"], c["new_status"])
                    for c in handoff["setups_changed"]]
         self.assertIn(("btc-long-ll", "watching", "expired"), changed)
+
+    def test_expiry_with_partial_position_flags_not_archives(self):
+        # Item 4: an expiring line limit whose order is partially
+        # filled must NOT be archived. The remainder is cancelled
+        # (WOULD, dry-run) so it cannot fill further, the partial is
+        # reported, and the setup stays watching with a NEEDS AGENT
+        # flag. The partial position is NOT auto-closed.
+        self.write_setup(ll_setup_file(
+            order_id="ord-1", line_limit_price=47000.0,
+            created="2026-12-06T10:00:00-08:00"))
+        self.checker_mock = {
+            "btc-long-ll": ll_checker_out(47000.0, 48000.0),
+        }
+        self.venue_mock = dict(VENUE_ACCOUNT)
+        self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
+            "code": 0, "data": {"status": "PART_FILLED", "qty": "0.02",
+                                "tradeQty": "0.01"}}
+        handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
+        actions = [a["action"] for a in handoff["dry_run_actions"]]
+        cancels = [a for a in actions if a.startswith("cancel order")]
+        self.assertEqual(len(cancels), 1)
+        self.assertIn("ord-1", cancels[0])
+        self.assertIn("max_wait expiry (partial fill; remainder)",
+                      cancels[0])
+        # Flagged NEEDS AGENT (handoff error) and in the report's
+        # ERROR section, not as a SKIP Expired.
+        self.assertEqual(len(handoff["errors"]), 1)
+        self.assertEqual(handoff["errors"][0]["setup_id"], "btc-long-ll")
+        self.assertIn("NEEDS AGENT", handoff["errors"][0]["detail"])
+        report = handoff["report"] or ""
+        self.assertIn("**ERROR:** BTC long", report)
+        self.assertIn("Partial position exists", report)
+        self.assertNotIn("Reason: Expired", report)
+        # Not expired: no status change, file still in the setups
+        # dir (not archived).
+        changed = [(c["setup_id"], c["old_status"], c["new_status"])
+                   for c in handoff["setups_changed"]]
+        self.assertNotIn(("btc-long-ll", "watching", "expired"), changed)
+        self.assertTrue(os.path.exists(os.path.join(
+            self.bitunix_dir, "btc-long-ll.json")))
 
     def test_placement_guard_past_target(self):
         # Now price already at/beyond the target: close as
@@ -643,21 +688,18 @@ class MonitorLineLimitTest(unittest.TestCase):
             handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
         finally:
             monitor._BROKER_MOCK = old
-        # The check read the account and set both values (they differ
-        # from the setup's declared 10x ISOLATED).
+        # The check read the account; in dry-run the changes are
+        # recorded as WOULD actions, not POSTed (Item 5: dry-run must
+        # not mutate live leverage/margin mode).
         reads = [c for c in signer.calls
                  if c[0] == "GET" and "get_leverage_margin_mode" in c[1]]
         self.assertEqual(len(reads), 1)
-        mode = signer.posts("change_margin_mode")
-        self.assertEqual(len(mode), 1)
-        self.assertEqual(mode[0][3]["marginMode"], "ISOLATED")
-        self.assertEqual(mode[0][3]["symbol"], "BTCUSDT")
-        lev = signer.posts("change_leverage")
-        self.assertEqual(len(lev), 1)
-        self.assertEqual(lev[0][3]["leverage"], 10)
-        self.assertEqual(lev[0][3]["symbol"], "BTCUSDT")
+        self.assertEqual(signer.posts("change_margin_mode"), [])
+        self.assertEqual(signer.posts("change_leverage"), [])
         # Placement still proceeds (dry-run place action recorded).
         actions = [a["action"] for a in handoff["dry_run_actions"]]
+        self.assertIn("set margin mode to ISOLATED", actions)
+        self.assertIn("set leverage to 10", actions)
         placed = [a for a in actions if a.startswith("place limit order")]
         self.assertEqual(len(placed), 1)
         self.assertIn("@ 47000.0 GTC", placed[0])
@@ -691,11 +733,15 @@ class MonitorLineLimitTest(unittest.TestCase):
                 checker_mock=self.checker_mock, venue_mock=self.venue_mock)
         finally:
             monitor._BROKER_MOCK = old
-        lev = signer.posts("change_leverage")
-        self.assertEqual(len(lev), 1)
-        self.assertEqual(lev[0][3]["leverage"], 5)
+        # Dry-run: the leverage change is recorded as a WOULD action,
+        # not POSTed (Item 5); the margin mode already matches, so no
+        # WOULD action for it. Placement still proceeds.
+        self.assertEqual(signer.posts("change_leverage"), [])
         self.assertEqual(signer.posts("change_margin_mode"), [])
         actions = [a["action"] for a in handoff["dry_run_actions"]]
+        self.assertIn("set leverage to 5", actions)
+        self.assertEqual(len([a for a in actions
+                              if a.startswith("set margin mode")]), 0)
         self.assertEqual(len([a for a in actions
                               if a.startswith("place limit order")]), 1)
 

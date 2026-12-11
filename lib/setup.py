@@ -118,8 +118,17 @@ def max_wait_expired(setup, now):
 # --- Setup file IO ---------------------------------------------------------
 
 def load_setup(path):
+    """Load a setup file as a dict. A file that parses to JSON but is
+    not an object (a list, a string, a number, null) is not a setup:
+    raise SetupError instead of returning it, so a bad file is flagged
+    and skipped by the run loop instead of crashing the whole run
+    (Item 1)."""
     with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise SetupError(
+            "setup file %s is not a JSON object" % path)
+    return data
 
 
 def save_setup(path, setup, dry_run):

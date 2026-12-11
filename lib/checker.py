@@ -18,7 +18,7 @@ import os
 import subprocess
 
 import instrument
-from setup import SetupError, parse_iso
+from setup import SetupError, load_setup, parse_iso
 
 # Checker paths come from the instrument (derived from lib/'s location,
 # the same live-layout paths as before); kept as names for callers.
@@ -39,8 +39,10 @@ def run_checker(venue, setup_path, anchor_check=False, checker_mock=None):
     ctx.checker_mock), returns the canned output for this setup id
     instead."""
     if checker_mock is not None:
-        with open(setup_path, "r", encoding="utf-8") as f:
-            sid = json.load(f).get("id") or os.path.basename(setup_path)[:-5]
+        # load_setup validates: a file that is not a JSON object
+        # raises SetupError (Item 1), never an AttributeError.
+        sid = load_setup(setup_path).get("id") or os.path.basename(
+            setup_path)[:-5]
         # An anchor-check run looks up "<id>:anchor-check" first, then the
         # plain id (a mock may not distinguish the two runs).
         key = sid + ":anchor-check" if anchor_check else sid

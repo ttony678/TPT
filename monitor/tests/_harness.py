@@ -282,8 +282,8 @@ class FakeBroker:
     def place_market(self, ctx, setup):
         return self._place("place_market", ctx, setup)
 
-    def place_limit(self, ctx, setup, price):
-        return self._place("place_limit", ctx, setup, price)
+    def place_limit(self, ctx, setup, price, qty=None):
+        return self._place("place_limit", ctx, setup, price, qty)
 
     def cancel_order(self, ctx, setup, order_id, reason):
         self.calls.append(("cancel_order", order_id, reason))

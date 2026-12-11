@@ -158,6 +158,48 @@ def old_order_state(ctx, setup, oid):
     return "gone"
 
 
+def order_filled_qty(detail, venue):
+    """Filled quantity from an order-detail dict, or None when it
+    cannot be determined. Bitunix get_order_detail returns `tradeQty`
+    (the fill amount); IBKR returns `filled`. A missing or
+    unparseable value is None: the caller must not guess a fill from
+    it (fail closed, Item 3)."""
+    if not isinstance(detail, dict):
+        return None
+    raw = detail.get("filled") if venue == "ibkr" else detail.get("tradeQty")
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def is_partial_fill(detail, setup):
+    """True when the order detail shows a partial fill: the status is
+    PART_FILLED / partiallyfilled, or the filled quantity is between
+    0 and the setup size. A fully filled order (filled == size) is
+    not partial; an undeterminable quantity is not claimed partial
+    either (the caller refuses to move on an undeterminable fill)."""
+    if not isinstance(detail, dict):
+        return False
+    venue = setup.get("venue")
+    status = (detail.get("status") or "")
+    if venue == "ibkr":
+        if status.lower() == "partiallyfilled":
+            return True
+    elif status == "PART_FILLED":
+        return True
+    filled = order_filled_qty(detail, venue)
+    size = setup.get("size")
+    if filled is None or size is None:
+        return False
+    try:
+        return 0 < filled < float(size)
+    except (TypeError, ValueError):
+        return False
+
+
 def pairing_check(ctx, setup, checker_out):
     """Pairing check (§4 entry flow step 2): chart_feed must match the
     class's bar source and anchor_check must match each anchor price to an
@@ -584,7 +626,13 @@ def move_limit(ctx, setup, price):
     (LineLimitEntry.adjust) has already decided the price differs.
     Returns a PlacementResult (status "watching" on success,
     "in_trade" when the old order already filled,
-    "closed_past_target" when the new price is past the target)."""
+    "closed_past_target" when the new price is past the target). A
+    partially filled order moves at the UNFILLED REMAINDER only, so
+    total exposure never exceeds the setup size (Item 3); when the
+    filled quantity cannot be determined, the move is refused
+    (NEEDS AGENT), and when the new price is past the target with a
+    partial position, the setup is not closed past-target (the
+    partial would be orphaned) but flagged instead."""
     sid = setup["id"]
     oid = setup.get("order_id")
     brk = broker_for_setup(ctx, setup)
@@ -597,10 +645,43 @@ def move_limit(ctx, setup, price):
         return PlacementResult(False, "in_trade")
     # 2. Account state BEFORE touching the live order.
     brk.ensure_account(ctx, setup)
-    # 3. TP guard on the NEW limit price, not the current price. On
+    # 3. Partial fill: size the re-place to the unfilled remainder,
+    #    so total exposure never exceeds the setup size (Item 3). The
+    #    filled quantity comes from the exchange order detail; when it
+    #    cannot be determined on a partially filled order, refuse to
+    #    move and flag NEEDS AGENT (fail closed, never guess).
+    qty = None  # full setup size
+    partial = False
+    if state == "live":
+        detail = brk.order_detail(oid)
+        if is_partial_fill(detail, setup):
+            partial = True
+            filled = order_filled_qty(detail, setup["venue"])
+            size = setup.get("size")
+            if filled is None or size is None:
+                raise SetupError(
+                    "cannot determine filled quantity for order %s; "
+                    "refusing to move the line limit (NEEDS AGENT)" % oid)
+            remainder = float(size) - filled
+            if remainder <= 0:
+                return PlacementResult(False, "in_trade")
+            qty = remainder
+            setup["filled_qty"] = filled
+            ctx.log("%s: partially filled %s of %s; moving remainder %s"
+                    % (sid, filled, size, remainder))
+    # 4. TP guard on the NEW limit price, not the current price. On
     #    refusal the old order is cancelled as part of closing, so
     #    no stale order is left resting.
     if price_past_target(setup, price):
+        if partial:
+            # A partial position exists: closing past-target would
+            # archive the setup and orphan it (Item 4's invariant).
+            # Leave the old order resting and flag it; a human
+            # decides what to do with the partial position.
+            raise SetupError(
+                "partial position exists (filled %s of %s); not closing "
+                "past-target (NEEDS AGENT)"
+                % (setup.get("filled_qty"), setup.get("size")))
         if state == "live":
             try:
                 brk.cancel_order(ctx, setup, oid, "past target; closing")
@@ -612,8 +693,9 @@ def move_limit(ctx, setup, price):
                 return PlacementResult(False, status)
         return PlacementResult(False, _close_past_target(ctx, setup, price),
                                current=price)
-    # 4. Cancel the old order (verified by the Broker), then re-place
-    #    at the new price.
+    # 5. Cancel the old order (verified by the Broker), then re-place
+    #    at the new price, sized to the unfilled remainder when the
+    #    old order was partially filled (qty None = full setup size).
     if state == "live":
         try:
             brk.cancel_order(ctx, setup, oid,
@@ -626,7 +708,7 @@ def move_limit(ctx, setup, price):
             return PlacementResult(False, status)
     try:
         entry_id, _tp = split_entry_result(
-            brk.place_limit(ctx, setup, price=price))
+            brk.place_limit(ctx, setup, price=price, qty=qty))
     except (RuntimeError, SetupError) as e:
         setup.pop("order_id", None)
         setup.pop("line_limit_price", None)
@@ -730,6 +812,16 @@ def check_order_fill(ctx, setup, oid, label, checker_out):
                                 % status)
             ctx.main_notes.append("%s %s order %s" % (sid, label, status))
             return "trigger_failed"
+        if status == "partiallyfilled":
+            # A partial fill is still watching, but the fill is
+            # recorded on the setup so the position is tracked, not
+            # invisible (Item 3).
+            filled = order_filled_qty(st, venue)
+            if filled is not None:
+                setup["filled_qty"] = filled
+                ctx.log("%s: partially filled %s of %s"
+                        % (sid, filled, setup.get("size")))
+            return "watching"
         return "watching"
     detail = brk.order_detail(oid)
     status = detail.get("status") or ""
@@ -740,4 +832,14 @@ def check_order_fill(ctx, setup, oid, label, checker_out):
                             "Limit order cancelled on the exchange; no auto-retry")
         ctx.main_notes.append("%s %s order cancelled" % (sid, label))
         return "trigger_failed"
+    if status == "PART_FILLED":
+        # A partial fill is still watching, but the fill is recorded
+        # on the setup so the position is tracked, not invisible
+        # (Item 3). The move sizes its re-place to the remainder.
+        filled = order_filled_qty(detail, venue)
+        if filled is not None:
+            setup["filled_qty"] = filled
+            ctx.log("%s: partially filled %s of %s"
+                    % (sid, filled, setup.get("size")))
+        return "watching"
     return "watching"
