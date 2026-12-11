@@ -25,6 +25,7 @@ from _harness import (FakeBroker, RecordingSigner, bitunix_broker,  # noqa: E402
 import test_entry_refactor as ter  # noqa: E402  (shared setup/checker builders)
 
 monitor = load_monitor()
+import entry  # noqa: E402  (Dec 10 Entry abstraction; lib/ on sys.path via monitor)
 import placement  # noqa: E402  (lib/placement.py)
 import setup as store  # noqa: E402  (lib/setup.py)
 
@@ -314,6 +315,163 @@ class MoveLimitTests(unittest.TestCase):
         self.assertEqual(s["entry_attempts"], 1)
         self.assertTrue(ctx.error_items[0]["reason"].startswith(
             "Line-limit re-place failed (attempt 1 of 3)"))
+
+
+class MoveLimitReplacementTests(unittest.TestCase):
+    """Line-limit replacement (Dec 10, polymorphic replacement): the
+    bar-roll move's own guard set, not run_entry_guards'. The TP
+    guard measures the NEW limit price; a resting order is expected,
+    not a duplicate; there is no cap check; a filled old order means
+    in_trade."""
+
+    def test_resting_order_does_not_block_move(self):
+        # Case 1: the idempotency false-refusal. A resting order
+        # (NEW_) is expected on a move, not a duplicate: the XRP
+        # short's limit resting at 0.7832 moves to the new line
+        # value 0.7810.
+        s = ter.ll_setup(id="xrp-short-ll", direction="short",
+                         symbol="XRPUSDT", size=64, size_unit="XRP",
+                         target=0.767, order_id="xrp-1",
+                         line_limit_price=0.7832)
+        fb = FakeBroker(place_result="xrp-2")
+        ctx = ctx_with(fb, setup=s)
+        res = placement.move_limit(ctx, s, 0.7810)
+        self.assertEqual((res.placed, res.status), (True, "watching"))
+        self.assertEqual((s["order_id"], s["line_limit_price"]),
+                         ("xrp-2", 0.7810))
+        names = fb.names()
+        self.assertLess(names.index("cancel_order"),
+                        names.index("place_limit"))
+        self.assertIn("xrp-short-ll line-limit moved to 0.781",
+                      ctx.main_notes)
+
+    def test_new_price_past_target_closes_and_cancels(self):
+        # Case 2: the new line value (0.7660) is past the TP (0.767)
+        # for a short: the setup closes past-target and the old
+        # order is cancelled, none left resting.
+        s = ter.ll_setup(id="xrp-short-ll", direction="short",
+                         symbol="XRPUSDT", size=64, size_unit="XRP",
+                         target=0.767, order_id="xrp-1",
+                         line_limit_price=0.7832)
+        fb = FakeBroker(place_result="xrp-2")
+        ctx = ctx_with(fb, setup=s)
+        res = placement.move_limit(ctx, s, 0.7660)
+        self.assertEqual((res.placed, res.status),
+                         (False, "closed_past_target"))
+        self.assertIn("cancel_order", fb.names())
+        self.assertEqual(fb.order_details["xrp-1"]["status"], "CANCELED")
+        self.assertNotIn("place_limit", fb.names())
+        self.assertEqual(ctx.skipped[0]["reason"], "TP exceeded")
+        self.assertEqual(ctx.skipped[0]["current"], 0.7660)
+        self.assertIn("xrp-short-ll past target; closed", ctx.main_notes)
+
+    def test_current_price_past_target_does_not_block_move(self):
+        # Case 3: the placement-guard price mismatch. Current price
+        # 0.7650 is past the TP (0.767), but the new line value
+        # 0.7810 is still valid for a short: the move proceeds.
+        # Driven through the Entry so the current price is actually
+        # present (move_limit itself never reads it).
+        s = ter.ll_setup(id="xrp-short-ll", direction="short",
+                         symbol="XRPUSDT", size=64, size_unit="XRP",
+                         target=0.767, order_id="xrp-1",
+                         line_limit_price=0.7832)
+        fb = FakeBroker(place_result="xrp-2")
+        ctx = ctx_with(fb, setup=s)
+        out = ter.checker_out("no_trigger", 0.7650,
+                              line_limit_price=0.7810)
+        status = entry.LineLimitEntry().watch(ctx, s, out)
+        self.assertEqual(status, "watching")
+        self.assertEqual((s["order_id"], s["line_limit_price"]),
+                         ("xrp-2", 0.7810))
+        self.assertEqual(ctx.skipped, [])
+        self.assertIn("place_limit", fb.names())
+
+    def test_move_proceeds_at_cap(self):
+        # Case 4: no cap check on a move. The venue is at 10/10,
+        # but the move opens no new position, so it proceeds.
+        s = ter.ll_setup(order_id="ll-1", line_limit_price=47000.0)
+        fb = FakeBroker(place_result="ll-2")
+        ctx = ctx_with(fb, setup=s)
+        ctx.in_trade_count["bitunix"] = placement.MAX_POSITIONS_PER_VENUE
+        res = placement.move_limit(ctx, s, 47250.0)
+        self.assertEqual((res.placed, res.status), (True, "watching"))
+        self.assertEqual(s["order_id"], "ll-2")
+        self.assertEqual(ctx.skipped, [])
+
+    def test_filled_old_order_is_in_trade_no_move(self):
+        # Case 5: the old order already filled: no move, the setup
+        # is in_trade (the fill itself is recorded by detect_fill,
+        # which runs before the move).
+        s = ter.ll_setup(order_id="ll-1", line_limit_price=47000.0)
+        fb = FakeBroker(order_details={"ll-1": {"status": "FILLED"}})
+        ctx = ctx_with(fb, setup=s)
+        res = placement.move_limit(ctx, s, 47250.0)
+        self.assertEqual((res.placed, res.status), (False, "in_trade"))
+        self.assertEqual(s["order_id"], "ll-1")
+        self.assertNotIn("cancel_order", fb.names())
+        self.assertNotIn("place_limit", fb.names())
+
+
+class ReplaceLimitTests(unittest.TestCase):
+    """Plain-limit replacement (Dec 10, polymorphic replacement):
+    the retry / re-place path for a fixed `limit_price`. The TP guard
+    measures the fixed price; idempotency is adapted (refuse only
+    when a live order is actually still resting); the cap applies."""
+
+    def test_no_live_order_proceeds_with_fixed_price_guard(self):
+        # Case 6: no live order, the re-place proceeds. The TP guard
+        # measures the FIXED limit price (47000, valid), not the
+        # current price (50100, past the target for a long): the
+        # current price being past the target does not block a limit
+        # whose fill price is still valid.
+        s = ter.limit_setup()
+        fb = FakeBroker(place_result="o-2")
+        ctx = ctx_with(fb, setup=s)
+        res = placement.replace_limit(
+            ctx, s, ter.checker_out("no_trigger", 50100.0))
+        self.assertEqual((res.placed, res.status), (True, "watching"))
+        self.assertEqual(s["order_id"], "o-2")
+        self.assertIn("btc-long-limit limit order placed @ 47000.0",
+                      ctx.main_notes)
+        # And the cap still applies to a re-place: at 10/10 it is
+        # refused, placing nothing.
+        s2 = ter.limit_setup()
+        ctx2 = ctx_with(FakeBroker(), setup=s2)
+        ctx2.in_trade_count["bitunix"] = placement.MAX_POSITIONS_PER_VENUE
+        res2 = placement.replace_limit(
+            ctx2, s2, ter.checker_out("no_trigger", 47500.0))
+        self.assertEqual((res2.placed, res2.status), (False, "watching"))
+        self.assertEqual(ctx2.skipped[0]["reason"], "At cap (10/10)")
+        self.assertNotIn("order_id", s2)
+
+    def test_live_order_still_resting_refused(self):
+        # Case 7: adapted idempotency. A live order is still
+        # resting, so the re-place is refused and the setup stays
+        # watching with the order untouched.
+        s = ter.limit_setup(order_id="o-9")
+        fb = FakeBroker(order_details={"o-9": {"status": "NEW_"}})
+        ctx = ctx_with(fb, setup=s)
+        res = placement.replace_limit(
+            ctx, s, ter.checker_out("no_trigger", 47500.0))
+        self.assertEqual((res.placed, res.status), (False, "watching"))
+        self.assertEqual(s["order_id"], "o-9")
+        self.assertNotIn("place_limit", fb.names())
+        self.assertNotIn("ensure_account", fb.names())
+
+    def test_fixed_price_past_target_closes(self):
+        # Case 8: the FIXED limit price (51000) is past the target
+        # (50000) for a long: refused, the setup closes past-target.
+        # The current price (48000) is NOT past the target, proving
+        # the guard measures the fixed price.
+        s = ter.limit_setup(limit_price=51000.0)
+        ctx = ctx_with(FakeBroker(), setup=s)
+        res = placement.replace_limit(
+            ctx, s, ter.checker_out("no_trigger", 48000.0))
+        self.assertEqual((res.placed, res.status),
+                         (False, "closed_past_target"))
+        self.assertEqual(ctx.skipped[0]["reason"], "TP exceeded")
+        self.assertEqual(ctx.skipped[0]["current"], 51000.0)
+        self.assertNotIn("order_id", s)
 
 
 class FillTests(unittest.TestCase):

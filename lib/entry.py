@@ -1,9 +1,12 @@
 """Entry abstraction (Dec 10): one way a setup gets into a position.
 
 Each entry type is a class behind one interface (watch / place / adjust /
-detect_fill). The monitor routes a watching/trigger_retry setup to
+detect_fill / replace). The monitor routes a watching/trigger_retry setup to
 `entry_for(setup).watch(ctx, setup, checker_out)` instead of branching on
-entry type.
+entry type. Replacement (Dec 10) is polymorphic: each limit entry type
+defines its own replace, with its own guard set (a plain limit re-places
+after the order is gone; a line limit moves on a new bar); trigger
+entries have no replacement.
 
 Entry keeps the STRATEGY: which price to place at (a market order on a
 fired close trigger, the fixed `limit_price`, the checker's
@@ -43,6 +46,14 @@ class Entry:
 
     def detect_fill(self, ctx, setup, checker_out):
         raise NotImplementedError
+
+    def replace(self, ctx, setup, checker_out=None):
+        """Replace this entry's resting order (Dec 10, polymorphic
+        replacement). Each limit entry type defines its own
+        replacement, with its own guard set; trigger entries have no
+        replacement (they place once when the trigger fires)."""
+        raise NotImplementedError(
+            "entry type %r has no replacement" % (self.entry_type,))
 
 
 class TriggerEntry(Entry):
@@ -110,12 +121,18 @@ class PlainLimitEntry(Entry):
         return self.detect_fill(ctx, setup, checker_out)
 
     def place(self, ctx, setup, checker_out=None):
-        """A LIMIT at the setup's fixed limit_price, through Placement."""
-        if checker_out is None:
-            checker_out = checker_runner.run_checker_cached(
-                ctx, setup["venue"], setup["id"])
-        return placement.place(ctx, setup, checker_out,
-                               price=setup["limit_price"]).status
+        """A LIMIT at the setup's fixed limit_price, through its
+        REPLACEMENT (the monitor retry / re-place path): the
+        replacement guards (TP on the fixed price, adapted
+        idempotency, cap, account state), not the first-placement
+        guards. Creation still places through placement.place
+        (bin/place.py)."""
+        return self.replace(ctx, setup, checker_out)
+
+    def replace(self, ctx, setup, checker_out=None):
+        """The plain-limit replacement: re-place after the order is
+        gone, through Placement."""
+        return placement.replace_limit(ctx, setup, checker_out).status
 
     def detect_fill(self, ctx, setup, checker_out=None):
         """Order status through Placement; the checker runs only on a
@@ -162,7 +179,13 @@ class LineLimitEntry(Entry):
         stored_price = setup.get("line_limit_price")
         if stored_price is not None and round(stored_price, 4) == round(ll_price, 4):
             return "watching"
-        return placement.move_limit(ctx, setup, ll_price).status
+        return self.replace(ctx, setup, checker_out)
+
+    def replace(self, ctx, setup, checker_out):
+        """The line-limit replacement (the bar-roll move): cancel +
+        re-place at the checker's new line value, through Placement."""
+        return placement.move_limit(
+            ctx, setup, checker_out["line_limit_price"]).status
 
     def detect_fill(self, ctx, setup, checker_out):
         return placement.check_order_fill(ctx, setup, setup["order_id"],
