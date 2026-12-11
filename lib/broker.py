@@ -7,16 +7,21 @@ closing, reading positions/orders/fills, and enforcing account state.
 A setup resolves to an Instrument (for bars) AND a Broker (for
 execution). The future Entry abstraction places orders through a Broker.
 
-Only the monitor uses this module (the checkers never place orders).
+Only the monitor's components use this module (Placement, Position, and
+bin/place.py through Placement; the checkers never place orders).
 
-Transport is injected: BitunixBroker takes a `signer` callable (the
-monitor's bitunix_signer, SSH to hobby-vm /opt/bitunix/bitunix.py) and
-IBKRBroker takes `gateway` / `post_with_reply` callables (the monitor's
-ibkr_gateway wrappers, SSH to the hobby-vm gateway). Tests inject fake
-transports (or a fake Broker on the RunContext); nothing here opens a
-network connection itself.
+Transport is injected: BitunixBroker takes a `signer` callable (a
+lib/venue.py VenueClient's bitunix_signer, SSH to hobby-vm
+/opt/bitunix/bitunix.py) and IBKRBroker takes `gateway` /
+`post_with_reply` callables (the VenueClient's ibkr_gateway wrappers, SSH
+to the hobby-vm gateway). The monitor's RunContext passes its per-run
+VenueClient's transports (so the run's venue mock travels with the
+Broker). Tests inject fake transports (or a fake Broker on the
+RunContext); nothing here opens a network connection itself. With no
+transport passed, a Broker falls back to `ops.<transport name>` at call
+time.
 
-`ops` is the monitor module (pure helpers such as direction_of, stop_of,
+`ops` is the Store, lib/setup.py (pure helpers such as direction_of, stop_of,
 find_by_position_id, and the SetupError class), passed in so the order
 payloads, guards, and errors stay byte-identical to the pre-Broker code.
 
@@ -154,8 +159,9 @@ class BitunixBroker(Broker):
 
     def __init__(self, ops, instrument=None, signer=None):
         super().__init__(ops, instrument)
-        # Default transport: the monitor's bitunix_signer, resolved at call
-        # time (so the monitor's venue-mock hook keeps working).
+        # Default transport (no signer injected): ops.bitunix_signer,
+        # resolved at call time. The monitor always injects its run's
+        # VenueClient signer.
         self.signer = signer or (lambda *a, **k: ops.bitunix_signer(*a, **k))
 
     # --- raw reads ---
@@ -736,9 +742,10 @@ BROKERS = {"bitunix": BitunixBroker, "ibkr": IBKRBroker}
 def broker_for(setup, instrument=None, ops=None, **transport):
     """Resolve a setup dict (and optionally its Instrument) to its Broker.
     Bitunix -> BitunixBroker, IBKR -> IBKRBroker. Raises ValueError for an
-    unknown venue. `ops` is the monitor module (helpers + SetupError);
+    unknown venue. `ops` is the Store, lib/setup.py (helpers + SetupError);
     `transport` passes signer / gateway / post_with_reply / sleep overrides
-    (tests). The Instrument is held for symbol/tick context only; the
+    (the monitor's RunContext passes its VenueClient transports; tests
+    pass fakes). The Instrument is held for symbol/tick context only; the
     Broker does not duplicate its symbol logic."""
     venue = setup.get("venue") if isinstance(setup, dict) else setup
     cls = BROKERS.get(venue)
@@ -747,5 +754,5 @@ def broker_for(setup, instrument=None, ops=None, **transport):
                          % (venue, (setup.get("id") if isinstance(setup, dict)
                                     else "?"), ", ".join(sorted(BROKERS))))
     if ops is None:
-        raise ValueError("broker_for needs ops (the monitor module)")
+        raise ValueError("broker_for needs ops (the Store, lib/setup.py)")
     return cls(ops, instrument=instrument, **transport)

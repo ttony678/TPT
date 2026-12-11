@@ -61,6 +61,8 @@ from _harness import (RecordingSigner, bitunix_broker, inject_broker, load_check
                       run_checker as harness_run_checker)
 
 monitor = load_monitor()
+import placement  # noqa: E402  (lib/placement.py)
+import setup as store  # noqa: E402  (lib/setup.py, the Store + Setup)
 import entry  # noqa: E402  (Dec 10 Entry abstraction; lib/ on sys.path via monitor)
 BITUNIX = load_checker("bitunix")
 
@@ -405,16 +407,16 @@ class MonitorLineLimitTest(unittest.TestCase):
             checker_mock=self.checker_mock, venue_mock=self.venue_mock)
 
     def test_entry_type_line_limit(self):
-        self.assertEqual(monitor.entry_type(ll_setup_file()), "line_limit")
+        self.assertEqual(store.entry_type(ll_setup_file()), "line_limit")
         # Existing types unchanged.
-        self.assertEqual(monitor.entry_type({"line": {}}), "line")
-        self.assertEqual(monitor.entry_type({"limit_price": 1.0}), "limit")
-        self.assertEqual(monitor.entry_type({"trigger_price": 1.0}), "price")
-        self.assertEqual(monitor.entry_type({}), "market")
+        self.assertEqual(store.entry_type({"line": {}}), "line")
+        self.assertEqual(store.entry_type({"limit_price": 1.0}), "limit")
+        self.assertEqual(store.entry_type({"trigger_price": 1.0}), "price")
+        self.assertEqual(store.entry_type({}), "market")
 
     def test_entry_type_multiple_raises(self):
-        with self.assertRaises(monitor.SetupError):
-            monitor.entry_type({"line": {}, "line_limit": {}})
+        with self.assertRaises(store.SetupError):
+            store.entry_type({"line": {}, "line_limit": {}})
 
     def test_placement_at_line_value(self):
         self.write_setup(ll_setup_file())
@@ -737,7 +739,7 @@ class LineLimitReplaceTest(unittest.TestCase):
         # place_bitunix_limit is gone, Dec 10) has the same required
         # argument. TypeError fires before any transport call.
         with self.assertRaises(TypeError):
-            monitor.broker_for_setup(ctx, setup).place_limit(ctx, setup)
+            placement.broker_for_setup(ctx, setup).place_limit(ctx, setup)
 
     def test_cancel_verify_raises_when_cancel_does_not_take(self):
         # The cancel-verify step (item 11): if the order detail still

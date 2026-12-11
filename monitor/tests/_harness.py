@@ -20,7 +20,10 @@ hand patching leaked state when a test errored before restoring.
   error JSON); anchor_check accepts 0 or 1 (anchor_ok / refused).
 - make_ctx(now=None, dry_run=True, **overrides): a real
   monitor.RunContext with bitunix_defaults={}, setup_paths={},
-  ibkr_paused=False, and both venues ok (real VenueStatus objects).
+  ibkr_paused=False, and both venues ok (real health.VenueStatus
+  objects).
+- load_lib(name): a lib/ module (the monitor split's components:
+  setup, checker, health, placement, exit, position, report, ...).
 - RecordingSigner: one fake bitunix_signer. Records every call;
   returns canned account state for get_leverage_margin_mode, NEW_
   for an order detail until a cancel (then CANCELED, the
@@ -125,8 +128,9 @@ def make_ctx(now=None, dry_run=True, **overrides):
     ctx.bitunix_defaults = {}
     ctx.setup_paths = {}
     ctx.ibkr_paused = False
-    ctx.venues = {"bitunix": monitor.VenueStatus("bitunix"),
-                  "ibkr": monitor.VenueStatus("ibkr")}
+    health = load_lib("health")
+    ctx.venues = {"bitunix": health.VenueStatus("bitunix"),
+                  "ibkr": health.VenueStatus("ibkr")}
     for key, value in overrides.items():
         setattr(ctx, key, value)
     return ctx
@@ -177,6 +181,15 @@ class RecordingSigner:
         return -1
 
 
+def load_lib(name):
+    """A lib/ module (lib/ is on sys.path once monitor is loaded), e.g.
+    load_lib("setup") for the Store + Setup, load_lib("report") for the
+    Reporter (Dec 10 monitor split)."""
+    load_monitor()
+    import importlib
+    return importlib.import_module(name)
+
+
 # --- Broker fakes (Dec 10, Broker abstraction) -------------------------------
 
 def load_broker_module():
@@ -189,8 +202,10 @@ def load_broker_module():
 def bitunix_broker(signer):
     """A real BitunixBroker on a fake transport (e.g. a RecordingSigner):
     the venue logic runs for real, nothing leaves the process."""
-    monitor = load_monitor()
-    return load_broker_module().BitunixBroker(monitor, signer=signer)
+    # The Brokers' `ops` is the Store (lib/setup.py) since the monitor
+    # split (Dec 10); it was the monitor module before.
+    return load_broker_module().BitunixBroker(load_lib("setup"),
+                                              signer=signer)
 
 
 def inject_broker(ctx, broker_obj, venue=None):
@@ -233,6 +248,7 @@ class FakeBroker:
         self.calls = []
         self._broker = load_broker_module()
         self._monitor = load_monitor()
+        self._store = load_lib("setup")
 
     def names(self):
         return [c[0] for c in self.calls]
@@ -282,7 +298,7 @@ class FakeBroker:
 
     def position_matches(self, setup, p):
         return self._broker.BitunixBroker.position_matches(
-            self._broker.BitunixBroker(self._monitor, signer=lambda *a, **k: {}),
+            self._broker.BitunixBroker(self._store, signer=lambda *a, **k: {}),
             setup, p)
 
     def find_position_for_entry(self, setup):
@@ -316,7 +332,7 @@ class FakeBroker:
     def ensure_account(self, ctx, setup):
         self.calls.append(("ensure_account", setup.get("id")))
         if self.account_error is not None:
-            raise self._monitor.SetupError(self.account_error)
+            raise self._store.SetupError(self.account_error)
 
     def account_id(self, ctx):
         self.calls.append(("account_id",))

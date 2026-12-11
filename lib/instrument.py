@@ -789,3 +789,39 @@ def instrument_for(setup, feed=None):
             "bar_source %r not supported for IBKR (Bitunix only)"
             % setup.get("bar_source"))
     return CMEInstrument(symbol, feed=feed)
+
+
+# --- Label wrappers (Dec 10, moved from bin/monitor.py) ---------------------
+# Thin delegations to the venue's Instrument class, used by the Reporter
+# (labels, units), the checker runner (checker path), and the setup
+# workflow (timeframes). They lived in the monitor until the monitor split.
+
+def instrument_class_for(venue):
+    """The Instrument class for a setup's venue. A venue other than
+    "ibkr" resolves to the crypto (Bitunix) instrument, exactly as the
+    old `"IBKR" if venue == "ibkr" else "Bitunix"` branches did; venue
+    validation (the monitor's process_setup) refuses an unknown venue
+    before this matters. Unlike instrument_class, it never raises."""
+    return INSTRUMENT_CLASSES.get(venue, CryptoInstrument)
+
+
+def checker_for(venue):
+    """The venue's checker script, from its instrument."""
+    return instrument_class_for(venue).checker_path()
+
+
+def venue_label(venue):
+    """'IBKR' or 'Bitunix' for the report, from the instrument."""
+    return instrument_class_for(venue).venue_label()
+
+
+def realized_unit(venue):
+    """'paper' (IBKR) or 'USDT' (Bitunix), from the instrument."""
+    return instrument_class_for(venue).realized_unit()
+
+
+def supported_timeframes(venue):
+    """Close-trigger timeframes the venue's instrument supports (crypto
+    30m/1h/4h/1d/1w; CME 30m/1h). Informational for the setup
+    workflow; the monitor does not refuse on it (see SKILL.md)."""
+    return instrument_class_for(venue).supported_timeframes()

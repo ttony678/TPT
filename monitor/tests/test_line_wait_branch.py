@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _harness import load_monitor, make_ctx
 
 monitor = load_monitor()
+import report as reporter  # noqa: E402  (lib/report.py, the Reporter; `report` is a local here)
 
 
 def utc(y, m, d, hh, mm):
@@ -74,7 +75,7 @@ class TestLineWaitStateLine(unittest.TestCase):
     def test_line_wait_state_line_no_at_price(self):
         # A line setup's WAIT item carries the trigger text, not @price.
         ctx = fake_ctx(utc(2026, 11, 28, 18, 1), waiting=[line_wait()])
-        report = monitor.render_report(ctx)
+        report = reporter.render_report(ctx)
         self.assertIn("**WAIT:** BTC short — 4h close below the line",
                       report)
         wait_line = report.split("**WAIT:**")[1].split("\n")[0]
@@ -83,14 +84,14 @@ class TestLineWaitStateLine(unittest.TestCase):
     def test_price_wait_state_line_unchanged(self):
         # A price entry still renders exactly as before.
         ctx = fake_ctx(utc(2026, 11, 28, 18, 1), waiting=[price_wait()])
-        report = monitor.render_report(ctx)
+        report = reporter.render_report(ctx)
         self.assertIn("**WAIT:** LTCUSDT long @45.57", report)
 
     def test_mixed_wait_state_line(self):
         # Price, limit, and line setups all list in the WAIT section.
         ctx = fake_ctx(utc(2026, 11, 28, 18, 1),
                        waiting=[price_wait(), line_wait()])
-        report = monitor.render_report(ctx)
+        report = reporter.render_report(ctx)
         self.assertIn(
             "**WAIT:** LTCUSDT long @45.57, BTC short — 4h close below the line",
             report)
@@ -100,7 +101,7 @@ class TestLineWaitBlock(unittest.TestCase):
     def test_line_wait_block_trigger_current_no_tp_no_exit(self):
         # No TP, no exit: header + Trigger + Current only. No Limit
         # line, no Status line, no line-value line.
-        block = monitor.render_block(line_wait(), "wait")
+        block = reporter.render_block(line_wait(), "wait")
         lines = block.splitlines()
         self.assertEqual(lines[0], "**BTC short — Bitunix (waiting)**")
         self.assertEqual(lines[1], "Trigger: 4h close below the line")
@@ -111,7 +112,7 @@ class TestLineWaitBlock(unittest.TestCase):
 
     def test_line_wait_block_with_tp_and_exit(self):
         # A line setup with a TP and an exit renders those lines.
-        block = monitor.render_block(
+        block = reporter.render_block(
             line_wait(tp=41.08, exit="1h close above 44.5"), "wait")
         lines = block.splitlines()
         self.assertEqual(lines[0], "**BTC short — Bitunix (waiting)**")
@@ -123,7 +124,7 @@ class TestLineWaitBlock(unittest.TestCase):
 
     def test_price_wait_block_unchanged(self):
         # A price entry's waiting block is exactly as before.
-        block = monitor.render_block(price_wait(), "wait")
+        block = reporter.render_block(price_wait(), "wait")
         lines = block.splitlines()
         self.assertEqual(lines[0], "**LTCUSDT long — Bitunix (waiting)**")
         self.assertEqual(lines[1], "Trigger: 4h close above 45.57")

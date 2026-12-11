@@ -1,0 +1,852 @@
+"""Reporter (Dec 10, 2026, monitor split step 2).
+
+All report rendering, split out of bin/monitor.py: the Format 1 report
+(render_report: health line, compact state lines, the Crypto Bar line,
+detail blocks), one detail block (render_block), the Bar line
+(run_bar_line, format_bar_window, the per-grid bar resolution), the
+20:01 heartbeat (heartbeat_line), the text helpers (trigger_text,
+exit_text, skip_trigger_text, fmt_num), and the collectors that add a
+setup's report entry to the run (collect_error, collect_skip, and the
+LIVE / EXIT / WAIT entry builders).
+
+Pure extraction: the report format is frozen (the user's rule), so the same
+run entries render the exact same string the monitor rendered before the
+split. tests/test_report_goldens.py pins it byte for byte against the
+pre-split output.
+"""
+
+import datetime as dt
+import os
+import re
+from zoneinfo import ZoneInfo
+
+import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
+from instrument import venue_label, realized_unit  # label wrappers
+from setup import PT
+
+HEARTBEAT_HOUR_PT = 20               # §4 Daily heartbeat: the 20:01 PT run
+HEARTBEAT_MINUTE_PT = 1
+ET = ZoneInfo("America/New_York")  # CME session grid (IBKR checker)
+
+
+# --- Text helpers ----------------------------------------------------------
+
+def fmt_num(x):
+    if x is None:
+        return "?"
+    if isinstance(x, float) and x == int(x):
+        return str(int(x))
+    return str(x)
+
+
+def signed_distance(current, level):
+    """Signed distance from current price to a level (§4 Details): positive =
+    the level is above the current price, negative = below it."""
+    return level - current
+
+
+def trigger_text(setup):
+    """The Trigger line for a waiting price-entry block (§4 Details):
+    '{timeframe} close {above/below} {trigger_price}' (mirrors exit_text)."""
+    direction = store.direction_of(setup)
+    word = "above" if direction == "long" else "below"
+    return "%s close %s %s" % (setup.get("timeframe", "?"), word,
+                               fmt_num(setup.get("trigger_price")))
+
+
+def exit_text(setup):
+    """The Exit line for a waiting block (§4 Details)."""
+    ex = setup.get("exit") or {}
+    if ex.get("price") is not None:
+        direction = store.direction_of(setup)
+        word = "below" if direction == "long" else "above"
+        return "%s close %s %s" % (ex.get("timeframe", "?"), word, ex["price"])
+    if ex.get("line") is not None:
+        direction = store.direction_of(setup)
+        word = "below" if direction == "long" else "above"
+        return "%s close %s the line" % (ex.get("timeframe", "?"), word)
+    return None
+
+
+def skip_trigger_text(setup):
+    """The Trigger line for a SKIP block (§4 SKIP): the setup's trigger
+    wording. Price entries reuse trigger_text; line entries read
+    '{timeframe} close {above/below} the line'; a market entry (no
+    trigger condition) reads 'Market entry'."""
+    etype = store.entry_type(setup)
+    if etype == "price":
+        return trigger_text(setup)
+    if etype == "line":
+        direction = store.direction_of(setup)
+        word = "above" if direction == "long" else "below"
+        return "%s close %s the line" % (setup.get("timeframe", "?"), word)
+    if etype == "line_limit":
+        return "%s limit on the line" % setup.get("timeframe", "?")
+    return "Market entry"
+
+
+def thesis_exit_too_tight(direction, exit_price, invalidation_level):
+    """The thesis-exit guard (Dec 3, §9): a thesis exit is too tight
+    when it fires before price reaches the structural invalidation
+    level the user named for the trade. A long exit fires on a close below
+    the level, so an exit above the invalidation is tighter; a short
+    exit fires on a close above the level, so an exit below the
+    invalidation is tighter. An exit at or beyond the invalidation
+    level is not too tight. The guard compares against levels the user
+    names (an FVG top, a large-bodied-bar open, a wick-rejection
+    cluster); it never invents a level from a formula. Returns True
+    when the exit is tighter than the invalidation."""
+    direction = (direction or "long").lower()
+    if direction == "long":
+        return float(exit_price) > float(invalidation_level)
+    return float(exit_price) < float(invalidation_level)
+
+
+# --- Bar line ----------------------------------------------------------------
+
+_BAR_RANK = {"30m": 1, "1h": 2, "4h": 3, "1d": 4, "1w": 5}
+
+
+_WEEKDAYS = {"Mon": 0, "Tue": 1, "Wed": 2, "Thu": 3, "Fri": 4, "Sat": 5, "Sun": 6}
+
+
+_MONTHS = {"Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+           "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12}
+
+
+def parse_window_end(window, now_pt):
+    """The end of a report_bar window string as an aware PT datetime.
+
+    Window forms: '8:00 AM - 8:30 AM' (same day, times only),
+    '4:00 PM - 4:00 PM' (multi-day, times only; the end is the most
+    recent matching time at or before now_pt), '11/22-29, 4PM'
+    (1w, numeric dates, no spaces around the dash or before AM/PM;
+    the end is Nov 29 4PM), '11/29-12/6, 4PM' (1w spanning months).
+    The end is the bar's close time. The day is resolved against
+    now_pt (the run time): the end is the most recent matching
+    day/time at or before now_pt, or the explicit date for a 1w
+    window. Returns None when the window is unparseable. (The
+    3-letter day abbreviations were dropped Nov 28, the user's word, and
+    1w went numeric with the time once, ':00' dropped, and the spaces
+    around the dash and before AM/PM dropped, Nov 28, the user's word.)"""
+    if not window:
+        return None
+    # New 1w form (no spaces around the dash or before AM/PM):
+    # '11/22-29, 4PM' or '11/29-12/6, 4PM'.
+    w1 = re.match(r"^(\d{1,2})/(\d{1,2})-(\d{1,2}(?:/\d{1,2})?), "
+                  r"(\d{1,2})(?::(\d{2}))? ?(AM|PM)$", window.strip())
+    if w1:
+        open_month = int(w1.group(1))
+        open_day = int(w1.group(2))
+        close_s = w1.group(3)
+        hh = int(w1.group(4))
+        mm = int(w1.group(5)) if w1.group(5) is not None else 0
+        ampm = w1.group(6)
+        if ampm == "PM" and hh != 12:
+            hh += 12
+        if ampm == "AM" and hh == 12:
+            hh = 0
+        if "/" in close_s:
+            cm, cd = close_s.split("/", 1)
+            month, day = int(cm), int(cd)
+        else:
+            day = int(close_s)
+            month = open_month
+            if day < open_day:
+                month += 1
+                if month > 12:
+                    month = 1
+        try:
+            end_dt = dt.datetime(now_pt.year, month, day, hh, mm, tzinfo=PT)
+        except ValueError:
+            return None
+        if end_dt > now_pt:
+            try:
+                end_dt = dt.datetime(now_pt.year - 1, month, day, hh, mm, tzinfo=PT)
+            except ValueError:
+                return None
+        return end_dt
+    if " - " not in window:
+        return None
+    start_s, end_s = window.rsplit(" - ", 1)
+    end_s = end_s.strip()
+    start_s = start_s.strip()
+    # The time is the tail of the end side; minutes are optional and
+    # the space before AM/PM is optional ('4PM' for 1w, '4:00 PM'
+    # otherwise).
+    tm = re.search(r"(\d{1,2})(?::(\d{2}))? ?(AM|PM)$", end_s)
+    if not tm:
+        return None
+    hh = int(tm.group(1))
+    mm = int(tm.group(2)) if tm.group(2) is not None else 0
+    ampm = tm.group(3)
+    if ampm == "PM" and hh != 12:
+        hh += 12
+    if ampm == "AM" and hh == 12:
+        hh = 0
+    # The date part is whatever precedes the time (trailing comma off).
+    date_s = end_s[:tm.start()].strip().rstrip(",").strip()
+
+    def explicit_date(month, day):
+        # A date in now_pt's year, stepping back a year if it is in
+        # the future.
+        try:
+            end_dt = dt.datetime(now_pt.year, month, day, hh, mm, tzinfo=PT)
+        except ValueError:
+            return None
+        if end_dt > now_pt:
+            try:
+                end_dt = dt.datetime(now_pt.year - 1, month, day, hh, mm, tzinfo=PT)
+            except ValueError:
+                return None
+        return end_dt
+
+    if not date_s:
+        # Time only (same-day or multi-day): the most recent matching
+        # time at or before now_pt.
+        base = now_pt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if base > now_pt:
+            base -= dt.timedelta(days=1)
+        return base
+    # Numeric month/day ('12/6', 1w spanning months).
+    dm = re.match(r"^(\d{1,2})/(\d{1,2})$", date_s)
+    if dm:
+        return explicit_date(int(dm.group(1)), int(dm.group(2)))
+    # Month abbreviation + day ('Nov 29', old 1w form).
+    mmatch = re.match(r"^(\w{3}) (\d{1,2})$", date_s)
+    if mmatch:
+        month = _MONTHS.get(mmatch.group(1))
+        if month is None:
+            return None
+        return explicit_date(month, int(mmatch.group(2)))
+    # Bare day ('29', 1w same month): the month comes from the start
+    # side ('11/22' or 'Nov 22').
+    if re.match(r"^\d{1,2}$", date_s):
+        day = int(date_s)
+        sm = re.match(r"^(\d{1,2})/(\d{1,2})", start_s)
+        if sm:
+            month = int(sm.group(1))
+            open_day = int(sm.group(2))
+        else:
+            sm = re.match(r"^(\w{3}) (\d{1,2})", start_s)
+            if not sm:
+                return None
+            month = _MONTHS.get(sm.group(1))
+            if month is None:
+                return None
+            open_day = int(sm.group(2))
+        if day < open_day:
+            # The close is in the next month.
+            month += 1
+            if month > 12:
+                month = 1
+        return explicit_date(month, day)
+    # Weekday ('Fri', old form): the most recent matching weekday/time
+    # at or before now_pt.
+    wd = _WEEKDAYS.get(date_s)
+    if wd is None:
+        return None
+    base = now_pt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    days_back = (base.weekday() - wd) % 7
+    cand = base - dt.timedelta(days=days_back)
+    if cand > now_pt:
+        cand -= dt.timedelta(days=7)
+    return cand
+
+
+FOUR_H_HOURS_ET = (18, 22, 2, 6, 10, 14)
+
+
+def _four_h_bucket_start_et(bar_start_et):
+    """Start of the CME 4h bucket containing this 1h bar (ET-aware).
+    Mirrors the IBKR checker's four_h_bucket_start. Buckets start at
+    18:00, 22:00, 02:00, 06:00, 10:00, 14:00 ET. A bar at 01:00 ET
+    belongs to the 22:00 bucket of the previous day."""
+    h = bar_start_et.hour
+    starts = sorted(FOUR_H_HOURS_ET)
+    day = bar_start_et.date()
+    for s in reversed(starts):
+        if h >= s:
+            return dt.datetime.combine(day, dt.time(s, 0), tzinfo=ET)
+    # Before 02:00 ET, the bucket started at 22:00 the previous day.
+    return dt.datetime.combine(day - dt.timedelta(days=1), dt.time(22, 0), tzinfo=ET)
+
+
+def _short_time(t):
+    """Clock time with ':00' dropped and no space before AM/PM
+    ('4PM', '10:30PM'). Used by the 1w window (Nov 28)."""
+    if t.minute == 0:
+        return t.strftime("%-I%p")
+    return t.strftime("%-I:%M%p")
+
+
+def format_bar_window(open_utc, close_utc, timeframe):
+    """PT window string for the monitor report's Crypto Bar line. Mirrors
+    the checkers' format_report_window. The 3-letter day abbreviations
+    are omitted (Nov 28) to keep the line short: the bar just
+    closed, so the end is the close instant and the start is the
+    interval before it. Bars show just the times, same-day or
+    multi-day ("1:30 PM - 2:00 PM", "4:00 PM - 4:00 PM"): there is
+    no day distinction in the output (the same-day branch and the
+    multi-day branch were identical, so there is one return).
+    1w is a special case (Nov 28): numeric dates, the time once
+    (the close time), ':00' dropped, no spaces around the dash or
+    before AM/PM. Same month: "11/22-29, 4PM". Different month:
+    "11/29-12/6, 4PM". (For a CME 1w the open time differs from the
+    close time, 3 PM vs 2 PM PT, and the open time is dropped; the
+    close time is the one that matters.) No " PT" suffix here;
+    run_bar_line appends it."""
+    o = open_utc.astimezone(PT)
+    c = close_utc.astimezone(PT)
+    if timeframe == "1w":
+        open_s = o.strftime("%m/%d")
+        if o.month == c.month and o.year == c.year:
+            close_s = c.strftime("%d")
+        else:
+            close_s = c.strftime("%m/%d")
+        return "%s-%s, %s" % (open_s, close_s, _short_time(c))
+    return "%s - %s" % (o.strftime("%-I:%M %p"),
+                        c.strftime("%-I:%M %p"))
+
+
+def _resolve_bar_btc(close_utc):
+    """Most significant timeframe whose bar closes at close_utc (crypto,
+    UTC grid, no halts). Mirrors the Bitunix checker's
+    resolve_report_bar_btc. Returns (timeframe, open_utc, close_utc).
+    Hierarchy 1w > 1d > 4h > 1h > 30m. 1w closes Monday 00:00 UTC,
+    1d closes 00:00 UTC, 4h closes 00:00/04:00/08:00/12:00/16:00/20:00
+    UTC, 1h on the hour, 30m otherwise."""
+    if close_utc.weekday() == 0 and close_utc.hour == 0 and close_utc.minute == 0:
+        return "1w", close_utc - dt.timedelta(days=7), close_utc
+    if close_utc.hour == 0 and close_utc.minute == 0:
+        return "1d", close_utc - dt.timedelta(days=1), close_utc
+    if close_utc.hour in (0, 4, 8, 12, 16, 20) and close_utc.minute == 0:
+        return "4h", close_utc - dt.timedelta(hours=4), close_utc
+    if close_utc.minute == 0:
+        return "1h", close_utc - dt.timedelta(hours=1), close_utc
+    return "30m", close_utc - dt.timedelta(minutes=30), close_utc
+
+
+def _resolve_bar_mes(close_utc):
+    """Most significant timeframe whose bar closes at close_utc (MES,
+    ET session grid). Mirrors the IBKR checker's resolve_report_bar_mes.
+    Returns (timeframe, open_utc, close_utc). Hierarchy 1w > 1d > 4h >
+    1h > 30m. 1w closes Friday 17:00 ET, 1d closes 17:00 ET, 4h closes
+    22:00/02:00/06:00/10:00/14:00/17:00 ET, 1h on the hour, 30m
+    otherwise. The 1d bar opens the previous day 18:00 ET; the 1w bar
+    opens Monday 18:00 ET; the 4h window is the bucket ending at the
+    close (the 14:00 ET bucket holds 3 bars, 14:00-17:00 ET)."""
+    close_et = close_utc.astimezone(ET)
+    if close_et.weekday() == 4 and close_et.hour == 17 and close_et.minute == 0:
+        open_et = (close_et - dt.timedelta(days=4)).replace(
+            hour=18, minute=0, second=0, microsecond=0)
+        return "1w", open_et.astimezone(dt.timezone.utc), close_utc
+    if close_et.hour == 17 and close_et.minute == 0:
+        open_et = (close_et - dt.timedelta(days=1)).replace(
+            hour=18, minute=0, second=0, microsecond=0)
+        return "1d", open_et.astimezone(dt.timezone.utc), close_utc
+    if close_et.hour in (22, 2, 6, 10, 14, 17) and close_et.minute == 0:
+        start_et = _four_h_bucket_start_et(close_et - dt.timedelta(minutes=1))
+        return "4h", start_et.astimezone(dt.timezone.utc), close_utc
+    if close_et.minute == 0:
+        return "1h", close_utc - dt.timedelta(hours=1), close_utc
+    return "30m", close_utc - dt.timedelta(minutes=30), close_utc
+
+
+def _venue_for_path(path):
+    """The venue a setup file path belongs to ("bitunix" or "ibkr"), or
+    None when it cannot be determined. The path is under
+    bitunix/setups, ibkr/setups, or a test dir's
+    bitunix/setups / ibkr/setups (or bitunix/ / ibkr/) subdir."""
+    for part in str(path).replace(os.sep, "/").split("/"):
+        if part == "bitunix" or part.endswith(".bitunix"):
+            return "bitunix"
+        if part == "ibkr" or part.endswith(".ibkr"):
+            return "ibkr"
+    return None
+
+
+def run_bar_line(ctx):
+    """The Crypto Bar section (§4): one line for the whole run, `Crypto
+    Bar: {timeframe}, {window} PT`, the crypto candle that just closed at
+    this run's close instant.
+
+    Computed from the run time and the bar grids, not from any setup's
+    timeframe (Nov 27). The run's close instant is the minute just
+    before the run (:00 for a :01 run, :30 for a :31 run): the run time
+    floored to the previous :00/:30 boundary. The most significant
+    timeframe whose bar closed at that instant wins, across the grids of
+    the venues that have setups evaluated in this run (hierarchy 1w >
+    1d > 4h > 1h > 30m). A grid is only consulted when its venue has at
+    least one setup in the run's checker cache (Nov 27): a paused
+    venue's grid never wins. At the 23:01 run the only setup was the
+    crypto LTC long, so only the crypto grid counted and the Bar line
+    read 1h (10-11 PM PT), not the CME 4h bar (7-11 PM PT) that closed
+    at 02:00 ET. A stale report_bar from a longer-timeframe setup can no
+    longer win: at the 22:01 run the LTC 4h setup's last closed bar was
+    4-8 PM, but the candle that just closed at 10 PM was the 1h bar, so
+    the Bar line reads 1h. If no bar closed at the run's close instant
+    on any consulted grid (should not happen for a :01/:31 run, since a
+    30m bar always closes), fall back to picking among the checkers'
+    report_bars as before, rather than emitting a wrong Bar line.
+    Returns the line, or None when no setup reports a bar and no grid
+    bar resolved. The crypto spot-to-perp basis no longer rides on the
+    Bar line; it goes to the run log (the spot rule is settled)."""
+    now_pt = ctx.now.astimezone(PT)
+    # The run's close instant: the minute just before the run.
+    close_instant = None
+    try:
+        now_utc = ctx.now.astimezone(dt.timezone.utc)
+        close_instant = now_utc.replace(second=0, microsecond=0)
+        if close_instant.minute < 30:
+            close_instant = close_instant.replace(minute=0)
+        else:
+            close_instant = close_instant.replace(minute=30)
+    except Exception:
+        close_instant = None
+    if close_instant is not None:
+        # Only the grids for venues with setups evaluated in this run
+        # count (Nov 27). The checker cache is keyed by setup file
+        # path, so the venue comes from the path.
+        venues = set()
+        for path in ctx.checker_cache:
+            venue = _venue_for_path(path)
+            if venue is not None:
+                venues.add(venue)
+        resolvers = []
+        if "bitunix" in venues:
+            resolvers.append(_resolve_bar_btc)
+        if "ibkr" in venues:
+            resolvers.append(_resolve_bar_mes)
+        best = None
+        best_rank = 0
+        for resolve in resolvers:
+            try:
+                tf, open_utc, close_utc = resolve(close_instant)
+            except Exception:
+                continue
+            rank = _BAR_RANK.get(tf, 0)
+            if rank > best_rank:
+                best = (tf, open_utc, close_utc)
+                best_rank = rank
+        if best is not None:
+            tf, open_utc, close_utc = best
+            window = format_bar_window(open_utc, close_utc, tf)
+            return "Crypto Bar: %s, %s PT" % (tf, window)
+    # Fallback (should not happen for a :01/:31 run): pick among the
+    # checkers' report_bars, latest window end first, then most
+    # significant timeframe.
+    best = None
+    best_end = dt.datetime.min.replace(tzinfo=PT)
+    best_rank = 0
+    for path in sorted(ctx.checker_cache):
+        rb = (ctx.checker_cache[path] or {}).get("report_bar") or {}
+        tf = rb.get("timeframe")
+        window = rb.get("window")
+        if not tf or not window:
+            continue
+        end = parse_window_end(window, now_pt)
+        if end is None:
+            end = dt.datetime.min.replace(tzinfo=PT)
+        rank = _BAR_RANK.get(tf, 0)
+        if end > best_end or (end == best_end and rank > best_rank):
+            best = (tf, window)
+            best_end = end
+            best_rank = rank
+    if best is None:
+        return None
+    return "Crypto Bar: %s, %s PT" % best
+
+
+# --- Rendering ---------------------------------------------------------------
+
+def render_block(entry, kind):
+    """One friendly detail block (§4 Details). kind: 'exit', 'live', 'wait', 'skip'."""
+    venue = entry["venue"]
+    ticker = entry["ticker"]
+    direction = entry["direction"].lower()
+    lines = []
+    if kind == "exit":
+        lines.append("**%s %s closed (%s) — %s**"
+                     % (ticker, direction, entry["wl"], venue))
+        lines.append("Entry: %s" % fmt_num(entry.get("entry")))
+        lines.append("Close: %s" % fmt_num(entry.get("close")))
+        if entry.get("realized") is not None:
+            lines.append("Realized: %+.2f %s"
+                         % (entry["realized"], entry.get("realized_unit", "")))
+    elif kind == "live":
+        # Header carries the position's actual leverage (Nov 26
+        # 20:31, leverage only): "**{ticker} {direction} — {venue},
+        # {lev}x**", e.g. "**XRPUSDT long — Bitunix, 50x**". The value
+        # comes from the live position payload (get_pending_positions),
+        # never the setup's declared leverage and never the global
+        # default. The margin mode is read from the position payload
+        # where needed but is NOT shown in the header. When the leverage
+        # is not known, the suffix is omitted and the plain header
+        # renders, never a guessed value.
+        _lev = entry.get("leverage")
+        if _lev is not None:
+            lines.append("**%s %s — %s, %sx**"
+                         % (ticker, direction, venue, fmt_num(_lev)))
+        else:
+            lines.append("**%s %s — %s**" % (ticker, direction, venue))
+        lines.append("Entry: %s" % fmt_num(entry.get("entry")))
+        now = entry.get("now_price")
+        if now is not None:
+            lines.append("Current: %s" % fmt_num(now))
+        if entry.get("tp") is not None and now is not None:
+            lines.append("TP: %s (%+.1f)"
+                         % (fmt_num(entry["tp"]), signed_distance(now, entry["tp"])))
+        elif entry.get("tp") is not None:
+            lines.append("TP: %s" % fmt_num(entry["tp"]))
+        if entry.get("sl") is not None and now is not None:
+            lines.append("SL: %s (%+.1f)"
+                         % (fmt_num(entry["sl"]), signed_distance(now, entry["sl"])))
+        elif entry.get("sl") is not None:
+            lines.append("SL: %s" % fmt_num(entry["sl"]))
+        # Exit line (Nov 26): the close-based exit condition, the
+        # same wording the waiting blocks use (exit_text). Omitted when
+        # the setup has no exit. Plain condition, never with a
+        # signed-distance parenthetical.
+        if entry.get("exit") is not None:
+            lines.append("Exit: %s" % entry["exit"])
+        if entry.get("unrealized") is not None:
+            lines.append("Unrealized: %+.2f (%s)"
+                         % (entry["unrealized"], entry.get("unrealized_unit", "")))
+        if entry.get("unverified"):
+            lines.append("Unverified this run")
+    elif kind == "skip":
+        # SKIP block (§4 SKIP): Trigger/Target/Current/Reason only. No
+        # TP signed-distance, no Exit, no Status line (it is not a
+        # waiting block). Target omitted when there is none; Current
+        # omitted when no live price was read.
+        lines.append("**%s %s — %s**" % (ticker, direction, venue))
+        lines.append("Trigger: %s" % entry.get("trigger"))
+        if entry.get("target") is not None:
+            lines.append("Target: %s" % fmt_num(entry["target"]))
+        if entry.get("current") is not None:
+            lines.append("Current: %s" % fmt_num(entry["current"]))
+        lines.append("Reason: %s" % entry.get("reason"))
+    elif kind == "error":
+        # ERROR block (§4 ERROR): Trigger/Target/Current/Reason, like a
+        # skip block, but the header carries (error) so it reads as a
+        # failure needing attention, not a skipped trigger.
+        lines.append("**%s %s — %s (error)**" % (ticker, direction, venue))
+        lines.append("Trigger: %s" % entry.get("trigger"))
+        if entry.get("target") is not None:
+            lines.append("Target: %s" % fmt_num(entry["target"]))
+        if entry.get("current") is not None:
+            lines.append("Current: %s" % fmt_num(entry["current"]))
+        lines.append("Reason: %s" % entry.get("reason"))
+    else:  # wait
+        lines.append("**%s %s — %s (waiting)**" % (ticker, direction, venue))
+        if entry.get("wait_kind") in ("price", "line"):
+            lines.append("Trigger: %s" % entry.get("trigger"))
+        else:
+            lines.append("Limit: %s" % fmt_num(entry.get("limit")))
+        # Current price, right under the trigger/limit (Nov 26):
+        # the same Current line live blocks carry, so a waiting trade
+        # shows where the price is now relative to its trigger. Omitted
+        # when the checker did not return a live price. Plain level,
+        # never with a signed-distance parenthetical (live-only rule).
+        now = entry.get("now_price")
+        if now is not None:
+            lines.append("Current: %s" % fmt_num(now))
+        # TP is the plain level only (Nov 26): the signed-distance
+        # parenthetical appears only in live (in-trade) blocks. There is
+        # no SL line in a waiting block; if one is ever added it follows
+        # the same rule (plain level, no distance).
+        if entry.get("tp") is not None:
+            lines.append("TP: %s" % fmt_num(entry["tp"]))
+        if entry.get("exit") is not None:
+            lines.append("Exit: %s" % entry["exit"])
+    return "\n".join(lines)
+
+
+def render_report(ctx):
+    """Render the Format 1 report (§4). Returns the report string, or None
+    for silence (nothing closed, nothing live, nothing waiting, nothing
+    skipped, nothing in error, both venues ok). The Bar line alone never
+    makes a report: a bar closing with no trigger is deliberately silent.
+    Structure: health line / compact state lines (EXIT/LIVE/WAIT/SKIP/
+    ERROR) / Bar (one line for the whole run) / position blocks. No Events
+    section: expiry and terminal failures render in SKIP, retryable
+    failures and attention items render in ERROR. Sections are joined with
+    a blank line; an empty section is omitted entirely (no blank line left
+    behind)."""
+    ibkr = ctx.venues.get("ibkr")
+    bitunix = ctx.venues.get("bitunix")
+    both_ok = (ibkr is None or ibkr.status == "ok") and (
+        bitunix is None or bitunix.status == "ok")
+    sections = []
+    if not both_ok:
+        sections.append("IBKR %s · Bitunix %s" % (
+            ibkr.label() if ibkr else "ok",
+            bitunix.label() if bitunix else "ok"))
+    state_lines = []
+    if ctx.exits:
+        state_lines.append("**EXIT:** " + ", ".join(
+            "%s %s (%s)" % (e["ticker"], e["direction"].lower(), e["wl"])
+            for e in ctx.exits))
+    if ctx.live:
+        state_lines.append("**LIVE:** " + ", ".join(
+            "%s %s%s" % (p["ticker"], p["direction"].lower(),
+                         " (unverified)" if p.get("unverified") else "")
+            for p in ctx.live))
+    if ctx.waiting:
+        # A line setup has no single price, so its WAIT item carries
+        # the trigger text instead of @price (Nov 28): 'BTC short
+        # — 4h close below the line'. Price and limit entries keep
+        # @price as before.
+        def _wait_item(w):
+            if w.get("wait_kind") == "line":
+                return "%s %s — %s" % (w["ticker"],
+                                       w["direction"].lower(), w["trigger"])
+            return "%s %s @%s" % (w["ticker"], w["direction"].lower(),
+                                  w["limit"])
+        state_lines.append("**WAIT:** " + ", ".join(_wait_item(w)
+                                                    for w in ctx.waiting))
+    if ctx.skipped:
+        state_lines.append("**SKIP:** " + ", ".join(
+            "%s %s" % (s["ticker"], s["direction"].lower())
+            for s in ctx.skipped))
+    if ctx.error_items:
+        state_lines.append("**ERROR:** " + ", ".join(
+            "%s %s" % (e["ticker"], e["direction"].lower())
+            for e in ctx.error_items))
+    if state_lines:
+        sections.append("\n".join(state_lines))
+    if not sections:
+        return None
+    bar = run_bar_line(ctx)
+    if bar:
+        sections.append(bar)
+    blocks = []
+    for e in ctx.exits:
+        blocks.append(render_block(e, "exit"))
+    for p in ctx.live:
+        blocks.append(render_block(p, "live"))
+    for w in ctx.waiting:
+        blocks.append(render_block(w, "wait"))
+    for s in ctx.skipped:
+        blocks.append(render_block(s, "skip"))
+    for e in ctx.error_items:
+        blocks.append(render_block(e, "error"))
+    if blocks:
+        sections.append("\n\n".join(blocks))
+    return "\n\n".join(sections)
+
+
+def heartbeat_line(ctx):
+    """The daily heartbeat (§4): at the 20:01 PT run, one line to the Trader
+    chat even if the run would otherwise be silent. Returns the line, or
+    None if this is not the 20:01 run. When IBKR is paused (Feature 2), the
+    counts reflect Bitunix only and the line notes IBKR is paused."""
+    now_pt = ctx.now.astimezone(PT)
+    if now_pt.hour != HEARTBEAT_HOUR_PT or now_pt.minute != HEARTBEAT_MINUTE_PT:
+        return None
+    n = ctx.watching_count
+    m = ctx.in_trade_total
+    paused = ", IBKR paused" if getattr(ctx, "ibkr_paused", False) else ""
+    if n == 0 and m == 0:
+        return ("Heartbeat: alive, 0 watching, 0 in trade, nothing to report"
+                + paused)
+    return "Heartbeat: alive, %d watching, %d in trade%s" % (n, m, paused)
+
+
+# --- Report entries (collected through the run) ------------------------------
+
+def collect_error(ctx, setup, reason, current=None):
+    """Record an ERROR item for the report (§4 ERROR). A setup that failed
+    this run in a way that needs attention but is not a skip: a retryable
+    entry failure, a pairing refusal, or a market-close trigger needing
+    manual entry. This is a report-time category only: the setup status
+    is unchanged (a retryable failure stays trigger_retry; a pairing
+    refusal or market-close stay watching). The fuller text stays in the
+    run log; the report carries the short Reason label. An ERROR item is
+    never also in WAIT: a retryable failure is trigger_retry (not
+    watching), a retryable limit placement has no order yet (the limit
+    WAIT branch requires one), and a pairing refusal or market-close
+    trigger skips the line WAIT append (the append checks ctx.error_items
+    first)."""
+    venue = setup["venue"]
+    ctx.error_items.append({
+        "ticker": store.ticker_for(setup),
+        "direction": (setup.get("direction") or "long").upper(),
+        "venue": venue_label(venue),
+        "setup_id": setup["id"],
+        "trigger": skip_trigger_text(setup),
+        "target": setup.get("target"),
+        "current": current,
+        "reason": reason,
+    })
+
+
+def collect_skip(ctx, setup, reason, current=None):
+    """Record a SKIP item for the report (§4 SKIP). A setup that met its
+    trigger this run but was not entered because a guard failed, or that
+    reached a terminal non-entry outcome (expiry, a limit order cancelled
+    on the exchange). This is a report-time category only: the guard logic
+    and the setup status are unchanged (a past-target setup is still
+    terminal closed_past_target; a cap-skipped setup still stays watching;
+    an expired setup is still terminal expired). The fuller text stays in
+    the run log; the report carries the short Reason label."""
+    venue = setup["venue"]
+    ctx.skipped.append({
+        "ticker": store.ticker_for(setup),
+        "direction": (setup.get("direction") or "long").upper(),
+        "venue": venue_label(venue),
+        "setup_id": setup["id"],
+        "trigger": skip_trigger_text(setup),
+        "target": setup.get("target"),
+        "current": current,
+        "reason": reason,
+    })
+
+
+
+# LIVE / EXIT / WAIT entry builders (Dec 10, monitor split step 8). The
+# dicts are the exact entries the monitor appended inline before the
+# split; render_block / render_report read them unchanged.
+
+def collect_live(ctx, setup, venue, checker_out, unrealized, position=None):
+    """Record a LIVE entry for an in-trade setup evaluated this run
+    (still open after the exit check). `position` is the Bitunix live
+    position payload (its actual leverage/margin mode, Nov 26, feed the
+    live-block header) or None for IBKR. Unverified when the venue is
+    not ok this run."""
+    entry = {
+        "ticker": store.ticker_for(setup),
+        "direction": setup.get("direction", "long").upper(),
+        "venue": venue_label(venue), "setup_id": setup["id"],
+        "entry": setup.get("entry_price"), "tp": setup.get("target"),
+        "sl": store.stop_of(setup),
+        "exit": exit_text(setup),
+        "unrealized": unrealized, "unrealized_unit": realized_unit(venue),
+        "now_price": checker_out.get("now_price"),
+        "report_bar": checker_out.get("report_bar"),
+    }
+    if position is not None:
+        entry["basis"] = checker_out.get("basis")
+    entry["unverified"] = ctx.venues[venue].status != "ok"
+    if position is not None:
+        # The position's actual leverage/margin mode (Nov 26): from
+        # the live position payload, for the live-block header.
+        entry["leverage"] = position.get("leverage")
+        entry["margin_mode"] = position.get("marginMode")
+    entry["category"] = setup.get("category")
+    ctx.live.append(entry)
+
+
+def collect_exit(ctx, setup, close_price, realized, wl, checker_out,
+                 new_status):
+    """Record an EXIT entry (a setup closed this run) for the report."""
+    venue = setup["venue"]
+    ctx.exits.append({
+        "ticker": store.ticker_for(setup),
+        "direction": store.direction_of(setup).upper(),
+        "venue": venue_label(venue),
+        "setup_id": setup["id"], "entry": setup.get("entry_price"),
+        "close": close_price,
+        "realized": realized, "wl": wl,
+        "realized_unit": realized_unit(venue),
+        "report_bar": checker_out.get("report_bar"),
+        "basis": checker_out.get("basis"),
+        "status": new_status,
+        "review": setup.get("review"),
+    })
+
+
+def collect_unverified_live(ctx, st, venue, path):
+    """Record an unverified LIVE entry for an in-trade setup on a venue
+    that is offline / expired / blind this run (Bug 3, Nov 26): the
+    position exists, it just cannot be verified. `st` is the setup dict
+    as read from `path`."""
+    ctx.live.append({
+        "ticker": store.ticker_for(st),
+        "direction": (st.get("direction") or "long").upper(),
+        "venue": venue_label(venue),
+        "setup_id": st.get("id") or os.path.basename(path)[:-5],
+        "entry": st.get("entry_price"),
+        "tp": st.get("target"),
+        "sl": store.stop_of(st),
+        "unrealized": None, "unrealized_unit":
+            realized_unit(venue),
+        "exit": exit_text(st),
+        "now_price": None, "report_bar": None,
+        "unverified": True,
+        # The position's actual leverage/margin mode (the user
+        # Nov 26), recorded at entry time; absent for
+        # positions entered before this build, so the
+        # header renders plain, never a guessed value.
+        "leverage": st.get("position_leverage"),
+        "margin_mode": st.get("position_margin_mode"),
+        "category": st.get("category"),
+    })
+
+
+def collect_waiting(ctx, setup, venue, path):
+    """Record the WAIT entry for a setup that is `watching` after this
+    run, by entry type: a resting limit or line limit (@ its limit /
+    stored line_limit_price), a price entry (@ its trigger_price, with
+    the trigger text), or a line entry (the line condition, no @price;
+    skipped when the setup already has an ERROR item this run, the
+    ERROR-never-also-in-WAIT invariant). A market entry, or a limit
+    with no order yet, has no WAIT entry."""
+    sid = setup["id"]
+    etype = store.entry_type(setup)
+    now_price = (ctx.checker_cache.get(path) or {}).get("now_price")
+    base = {
+        "ticker": store.ticker_for(setup),
+        "direction": (setup.get("direction") or "long").upper(),
+        "venue": venue_label(venue),
+        "setup_id": sid,
+    }
+    if etype == "limit" and setup.get("order_id"):
+        entry = dict(base, limit=setup.get("limit_price"))
+    elif etype == "line_limit" and setup.get("order_id"):
+        # Rendered as a limit, with the stored line_limit_price (the
+        # current limit) as the @price (Dec 9).
+        entry = dict(base, limit=setup.get("line_limit_price"))
+    elif etype == "price":
+        entry = dict(base, limit=setup.get("trigger_price"),
+                     wait_kind="price", trigger=trigger_text(setup))
+    elif etype == "line" and not any(e.get("setup_id") == sid
+                                     for e in ctx.error_items):
+        entry = dict(base, wait_kind="line",
+                     trigger=setup.get("trigger") or skip_trigger_text(setup))
+    else:
+        return
+    entry.update({
+        "tp": setup.get("target"),
+        "exit": exit_text(setup),
+        "now_price": now_price,
+        "category": setup.get("category"),
+    })
+    ctx.waiting.append(entry)
+
+
+def collect_entered(ctx, setup, venue, path):
+    """Record the LIVE entry for a setup that entered this run (it
+    renders as a LIVE block on the entry run, not just from the next
+    run). The position just filled, so unrealized is 0.0; the next run
+    reads the real unrealized. The header carries the position's actual
+    leverage (recorded by Placement's record_fill); when not known
+    (dry-run, or the fill could not be read) the plain header renders."""
+    ctx.live.append({
+        "ticker": store.ticker_for(setup),
+        "direction": (setup.get("direction") or "long").upper(),
+        "venue": venue_label(venue),
+        "setup_id": setup["id"],
+        "entry": setup.get("entry_price"),
+        "tp": setup.get("target"),
+        "sl": store.stop_of(setup),
+        "exit": exit_text(setup),
+        "unrealized": 0.0,
+        "unrealized_unit": realized_unit(venue),
+        "now_price": (ctx.checker_cache.get(path) or {}).get("now_price"),
+        "unverified": False,
+        "leverage": setup.get("position_leverage"),
+        "margin_mode": setup.get("position_margin_mode"),
+        "category": setup.get("category"),
+    })

@@ -30,6 +30,8 @@ import instrument  # noqa: E402
 BITUNIX = load_checker("bitunix")
 IBKR = load_checker("ibkr")
 monitor = load_monitor()
+import checker as checker_runner  # noqa: E402  (lib/checker.py)
+import setup as store  # noqa: E402  (lib/setup.py, the Store + Setup)
 
 UTC = dt.timezone.utc
 ET = instrument.ET
@@ -363,12 +365,12 @@ class TestCheckerGridPins(unittest.TestCase):
 
 class TestMonitorUsesInstrument(unittest.TestCase):
     def test_checker_selection(self):
-        self.assertEqual(monitor.checker_for("ibkr"), monitor.IBKR_CHECKER)
-        self.assertEqual(monitor.checker_for("bitunix"), monitor.BITUNIX_CHECKER)
-        self.assertEqual(monitor.IBKR_CHECKER, instrument.CMEInstrument.checker_path())
-        self.assertEqual(monitor.BITUNIX_CHECKER,
+        self.assertEqual(instrument.checker_for("ibkr"), checker_runner.IBKR_CHECKER)
+        self.assertEqual(instrument.checker_for("bitunix"), checker_runner.BITUNIX_CHECKER)
+        self.assertEqual(checker_runner.IBKR_CHECKER, instrument.CMEInstrument.checker_path())
+        self.assertEqual(checker_runner.BITUNIX_CHECKER,
                          instrument.CryptoInstrument.checker_path())
-        self.assertEqual(os.path.realpath(monitor.IBKR_CHECKER),
+        self.assertEqual(os.path.realpath(checker_runner.IBKR_CHECKER),
                          os.path.realpath(_CHECKER_PATHS["ibkr"]))
 
     def test_run_checker_invokes_instrument_checker(self):
@@ -384,11 +386,11 @@ class TestMonitorUsesInstrument(unittest.TestCase):
         try:
             # No checker mock is passed (run_checker's checker_mock
             # defaults to None, Dec 10), so the real subprocess path runs.
-            with mock.patch.object(monitor.subprocess, "run", fake_run):
+            with mock.patch.object(checker_runner.subprocess, "run", fake_run):
                 for venue in ("ibkr", "bitunix"):
-                    out = monitor.run_checker(venue, path)
+                    out = checker_runner.run_checker(venue, path)
                     self.assertEqual(out["status"], "no_trigger")
-                monitor.run_checker("bitunix", path, anchor_check=True)
+                checker_runner.run_checker("bitunix", path, anchor_check=True)
         finally:
             os.unlink(path)
         self.assertEqual(seen[0][1], instrument.CMEInstrument.checker_path())
@@ -397,19 +399,19 @@ class TestMonitorUsesInstrument(unittest.TestCase):
                                         "--anchor-check"])
 
     def test_venue_label_and_units(self):
-        self.assertEqual(monitor.venue_label("ibkr"), "IBKR")
-        self.assertEqual(monitor.venue_label("bitunix"), "Bitunix")
-        self.assertEqual(monitor.realized_unit("ibkr"), "paper")
-        self.assertEqual(monitor.realized_unit("bitunix"), "USDT")
+        self.assertEqual(instrument.venue_label("ibkr"), "IBKR")
+        self.assertEqual(instrument.venue_label("bitunix"), "Bitunix")
+        self.assertEqual(instrument.realized_unit("ibkr"), "paper")
+        self.assertEqual(instrument.realized_unit("bitunix"), "USDT")
 
     def test_supported_timeframes(self):
-        self.assertIn("4h", monitor.supported_timeframes("bitunix"))
-        self.assertIn("1w", monitor.supported_timeframes("bitunix"))
-        self.assertEqual(monitor.supported_timeframes("ibkr"), {"30m", "1h"})
+        self.assertIn("4h", instrument.supported_timeframes("bitunix"))
+        self.assertIn("1w", instrument.supported_timeframes("bitunix"))
+        self.assertEqual(instrument.supported_timeframes("ibkr"), {"30m", "1h"})
 
     def test_unknown_venue_refused_with_existing_wording(self):
         ctx = make_ctx()
-        with self.assertRaises(monitor.SetupError) as cm:
+        with self.assertRaises(store.SetupError) as cm:
             monitor.process_setup(ctx, {"id": "x", "venue": "kraken",
                                         "status": "watching"}, "/tmp/x.json")
         self.assertEqual(str(cm.exception), "unrecognized venue: 'kraken'")

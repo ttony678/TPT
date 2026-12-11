@@ -31,6 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _harness import load_checker, load_monitor
 
 monitor = load_monitor()
+import setup as store  # noqa: E402  (lib/setup.py, the Store + Setup)
 BITUNIX = load_checker("bitunix")
 
 # One representative present value per field (presence is what matters).
@@ -61,7 +62,7 @@ class TestEntryDispatchTruthTable(unittest.TestCase):
     def test_field_lists_match(self):
         # Both modules name the fields in the same order.
         self.assertEqual(list(BITUNIX.ENTRY_TYPE_FIELDS),
-                         list(monitor.ENTRY_TYPE_FIELDS))
+                         list(store.ENTRY_TYPE_FIELDS))
         self.assertEqual(list(BITUNIX.ENTRY_TYPE_FIELDS),
                          ["line", "limit_price", "trigger_price",
                           "line_limit"])
@@ -74,17 +75,17 @@ class TestEntryDispatchTruthTable(unittest.TestCase):
                 setup = setup_for(subset)
                 self.assertEqual(
                     BITUNIX.present_entry_types(setup),
-                    monitor.present_entry_types(setup),
+                    store.present_entry_types(setup),
                     "present_entry_types differ for %s" % (subset,))
                 self.assertEqual(
                     BITUNIX.validate_single_entry_type(setup),
-                    monitor.validate_single_entry_type(setup),
+                    store.validate_single_entry_type(setup),
                     "validate_single_entry_type differs for %s" % (subset,))
 
     def test_entry_type_returns_the_single_type(self):
-        self.assertEqual(monitor.entry_type(setup_for([])), "market")
+        self.assertEqual(store.entry_type(setup_for([])), "market")
         for field, want in EXPECTED_TYPE.items():
-            self.assertEqual(monitor.entry_type(setup_for([field])), want,
+            self.assertEqual(store.entry_type(setup_for([field])), want,
                              "entry_type for %s" % field)
 
     def test_entry_type_raises_with_the_shared_message(self):
@@ -96,8 +97,8 @@ class TestEntryDispatchTruthTable(unittest.TestCase):
                 setup = setup_for(subset)
                 want = BITUNIX.validate_single_entry_type(setup)
                 self.assertIsNotNone(want, "no error for %s" % (subset,))
-                with self.assertRaises(monitor.SetupError) as cm:
-                    monitor.entry_type(setup)
+                with self.assertRaises(store.SetupError) as cm:
+                    store.entry_type(setup)
                 self.assertEqual(str(cm.exception), want,
                                  "message differs for %s" % (subset,))
 
@@ -106,9 +107,9 @@ class TestEntryDispatchTruthTable(unittest.TestCase):
         setup = setup_for(["line", "limit_price"])
         want = "setup has both line and limit_price; never both"
         self.assertEqual(BITUNIX.validate_single_entry_type(setup), want)
-        self.assertEqual(monitor.validate_single_entry_type(setup), want)
-        with self.assertRaises(monitor.SetupError) as cm:
-            monitor.entry_type(setup)
+        self.assertEqual(store.validate_single_entry_type(setup), want)
+        with self.assertRaises(store.SetupError) as cm:
+            store.entry_type(setup)
         self.assertEqual(str(cm.exception), want)
 
     def test_line_limit_bitunix_only(self):
@@ -116,16 +117,16 @@ class TestEntryDispatchTruthTable(unittest.TestCase):
         # with a clear message (not the old "limit_price parity" text).
         setup = setup_for(["line_limit"])
         setup["venue"] = "ibkr"
-        with self.assertRaises(monitor.SetupError) as cm:
-            monitor.entry_type(setup)
+        with self.assertRaises(store.SetupError) as cm:
+            store.entry_type(setup)
         self.assertIn("Bitunix only", str(cm.exception))
         self.assertIn("ibkr", str(cm.exception))
         self.assertNotIn("parity", str(cm.exception))
         # And a venue-less line-limit setup is refused too.
         setup = setup_for(["line_limit"])
         del setup["venue"]
-        with self.assertRaises(monitor.SetupError) as cm:
-            monitor.entry_type(setup)
+        with self.assertRaises(store.SetupError) as cm:
+            store.entry_type(setup)
         self.assertIn("Bitunix only", str(cm.exception))
 
 

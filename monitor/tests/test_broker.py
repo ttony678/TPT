@@ -21,6 +21,9 @@ from _harness import (FakeBroker, RecordingSigner, bitunix_broker,  # noqa: E402
                       make_ctx)
 
 monitor = load_monitor()
+import position as position_mgr  # noqa: E402  (lib/position.py)
+import placement  # noqa: E402  (lib/placement.py)
+import setup as store  # noqa: E402  (lib/setup.py, the Store + Setup)
 import entry  # noqa: E402  (Dec 10 Entry abstraction; lib/ on sys.path via monitor)
 broker = load_broker_module()
 
@@ -67,7 +70,7 @@ class FakeGateway:
 
 
 def ibkr_broker(gateway, post=None):
-    return broker.IBKRBroker(monitor, gateway=gateway,
+    return broker.IBKRBroker(store, gateway=gateway,
                              post_with_reply=post or (lambda p, d, timeout=30:
                                                       gateway("POST", p, d)),
                              sleep=lambda s: None)
@@ -77,29 +80,29 @@ def ibkr_broker(gateway, post=None):
 
 class FactoryTest(unittest.TestCase):
     def test_broker_for_resolves_venue(self):
-        self.assertIsInstance(broker.broker_for({"venue": "bitunix"}, ops=monitor),
+        self.assertIsInstance(broker.broker_for({"venue": "bitunix"}, ops=store),
                               broker.BitunixBroker)
-        self.assertIsInstance(broker.broker_for({"venue": "ibkr"}, ops=monitor),
+        self.assertIsInstance(broker.broker_for({"venue": "ibkr"}, ops=store),
                               broker.IBKRBroker)
 
     def test_unknown_venue_raises_clearly(self):
         with self.assertRaises(ValueError) as cm:
-            broker.broker_for({"venue": "kraken", "id": "x"}, ops=monitor)
+            broker.broker_for({"venue": "kraken", "id": "x"}, ops=store)
         self.assertIn("kraken", str(cm.exception))
 
     def test_instrument_is_held_not_duplicated(self):
         sentinel = object()
         b = broker.broker_for({"venue": "bitunix"}, instrument=sentinel,
-                              ops=monitor)
+                              ops=store)
         self.assertIs(b.instrument, sentinel)
 
     def test_ctx_carries_brokers_and_injection_wins(self):
         ctx = make_ctx()
         fake = inject_broker(ctx, FakeBroker("bitunix"))
-        self.assertIs(monitor.broker_for_setup(ctx, bx_setup()), fake)
-        real = monitor.broker_for_setup(ctx, ib_setup())
+        self.assertIs(placement.broker_for_setup(ctx, bx_setup()), fake)
+        real = placement.broker_for_setup(ctx, ib_setup())
         self.assertIsInstance(real, broker.IBKRBroker)
-        self.assertIs(monitor.broker_for_setup(ctx, ib_setup()), real)
+        self.assertIs(placement.broker_for_setup(ctx, ib_setup()), real)
 
     def test_required_interface_methods(self):
         for name in ("place_market", "place_limit", "cancel_order",
@@ -250,7 +253,7 @@ class BitunixBrokerTest(unittest.TestCase):
     def test_read_close_fill_unavailable_raises(self):
         b = bitunix_broker(lambda *a, **k: {"code": 0,
                                             "data": {"status": "NEW_"}})
-        with self.assertRaises(monitor.SetupError):
+        with self.assertRaises(store.SetupError):
             b.read_close_fill(make_ctx(dry_run=False), bx_setup(), "c1")
 
     def test_ensure_account_default_5x_cross_enforced(self):
@@ -304,7 +307,7 @@ class IBKRBrokerTest(unittest.TestCase):
 
     def test_read_close_fill_three_attempts(self):
         gw = FakeGateway({"order/status": {"order_status": "Submitted"}})
-        with self.assertRaises(monitor.SetupError):
+        with self.assertRaises(store.SetupError):
             ibkr_broker(gw).read_close_fill(make_ctx(), ib_setup(), "c1")
         self.assertEqual(len(gw.calls), 3)
         gw2 = FakeGateway({"order/status": {"status": "Filled",
@@ -480,7 +483,7 @@ class FlowParityTest(unittest.TestCase):
         setup = bx_setup()
         fake = FakeBroker("bitunix", account_error="could not read leverage")
         ctx = self.ctx_for(setup, fake)
-        with self.assertRaises(monitor.SetupError):
+        with self.assertRaises(store.SetupError):
             entry.TriggerEntry().place(ctx, setup, checker_out())
         self.assertNotIn("place_market", fake.names())
 
@@ -489,7 +492,7 @@ class FlowParityTest(unittest.TestCase):
         setup.pop("line")
         fake = FakeBroker("bitunix")
         ctx = self.ctx_for(setup, fake)
-        with self.assertRaises(monitor.SetupError) as cm:
+        with self.assertRaises(store.SetupError) as cm:
             entry.TriggerEntry().place(ctx, setup, checker_out())
         self.assertIn("limit entries route to the limit flows",
                       str(cm.exception))
@@ -525,7 +528,7 @@ class FlowParityTest(unittest.TestCase):
              "unrealizedPNL": "-30"}])
         ctx = self.ctx_for(setup, fake, {setup["id"]: checker_out(
             46100.0, exit_hit=True, exit_close=46100.0)})
-        status = monitor.process_in_trade(ctx, setup)
+        status = position_mgr.manage(ctx, setup)
         self.assertEqual(status, "closed_exit")
         names = fake.names()
         self.assertLess(names.index("cancel_tpsl"), names.index("close_market"))
@@ -539,7 +542,7 @@ class FlowParityTest(unittest.TestCase):
             {"positionId": "p1", "side": "BUY", "qty": "0.02",
              "unrealizedPNL": "12.5", "leverage": 5, "marginMode": "CROSS"}])
         ctx = self.ctx_for(setup, fake, {setup["id"]: checker_out()})
-        self.assertEqual(monitor.process_in_trade(ctx, setup), "in_trade")
+        self.assertEqual(position_mgr.manage(ctx, setup), "in_trade")
         live = ctx.live[0]
         self.assertEqual((live["unrealized"], live["leverage"],
                           live["margin_mode"]), (12.5, 5, "CROSS"))
@@ -550,7 +553,7 @@ class FlowParityTest(unittest.TestCase):
         fake = FakeBroker("bitunix", positions=[], history=[
             {"positionId": "p1", "closePrice": "50001", "realizedPNL": "39.9"}])
         ctx = self.ctx_for(setup, fake, {setup["id"]: checker_out(49000.0)})
-        status = monitor.process_in_trade(ctx, setup)
+        status = position_mgr.manage(ctx, setup)
         self.assertEqual(status, "closed_tp")
         self.assertEqual(ctx.exits[0]["realized"], 39.9)
 
@@ -561,7 +564,7 @@ class FlowParityTest(unittest.TestCase):
         setup.pop("line")
         fake = FakeBroker("bitunix")
         ctx = self.ctx_for(setup, fake)
-        self.assertTrue(monitor.max_wait_expired(setup, ctx.now))
+        self.assertTrue(store.max_wait_expired(setup, ctx.now))
         self.assertEqual(monitor.process_setup(ctx, setup, "x.json"), "expired")
         self.assertIn(("cancel_order", "o5", "max_wait expiry"), fake.calls)
 

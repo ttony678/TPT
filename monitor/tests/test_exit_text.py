@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _harness import load_monitor
 
 monitor = load_monitor()
+import report  # noqa: E402  (lib/report.py, the Reporter)
 
 
 def setup(direction, exit_cfg):
@@ -28,30 +29,30 @@ def setup(direction, exit_cfg):
 class TestExitText(unittest.TestCase):
     def test_line_exit_short_reads_above(self):
         self.assertEqual(
-            monitor.exit_text(setup("short", {"line": {"anchor1": {}, "anchor2": {}}, "timeframe": "1d"})),
+            report.exit_text(setup("short", {"line": {"anchor1": {}, "anchor2": {}}, "timeframe": "1d"})),
             "1d close above the line")
 
     def test_line_exit_long_reads_below(self):
         self.assertEqual(
-            monitor.exit_text(setup("long", {"line": {"anchor1": {}, "anchor2": {}}, "timeframe": "4h"})),
+            report.exit_text(setup("long", {"line": {"anchor1": {}, "anchor2": {}}, "timeframe": "4h"})),
             "4h close below the line")
 
     def test_line_exit_defaults_to_long(self):
         self.assertEqual(
-            monitor.exit_text({"exit": {"line": {}, "timeframe": "1h"}}),
+            report.exit_text({"exit": {"line": {}, "timeframe": "1h"}}),
             "1h close below the line")
 
     def test_price_exit_unchanged(self):
         self.assertEqual(
-            monitor.exit_text(setup("short", {"price": 60250, "timeframe": "1d"})),
+            report.exit_text(setup("short", {"price": 60250, "timeframe": "1d"})),
             "1d close above 60250")
         self.assertEqual(
-            monitor.exit_text(setup("long", {"price": 58750, "timeframe": "1h"})),
+            report.exit_text(setup("long", {"price": 58750, "timeframe": "1h"})),
             "1h close below 58750")
 
     def test_no_exit_returns_none(self):
-        self.assertIsNone(monitor.exit_text({"direction": "short", "exit": {}}))
-        self.assertIsNone(monitor.exit_text({"direction": "short"}))
+        self.assertIsNone(report.exit_text({"direction": "short", "exit": {}}))
+        self.assertIsNone(report.exit_text({"direction": "short"}))
 
 
 if __name__ == "__main__":
