@@ -30,23 +30,21 @@ import placement  # noqa: E402  (lib/placement.py)
 import setup as store  # noqa: E402  (lib/setup.py)
 
 NOW = ter.utc(2026, 12, 9, 13, 0)
-_TMP = tempfile.TemporaryDirectory(prefix="placement-test-")
-
-
-def tearDownModule():
-    _TMP.cleanup()
-
-
 def ctx_with(fb=None, dry_run=False, checker_mock=None, setup=None):
     """A run context with `fb` injected and the anchor check passing
-    (the pairing check runs the checker mock's ':anchor-check' entry)."""
+    (the pairing check runs the checker mock's ':anchor-check' entry).
+    The setup file lives in a fresh temp dir per call (Item 6): the
+    duplicate guard scans the setup's own directory, so two tests
+    must never share one."""
     ctx = make_ctx(now=NOW, dry_run=dry_run)
     if fb is not None:
         inject_broker(ctx, fb)
     ctx.checker_mock = dict(checker_mock or {})
     if setup is not None:
         # The checker mock keys on the id read from the setup file.
-        path = os.path.join(_TMP.name, "%s.json" % setup["id"])
+        # Kept on the ctx so the dir lives as long as the test does.
+        ctx._tmpdir = tempfile.TemporaryDirectory(prefix="placement-test-")
+        path = os.path.join(ctx._tmpdir.name, "%s.json" % setup["id"])
         with open(path, "w", encoding="utf-8") as f:
             json.dump(setup, f)
         ctx.setup_paths[setup["id"]] = path

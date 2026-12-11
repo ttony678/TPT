@@ -28,6 +28,8 @@ from a module global, so tests inject a fake Broker through the context.
 Dry-run places nothing: the Broker records what it would have done.
 """
 
+import os
+
 import checker as checker_runner  # lib/checker.py (aliased: `checker` is a path)
 import report  # lib/report.py (SKIP/ERROR items for guard refusals, failures)
 import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
@@ -38,6 +40,126 @@ from setup import SetupError
 MAX_POSITIONS_PER_VENUE = 10         # §7 invariant 6, §4 entry flow step 5
 MAX_ENTRY_ATTEMPTS = 3               # §4 Retry: 3 attempts per trigger event
 SETTLEMENT_EXCEPTION_ACTIVE = False  # §4 step 3, §6: gated, pending Nov 30 test
+
+
+def _same_qty(a, b):
+    """True when two sizes are the same quantity (float compare with
+    the position-matching tolerance). Unparseable sizes never match:
+    the guard only fires on a confirmed duplicate, never on a guess."""
+    try:
+        return abs(float(a) - float(b)) <= 1e-9
+    except (TypeError, ValueError):
+        return False
+
+
+def _created_before(other_created, other_id, own_created, own_id):
+    """True when the other setup was created before this one (tie-break
+    for two unplaced duplicates: the earlier-created setup claims the
+    slot). Falls back to the lower id when either timestamp is missing
+    or unparseable, so the order is deterministic either way."""
+    try:
+        oc = store.parse_iso(other_created) if other_created else None
+        mc = store.parse_iso(own_created) if own_created else None
+    except (ValueError, TypeError):
+        oc = mc = None
+    if oc is not None and mc is not None and oc != mc:
+        return oc < mc
+    return str(other_id or "") < str(own_id or "")
+
+
+def _record_placed_claim(ctx, setup):
+    """Record this run's placement claim on (venue, symbol, direction,
+    size, id), so a duplicate setup processed later in the same run
+    sees it even before the first setup's file is saved. Defensive:
+    a context without the attribute (unit-test fakes) gets one."""
+    try:
+        direction = store.direction_of(setup)
+    except (KeyError, ValueError, TypeError):
+        return
+    claims = getattr(ctx, "placed_claims", None)
+    if claims is None:
+        try:
+            ctx.placed_claims = set()
+            claims = ctx.placed_claims
+        except Exception:
+            return
+    claims.add((setup.get("venue"), setup.get("symbol"), direction,
+                setup.get("size"), setup.get("id")))
+
+
+def find_duplicate_setup(ctx, setup):
+    """The setup already claiming this setup's (venue, symbol,
+    direction, size) slot, or None (Item 6).
+
+    Two identical fills break attribution: on Bitunix, same-direction
+    orders on one symbol merge into a single position, and
+    get_order_detail carries no positionId (official docs), so neither
+    setup could ever learn which position is its own — both would go
+    in-trade unverified and unmonitored. The guard refuses the second
+    setup before it places, so the broken state can never arise.
+
+    A sibling setup claims the slot when it is watching, trigger_retry,
+    or in_trade with the same venue, symbol, direction, and size, and
+    either it already placed (order_id / position_id set) or it was
+    created first (the earlier-created setup claims the slot; the
+    later one waits until the first resolves). Same-run placements
+    are covered by ctx.placed_claims. Unreadable sibling files and
+    unparseable fields are skipped, never treated as duplicates; a
+    setup whose own path is unknown cannot be checked and is allowed
+    (the check is a guard, not a gate)."""
+    sid = setup.get("id")
+    venue = setup.get("venue")
+    symbol = setup.get("symbol")
+    try:
+        direction = store.direction_of(setup)
+    except (KeyError, ValueError, TypeError):
+        return None
+    size = setup.get("size")
+    # 1. Same-run placements (the run loop may not have saved the
+    #    first setup's file yet).
+    for (v, s, d, q, oid) in getattr(ctx, "placed_claims", set()) or set():
+        if oid != sid and v == venue and s == symbol and d == direction \
+                and _same_qty(q, size):
+            return oid
+    # 2. Sibling setup files in the same venue dir.
+    paths = getattr(ctx, "setup_paths", None) or {}
+    own_path = paths.get(sid) if isinstance(paths, dict) else None
+    if not own_path:
+        return None
+    own_dir = os.path.dirname(os.path.abspath(own_path))
+    try:
+        names = sorted(os.listdir(own_dir))
+    except OSError:
+        return None
+    own_created = setup.get("created")
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(own_dir, name)
+        if os.path.abspath(path) == os.path.abspath(own_path):
+            continue
+        try:
+            other = store.load_setup(path)
+        except (OSError, ValueError, SetupError):
+            continue
+        if other.get("venue") != venue or other.get("symbol") != symbol:
+            continue
+        if other.get("status") not in ("watching", "trigger_retry",
+                                       "in_trade"):
+            continue
+        try:
+            if store.direction_of(other) != direction:
+                continue
+        except (KeyError, ValueError, TypeError):
+            continue
+        if not _same_qty(other.get("size"), size):
+            continue
+        if other.get("order_id") or other.get("position_id"):
+            return other.get("id") or name[:-5]
+        if _created_before(other.get("created"), other.get("id"),
+                           own_created, sid):
+            return other.get("id") or name[:-5]
+    return None
 
 
 def broker_for_setup(ctx, setup):
@@ -399,6 +521,18 @@ def run_entry_guards(ctx, setup, checker_out, check_market_close=False):
         ctx.log("%s past target at placement guard (now %s, target %s)"
                 % (sid, current, setup.get("target")))
         return "closed_past_target", current
+    # 4b. Duplicate setup (Item 6): another watching/in_trade setup
+    #    already claims this (venue, symbol, direction, size) slot.
+    #    The setup stays watching, so it can place once the claimant
+    #    resolves (closes, expires, or fails) — like a cap skip.
+    dup = find_duplicate_setup(ctx, setup)
+    if dup is not None:
+        report.collect_skip(ctx, setup, "Duplicate setup %s" % dup, current)
+        ctx.main_notes.append("%s duplicate setup %s; not placing"
+                              % (sid, dup))
+        ctx.log("%s duplicate of %s (same %s %s %s); not placing"
+                % (sid, dup, venue, setup.get("symbol"), setup.get("size")))
+        return "watching", current
     # 5. Position cap (10 per venue, count-based).
     if ctx.in_trade_count[venue] >= MAX_POSITIONS_PER_VENUE:
         # SKIP, not an event line: the cap skip renders in the SKIP
@@ -571,6 +705,10 @@ def place(ctx, setup, checker_out, price=None):
                                           fail_current)
         return PlacementResult(False, status, current=current)
     setup["order_id"] = entry_id
+    # This run's placement claims the (venue, symbol, direction,
+    # size) slot (Item 6): a duplicate setup processed later in this
+    # run sees it even before this setup's file is saved.
+    _record_placed_claim(ctx, setup)
     if etype == "line_limit":
         # The line limit's TP rides on the order; its stored price is
         # the line value it was placed at (compared on the next bar).
@@ -752,6 +890,17 @@ def replace_limit(ctx, setup, checker_out):
     if price_past_target(setup, price):
         return PlacementResult(False, _close_past_target(ctx, setup, price),
                                current=price)
+    # 2b. Duplicate setup (Item 6): another setup already claims this
+    #     (venue, symbol, direction, size) slot. The setup stays
+    #     watching, so it can place once the claimant resolves.
+    dup = find_duplicate_setup(ctx, setup)
+    if dup is not None:
+        report.collect_skip(ctx, setup, "Duplicate setup %s" % dup, price)
+        ctx.main_notes.append("%s duplicate setup %s; not placing"
+                              % (sid, dup))
+        ctx.log("%s duplicate of %s (same %s %s %s); not placing"
+                % (sid, dup, venue, setup.get("symbol"), setup.get("size")))
+        return PlacementResult(False, "watching", current=price)
     # 3. Position cap: a re-place is a new placement, needs a slot.
     if ctx.in_trade_count[venue] >= MAX_POSITIONS_PER_VENUE:
         report.collect_skip(ctx, setup,
@@ -775,6 +924,9 @@ def replace_limit(ctx, setup, checker_out):
     setup["order_id"] = entry_id
     if tp_id:
         setup["tp_order_id"] = tp_id
+    # This run's placement claims the (venue, symbol, direction,
+    # size) slot (Item 6).
+    _record_placed_claim(ctx, setup)
     setup["entry_attempts"] = 0
     ctx.main_notes.append("%s limit order placed @ %s" % (sid, price))
     return PlacementResult(True, "watching", entry_id, tp_id, price=price,
