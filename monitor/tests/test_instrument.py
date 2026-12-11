@@ -382,8 +382,9 @@ class TestMonitorUsesInstrument(unittest.TestCase):
             json.dump({"id": "m1"}, f)
             path = f.name
         try:
-            with mock.patch.object(monitor, "_CHECKER_MOCK", None), \
-                    mock.patch.object(monitor.subprocess, "run", fake_run):
+            # No checker mock is passed (run_checker's checker_mock
+            # defaults to None, Dec 10), so the real subprocess path runs.
+            with mock.patch.object(monitor.subprocess, "run", fake_run):
                 for venue in ("ibkr", "bitunix"):
                     out = monitor.run_checker(venue, path)
                     self.assertEqual(out["status"], "no_trigger")

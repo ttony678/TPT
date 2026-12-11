@@ -405,8 +405,6 @@ class FlowParityTest(unittest.TestCase):
     """The flows through a FakeBroker on the RunContext."""
 
     def setUp(self):
-        self._old = monitor._CHECKER_MOCK
-        self.addCleanup(setattr, monitor, "_CHECKER_MOCK", self._old)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
@@ -419,7 +417,8 @@ class FlowParityTest(unittest.TestCase):
         ctx.setup_paths = {setup["id"]: path}
         m = {setup["id"] + ":anchor-check": {"status": "anchor_ok"}}
         m.update(mock or {})
-        monitor._CHECKER_MOCK = m
+        # The run's checker mock, on the RunContext (Dec 10).
+        ctx.checker_mock = m
         return ctx
 
     def assert_account_before_place(self, fake, place_name):

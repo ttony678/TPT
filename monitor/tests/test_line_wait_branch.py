@@ -145,8 +145,6 @@ class TestLineWaitErrorGuard(unittest.TestCase):
     """
 
     def setUp(self):
-        self._old_checker = monitor._CHECKER_MOCK
-        self._old_venue = monitor._VENUE_MOCK
         self.tmp = tempfile.TemporaryDirectory()
         self.setup_dir = os.path.join(self.tmp.name, "setups")
         self.out_dir = os.path.join(self.tmp.name, "out")
@@ -176,12 +174,14 @@ class TestLineWaitErrorGuard(unittest.TestCase):
             json.dump(setup, f)
         # The trigger fires, so do_entry runs; the anchor-check refuses,
         # so pairing fails and the setup stays watching with an ERROR item.
-        monitor._CHECKER_MOCK = {
+        # Per-run mocks (Dec 10): passed to monitor.run(), carried on
+        # the RunContext.
+        self.checker_mock = {
             "btc-short-test": {"status": "trigger",
                                "now_price": 58831.12},
             "btc-short-test:anchor-check": {"status": "anchor_refused"},
         }
-        monitor._VENUE_MOCK = {
+        self.venue_mock = {
             "GET /api/v1/futures/account": {
                 "code": 0, "data": {"marginCoin": "USDT"}},
             "GET /iserver/accounts": {
@@ -190,8 +190,6 @@ class TestLineWaitErrorGuard(unittest.TestCase):
         }
 
     def tearDown(self):
-        monitor._CHECKER_MOCK = self._old_checker
-        monitor._VENUE_MOCK = self._old_venue
         self.tmp.cleanup()
 
     def test_pairing_refusal_error_only_no_wait(self):
@@ -200,7 +198,8 @@ class TestLineWaitErrorGuard(unittest.TestCase):
             setup_dir=self.setup_dir, out_dir=self.out_dir,
             ignore_ibkr_file=os.path.join(self.tmp.name, "no-such-flag"),
             bitunix_defaults_file=os.path.join(self.tmp.name,
-                                               "no-such-defaults"))
+                                               "no-such-defaults"),
+            checker_mock=self.checker_mock, venue_mock=self.venue_mock)
         report = handoff["report"] or ""
         self.assertIn("**ERROR:** BTC short", report)
         self.assertNotIn("**WAIT:**", report)

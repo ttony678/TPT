@@ -64,7 +64,6 @@ import datetime as dt
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 import time
@@ -80,6 +79,7 @@ sys.path.insert(0, os.path.join(
 import instrument  # noqa: E402
 import broker  # noqa: E402
 import entry  # noqa: E402
+import venue as venue_api  # noqa: E402  (lib/venue.py; aliased: `venue` is a common local name here)
 
 # --- Paths -----------------------------------------------------------------
 
@@ -179,28 +179,14 @@ TIMEFRAME_SECONDS = {
 #   live bar data or wall-clock time.
 # --mock-venue FILE: JSON mapping "METHOD path" -> canned venue response.
 #   Exact match first, then longest-prefix match (for dynamic order ids).
-#   When loaded, ibkr_gateway / bitunix_signer return the canned response
-#   instead of calling the venue. Lets a dry-run scenario force an exact
-#   venue state (ledger flat with a filled TP, a FILLED limit order, ...).
-_MOCK_MISS = object()
-_CHECKER_MOCK = None
-_VENUE_MOCK = None
-
-
-def _mock_lookup(mock, method, path):
-    key = method + " " + path
-    if key in mock:
-        return mock[key]
-    best, best_len = _MOCK_MISS, -1
-    for k, v in mock.items():
-        if key.startswith(k) and len(k) > best_len:
-            best, best_len = v, len(k)
-    return best
-
-
-def load_mock(path):
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+#   When loaded, the run's venue client (lib/venue.py VenueClient) returns
+#   the canned response instead of calling the venue. Lets a dry-run
+#   scenario force an exact venue state (ledger flat with a filled TP, a
+#   FILLED limit order, ...).
+# Both mocks are per run (Dec 10): main() loads them and passes them to
+# run(), which puts them on the RunContext (ctx.checker_mock,
+# ctx.venue_mock). There is no module-level mock state.
+load_mock = venue_api.load_mock
 
 
 # --- Errors ----------------------------------------------------------------
@@ -273,180 +259,30 @@ def max_wait_expired(setup, now):
     return now > created + wait
 
 
-# --- SSH / venue clients ---------------------------------------------------
-
-SSH_CONFIG = "/home/hatch/.ssh/config"
-SSH_BASE = ["ssh", "-F", SSH_CONFIG, "-o", "ConnectTimeout=15", "hobby-vm"]
-IBKR_GATEWAY = "https://localhost:5000/v1/portal"
-
-
-def ensure_ssh_config():
-    """The agent runs as root, so ssh reads /root/.ssh/config, which VM
-    replacements wipe. Restore it from the persistent copy if missing (§6)."""
-    if not os.path.exists("/root/.ssh/config"):
-        try:
-            import shutil
-            shutil.copy(SSH_CONFIG, "/root/.ssh/config")
-        except OSError:
-            pass
-
-
-def run_ssh_remote(command, timeout=30):
-    """Run a shell command on hobby-vm over SSH. Returns stdout text.
-    Raises RuntimeError on SSH failure or a non-zero exit."""
-    ensure_ssh_config()
-    cmd = SSH_BASE + [command]
-    try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("ssh to hobby-vm timed out")
-    if p.returncode != 0:
-        raise RuntimeError("ssh to hobby-vm failed: %s"
-                           % (p.stderr or "").strip()[:200])
-    return (p.stdout or "").strip()
-
-
-def ibkr_gateway(method, path, data=None, timeout=30):
-    """Call the IBKR Client Portal Gateway on hobby-vm (localhost:5000).
-    Returns parsed JSON. Raises RuntimeError on SSH failure, empty body
-    (session expired, 401), non-JSON, or a gateway error body. (§6)
-    When a venue mock is loaded (testing only), returns the mocked response
-    for this method+path instead of calling the gateway."""
-    if _VENUE_MOCK is not None:
-        resp = _mock_lookup(_VENUE_MOCK, method, path)
-        if resp is not _MOCK_MISS:
-            return resp
-    url = IBKR_GATEWAY + path
-    if method == "GET":
-        cmd = "curl -sk '%s'" % url
-    elif method == "POST":
-        body = json.dumps(data or {})
-        cmd = ("curl -sk -X POST -H 'Content-Type: application/json' "
-               "-d %s '%s'" % (shlex.quote(body), url))
-    elif method == "DELETE":
-        cmd = "curl -sk -X DELETE '%s'" % url
-    else:
-        raise ValueError("unsupported gateway method %r" % (method,))
-    out = run_ssh_remote(cmd, timeout=timeout)
-    if not out:
-        raise RuntimeError(
-            "gateway returned empty body (session expired? re-auth required)")
-    try:
-        d = json.loads(out)
-    except json.JSONDecodeError:
-        raise RuntimeError("gateway returned non-JSON: %s" % out[:200])
-    if isinstance(d, dict) and d.get("error"):
-        raise RuntimeError("gateway error: %s" % d["error"])
-    return d
-
-
-def _reply_challenge_id(d):
-    """If d looks like an IBKR reply challenge, return its reply id; else
-    None. Dict form: {"id": str, "message": ...} or {"messageId": str}.
-    List form (observed Nov 25: the stop-order warning for a bracket with a
-    stop came back as a list containing one challenge dict): scan the
-    elements for one with id + message/messageIds. An order confirmation
-    carries order_id/orderId, so an element with one is not a challenge."""
-    if isinstance(d, dict):
-        if isinstance(d.get("id"), str) and d.get("message"):
-            return d["id"]
-        if isinstance(d.get("messageId"), str):
-            return d["messageId"]
-        return None
-    if isinstance(d, list):
-        for el in d:
-            if not isinstance(el, dict):
-                continue
-            if el.get("order_id") is not None or el.get("orderId") is not None:
-                continue
-            if isinstance(el.get("id"), str) and (el.get("message")
-                                                  or el.get("messageIds")):
-                return el["id"]
-            if isinstance(el.get("messageId"), str):
-                return el["messageId"]
-        return None
-    return None
-
-
-def ibkr_gateway_post_with_reply(path, data, timeout=30):
-    """POST to the gateway, confirming any reply challenge (§6 step 4).
-    Returns the final parsed response. Raises RuntimeError if a challenge
-    cannot be confirmed or the final response is not understood. A challenge
-    arrives as a dict or as a list containing a challenge dict (bug 3, Nov
-    25: the stop-order warning came back as a list, and the old handler only
-    looked at dicts, so the bracket placement failed). After confirming, the
-    reply response carries the original request's result (for an orders
-    POST, the list of order confirmations)."""
-    d = ibkr_gateway("POST", path, data, timeout=timeout)
-    # A reply challenge carries id/message/messageId; confirm it, then
-    # expect possible chained replies.
-    for _ in range(5):
-        reply_id = _reply_challenge_id(d)
-        if reply_id is None:
-            break
-        d = ibkr_gateway("POST", "/iserver/reply/%s" % reply_id,
-                         {"confirmed": True}, timeout=timeout)
-    return d
-
-
-def _reread_ibkr_bracket(conid, entry_order_type, entry_side):
-    """Thin adapter: IBKRBroker._reread_bracket (bug 3 fallback)."""
-    return default_broker("ibkr")._reread_bracket(conid, entry_order_type,
-                                                  entry_side)
-
-
-def bitunix_signer(method, path, params=None, data=None, timeout=30):
-    """Call the Bitunix signing helper on hobby-vm. Returns parsed JSON.
-    Raises RuntimeError on SSH failure, a non-zero signer exit, or a
-    non-JSON / error response. (§5 Signing)
-    When a venue mock is loaded (testing only), returns the mocked response
-    for this method+path instead of calling the signer."""
-    if _VENUE_MOCK is not None:
-        resp = _mock_lookup(_VENUE_MOCK, method, path)
-        if resp is not _MOCK_MISS:
-            return resp
-    parts = ["sudo -u apps /opt/bitunix/bitunix.py", method, shlex.quote(path)]
-    if params:
-        parts.append("--params")
-        for k, v in params.items():
-            parts.append("%s=%s" % (k, shlex.quote(str(v))))
-    if data is not None:
-        parts.append("--data %s" % shlex.quote(json.dumps(data)))
-    out = run_ssh_remote(" ".join(parts), timeout=timeout)
-    if not out:
-        raise RuntimeError("bitunix signer returned empty output")
-    try:
-        d = json.loads(out)
-    except json.JSONDecodeError:
-        raise RuntimeError("bitunix signer returned non-JSON: %s" % out[:200])
-    if isinstance(d, dict) and d.get("code") not in (None, 0, "0"):
-        raise RuntimeError("bitunix error: %s" % json.dumps(d)[:300])
-    return d
-
-
 # --- Checker runner --------------------------------------------------------
 
-def run_checker(venue, setup_path, anchor_check=False):
+def run_checker(venue, setup_path, anchor_check=False, checker_mock=None):
     """Run the venue's checker as a subprocess and parse its JSON output.
     Returns the parsed dict. Raises SetupError on a non-zero exit, empty
     output, or unparseable output. The checker is the source of truth for
     trigger/exit evaluation; this script does not re-implement its math.
-    When a checker mock is loaded (testing only), returns the canned output
-    for this setup id instead."""
-    if _CHECKER_MOCK is not None:
+    When the run carries a checker mock (testing only; callers pass
+    ctx.checker_mock), returns the canned output for this setup id
+    instead."""
+    if checker_mock is not None:
         with open(setup_path, "r", encoding="utf-8") as f:
             sid = json.load(f).get("id") or os.path.basename(setup_path)[:-5]
         # An anchor-check run looks up "<id>:anchor-check" first, then the
         # plain id (a mock may not distinguish the two runs).
         key = sid + ":anchor-check" if anchor_check else sid
-        if key in _CHECKER_MOCK:
-            out = _CHECKER_MOCK[key]
+        if key in checker_mock:
+            out = checker_mock[key]
             if isinstance(out, dict) and out.get("status") == "error":
                 raise SetupError("checker failed: %s"
                                  % out.get("reason", "?"))
             return out
-        if not anchor_check and sid in _CHECKER_MOCK:
-            out = _CHECKER_MOCK[sid]
+        if not anchor_check and sid in checker_mock:
+            out = checker_mock[sid]
             if isinstance(out, dict) and out.get("status") == "error":
                 raise SetupError("checker failed: %s"
                                  % out.get("reason", "?"))
@@ -606,7 +442,8 @@ def read_previous_venue_status(hidden_dir):
 
 
 def check_connectivity(now, setup_files, force_down=None, force_expired=None,
-                       checker_cache=None, ibkr_paused=False):
+                       checker_cache=None, ibkr_paused=False,
+                       venue_client=None, checker_mock=None):
     """Connectivity first (§4 run order). Returns {venue: VenueStatus}.
     (1) Bitunix signer responds. (2) IBKR GET /iserver/accounts returns the
     account. (3) Bar feed fresh per class: the newest closed bar is no more
@@ -618,7 +455,12 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
     status 'paused' (intentional, not a failure). A venue that cannot be
     reached is 'offline'; a venue that answers with a 401 (session expired)
     is 'expired' (classify_down_error); any other HTTP error is 'offline'.
-    force_down / force_expired simulate those two cases (testing only)."""
+    force_down / force_expired simulate those two cases (testing only).
+    This is a health check, not execution: it calls the run's venue
+    transports (venue_client, a lib/venue.py VenueClient; default a fresh
+    unmocked one) directly, not through a Broker. checker_mock is the
+    run's checker mock (testing only)."""
+    client = venue_client or venue_api.VenueClient()
     prev = read_previous_venue_status(DEFAULT_HIDDEN)
     out = {}
     for venue, display in ((v, venue_label(v)) for v in ("ibkr", "bitunix")):
@@ -635,11 +477,11 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
         else:
             try:
                 if venue == "ibkr":
-                    accounts = ibkr_gateway("GET", "/iserver/accounts")
+                    accounts = client.ibkr_gateway("GET", "/iserver/accounts")
                     acct_id, is_paper = ibkr_account_from_response(accounts)
                     vs.detail = "account %s, paper=%s" % (acct_id, is_paper)
                 else:
-                    bitunix_signer(
+                    client.bitunix_signer(
                         "GET", "/api/v1/futures/account",
                         params={"marginCoin": "USDT"})
                     vs.detail = "signer responds"
@@ -655,7 +497,8 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
             if files:
                 first = files[0]
                 try:
-                    probe = run_checker(venue, first)
+                    probe = run_checker(venue, first,
+                                        checker_mock=checker_mock)
                     checker_cache[first] = probe
                     newest = newest_closed_bar(probe)
                     if newest is not None:
@@ -908,45 +751,6 @@ def ibkr_account_from_response(resp):
     raise RuntimeError("accounts endpoint returned no account")
 
 
-def ibkr_account_id():
-    """Thin adapter: IBKRBroker.account_id (no ctx cache)."""
-    return default_broker("ibkr").account_id(None)
-
-
-def ibkr_ledger(account_id):
-    """Thin adapter: the ledger dict for an account (§6). Flows call
-    IBKRBroker.ledger(ctx) instead."""
-    return default_broker("ibkr").gateway("GET", "/portfolio/%s/ledger" % account_id)
-
-
-def ibkr_order_status(order_id):
-    """Thin adapter: IBKRBroker.order_detail (status normalized from
-    order_status, bug 1 Nov 26)."""
-    return default_broker("ibkr").order_detail(order_id)
-
-
-def bitunix_positions(symbol=None):
-    """Thin adapter: BitunixBroker.positions (Position objects, which are
-    the raw position dicts)."""
-    return default_broker("bitunix").positions(symbol)
-
-
-def bitunix_order_detail(order_id):
-    """Thin adapter: BitunixBroker.order_detail."""
-    return default_broker("bitunix").order_detail(order_id)
-
-
-def bitunix_pending_tpsl(symbol):
-    """Thin adapter: BitunixBroker.pending_tpsl."""
-    return default_broker("bitunix").pending_tpsl(symbol)
-
-
-def bitunix_history_positions(symbol):
-    """Thin adapter: BitunixBroker.history_positions (the reconcile
-    source: positionId, closePrice, realizedPNL)."""
-    return default_broker("bitunix").history_positions(symbol)
-
-
 CLOSE_LEVEL_TOL = 0.005  # 0.5% slippage tolerance for fill-vs-level matching
 
 
@@ -1015,9 +819,15 @@ def classify_bitunix_close(setup, fill):
 class RunContext:
     """Everything one run accumulates."""
 
-    def __init__(self, now, dry_run):
+    def __init__(self, now, dry_run, checker_mock=None, venue_mock=None):
         self.now = now
         self.dry_run = dry_run
+        # Per-run testing mocks (Dec 10; formerly module globals). The
+        # venue mock lives on this run's VenueClient (the transports the
+        # Brokers and the connection check use); checker_mock is read by
+        # run_checker via run_checker_cached / pairing_check.
+        self.checker_mock = checker_mock
+        self.venue = venue_api.VenueClient(mock=venue_mock)
         self.venues = {}            # venue -> VenueStatus
         self.account_id = None      # IBKR account id (resolved once)
         self.exits = []             # closed-this-run entries (for the report)
@@ -1038,6 +848,15 @@ class RunContext:
         # (testing only: a fake Broker per venue for whole-run tests).
         self.brokers = dict(_BROKER_MOCK or {})
 
+    @property
+    def venue_mock(self):
+        """This run's venue mock (testing only), held by self.venue."""
+        return self.venue.mock
+
+    @venue_mock.setter
+    def venue_mock(self, mock):
+        self.venue.mock = mock
+
     def ibkr_account(self):
         """The IBKR account id, resolved lazily once (the gateway call
         is only needed when an IBKR setup is actually processed), via
@@ -1050,11 +869,16 @@ class RunContext:
         """The Broker that executes this setup's orders (Dec 10). One
         Broker per venue per run, cached in self.brokers. Tests inject a
         fake Broker by setting ctx.brokers[venue] before the flow runs."""
-        venue = setup.get("venue")
-        b = self.brokers.get(venue)
+        vname = setup.get("venue")
+        b = self.brokers.get(vname)
         if b is None:
-            b = broker.broker_for(setup, ops=sys.modules[__name__])
-            self.brokers[venue] = b
+            # Transports come from this run's VenueClient (lib/venue.py),
+            # so the run's venue mock travels with the Broker. `ops`
+            # supplies only the pure helpers (direction_of, stop_of,
+            # SetupError, ...), never a transport.
+            b = broker.broker_for(setup, ops=sys.modules[__name__],
+                                  **self.venue.transports(vname))
+            self.brokers[vname] = b
         return b
 
     def log(self, line):
@@ -1085,108 +909,18 @@ class RunContext:
 #
 # Execution goes through lib/broker.py: the flows call
 # broker_for_setup(ctx, setup) (the RunContext's Broker for the setup's
-# venue) and never a venue wrapper directly. The module-level
-# place_*/close_*/cancel_*/bitunix_*/ibkr_* functions below are thin
-# adapters onto the Brokers, kept for callers outside the flows.
+# venue) and never a venue transport directly. The Brokers get their
+# transports from the run's lib/venue.py VenueClient.
 
-_DEFAULT_BROKERS = {}
-
-# Testing only (like _CHECKER_MOCK / _VENUE_MOCK): venue -> Broker that
-# every new RunContext starts with, so a test of monitor.run() can inject
-# a fake Broker. None in production.
+# Testing only: venue -> Broker that every new RunContext starts with, so
+# a test of monitor.run() can inject a fake Broker. None in production.
 _BROKER_MOCK = None
-
-
-def default_broker(venue):
-    """A context-free Broker for `venue` with the default transports
-    (bitunix_signer / ibkr_gateway, resolved at call time). Used by the
-    thin module-level adapters that take no ctx."""
-    b = _DEFAULT_BROKERS.get(venue)
-    if b is None:
-        b = broker.broker_for({"venue": venue}, ops=sys.modules[__name__])
-        _DEFAULT_BROKERS[venue] = b
-    return b
-
-
-def venue_broker(ctx, venue):
-    """The RunContext's Broker for a named venue (the thin venue adapters
-    use it, so an adapter always reaches its own venue's Broker even for a
-    setup dict without a venue field)."""
-    return broker_for_setup(ctx, {"venue": venue})
 
 
 def broker_for_setup(ctx, setup):
     """The setup's Broker from the RunContext (tests inject a fake one
-    via ctx.brokers). A ctx without the Broker wiring falls back to the
-    default Broker for the venue."""
-    fn = getattr(ctx, "broker_for", None)
-    if fn is not None and isinstance(getattr(ctx, "brokers", None), dict):
-        return fn(setup)
-    return default_broker(setup.get("venue"))
-
-
-# --- Order placement (the code check 5 reviews against the skill) ----------
-
-def place_ibkr_bracket(ctx, setup, account_id, entry_order_type, entry_price):
-    """Thin adapter: IBKRBroker.place_bracket (§6 Bracket). `account_id`
-    is kept for the old signature; the Broker resolves it from ctx."""
-    if account_id is not None and getattr(ctx, "account_id", None) is None:
-        ctx.account_id = account_id
-    return venue_broker(ctx, "ibkr").place_bracket(
-        ctx, setup, entry_order_type, entry_price)
-
-
-def resolve_ibkr_conid(ctx, symbol):
-    """Thin adapter: IBKRBroker.resolve_conid (cached on the context)."""
-    return default_broker("ibkr").resolve_conid(ctx, symbol)
-
-
-def place_bitunix_market(ctx, setup):
-    """Thin adapter: BitunixBroker.place_market (§5)."""
-    return venue_broker(ctx, "bitunix").place_market(ctx, setup)
-
-
-def place_bitunix_limit(ctx, setup, price):
-    """Thin adapter: BitunixBroker.place_limit (§5). `price` is required
-    (no default; Dec 9)."""
-    return venue_broker(ctx, "bitunix").place_limit(ctx, setup, price)
-
-
-def close_ibkr_market(ctx, setup, account_id):
-    """Thin adapter: IBKRBroker.close_market."""
-    if account_id is not None and getattr(ctx, "account_id", None) is None:
-        ctx.account_id = account_id
-    return venue_broker(ctx, "ibkr").close_market(ctx, setup, None, None)
-
-
-def close_bitunix_market(ctx, setup, position_id, qty):
-    """Thin adapter: BitunixBroker.close_market (§5)."""
-    return venue_broker(ctx, "bitunix").close_market(ctx, setup,
-                                                     position_id, qty)
-
-
-def cancel_ibkr_order(ctx, setup, account_id, order_id, reason):
-    """Thin adapter: IBKRBroker.cancel_order."""
-    if account_id is not None and getattr(ctx, "account_id", None) is None:
-        ctx.account_id = account_id
-    venue_broker(ctx, "ibkr").cancel_order(ctx, setup, order_id, reason)
-
-
-def cancel_bitunix_order(ctx, setup, order_id, reason):
-    """Thin adapter: BitunixBroker.cancel_order (§5)."""
-    venue_broker(ctx, "bitunix").cancel_order(ctx, setup, order_id, reason)
-
-
-def cancel_ibkr_tp(ctx, setup, account_id):
-    """Thin adapter: IBKRBroker.cancel_tpsl (the TP bracket child)."""
-    if account_id is not None and getattr(ctx, "account_id", None) is None:
-        ctx.account_id = account_id
-    venue_broker(ctx, "ibkr").cancel_tpsl(ctx, setup)
-
-
-def cancel_bitunix_tpsl(ctx, setup):
-    """Thin adapter: BitunixBroker.cancel_tpsl (§5)."""
-    venue_broker(ctx, "bitunix").cancel_tpsl(ctx, setup)
+    via ctx.brokers)."""
+    return ctx.broker_for(setup)
 
 
 # --- Setup processing ------------------------------------------------------
@@ -1309,24 +1043,14 @@ def pairing_check(ctx, setup, checker_out):
         return True
     venue = setup["venue"]
     path = ctx.setup_paths[setup["id"]]
-    out = run_checker(venue, path, anchor_check=True)
+    out = run_checker(venue, path, anchor_check=True,
+                      checker_mock=getattr(ctx, "checker_mock", None))
     status = out.get("status")
     if status == "anchor_ok":
         return True
     if status == "anchor_refused":
         return False
     raise SetupError("anchor check returned unrecognized status: %r" % (status,))
-
-
-def _bitunix_position_matches(setup, p):
-    """Thin adapter: BitunixBroker.position_matches (side + qty)."""
-    return default_broker("bitunix").position_matches(setup, p)
-
-
-def _find_bitunix_position_for_entry(setup):
-    """Thin adapter: BitunixBroker.find_position_for_entry (side + qty,
-    never positions[0])."""
-    return default_broker("bitunix").find_position_for_entry(setup)
 
 
 def record_entry_fill(ctx, setup, venue, entry_id, guard_price,
@@ -1589,13 +1313,6 @@ def do_entry(ctx, setup, checker_out):
     return entry.TriggerEntry().place(ctx, setup, checker_out)
 
 
-def ensure_bitunix_account(ctx, setup):
-    """Thin adapter: BitunixBroker.ensure_account (§5, §4 step 6):
-    setup-level leverage/margin mode wins per field, else the global 5x
-    Cross default; neither -> nothing set."""
-    venue_broker(ctx, "bitunix").ensure_account(ctx, setup)
-
-
 def process_limit_watching(ctx, setup):
     """Thin adapter (Dec 10 Entry abstraction): lib/entry.py
     PlainLimitEntry.watch."""
@@ -1615,7 +1332,8 @@ def run_checker_cached(ctx, venue, setup_id):
     path = ctx.setup_paths[setup_id]
     if path in ctx.checker_cache:
         return ctx.checker_cache[path]
-    out = run_checker(venue, path)
+    out = run_checker(venue, path,
+                      checker_mock=getattr(ctx, "checker_mock", None))
     ctx.checker_cache[path] = out
     return out
 
@@ -1753,19 +1471,6 @@ def process_in_trade(ctx, setup):
     return evaluate_exit_bitunix(ctx, setup, checker_out, mine)
 
 
-def read_bitunix_close_fill(ctx, setup, close_order_id):
-    """Thin adapter: BitunixBroker.read_close_fill -> (fill, realized)."""
-    return venue_broker(ctx, "bitunix").read_close_fill(ctx, setup,
-                                                        close_order_id)
-
-
-def read_ibkr_close_fill(ctx, close_order_id, attempts=3):
-    """Thin adapter: IBKRBroker.read_close_fill -> fill (attempts=3)."""
-    fill, _realized = default_broker("ibkr").read_close_fill(
-        ctx, None, close_order_id, attempts=attempts)
-    return fill
-
-
 def evaluate_exit_ibkr(ctx, setup, checker_out, pnl):
     """IBKR in-trade: evaluate the exit (§4). On a hit, cancel the TP and
     close at market -> closed_exit. Otherwise collect for the report."""
@@ -1870,7 +1575,8 @@ def close_setup(ctx, setup, new_status, close_price, checker_out,
     if realized is None:
         if entry is not None and close_price is not None:
             if venue == "ibkr":
-                _conid, mult = resolve_ibkr_conid(ctx, setup["symbol"])
+                _conid, mult = broker_for_setup(
+                    ctx, {"venue": "ibkr"}).resolve_conid(ctx, setup["symbol"])
                 qty = setup.get("size", 1)
                 if direction == "long":
                     realized = (float(close_price) - float(entry)) * mult * qty
@@ -2570,16 +2276,19 @@ def discover_setups(setup_dir):
 
 def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
         force_expired=None, ignore_ibkr_file=None,
-        bitunix_defaults_file=None):
+        bitunix_defaults_file=None, checker_mock=None, venue_mock=None):
     """One monitor run. Returns the handoff dict. Writes the run log and
     last-run.json to out_dir (default hidden_files). ignore_ibkr_file is the
     path of the IBKR skip flag (testing only); the default is the real flag
     file (hidden_files/ignore-ibkr). bitunix_defaults_file is the path of
     the Bitunix leverage defaults (testing only); the default is the real
-    file (hidden_files/bitunix-defaults.json)."""
+    file (hidden_files/bitunix-defaults.json). checker_mock / venue_mock
+    are the --mock-checker / --mock-venue contents (testing only), carried
+    on the RunContext."""
     hidden = out_dir or DEFAULT_HIDDEN
     os.makedirs(hidden, exist_ok=True)
-    ctx = RunContext(now, dry_run)
+    ctx = RunContext(now, dry_run, checker_mock=checker_mock,
+                     venue_mock=venue_mock)
     ctx.setup_paths = {}
     # IBKR skip flag (Feature 2): read once at startup. The monitor only
     # reads it; the Trader agent creates/deletes it on the user's word.
@@ -2613,7 +2322,8 @@ def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
         ctx.venues = check_connectivity(
             now, setup_files, force_down=force_down,
             force_expired=force_expired,
-            checker_cache=ctx.checker_cache, ibkr_paused=ctx.ibkr_paused)
+            checker_cache=ctx.checker_cache, ibkr_paused=ctx.ibkr_paused,
+            venue_client=ctx.venue, checker_mock=ctx.checker_mock)
     except Exception as e:  # systemic: both venues unreachable in a way the
         # connectivity check did not already handle
         raise SystemicError("connectivity check failed: %s" % e)
@@ -3027,17 +2737,15 @@ def main():
                          "instead of the real defaults file (testing only)")
     args = ap.parse_args()
     now = parse_iso(args.now) if args.now else dt.datetime.now(dt.timezone.utc)
-    global _CHECKER_MOCK, _VENUE_MOCK
-    if args.mock_checker:
-        _CHECKER_MOCK = load_mock(args.mock_checker)
-    if args.mock_venue:
-        _VENUE_MOCK = load_mock(args.mock_venue)
+    checker_mock = load_mock(args.mock_checker) if args.mock_checker else None
+    venue_mock = load_mock(args.mock_venue) if args.mock_venue else None
     try:
         handoff = run(now, dry_run=args.dry_run, setup_dir=args.setup_dir,
                       out_dir=args.out_dir, force_down=args.force_venue_down,
                       force_expired=args.force_venue_expired,
                       ignore_ibkr_file=args.ignore_ibkr_file,
-                      bitunix_defaults_file=args.bitunix_defaults_file)
+                      bitunix_defaults_file=args.bitunix_defaults_file,
+                      checker_mock=checker_mock, venue_mock=venue_mock)
     except SystemicError as e:
         print("SYSTEMIC ERROR: %s" % e, file=sys.stderr)
         return 2
