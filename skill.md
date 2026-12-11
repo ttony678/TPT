@@ -566,7 +566,22 @@ Entry logic lives in `monitor/lib/entry.py` (stdlib only), the third abstraction
 - **PlainLimitEntry** (`limit`): a limit at the fixed `limit_price`; never moves.
 - **LineLimitEntry** (`line_limit`): a limit at the line's value at the current bar, cancel+replace only when the value changes (both sides rounded to 4 decimals), which happens only on a new bar; a failed re-place counts toward the 3 attempts.
 
-`do_entry`, `process_limit_watching` and `process_line_limit_watching` remain only as thin adapters to these strategies. A future pipeline is a sequence of Entry stages; it is not built (no new fields, single-entry rule unchanged).
+`do_entry`, `process_limit_watching` and `process_line_limit_watching` are deleted; Entry places through Placement (below). A future pipeline is a sequence of Entry stages; it is not built (no new fields, single-entry rule unchanged).
+
+## Monitor components (Dec 10)
+
+The monitor is split into components (design: `docs/prompts/design-monitor-split-workflows.md`). The rule: the monitor decides, the components execute. `bin/monitor.py` keeps only the run loop and the per-setup dispatch (`RunContext`, `run`, `main`, `discover_setups`, `process_setup`). Everything else lives in `lib/` (stdlib only):
+- `setup.py` (Store): load, save and archive (`completed/` plus images), the schema helpers (`entry_type`, `direction_of`, `stop_of`, `max_wait_expired`), the watermarks, and `SetupError`.
+- `checker.py` (Checker runner): the checker subprocess, the per-run cache, and the checker mock.
+- `health.py` (Health): the venue status, the run-start connectivity check, and the Bitunix defaults.
+- `placement.py` (Placement): the guarded single-order execution, meaning the entry guards, the account state, the Broker call, recording the order, failure counting (3 strikes to `trigger_failed`), and fill detection.
+- `exit.py` (Exit): the exit conditions (price or line exit, IBKR TP/SL legs).
+- `position.py` (Position): the in-trade lifecycle (calls Exit, then close, close reconciliation, max-wait expiry).
+- `report.py` (Reporter): the Format 1 report, the Bar line, and the heartbeat. Its output is byte-identical to before the split, pinned by `tests/test_report_goldens.py`.
+
+Entry (`lib/entry.py`) keeps the strategy (which price, when to place or move) and places through Placement; it never calls the Broker directly. The rules in §1–§9 are unchanged. The only behavior change is that a limit or line-limit order now goes in at creation.
+
+Placement at creation: after writing a plain-limit or line-limit setup, the creation flow runs `python3 monitor/place.py <setup path>`. This is a thin CLI over Placement, mirroring the checker pattern. It runs the same guards and account state as the monitor (so the 5x Cross default applies), places the limit (a plain limit at `limit_price`; a line limit at the checker's `line_limit_price`, from one checker run), and writes `order_id` (and `line_limit_price`) back to the setup. It prints one JSON result: `result` is `placed`, `not_placed`, `refused`, or `error`, with the reason. The exit code is 0 placed, 1 not placed or refused, 2 error. It refuses trigger entries (those place when the trigger fires), setups that already have an order, non-`watching` setups, and IBKR while the ignore flag exists. A guard that ends the setup (past target) leaves the file untouched for the monitor's next run. `--dry-run` places nothing and writes nothing; the monitor's testing flags (`--mock-checker`, `--mock-venue`, `--ignore-ibkr-file`, `--bitunix-defaults-file`, `--now`) are accepted for tests.
 
 ## 7. Safety invariants
 

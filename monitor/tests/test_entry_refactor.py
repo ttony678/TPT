@@ -49,6 +49,8 @@ from _harness import (FakeBroker, bitunix_broker, inject_broker,
                       load_checker, load_monitor, make_ctx)
 
 monitor = load_monitor()
+import placement  # noqa: E402  (lib/placement.py)
+import setup as store  # noqa: E402  (lib/setup.py, the Store + Setup)
 import entry  # noqa: E402  (Dec 10 Entry abstraction; lib/ on sys.path via monitor)
 BITUNIX = load_checker("bitunix")
 
@@ -170,13 +172,13 @@ class EntryParityTest(unittest.TestCase):
         mock[setup["id"] + ":anchor-check"] = {"status": anchor}
         if scenario == "third_failure":
             setup["entry_attempts"] = 2
-        old_max = monitor.MAX_POSITIONS_PER_VENUE
+        old_max = placement.MAX_POSITIONS_PER_VENUE
         old_brokers = monitor._BROKER_MOCK
         try:
             if scenario == "cap":
                 # Force the cap with no in-trade setups to write: any
                 # placement is at cap when the cap is 0.
-                monitor.MAX_POSITIONS_PER_VENUE = 0
+                placement.MAX_POSITIONS_PER_VENUE = 0
             if scenario == "third_failure":
                 # Every placement fails (Broker migration: a fake
                 # Broker on the run's context, not a patched wrapper).
@@ -211,7 +213,7 @@ class EntryParityTest(unittest.TestCase):
                     # Per-run mocks (Dec 10), carried on the RunContext.
                     checker_mock=mock, venue_mock=dict(VENUE_ACCOUNT))
         finally:
-            monitor.MAX_POSITIONS_PER_VENUE = old_max
+            placement.MAX_POSITIONS_PER_VENUE = old_max
             monitor._BROKER_MOCK = old_brokers
         report = handoff["report"] or ""
         changed = [(c["setup_id"], c["old_status"], c["new_status"])
@@ -316,7 +318,7 @@ class RecordPlacementFailureTest(unittest.TestCase):
     def test_retryable_failure(self):
         ctx = fake_ctx()
         setup = fill_setup()
-        status = monitor.record_placement_failure(
+        status = placement.record_placement_failure(
             ctx, setup, RuntimeError("boom"), "limit placement", "watching")
         self.assertEqual(status, "watching")
         self.assertEqual(setup["entry_attempts"], 1)
@@ -332,7 +334,7 @@ class RecordPlacementFailureTest(unittest.TestCase):
     def test_third_failure_terminal(self):
         ctx = fake_ctx()
         setup = fill_setup(entry_attempts=2)
-        status = monitor.record_placement_failure(
+        status = placement.record_placement_failure(
             ctx, setup, RuntimeError("boom"), "line-limit placement",
             "watching")
         self.assertEqual(status, "trigger_failed")
@@ -348,7 +350,7 @@ class RecordPlacementFailureTest(unittest.TestCase):
         # do_entry's label ("entry") and its placement-guard current.
         ctx = fake_ctx()
         setup = fill_setup()
-        status = monitor.record_placement_failure(
+        status = placement.record_placement_failure(
             ctx, setup, RuntimeError("boom"), "entry", "trigger_retry",
             current=48000.0)
         self.assertEqual(status, "trigger_retry")
@@ -376,7 +378,7 @@ class DetectLimitFillTest(unittest.TestCase):
              "marginMode": "CROSS"},
         ]
         inject_broker(ctx, FakeBroker("bitunix", positions=positions))
-        status = monitor.detect_limit_fill(
+        status = placement.detect_fill(
             ctx, setup, "ord-1", fill_checker_out(), "limit")
         self.assertEqual(status, "in_trade")
         self.assertEqual(setup["entry_price"], 47000.0)
@@ -396,7 +398,7 @@ class DetectLimitFillTest(unittest.TestCase):
         inject_broker(ctx, FakeBroker("bitunix", positions=[
             {"positionId": "pos-other", "avgOpenPrice": 99999.0,
              "qty": "0.05", "side": "SELL"}]))
-        status = monitor.detect_limit_fill(
+        status = placement.detect_fill(
             ctx, setup, "ord-1", fill_checker_out(), "limit")
         self.assertEqual(status, "in_trade")
         self.assertEqual(setup["entry_price"], 48000.0)
@@ -411,7 +413,7 @@ class DetectLimitFillTest(unittest.TestCase):
         setup = fill_setup(venue="ibkr")
         inject_broker(ctx, FakeBroker("ibkr", order_details={
             "ord-9": {"status": "Filled", "average_price": "47100.0"}}))
-        status = monitor.detect_limit_fill(
+        status = placement.detect_fill(
             ctx, setup, "ord-9", fill_checker_out(), "limit")
         self.assertEqual(status, "in_trade")
         self.assertEqual(setup["entry_price"], 47100.0)
@@ -539,7 +541,7 @@ class DoEntryGuardTest(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(setup, f)
             ctx.setup_paths = {setup["id"]: path}
-            with self.assertRaises(monitor.SetupError) as cm:
+            with self.assertRaises(store.SetupError) as cm:
                 entry.TriggerEntry().place(ctx, setup,
                                  checker_out("no_trigger", 48000.0))
         self.assertIn("limit entries route to the limit flows",
@@ -593,7 +595,7 @@ class IdempotencyGuardTest(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(setup, f)
             ctx.setup_paths = {setup["id"]: path}
-            return monitor.run_entry_guards(
+            return placement.run_entry_guards(
                 ctx, setup, checker_out("no_trigger", 48000.0))
 
     def test_position_id_match_returns_in_trade(self):

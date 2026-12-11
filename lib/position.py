@@ -1,0 +1,370 @@
+"""Position (Dec 10, 2026, monitor split step 6).
+
+The in-trade lifecycle, split out of bin/monitor.py (design §2, W6, W7):
+
+- manage(ctx, setup): confirm the position is still open (IBKR ledger
+  with the breakeven guard; Bitunix position by position_id, with the
+  self-healing adoption), correct an unverified entry price, ask Exit
+  (lib/exit.py) whether an exit fired, and close on a hit; otherwise
+  advance the exit watermark and record the LIVE entry.
+- close(...): record the close on the setup (close_price, realized_pnl,
+  closed_at, close_reason) and the EXIT report entry.
+- close reconciliation: a Bitunix position that is gone closed on the
+  exchange; its fill price and realized P&L come from the exchange
+  history, and TP vs SL is classified from the fill vs the levels with
+  the 0.5% tolerance (classify_bitunix_close).
+- expire(ctx, setup): max_wait expiry, cancelling a resting limit order.
+
+Placement opens positions; Position closes them. They meet at the setup
+dict: Placement writes order_id / entry_price / position_id; Position
+reads them. The Broker comes from the run context (ctx.broker_for).
+Archiving (moving the file to completed/) stays with the orchestrator
+and the Store (W10).
+
+Importers alias it (`import position as position_mgr`): `position` is
+the local name for a live position payload.
+"""
+
+import checker as checker_runner  # lib/checker.py (aliased: `checker` is a path)
+import exit as exit_rules  # lib/exit.py (aliased: `exit` is a builtin)
+import report  # lib/report.py
+import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
+from report import fmt_num
+from setup import PT, SetupError
+
+CLOSE_LEVEL_TOL = 0.005  # 0.5% slippage tolerance for fill-vs-level matching
+
+
+def classify_bitunix_close(setup, fill):
+    """What fired, from the exchange fill vs the TP/SL levels. Returns
+    (new_status, reason). A TP/SL fill is a mark-price fill and can run
+    away from spot, so the level that fired is the nearer one within
+    tolerance; the fill must also be on the level's side (a TP fill is a
+    win, an SL fill is a loss). Anything else is an unknown close, named
+    as such. This resolves the Nov 25 BTC tp61000 question: a TP that
+    filled on mark while the spot close never reached it now reads as a
+    TP fill, because the fill is near the TP level."""
+    direction = store.direction_of(setup)
+    entry = setup.get("entry_price")
+    target = setup.get("target")
+    stop = store.stop_of(setup)
+    try:
+        fill_f = float(fill)
+    except (TypeError, ValueError):
+        return ("closed_other",
+                "Position closed at %s (fill unreadable)" % fill)
+
+    def dist(level):
+        if level is None:
+            return None
+        try:
+            return abs(fill_f - float(level)) / abs(float(level))
+        except (TypeError, ValueError, ZeroDivisionError):
+            return None
+
+    def is_win():
+        if entry is None:
+            return None
+        try:
+            if direction == "long":
+                return fill_f > float(entry)
+            return fill_f < float(entry)
+        except (TypeError, ValueError):
+            return None
+
+    d_tp = dist(target)
+    d_sl = dist(stop)
+    win = is_win()
+    candidates = []
+    if d_tp is not None and d_tp <= CLOSE_LEVEL_TOL:
+        # A TP fill is a win.
+        if win is not False:
+            candidates.append(("tp", d_tp))
+    if d_sl is not None and d_sl <= CLOSE_LEVEL_TOL:
+        # An SL fill is a loss.
+        if win is not True:
+            candidates.append(("sl", d_sl))
+    if candidates:
+        kind, _d = min(candidates, key=lambda c: c[1])
+        if kind == "tp":
+            return ("closed_tp", "TP %s filled at %s"
+                    % (fmt_num(target), fmt_num(fill)))
+        return ("closed_other", "SL %s filled at %s"
+                % (fmt_num(stop), fmt_num(fill)))
+    return ("closed_other",
+            "Position closed at %s (not the TP or the SL)" % fmt_num(fill))
+
+
+def manage(ctx, setup):
+    """In-trade setup (§4 IBKR in_trade check, §5 exit): confirm the position
+    is open, evaluate the exit, detect a TP fill. Returns the new status
+    ('in_trade', 'closed_exit', 'closed_tp', or 'closed_other')."""
+    venue = setup["venue"]
+    sid = setup["id"]
+    checker_out = checker_runner.run_checker_cached(ctx, venue, sid)
+    brk = ctx.broker_for(setup)
+    # 1. Is the position still open?
+    if venue == "ibkr":
+        ctx.ibkr_account()
+        ledger = brk.ledger(ctx)
+        try:
+            pnl = float(ledger.get("unrealizedpnl") or 0)
+        except (TypeError, ValueError):
+            raise SetupError("ledger returned an unrecognized unrealizedpnl: %r"
+                             % (ledger.get("unrealizedpnl"),))
+        if pnl == 0:
+            # Breakeven guard (§4): 0.0 alone does not prove flat. Confirm an
+            # exit order filled (Exit reads the TP leg, then the stop)
+            # before concluding flat.
+            leg = exit_rules.evaluate_legs(ctx, setup, brk)
+            if leg.hit:
+                return close(ctx, setup, leg.status, leg.price, checker_out)
+            # Neither exit filled: treat as still open (breakeven guard).
+            ctx.log("%s: ledger flat (unrealizedpnl 0.0) but no exit filled; "
+                    "treating as still open (breakeven guard)" % sid)
+        # Correct an unverified entry_price from the entry order's actual
+        # fill (bug 1 follow-up): the entry recorded the guard price because
+        # the order was not yet Filled when it was read at entry time.
+        if setup.get("entry_price_unverified") and setup.get("order_id"):
+            try:
+                st = brk.order_detail(setup["order_id"])
+            except RuntimeError:
+                st = None
+            if (isinstance(st, dict)
+                    and (st.get("status") or "").lower() == "filled"
+                    and st.get("average_price") is not None):
+                setup["entry_price"] = float(st["average_price"])
+                setup.pop("entry_price_unverified", None)
+                ctx.log("%s: corrected entry_price to the fill %s"
+                        % (sid, setup["entry_price"]))
+        # Open: collect for the report and evaluate the exit.
+        return evaluate_exit_ibkr(ctx, setup, checker_out, pnl)
+    # Bitunix: position gone = closed. Check the position first.
+    positions = brk.positions(setup["symbol"])
+    mine = store.find_by_position_id(positions, setup.get("position_id"))
+    if mine is None and setup.get("position_id"):
+        return reconcile_bitunix_close(ctx, setup, brk, checker_out)
+    if mine is None:
+        # Self-healing adoption (bug 2b): no position_id was recorded at
+        # entry, but there may be exactly one open position for the symbol
+        # whose side and qty match this setup — the entry the script placed
+        # but never recorded. Adopt it (record its positionId) instead of
+        # erroring. Zero or more than one match is ambiguous: keep the
+        # error, do not guess.
+        if not setup.get("position_id"):
+            matches = [p for p in positions
+                       if brk.position_matches(setup, p)]
+            if len(matches) == 1 and matches[0].get("positionId") is not None:
+                mine = matches[0]
+                setup["position_id"] = str(mine["positionId"])
+                ctx.log("%s: adopted open position %s (no position_id was "
+                        "recorded at entry)" % (sid, mine["positionId"]))
+        if mine is None:
+            # No position_id recorded and no position found: ambiguous. Do
+            # not guess; flag it.
+            raise SetupError("no position found for %s and no position_id "
+                             "recorded" % sid)
+    # Correct an unverified entry_price from the position's actual fill
+    # (bug 1 follow-up): the entry recorded the guard price because the
+    # fill could not be read at entry time; the position's avgOpenPrice is
+    # the fill.
+    if setup.get("entry_price_unverified") and mine.get("avgOpenPrice") is not None:
+        setup["entry_price"] = float(mine["avgOpenPrice"])
+        setup.pop("entry_price_unverified", None)
+        ctx.log("%s: corrected entry_price to the fill %s"
+                % (sid, setup["entry_price"]))
+    return evaluate_exit_bitunix(ctx, setup, checker_out, mine)
+
+
+def reconcile_bitunix_close(ctx, setup, brk, checker_out):
+    """A Bitunix position that is gone closed on the exchange (its TP or
+    SL fired, or it was closed by hand). The TP is bound to the
+    position, so a closed position takes its TP order with it; a TP
+    order STILL pending while the position is gone is contradictory
+    (ambiguous state): stop and flag it, never guess. Otherwise the close
+    price and realized P&L come from the exchange history (Nov 26 fix:
+    never the spot close, which misreported four closes in a row), and
+    the leg is classified from the fill (classify_bitunix_close).
+    Returns the new status via close()."""
+    pending = brk.pending_tpsl(setup["symbol"])
+    target = setup.get("target")
+    tp_still_pending = any(
+        o.get("tpPrice") is not None and target is not None
+        and float(o.get("tpPrice")) == float(target)
+        for o in pending)
+    if tp_still_pending:
+        raise SetupError(
+            "position %s gone but its TP order is still pending; "
+            "ambiguous close" % setup.get("position_id"))
+    try:
+        hist = brk.history_positions(setup["symbol"])
+    except RuntimeError as e:
+        raise SetupError("could not read history positions for %s: %s; "
+                         "close unreconciled, will retry next run"
+                         % (setup["symbol"], e))
+    rec = store.find_by_position_id(hist, setup.get("position_id"))
+    if rec is None:
+        raise SetupError(
+            "position %s gone but not in history; cannot reconcile "
+            "the close (will retry next run)" % setup.get("position_id"))
+    try:
+        fill = float(rec["closePrice"])
+        realized = round(float(rec["realizedPNL"]), 2)
+    except (TypeError, ValueError, KeyError) as e:
+        raise SetupError("history record for position %s has no "
+                         "closePrice/realizedPNL: %s"
+                         % (setup.get("position_id"), e))
+    new_status, reason = classify_bitunix_close(setup, fill)
+    return close(ctx, setup, new_status, fill, checker_out,
+                 realized=realized, reason=reason)
+
+
+def evaluate_exit_ibkr(ctx, setup, checker_out, pnl):
+    """IBKR in-trade: ask Exit whether the exit fired (§4). On a hit,
+    cancel the TP and close at market -> closed_exit. Otherwise advance
+    the exit watermark and collect for the report."""
+    sid = setup["id"]
+    if exit_rules.evaluate_exit(ctx, setup, checker_out).hit:
+        ctx.ibkr_account()
+        brk = ctx.broker_for(setup)
+        brk.cancel_tpsl(ctx, setup)
+        close_oid = brk.close_market(ctx, setup, None, None)
+        if ctx.dry_run:
+            # No real order was placed; the checker close is the dry-run
+            # placeholder, not a fill. The fill read is skipped.
+            close_price = checker_out.get("exit_close") or checker_out.get("close")
+            ctx.log("%s: dry-run exit close; close price is the checker "
+                    "close (placeholder, not a fill)" % sid)
+        else:
+            # The fill comes from the close order, not the checker close.
+            close_price, _realized = brk.read_close_fill(ctx, setup, close_oid)
+        return close(ctx, setup, "closed_exit", close_price, checker_out)
+    # Still open: collect for the compact report. Advance the exit
+    # watermark (Nov 27) so the missed-bars walk covers only bars
+    # that closed after this evaluation; a later exit-level change is
+    # then safe by construction.
+    store.set_exit_watermark(setup, checker_out)
+    report.collect_live(ctx, setup, "ibkr", checker_out, pnl)
+    return "in_trade"
+
+
+def evaluate_exit_bitunix(ctx, setup, checker_out, position):
+    """Bitunix in-trade: ask Exit whether the exit fired (§5). On a hit,
+    cancel pending TP/SL orders and close at market -> closed_exit.
+    Otherwise advance the exit watermark and collect for the report."""
+    sid = setup["id"]
+    if exit_rules.evaluate_exit(ctx, setup, checker_out, position).hit:
+        brk = ctx.broker_for(setup)
+        brk.cancel_tpsl(ctx, setup)
+        qty = position.get("qty") or setup.get("size")
+        close_oid = brk.close_market(ctx, setup, position.get("positionId"), qty)
+        if ctx.dry_run:
+            # No real order was placed; the checker close is the dry-run
+            # placeholder, not a fill. The fill read is skipped.
+            close_price = checker_out.get("exit_close") or checker_out.get("close")
+            ctx.log("%s: dry-run exit close; close price is the checker "
+                    "close (placeholder, not a fill)" % sid)
+            return close(ctx, setup, "closed_exit", close_price, checker_out)
+        # The fill comes from the close order / history, not the checker close.
+        close_price, realized = brk.read_close_fill(ctx, setup, close_oid)
+        return close(ctx, setup, "closed_exit", close_price, checker_out,
+                     realized=realized)
+    try:
+        unreal = float(position.get("unrealizedPNL", position.get("unrealizedPnl")) or 0)
+    except (TypeError, ValueError):
+        unreal = 0
+    # Still open: advance the exit watermark (Nov 27) so the
+    # missed-bars walk covers only bars that closed after this
+    # evaluation; a later exit-level change is then safe by construction.
+    store.set_exit_watermark(setup, checker_out)
+    report.collect_live(ctx, setup, "bitunix", checker_out, unreal,
+                        position=position)
+    return "in_trade"
+
+
+def close(ctx, setup, new_status, close_price, checker_out,
+          realized=None, reason=None):
+    """Record a close: compute realized P&L, add the EXIT entry for the
+    report, and return the new status (the caller moves the file).
+    `realized` is the exchange net realized (Bitunix history realizedPNL,
+    includes fee); when provided it is used as-is, otherwise realized is
+    computed from fill minus entry. `reason` is an explicit close reason
+    (naming the level that fired and the fill); when omitted it is
+    generated from the status as before."""
+    sid = setup["id"]
+    venue = setup["venue"]
+    direction = store.direction_of(setup)
+    entry = setup.get("entry_price")
+    if realized is None:
+        if entry is not None and close_price is not None:
+            if venue == "ibkr":
+                _conid, mult = ctx.broker_for(
+                    {"venue": "ibkr"}).resolve_conid(ctx, setup["symbol"])
+                qty = setup.get("size", 1)
+                if direction == "long":
+                    realized = (float(close_price) - float(entry)) * mult * qty
+                else:
+                    realized = (float(entry) - float(close_price)) * mult * qty
+            else:
+                qty = setup.get("size", 0)
+                if direction == "long":
+                    realized = (float(close_price) - float(entry)) * float(qty)
+                else:
+                    realized = (float(entry) - float(close_price)) * float(qty)
+    wl = "W" if (realized is not None and realized > 0) else "L"
+    # Persist the closed fields in the setup dict (bug 4): the file is moved
+    # to completed/ after this and the main loop saves the dict before
+    # moving it, so the fields must be written here. Both venues, exactly
+    # as the IBKR close path's completed files show (status, close_price,
+    # realized_pnl, closed_at, close_reason). Without this the completed
+    # file keeps its old in_trade status and no close record. close_price
+    # is stored numeric: the gateway returns average_price as a string
+    # ("7212.00"), and the completed files carry a number.
+    setup["close_price"] = (float(close_price) if close_price is not None
+                            else None)
+    setup["realized_pnl"] = (round(realized, 2) if realized is not None
+                             else None)
+    setup["closed_at"] = ctx.now.astimezone(PT).isoformat()
+    if reason is None:
+        if new_status == "closed_tp":
+            reason = "TP %s filled at %s" % (fmt_num(setup.get("target")),
+                                             fmt_num(close_price))
+        elif new_status == "closed_exit":
+            ex = setup.get("exit") or {}
+            reason = "Exit %s (%s) hit at %s" % (fmt_num(ex.get("price")),
+                                                 ex.get("timeframe"),
+                                                 fmt_num(close_price))
+        else:  # closed_other: the stop filled, or the position is gone without
+            # the TP or the exit being hit.
+            reason = ("Position closed at %s (not the TP or the exit)"
+                      % fmt_num(close_price))
+    setup["close_reason"] = reason
+    report.collect_exit(ctx, setup, close_price, realized, wl, checker_out,
+                        new_status)
+    # No event line: the closed block carries Entry / Close / Realized.
+    # The main-chat one-liner is kept.
+    ctx.main_notes.append("%s closed (%s)" % (sid, new_status))
+    return new_status
+
+
+def expire(ctx, setup):
+    """max_wait expiry (§4 step 2, W7) for a watching / trigger_retry
+    setup: cancel a resting limit or line-limit order through the
+    Broker, record the SKIP ("Expired"), and return "expired" (the
+    orchestrator archives the setup). An in_trade position past max_wait
+    does not auto-close; max_wait ends the watch."""
+    sid = setup["id"]
+    etype = store.entry_type(setup)
+    if etype in ("limit", "line_limit") and setup.get("order_id"):
+        brk = ctx.broker_for(setup)
+        # Resolves the IBKR account id (as before, even in dry-run);
+        # Bitunix has none and makes no call.
+        brk.account_id(ctx)
+        brk.cancel_order(ctx, setup, setup["order_id"],
+                         "max_wait expiry")
+    # SKIP with Reason "Expired": the setup reached a terminal
+    # non-entry outcome. No Current is available here (the checker
+    # has not run for this setup yet this run), so it is omitted.
+    report.collect_skip(ctx, setup, "Expired")
+    ctx.main_notes.append("%s expired" % sid)
+    return "expired"

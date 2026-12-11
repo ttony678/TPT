@@ -21,6 +21,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _harness import bitunix_broker, inject_broker, load_monitor, make_ctx
 
 monitor = load_monitor()
+import placement  # noqa: E402  (lib/placement.py)
+import health  # noqa: E402  (lib/health.py)
+import setup as store  # noqa: E402  (lib/setup.py, the Store + Setup)
 
 
 class FakeSigner:
@@ -54,7 +57,7 @@ def run_ensure(setup, get_data, defaults, fail_on=None):
     ctx = make_ctx(bitunix_defaults=defaults)
     signer = FakeSigner(get_data, fail_on=fail_on)
     inject_broker(ctx, bitunix_broker(signer))
-    monitor.broker_for_setup(ctx, {"venue": "bitunix"}).ensure_account(
+    placement.broker_for_setup(ctx, {"venue": "bitunix"}).ensure_account(
         ctx, setup)
     return ctx, signer
 
@@ -156,7 +159,7 @@ class TestInheritance(unittest.TestCase):
 
     def test_set_fails_other_reason_raises(self):
         # Any other set failure is an entry failure (SetupError).
-        with self.assertRaises(monitor.SetupError):
+        with self.assertRaises(store.SetupError):
             run_ensure(
                 {"id": "t9", "symbol": "ETHUSDT"},
                 {"marginMode": "CROSS", "leverage": 50}, DEFAULTS,
@@ -173,30 +176,30 @@ class TestReadDefaults(unittest.TestCase):
 
     def test_missing_file(self):
         self.assertEqual(
-            monitor.read_bitunix_defaults("/nonexistent/bitunix-defaults.json"), {})
+            health.read_bitunix_defaults("/nonexistent/bitunix-defaults.json"), {})
 
     def test_unparseable_file(self):
         self.assertEqual(
-            monitor.read_bitunix_defaults(self._write("{not json")), {})
+            health.read_bitunix_defaults(self._write("{not json")), {})
 
     def test_non_dict_json(self):
         self.assertEqual(
-            monitor.read_bitunix_defaults(self._write("[1, 2, 3]")), {})
+            health.read_bitunix_defaults(self._write("[1, 2, 3]")), {})
 
     def test_valid_file(self):
         self.assertEqual(
-            monitor.read_bitunix_defaults(
+            health.read_bitunix_defaults(
                 self._write('{"leverage": 5, "margin_mode": "CROSS"}')),
             {"leverage": 5, "margin_mode": "CROSS"})
 
     def test_partial_file(self):
         self.assertEqual(
-            monitor.read_bitunix_defaults(self._write('{"leverage": 10}')),
+            health.read_bitunix_defaults(self._write('{"leverage": 10}')),
             {"leverage": 10})
 
     def test_extra_keys_ignored(self):
         self.assertEqual(
-            monitor.read_bitunix_defaults(
+            health.read_bitunix_defaults(
                 self._write('{"leverage": 5, "margin_mode": "CROSS", "foo": 1}')),
             {"leverage": 5, "margin_mode": "CROSS"})
 

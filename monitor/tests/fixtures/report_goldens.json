@@ -1,0 +1,436 @@
+{
+ "bar_btc_1w": "Crypto Bar: 1w, 11/29-12/06, 4PM PT",
+ "bar_btc_30m": "Crypto Bar: 30m, 1:00 PM - 1:30 PM PT",
+ "bar_fallback": "Crypto Bar: 4h, 7:00 AM - 11:00 AM PT",
+ "bar_mes_4h": "Crypto Bar: 4h, 7:00 AM - 11:00 AM PT",
+ "bar_none": null,
+ "block_error": "**LTCUSDT long — Bitunix (error)**\nTrigger: 4h close above 45.57\nTarget: 46.9\nCurrent: 47.1\nReason: Entry failed (attempt 1 of 3): boom, retrying next run",
+ "block_exit_loss_no_realized": "**BTC long closed (L) — Bitunix**\nEntry: 90000\nClose: ?",
+ "block_exit_win": "**BTC long closed (W) — Bitunix**\nEntry: 90000\nClose: 91234.5\nRealized: +12.35 USDT",
+ "block_live_ibkr": "**MES long — IBKR**\nEntry: 7212\nCurrent: 7224.25\nTP: 7300 (+75.8)\nExit: 30m close below 7150\nUnrealized: +62.50 (paper)",
+ "block_live_leverage": "**XRPUSDT short — Bitunix, 50x**\nEntry: 2.1534\nCurrent: 2.1701\nTP: 1.95 (-0.2)\nSL: 2.3 (+0.1)\nExit: 30m close above the line\nUnrealized: -1.50 (USDT)",
+ "block_live_plain_unverified": "**XRPUSDT short — Bitunix**\nEntry: 2.1534\nTP: 1.95\nUnverified this run",
+ "block_skip_full": "**LTCUSDT long — Bitunix**\nTrigger: 4h close above 45.57\nTarget: 46.9\nCurrent: 47.1\nReason: TP exceeded",
+ "block_skip_minimal": "**LTCUSDT long — Bitunix**\nTrigger: Market entry\nReason: Expired",
+ "block_wait_limit": "**ETHUSDT long — Bitunix (waiting)**\nLimit: 3100.5\nCurrent: 3150.25\nTP: 3400\nExit: 1h close below 3000",
+ "block_wait_line": "**ETHUSDT long — Bitunix (waiting)**\nTrigger: 4h close below the line\nExit: 1h close below 3000",
+ "block_wait_price": "**ETHUSDT long — Bitunix (waiting)**\nTrigger: 4h close above 45.57\nCurrent: 3150.25\nTP: 3400",
+ "e2e_failures_dry": {
+  "dry_run_actions": [
+   {
+    "action": "set status watching -> trigger_retry",
+    "setup_id": "q-fail-first"
+   },
+   {
+    "action": "set status trigger_retry -> trigger_failed",
+    "setup_id": "r-fail-third"
+   },
+   {
+    "action": "move setup to completed/ as trigger_failed",
+    "setup_id": "r-fail-third"
+   },
+   {
+    "action": "cancel order ord-s (line moved; re-place at 61000.5)",
+    "setup_id": "s-ll-move"
+   },
+   {
+    "action": "cancel order ord-u (max_wait expiry)",
+    "setup_id": "u-limit-expired"
+   },
+   {
+    "action": "set status watching -> expired",
+    "setup_id": "u-limit-expired"
+   },
+   {
+    "action": "move setup to completed/ as expired",
+    "setup_id": "u-limit-expired"
+   }
+  ],
+  "errors": [],
+  "heartbeat": null,
+  "log": [
+   "VenueStatus: IBKR ok",
+   "Connectivity: IBKR ok (account DUA190049, paper=True)",
+   "VenueStatus: Bitunix ok",
+   "Connectivity: Bitunix ok (signer responds)",
+   "q-fail-first: watching -> trigger_retry",
+   "WOULD set status watching -> trigger_retry [q-fail-first]",
+   "r-fail-third: trigger_retry -> trigger_failed",
+   "WOULD set status trigger_retry -> trigger_failed [r-fail-third]",
+   "WOULD move setup to completed/ as trigger_failed [r-fail-third]",
+   "WOULD cancel order ord-s (line moved; re-place at 61000.5) [s-ll-move]",
+   "WOULD cancel order ord-u (max_wait expiry) [u-limit-expired]",
+   "u-limit-expired: watching -> expired",
+   "WOULD set status watching -> expired [u-limit-expired]",
+   "WOULD move setup to completed/ as expired [u-limit-expired]",
+   "Run: 2026-12-10 18:31 PST",
+   "Setups scanned: q-fail-first.json (bitunix), r-fail-third.json (bitunix), s-ll-move.json (bitunix), t-ll-same.json (bitunix), u-limit-expired.json (bitunix)",
+   "Outcome: 0 closed, 0 in trade, 1 waiting, 0 errors"
+  ],
+  "main_notes": [
+   "q-fail-first entry failed (attempt 1 of 3)",
+   "r-fail-third entry failed (attempt 3 of 3)",
+   "s-ll-move line-limit re-place failed (attempt 1 of 3)",
+   "u-limit-expired expired"
+  ],
+  "report": "**WAIT:** BTC short @61000.5\n**SKIP:** BTC long, BTC long\n**ERROR:** BTC long, BTC short\n\nCrypto Bar: 30m, 6:00 PM - 6:30 PM PT\n\n**BTC short — Bitunix (waiting)**\nLimit: 61000.5\nCurrent: 60500\nTP: 50000\n\n**BTC long — Bitunix**\nTrigger: 30m close above 95000\nTarget: 99000\nCurrent: 96000\nReason: Entry failed: exchange said no\n\n**BTC long — Bitunix**\nTrigger: Market entry\nTarget: 99000\nReason: Expired\n\n**BTC long — Bitunix (error)**\nTrigger: 30m close above 95000\nTarget: 99000\nCurrent: 96000\nReason: Entry failed (attempt 1 of 3): exchange said no, retrying next run\n\n**BTC short — Bitunix (error)**\nTrigger: 30m limit on the line\nTarget: 50000\nReason: Line-limit re-place failed (attempt 1 of 3): exchange said no, retrying next run",
+  "run_time": "2026-12-10T18:31:00-08:00",
+  "setups_changed": [
+   {
+    "new_status": "trigger_retry",
+    "old_status": "watching",
+    "setup_id": "q-fail-first"
+   },
+   {
+    "new_status": "trigger_failed",
+    "old_status": "trigger_retry",
+    "setup_id": "r-fail-third"
+   },
+   {
+    "new_status": "expired",
+    "old_status": "watching",
+    "setup_id": "u-limit-expired"
+   }
+  ],
+  "venue_status": {
+   "bitunix": {
+    "since": null,
+    "status": "ok"
+   },
+   "ibkr": {
+    "since": null,
+    "status": "ok"
+   }
+  }
+ },
+ "e2e_ibkr_heartbeat_dry": {
+  "dry_run_actions": [
+   {
+    "action": "set status watching -> in_trade",
+    "setup_id": "n-ib-limit"
+   }
+  ],
+  "errors": [],
+  "heartbeat": "Heartbeat: alive, 3 watching, 3 in trade",
+  "log": [
+   "VenueStatus: IBKR ok",
+   "Connectivity: IBKR ok (account DUA190049, paper=True)",
+   "VenueStatus: Bitunix offline since 2026-12-11T04:01:00+00:00",
+   "Connectivity: Bitunix offline (forced offline (test flag --force-venue-down bitunix))",
+   "k-bx-in-trade.json: skipped (venue bitunix offline)",
+   "k2-bx-watching.json: skipped (venue bitunix offline)",
+   "n-ib-limit: watching -> in_trade",
+   "WOULD set status watching -> in_trade [n-ib-limit]",
+   "Run: 2026-12-10 20:01 PST",
+   "Setups scanned: k-bx-in-trade.json (bitunix), k2-bx-watching.json (bitunix), m-ib-in-trade.json (ibkr), n-ib-limit.json (ibkr), o-ib-close.json (ibkr), p-ib-price-wait.json (ibkr)",
+   "Outcome: 0 closed, 3 in trade, 2 waiting, 0 errors"
+  ],
+  "main_notes": [
+   "n-ib-limit limit filled @ 7179.75",
+   "o-ib-close triggered at market close; manual entry"
+  ],
+  "report": "IBKR ok · Bitunix offline since 8:01 PM\n\n**LIVE:** BTC long (unverified), MES long, MES long\n**WAIT:** MES long @7250.0, MES long @7350.0\n**ERROR:** MES long\n\nCrypto Bar: 1h, 7:00 PM - 8:00 PM PT\n\n**BTC long — Bitunix, 20x**\nEntry: 90000\nTP: 99000\nUnverified this run\n\n**MES long — IBKR**\nEntry: 7200\nCurrent: 7225\nTP: 7400 (+175.0)\nExit: 1h close below 7150.0\nUnrealized: +31.25 (paper)\n\n**MES long — IBKR**\nEntry: 7179.75\nCurrent: 7179\nTP: 7400 (+221.0)\nUnrealized: +0.00 (paper)\n\n**MES long — IBKR (waiting)**\nTrigger: 30m close above 7250\nCurrent: 7260\nTP: 7400\n\n**MES long — IBKR (waiting)**\nTrigger: 30m close above 7350\nCurrent: 7230\nTP: 7400\n\n**MES long — IBKR (error)**\nTrigger: 30m close above 7250\nTarget: 7400\nCurrent: 7260\nReason: Triggered at market close; manual entry required",
+  "run_time": "2026-12-10T20:01:00-08:00",
+  "setups_changed": [
+   {
+    "new_status": "in_trade",
+    "old_status": "watching",
+    "setup_id": "n-ib-limit"
+   }
+  ],
+  "venue_status": {
+   "bitunix": {
+    "since": "2026-12-11T04:01:00+00:00",
+    "status": "offline"
+   },
+   "ibkr": {
+    "since": null,
+    "status": "ok"
+   }
+  }
+ },
+ "e2e_mixed_bitunix_dry": {
+  "dry_run_actions": [
+   {
+    "action": "place place_market (fake broker)",
+    "setup_id": "b-line-trigger"
+   },
+   {
+    "action": "read the fill (avgOpenPrice) and record it as entry_price, and record the positionId",
+    "setup_id": "b-line-trigger"
+   },
+   {
+    "action": "seed the exit watermark to 2026-12-11T01:30:00Z",
+    "setup_id": "b-line-trigger"
+   },
+   {
+    "action": "set status watching -> in_trade",
+    "setup_id": "b-line-trigger"
+   },
+   {
+    "action": "set status in_trade -> closed_exit",
+    "setup_id": "e-in-trade-exit"
+   },
+   {
+    "action": "move setup to completed/ as closed_exit",
+    "setup_id": "e-in-trade-exit"
+   },
+   {
+    "action": "set status watching -> expired",
+    "setup_id": "f-expired"
+   },
+   {
+    "action": "move setup to completed/ as expired",
+    "setup_id": "f-expired"
+   },
+   {
+    "action": "set status watching -> closed_past_target",
+    "setup_id": "g-past-target"
+   },
+   {
+    "action": "move setup to completed/ as closed_past_target",
+    "setup_id": "g-past-target"
+   },
+   {
+    "action": "place place_limit (fake broker)",
+    "setup_id": "h-line-limit"
+   }
+  ],
+  "errors": [
+   {
+    "detail": "checker failed: bars stale",
+    "setup_id": "i-checker-error",
+    "what": "setup stopped"
+   }
+  ],
+  "heartbeat": null,
+  "log": [
+   "IBKR paused (flag file <TMP>/ignore-ibkr exists)",
+   "VenueStatus: IBKR paused since 2026-12-11T02:01:00+00:00",
+   "Connectivity: IBKR paused (skipped by flag (ignore-ibkr))",
+   "VenueStatus: Bitunix ok",
+   "Connectivity: Bitunix ok (signer responds)",
+   "WOULD place place_market (fake broker) [b-line-trigger]",
+   "WOULD read the fill (avgOpenPrice) and record it as entry_price, and record the positionId [b-line-trigger]",
+   "WOULD seed the exit watermark to 2026-12-11T01:30:00Z [b-line-trigger]",
+   "b-line-trigger: watching -> in_trade",
+   "WOULD set status watching -> in_trade [b-line-trigger]",
+   "e-in-trade-exit: dry-run exit close; close price is the checker close (placeholder, not a fill)",
+   "e-in-trade-exit: in_trade -> closed_exit",
+   "WOULD set status in_trade -> closed_exit [e-in-trade-exit]",
+   "WOULD move setup to completed/ as closed_exit [e-in-trade-exit]",
+   "f-expired: watching -> expired",
+   "WOULD set status watching -> expired [f-expired]",
+   "WOULD move setup to completed/ as expired [f-expired]",
+   "g-past-target past target (checker); closed",
+   "g-past-target: watching -> closed_past_target",
+   "WOULD set status watching -> closed_past_target [g-past-target]",
+   "WOULD move setup to completed/ as closed_past_target [g-past-target]",
+   "WOULD place place_limit (fake broker) [h-line-limit]",
+   "NEEDS AGENT [i-checker-error] setup stopped: checker failed: bars stale",
+   "z-ibkr-paused.json: skipped (venue ibkr paused)",
+   "Run: 2026-12-10 18:01 PST",
+   "Setups scanned: a-limit-wait.json (bitunix), b-line-trigger.json (bitunix), c-price-wait.json (bitunix), d-in-trade.json (bitunix), e-in-trade-exit.json (bitunix), f-expired.json (bitunix), g-past-target.json (bitunix), h-line-limit.json (bitunix), i-checker-error.json (bitunix), j-bad-pairing.json (bitunix), z-ibkr-paused.json (ibkr)",
+   "Outcome: 1 closed, 2 in trade, 3 waiting, 1 errors"
+  ],
+  "main_notes": [
+   "b-line-trigger entered long BTCUSDT",
+   "e-in-trade-exit closed (closed_exit)",
+   "f-expired expired",
+   "g-past-target past target; closed",
+   "h-line-limit line-limit order placed @ 61000.5",
+   "j-bad-pairing pairing refused; not arming"
+  ],
+  "report": "IBKR paused · Bitunix ok\n\n**EXIT:** SOLUSDT short (L)\n**LIVE:** BTC long, BTC long\n**WAIT:** BTC long @88000.0, ETHUSDT long @95000.0, BTC short @61000.5\n**SKIP:** BTC long, LTCUSDT long\n**ERROR:** ADAUSDT short\n\nCrypto Bar: 1h, 5:00 PM - 6:00 PM PT\n\n**SOLUSDT short closed (L) — Bitunix**\nEntry: 91000\nClose: 92150\nRealized: -11.50 USDT\n\n**BTC long — Bitunix**\nEntry: 90500\nCurrent: 90500\nTP: 99000 (+8500.0)\nUnrealized: +0.00 (USDT)\n\n**BTC long — Bitunix, 5x**\nEntry: 90000\nCurrent: 90400\nTP: 99000 (+8600.0)\nExit: 30m close below the line\nUnrealized: +4.00 (USDT)\n\n**BTC long — Bitunix (waiting)**\nLimit: 88000\nCurrent: 89100\nTP: 99000\nExit: 1h close below 87000.0\n\n**ETHUSDT long — Bitunix (waiting)**\nTrigger: 30m close above 95000\nCurrent: 3100\nTP: 99000\n\n**BTC short — Bitunix (waiting)**\nLimit: 61000.5\nCurrent: 60000\nTP: 50000\n\n**BTC long — Bitunix**\nTrigger: 30m close above 80000\nTarget: 99000\nReason: Expired\n\n**LTCUSDT long — Bitunix**\nTrigger: 30m close above 97000\nTarget: 99000\nCurrent: 99500\nReason: TP exceeded\n\n**ADAUSDT short — Bitunix (error)**\nTrigger: 30m close below the line\nTarget: 50000\nCurrent: 60000\nReason: Pairing refused (chart_feed/anchor mismatch); not arming",
+  "run_time": "2026-12-10T18:01:00-08:00",
+  "setups_changed": [
+   {
+    "new_status": "in_trade",
+    "old_status": "watching",
+    "setup_id": "b-line-trigger"
+   },
+   {
+    "new_status": "closed_exit",
+    "old_status": "in_trade",
+    "setup_id": "e-in-trade-exit"
+   },
+   {
+    "new_status": "expired",
+    "old_status": "watching",
+    "setup_id": "f-expired"
+   },
+   {
+    "new_status": "closed_past_target",
+    "old_status": "watching",
+    "setup_id": "g-past-target"
+   }
+  ],
+  "venue_status": {
+   "bitunix": {
+    "since": null,
+    "status": "ok"
+   },
+   "ibkr": {
+    "since": "2026-12-11T02:01:00+00:00",
+    "status": "paused"
+   }
+  }
+ },
+ "e2e_real_archive": {
+  "dry_run_actions": [],
+  "errors": [],
+  "files": {
+   "bitunix/setups/completed/w-chart.png": "png",
+   "bitunix/setups/completed/w-tp-closed.json": {
+    "chart_feed": "BITUNIX:BTCUSDT",
+    "close_price": 92010.0,
+    "close_reason": "TP 92000 filled at 92010",
+    "closed_at": "2026-12-10T19:01:00-08:00",
+    "created": "2026-12-10T09:00:00-08:00",
+    "direction": "long",
+    "entry_price": 90000.0,
+    "exit": null,
+    "id": "w-tp-closed",
+    "images": [
+     {
+      "file": "w-chart.png"
+     },
+     {
+      "file": "w-missing.png"
+     }
+    ],
+    "max_wait": "2 days",
+    "position_id": "pos-w",
+    "realized_pnl": 19.87,
+    "size": 0.01,
+    "size_unit": "BTC",
+    "status": "closed_tp",
+    "stop": 88000.0,
+    "symbol": "BTCUSDT",
+    "target": 92000.0,
+    "timeframe": "30m",
+    "venue": "bitunix"
+   },
+   "bitunix/setups/completed/x-expired.json": {
+    "chart_feed": "BITUNIX:BTCUSDT",
+    "created": "2026-12-01T09:00:00-08:00",
+    "direction": "long",
+    "exit": null,
+    "id": "x-expired",
+    "max_wait": "2 days",
+    "size": 0.01,
+    "size_unit": "BTC",
+    "status": "expired",
+    "stop": "none",
+    "symbol": "BTCUSDT",
+    "target": 99000.0,
+    "timeframe": "30m",
+    "trigger_price": 80000.0,
+    "venue": "bitunix"
+   },
+   "bitunix/setups/v-limit-fill.json": {
+    "chart_feed": "BITUNIX:BTCUSDT",
+    "created": "2026-12-10T09:00:00-08:00",
+    "direction": "long",
+    "entry_price": 87995.5,
+    "exit": {
+     "price": 87000.0,
+     "timeframe": "1h"
+    },
+    "id": "v-limit-fill",
+    "limit_price": 88000.0,
+    "max_wait": "2 days",
+    "order_id": "ord-v",
+    "position_id": "pos-v",
+    "position_leverage": 5,
+    "position_margin_mode": "CROSS",
+    "size": 0.01,
+    "size_unit": "BTC",
+    "status": "in_trade",
+    "stop": "none",
+    "symbol": "BTCUSDT",
+    "target": 99000.0,
+    "timeframe": "30m",
+    "venue": "bitunix",
+    "watermarks": {
+     "1h": "2026-12-11T01:30:00Z"
+    }
+   },
+   "bitunix/setups/y-price-wait.json": {
+    "chart_feed": "BITUNIX:BTCUSDT",
+    "created": "2026-12-10T09:00:00-08:00",
+    "direction": "long",
+    "exit": null,
+    "id": "y-price-wait",
+    "max_wait": "2 days",
+    "size": 0.01,
+    "size_unit": "BTC",
+    "status": "watching",
+    "stop": "none",
+    "symbol": "BTCUSDT",
+    "target": 99000.0,
+    "timeframe": "30m",
+    "trigger_price": 95000.0,
+    "venue": "bitunix"
+   }
+  },
+  "heartbeat": null,
+  "log": [
+   "VenueStatus: IBKR ok",
+   "Connectivity: IBKR ok (account DUA190049, paper=True)",
+   "VenueStatus: Bitunix ok",
+   "Connectivity: Bitunix ok (signer responds)",
+   "v-limit-fill: watching -> in_trade",
+   "w-tp-closed: in_trade -> closed_tp",
+   "w-tp-closed: moved to <TMP>/setups/bitunix/setups/completed/w-tp-closed.json",
+   "w-tp-closed: moved image w-chart.png to completed/",
+   "w-tp-closed: image w-missing.png missing, not moved",
+   "x-expired: watching -> expired",
+   "x-expired: moved to <TMP>/setups/bitunix/setups/completed/x-expired.json",
+   "Run: 2026-12-10 19:01 PST",
+   "Setups scanned: v-limit-fill.json (bitunix), w-tp-closed.json (bitunix), x-expired.json (bitunix), y-price-wait.json (bitunix)",
+   "Outcome: 1 closed, 1 in trade, 1 waiting, 0 errors"
+  ],
+  "main_notes": [
+   "v-limit-fill limit filled @ 87995.5",
+   "w-tp-closed closed (closed_tp)",
+   "x-expired expired"
+  ],
+  "report": "**EXIT:** BTC long (W)\n**LIVE:** BTC long\n**WAIT:** BTC long @95000.0\n**SKIP:** BTC long\n\nCrypto Bar: 1h, 6:00 PM - 7:00 PM PT\n\n**BTC long closed (W) — Bitunix**\nEntry: 90000\nClose: 92010\nRealized: +19.87 USDT\n\n**BTC long — Bitunix, 5x**\nEntry: 87995.5\nCurrent: 87990\nTP: 99000 (+11010.0)\nExit: 1h close below 87000.0\nUnrealized: +0.00 (USDT)\n\n**BTC long — Bitunix (waiting)**\nTrigger: 30m close above 95000\nCurrent: 93000\nTP: 99000\n\n**BTC long — Bitunix**\nTrigger: 30m close above 80000\nTarget: 99000\nReason: Expired",
+  "run_time": "2026-12-10T19:01:00-08:00",
+  "setups_changed": [
+   {
+    "new_status": "in_trade",
+    "old_status": "watching",
+    "setup_id": "v-limit-fill"
+   },
+   {
+    "new_status": "closed_tp",
+    "old_status": "in_trade",
+    "setup_id": "w-tp-closed"
+   },
+   {
+    "new_status": "expired",
+    "old_status": "watching",
+    "setup_id": "x-expired"
+   }
+  ],
+  "venue_status": {
+   "bitunix": {
+    "since": null,
+    "status": "ok"
+   },
+   "ibkr": {
+    "since": null,
+    "status": "ok"
+   }
+  }
+ },
+ "hb_2001_counts_paused": "Heartbeat: alive, 3 watching, 2 in trade, IBKR paused",
+ "hb_2001_empty": "Heartbeat: alive, 0 watching, 0 in trade, nothing to report",
+ "hb_not_2001": null,
+ "report_mixed": "IBKR paused · Bitunix ok\n\n**EXIT:** BTC long (W), SOLUSDT long (L)\n**LIVE:** XRPUSDT short, BTC short (unverified)\n**WAIT:** ETHUSDT long @3100.5, BTC short — 4h close below the line, LTCUSDT long @45.57\n**SKIP:** LTCUSDT long\n**ERROR:** ADAUSDT long\n\nCrypto Bar: 1h, 5:00 PM - 6:00 PM PT\n\n**BTC long closed (W) — Bitunix**\nEntry: 90000\nClose: 91234.5\nRealized: +12.35 USDT\n\n**SOLUSDT long closed (L) — Bitunix**\nEntry: 90000\nClose: 91234.5\nRealized: -3.20 USDT\n\n**XRPUSDT short — Bitunix, 50x**\nEntry: 2.1534\nCurrent: 2.1701\nTP: 1.95 (-0.2)\nSL: 2.3 (+0.1)\nExit: 30m close above the line\nUnrealized: -1.50 (USDT)\n\n**BTC short — Bitunix, 50x**\nEntry: 2.1534\nCurrent: 2.1701\nTP: 1.95 (-0.2)\nSL: 2.3 (+0.1)\nExit: 30m close above the line\nUnrealized: -1.50 (USDT)\nUnverified this run\n\n**ETHUSDT long — Bitunix (waiting)**\nLimit: 3100.5\nCurrent: 3150.25\nTP: 3400\nExit: 1h close below 3000\n\n**BTC short — Bitunix (waiting)**\nTrigger: 4h close below the line\nCurrent: 3150.25\nTP: 3400\nExit: 1h close below 3000\n\n**LTCUSDT long — Bitunix (waiting)**\nTrigger: 4h close above 45.57\nCurrent: 3150.25\nTP: 3400\nExit: 1h close below 3000\n\n**LTCUSDT long — Bitunix**\nTrigger: 4h close above 45.57\nTarget: 46.9\nCurrent: 47.1\nReason: TP exceeded\n\n**ADAUSDT long — Bitunix (error)**\nTrigger: 4h close above 45.57\nTarget: 46.9\nCurrent: 47.1\nReason: Pairing refused",
+ "report_offline_expired": "IBKR expired since 3:01 PM · Bitunix offline since 3:01 PM\n\n**LIVE:** XRPUSDT short (unverified)\n\n**XRPUSDT short — Bitunix, 50x**\nEntry: 2.1534\nTP: 1.95\nSL: 2.3\nExit: 30m close above the line\nUnverified this run",
+ "report_paused_only": "IBKR paused · Bitunix ok",
+ "report_silent": null
+}

@@ -29,13 +29,16 @@ from _harness import FakeBroker, inject_broker, load_monitor, make_ctx
 import test_entry_refactor as ter
 
 monitor = load_monitor()
+import setup as store  # noqa: E402  (lib/setup.py, the Store + Setup)
+import placement  # noqa: E402  (lib/placement.py)
+import checker as checker_runner  # noqa: E402  (lib/checker.py)
 import entry  # noqa: E402  (lib/ is on sys.path via monitor)
 
 UTC_NOW = ter.utc(2026, 12, 9, 13, 0)
 
 # Pairing (chart_feed/anchor) is covered by test_entry_refactor; these
 # unit tests pin the Entry strategies, so pairing passes here.
-_PAIRING = mock.patch.object(monitor, "pairing_check", return_value=True)
+_PAIRING = mock.patch.object(placement, "pairing_check", return_value=True)
 
 
 def setUpModule():
@@ -87,7 +90,7 @@ class TriggerEntryTest(unittest.TestCase):
         for setup in (ter.limit_setup(), ter.ll_setup()):
             fb = FakeBroker()
             ctx = ctx_with(fb)
-            with self.assertRaises(monitor.SetupError):
+            with self.assertRaises(store.SetupError):
                 entry.TriggerEntry().place(
                     ctx, setup, ter.checker_out("trigger", 47100.0,
                                                 line_limit_price=47000.0))
@@ -122,7 +125,7 @@ class PlainLimitEntryTest(unittest.TestCase):
         fb = FakeBroker()
         ctx = ctx_with(fb)
         s = ter.limit_setup()
-        with mock.patch.object(monitor, "run_checker_cached",
+        with mock.patch.object(checker_runner, "run_checker_cached",
                                return_value=ter.checker_out("no_trigger",
                                                             47500.0)):
             st = entry.PlainLimitEntry().watch(ctx, s)
@@ -201,7 +204,7 @@ class AccountBeforePlacementTest(unittest.TestCase):
                                    ter.checker_out("trigger", 47100.0))
         self._assert_account_first(fb, "place_market")
         fb = FakeBroker()
-        with mock.patch.object(monitor, "run_checker_cached",
+        with mock.patch.object(checker_runner, "run_checker_cached",
                                return_value=ter.checker_out("no_trigger",
                                                             47500.0)):
             entry.PlainLimitEntry().place(ctx_with(fb), ter.limit_setup())
@@ -215,7 +218,7 @@ class AccountBeforePlacementTest(unittest.TestCase):
     def test_account_failure_keeps_old_order(self):
         fb = FakeBroker(account_error="mode mismatch")
         s = ter.ll_setup(order_id="o1", line_limit_price=47000.0)
-        with self.assertRaises(monitor.SetupError):
+        with self.assertRaises(store.SetupError):
             entry.LineLimitEntry().adjust(
                 ctx_with(fb), s, ter.checker_out("no_trigger", 47500.0,
                                                  line_limit_price=47100.0))
@@ -247,7 +250,7 @@ class RoutingTest(unittest.TestCase):
         co = ter.checker_out("no_trigger", 47100.0)
         with mock.patch.object(entry, "entry_for",
                                return_value=TriggerSpy()), \
-                mock.patch.object(monitor, "run_checker_cached",
+                mock.patch.object(checker_runner, "run_checker_cached",
                                   return_value=co):
             monitor.process_setup(ctx, ter.line_setup(), "x.json")
         self.assertEqual(seen, [co])

@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Place a limit setup's order at creation (W3, Dec 10, 2026).
+
+A thin CLI over lib/placement.py, mirroring the checker pattern: the
+creation flow (Trade Assistant) runs it as a subprocess right after it
+writes a limit or line-limit setup file, so the order goes in at
+creation instead of on the next monitor run. It runs the exact same
+guarded placement the monitor runs (lib/placement.py place: idempotency,
+pairing, placement guard, position cap, account state with the 5x Cross
+default, the Broker call, recording the order id and price, failure
+counting).
+
+Price source:
+  plain limit ("limit_price"): the setup's limit_price.
+  line limit ("line_limit"):   the checker's line_limit_price (the
+                               checker runs once, here).
+The checker runs for both (the guards need the current price, and the
+pairing check needs the anchor check), exactly as on a monitor run.
+
+Only a `watching` limit / line-limit setup with no order yet is placed.
+Anything else is refused without touching the file: a trigger entry
+(line / price / market) places when its trigger fires (the monitor), a
+setup with an order already is the monitor's to watch, and IBKR stays
+paused while the ignore-ibkr flag exists.
+
+The setup file is written back only when the placement left the setup
+`watching` (the order was placed, or a retryable failure was counted),
+exactly as the monitor would persist it. A guard that ends the setup
+(past target) or an error leaves the file untouched; the monitor's next
+run handles it as it always has. Nothing else is written: no run log,
+no handoff.
+
+Usage:
+  place.py SETUP_PATH [--dry-run] [--now ISO] [--mock-checker FILE]
+           [--mock-venue FILE] [--ignore-ibkr-file PATH]
+           [--bitunix-defaults-file PATH]
+  --dry-run: place nothing and do not modify the setup file; the
+             actions it WOULD take are listed in dry_run_actions.
+  The other flags are the monitor's testing flags (see bin/monitor.py).
+
+Prints one JSON object: setup_id, result (placed | not_placed | refused |
+error), status, order_id, price, current, reason, saved, main_notes,
+dry_run_actions, log. Exit code 0 when placed (in dry-run: would place),
+1 when not placed or refused, 2 on an error.
+"""
+
+import argparse
+import datetime as dt
+import json
+import os
+import sys
+
+BIN_DIR = os.path.dirname(os.path.abspath(__file__))
+if BIN_DIR not in sys.path:
+    sys.path.insert(0, BIN_DIR)
+import monitor  # noqa: E402  (RunContext; puts lib/ on sys.path)
+import checker as checker_runner  # noqa: E402  (lib/checker.py)
+import health  # noqa: E402  (lib/health.py)
+import instrument  # noqa: E402  (lib/instrument.py)
+import placement  # noqa: E402  (lib/placement.py)
+import setup as store  # noqa: E402  (lib/setup.py; `setup` is the setup dict)
+
+CREATION_ENTRY_TYPES = ("limit", "line_limit")
+
+
+def _count_in_trade(setup_path):
+    """In-trade setups next to this one (the venue's setups dir, top
+    level only): the position-cap baseline, as the monitor counts it at
+    run start."""
+    d = os.path.dirname(os.path.abspath(setup_path))
+    n = 0
+    for name in sorted(os.listdir(d)):
+        if not name.endswith(".json"):
+            continue
+        try:
+            if store.load_setup(os.path.join(d, name)).get("status") \
+                    == "in_trade":
+                n += 1
+        except (OSError, ValueError):
+            continue
+    return n
+
+
+def place_setup(path, now=None, dry_run=False, checker_mock=None,
+                venue_mock=None, ignore_ibkr_file=None,
+                bitunix_defaults_file=None, brokers=None):
+    """Place one setup's limit order at creation. Returns (exit_code,
+    result_dict). `brokers` (testing only) seeds ctx.brokers with fake
+    Brokers, like the monitor's run-context injection."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    out = {"setup_id": None, "path": path, "dry_run": dry_run,
+           "result": None, "status": None, "order_id": None, "price": None,
+           "current": None, "reason": None, "saved": False,
+           "main_notes": [], "dry_run_actions": [], "log": []}
+
+    def finish(code, result, reason=None, ctx=None):
+        out["result"] = result
+        if reason is not None:
+            out["reason"] = reason
+        if ctx is not None:
+            out["main_notes"] = list(ctx.main_notes)
+            out["dry_run_actions"] = list(ctx.dry_run_actions)
+            out["log"] = list(ctx.log_lines)
+        return code, out
+
+    try:
+        setup = store.load_setup(path)
+    except (OSError, ValueError) as e:
+        return finish(2, "error", "setup file unreadable: %s" % str(e)[:300])
+    sid = setup.get("id") or os.path.basename(path)[:-5]
+    setup["id"] = sid
+    out["setup_id"] = sid
+    out["status"] = setup.get("status")
+    venue = setup.get("venue")
+    if venue not in instrument.INSTRUMENT_CLASSES:
+        return finish(2, "error", "unrecognized venue: %r" % (venue,))
+    try:
+        etype = store.entry_type(setup)
+    except store.SetupError as e:
+        return finish(2, "error", str(e))
+    if setup.get("status") != "watching":
+        return finish(1, "refused", "status is %r; only a watching setup is "
+                      "placed at creation" % (setup.get("status"),))
+    if etype not in CREATION_ENTRY_TYPES:
+        return finish(1, "refused", "entry type %r places when its trigger "
+                      "fires (the monitor), not at creation" % (etype,))
+    if setup.get("order_id"):
+        return finish(1, "refused", "setup already has order %s; the monitor "
+                      "watches it" % setup["order_id"])
+    flag_path = ignore_ibkr_file or monitor.IGNORE_IBKR_FLAG
+    ibkr_paused = os.path.exists(flag_path)
+    if venue == "ibkr" and ibkr_paused:
+        return finish(1, "refused", "IBKR is paused (ignore-ibkr flag set)")
+
+    ctx = monitor.RunContext(now, dry_run, checker_mock=checker_mock,
+                             venue_mock=venue_mock)
+    ctx.brokers.update(brokers or {})
+    ctx.setup_paths = {sid: path}
+    ctx.ibkr_paused = ibkr_paused
+    ctx.bitunix_defaults = health.read_bitunix_defaults(
+        bitunix_defaults_file or monitor.BITUNIX_DEFAULTS_FILE)
+    ctx.venues = {v: health.VenueStatus(instrument.venue_label(v))
+                  for v in ("ibkr", "bitunix")}
+    ctx.in_trade_count[venue] = _count_in_trade(path)
+    try:
+        checker_out = checker_runner.run_checker_cached(ctx, venue, sid)
+        if etype == "line_limit":
+            if checker_out.get("status") == "error":
+                raise store.SetupError("checker error: %s"
+                                       % checker_out.get("reason", "?"))
+            price = checker_out.get("line_limit_price")
+            if price is None:
+                raise store.SetupError("checker gave no line_limit_price")
+        else:
+            price = setup["limit_price"]
+        result = placement.place(ctx, setup, checker_out, price=price)
+    except store.SetupError as e:
+        return finish(2, "error", str(e)[:300], ctx)
+    except (RuntimeError, OSError, ValueError, KeyError) as e:
+        return finish(2, "error", "%s: %s" % (type(e).__name__, str(e)[:300]),
+                      ctx)
+    out["status"] = result.status
+    out["order_id"] = result.order_id
+    out["price"] = result.price
+    out["current"] = result.current
+    if result.status == "watching":
+        # Placed, or a retryable failure counted: persisted exactly as
+        # the monitor persists a watching setup (never in dry-run).
+        store.save_setup(path, setup, dry_run)
+        out["saved"] = not dry_run
+    if result.placed:
+        return finish(0, "placed", None, ctx)
+    items = list(ctx.skipped) + list(ctx.error_items)
+    reason = items[0]["reason"] if items else None
+    if reason is None and result.status == "in_trade":
+        reason = "order/position already exists (idempotency)"
+    return finish(1, "not_placed", reason, ctx)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Place a limit setup's order at creation (W3).")
+    ap.add_argument("setup_path", help="the setup JSON file")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="place nothing and do not modify the setup file")
+    ap.add_argument("--now", default=None,
+                    help="run as if the time were this ISO timestamp (testing)")
+    ap.add_argument("--mock-checker", default=None,
+                    help="JSON file mapping setup id -> canned checker output "
+                         "(testing only)")
+    ap.add_argument("--mock-venue", default=None,
+                    help="JSON file mapping 'METHOD path' -> canned venue "
+                         "response (testing only)")
+    ap.add_argument("--ignore-ibkr-file", default=None,
+                    help="path of the IBKR skip flag file (testing only)")
+    ap.add_argument("--bitunix-defaults-file", default=None,
+                    help="path of the Bitunix leverage defaults file "
+                         "(testing only)")
+    args = ap.parse_args(argv)
+    now = store.parse_iso(args.now) if args.now else None
+    checker_mock = (monitor.load_mock(args.mock_checker)
+                    if args.mock_checker else None)
+    venue_mock = monitor.load_mock(args.mock_venue) if args.mock_venue else None
+    code, out = place_setup(
+        args.setup_path, now=now, dry_run=args.dry_run,
+        checker_mock=checker_mock, venue_mock=venue_mock,
+        ignore_ibkr_file=args.ignore_ibkr_file,
+        bitunix_defaults_file=args.bitunix_defaults_file)
+    print(json.dumps(out, indent=2))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

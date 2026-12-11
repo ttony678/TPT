@@ -1,0 +1,254 @@
+"""Health (Dec 10, 2026, monitor split step 3).
+
+Venue health at run start, split out of bin/monitor.py: the venue status
+enum (VenueStatus: ok | paused | offline | expired | blind, shown as
+ok / paused / offline / expired / stale), the connectivity check
+(check_connectivity: Bitunix signer, IBKR accounts, bar-feed freshness
+via a checker probe), the down-error classifier (classify_down_error),
+the previous run's statuses for the "since" carry-forward
+(read_previous_venue_status), and the global Bitunix leverage defaults
+(read_bitunix_defaults).
+
+A health check, not execution: it calls the run's venue transports
+directly, never a Broker. IBKR stays paused through the ignore flag;
+nothing here re-enables it.
+"""
+
+import datetime as dt
+import json
+import os
+import re
+
+import checker as checker_runner  # lib/checker.py
+import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
+import venue as venue_api  # lib/venue.py
+from instrument import venue_label
+from setup import SetupError, fmt_pt_time, parse_iso
+
+# --- Paths -----------------------------------------------------------------
+
+HOME = os.path.expanduser("~")
+MONITOR_DIR = os.path.join(
+    HOME, "workspace/monitor")
+DEFAULT_HIDDEN = os.path.join(MONITOR_DIR, "hidden_files")
+
+
+# Venue status enum (§4 health line, Nov 26): the internal status is
+# ok | paused | offline | expired | blind; the health line shows the enum
+# word ok / paused / offline / expired / stale. The reverse map also accepts
+# the old words (crashed, DOWN, blind) so a pre-rename run log still parses
+# back. An old "crashed"/"DOWN" line cannot say which kind of down it was
+# (the split came later), so it maps to "offline", the generic unreachable
+# case; a venue that was actually expired gets a fresh "since" on the first
+# run after the split.
+STATUS_LABEL = {"ok": "ok", "paused": "paused", "offline": "offline",
+                "expired": "expired", "blind": "stale"}
+
+
+LABEL_STATUS = {"ok": "ok", "paused": "paused", "offline": "offline",
+                "expired": "expired", "stale": "blind", "blind": "blind",
+                "crashed": "offline", "down": "offline"}
+
+
+class VenueStatus:
+    """Per-venue connectivity state for this run."""
+
+    def __init__(self, name):
+        self.name = name
+        self.status = "ok"          # ok | paused | offline | expired | blind (internal)
+        self.since = None           # datetime the venue was first observed down/blind
+        self.detail = ""
+
+    def label(self):
+        """The status string for the health line (§4 Format 1): the enum
+        word, with the since-time / duration suffix. `offline since 4:21 PM`
+        tells the user how long it has been unreachable; `expired since 4:21 PM`
+        how long the session has been dead; `stale 45m` how stale the feed
+        is."""
+        if self.status == "ok":
+            return "ok"
+        if self.status == "offline":
+            return "offline since %s" % fmt_pt_time(self.since)
+        if self.status == "expired":
+            return "expired since %s" % fmt_pt_time(self.since)
+        if self.status == "paused":
+            return "paused"
+        # blind (stale): duration from the existing blindness tracking
+        mins = int((dt.datetime.now(dt.timezone.utc) - self.since).total_seconds() // 60)
+        if mins < 60:
+            return "stale %dm" % mins
+        return "stale %dh%dm" % (mins // 60, mins % 60)
+
+
+def classify_down_error(e):
+    """Classify a connectivity RuntimeError as 'expired' (HTTP 401, session
+    expired) or 'offline' (everything else). The IBKR gateway returns an
+    empty body when the session is expired (401); that is the only 401 signal
+    the monitor can see, and it is the documented behaviour of ibkr_gateway
+    ("empty body (session expired, 401)"). A connection-level failure
+    (timeout, refused, DNS, no response), an SSH failure, and any other HTTP
+    error (a 500 returns non-JSON or a gateway error body) are all 'offline':
+    the API is not usable. Only the 401 gets its own word (Nov 26).
+    Known limitation: the Bitunix signer does not surface the HTTP status
+    (an HTTP error prints the body to stdout and exits 1, so the monitor
+    sees only a generic signer failure), so a Bitunix 401 reads as 'offline'.
+    The IBKR session expiry is the case that matters (daily re-auth); a
+    Bitunix 401 would mean a revoked/invalid API key, not a session."""
+    if str(e).startswith("gateway returned empty body"):
+        return "expired"
+    return "offline"
+
+
+def read_bitunix_defaults(path):
+    """Read the global Bitunix leverage/margin-mode defaults (Nov 26).
+
+    The file is `hidden_files/bitunix-defaults.json`, e.g.
+    `{"leverage": 5, "margin_mode": "CROSS"}`. Returns a dict with the
+    keys present (missing keys simply do not default that field). A
+    missing file, an unparseable file, or a non-dict JSON value returns
+    `{}`: the monitor then behaves exactly as before (no default; only
+    set what the setup declares). The monitor never creates, deletes,
+    or writes this file.
+    """
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    if "leverage" in data:
+        out["leverage"] = data["leverage"]
+    if "margin_mode" in data:
+        out["margin_mode"] = data["margin_mode"]
+    return out
+
+
+def read_previous_venue_status(hidden_dir):
+    """Read the previous run's venue statuses (and their 'since' times) from
+    the previous run's log. The log carries a machine-readable line:
+    `VenueStatus: IBKR expired since 2026-11-25T16:21:00-08:00` (the enum
+    word, lowercase). The parser also accepts the pre-split words (crashed,
+    DOWN, blind) and any case, so a venue that went down before the rename
+    keeps its original "since" time across the transition. Returns a dict
+    {venue: (status, since_datetime)} with the INTERNAL status
+    (ok | paused | offline | expired | blind)."""
+    prev = {}
+    try:
+        logs = sorted(
+            f for f in os.listdir(hidden_dir)
+            if f.startswith("run-") and f.endswith(".log"))
+    except OSError:
+        return prev
+    if not logs:
+        return prev
+    try:
+        with open(os.path.join(hidden_dir, logs[-1]), "r", encoding="utf-8") as f:
+            for line in f:
+                m = re.match(
+                    r"VenueStatus: (IBKR|Bitunix) "
+                    r"(ok|paused|offline|expired|stale|crashed|down|blind)"
+                    r"(?: since (\S+))?", line.strip(), re.IGNORECASE)
+                if m:
+                    since = parse_iso(m.group(3)) if m.group(3) else None
+                    prev[m.group(1).lower()] = (
+                        LABEL_STATUS[m.group(2).lower()], since)
+    except OSError:
+        pass
+    return prev
+
+
+def check_connectivity(now, setup_files, force_down=None, force_expired=None,
+                       checker_cache=None, ibkr_paused=False,
+                       venue_client=None, checker_mock=None):
+    """Connectivity first (§4 run order). Returns {venue: VenueStatus}.
+    (1) Bitunix signer responds. (2) IBKR GET /iserver/accounts returns the
+    account. (3) Bar feed fresh per class: the newest closed bar is no more
+    than one interval old, probed by running the checker on the first setup
+    of each venue (the checker is read-only; the probe result is cached and
+    reused in the setup loop). A venue with no setups has no bar feed to
+    check and is ok on bars. When ibkr_paused is True (the ignore-ibkr flag
+    file exists), IBKR is skipped entirely: no accounts call, no bar probe,
+    status 'paused' (intentional, not a failure). A venue that cannot be
+    reached is 'offline'; a venue that answers with a 401 (session expired)
+    is 'expired' (classify_down_error); any other HTTP error is 'offline'.
+    force_down / force_expired simulate those two cases (testing only).
+    This is a health check, not execution: it calls the run's venue
+    transports (venue_client, a lib/venue.py VenueClient; default a fresh
+    unmocked one) directly, not through a Broker. checker_mock is the
+    run's checker mock (testing only)."""
+    client = venue_client or venue_api.VenueClient()
+    prev = read_previous_venue_status(DEFAULT_HIDDEN)
+    out = {}
+    for venue, display in ((v, venue_label(v)) for v in ("ibkr", "bitunix")):
+        vs = VenueStatus(display)
+        if venue == "ibkr" and ibkr_paused:
+            vs.status = "paused"
+            vs.detail = "skipped by flag (ignore-ibkr)"
+        elif force_down == venue:
+            vs.status = "offline"
+            vs.detail = "forced offline (test flag --force-venue-down %s)" % venue
+        elif force_expired == venue:
+            vs.status = "expired"
+            vs.detail = "forced expired (test flag --force-venue-expired %s)" % venue
+        else:
+            try:
+                if venue == "ibkr":
+                    accounts = client.ibkr_gateway("GET", "/iserver/accounts")
+                    acct_id, is_paper = store.ibkr_account_from_response(accounts)
+                    vs.detail = "account %s, paper=%s" % (acct_id, is_paper)
+                else:
+                    client.bitunix_signer(
+                        "GET", "/api/v1/futures/account",
+                        params={"marginCoin": "USDT"})
+                    vs.detail = "signer responds"
+            except RuntimeError as e:
+                # Split the down cases (Nov 26): a 401 (session
+                # expired) is 'expired'; a connection failure or any other
+                # HTTP error is 'offline'.
+                vs.status = classify_down_error(e)
+                vs.detail = str(e)[:200]
+        # Bar feed freshness (only if the API is reachable and setups exist).
+        if vs.status == "ok":
+            files = setup_files.get(venue) or []
+            if files:
+                first = files[0]
+                try:
+                    probe = checker_runner.run_checker(venue, first,
+                                        checker_mock=checker_mock)
+                    checker_cache[first] = probe
+                    newest = checker_runner.newest_closed_bar(probe)
+                    if newest is not None:
+                        interval = checker_runner.interval_seconds_for(probe)
+                        # Age is measured from the bar's CLOSE (open + one
+                        # interval), not its open: a bar that opened 44 min
+                        # ago closed 14 min ago on a 30m grid, and is fresh.
+                        closed_at = newest + dt.timedelta(seconds=interval)
+                        age = (now - closed_at).total_seconds()
+                        if age > interval:
+                            vs.status = "blind"
+                            vs.detail = ("bar feed stale: newest closed bar "
+                                         "%s is %d min old"
+                                         % (newest.strftime("%H:%M UTC"),
+                                            int(age // 60)))
+                except SetupError as e:
+                    # A checker error on the probe is a per-setup error, not
+                    # a venue-down signal. Leave the venue ok; the setup loop
+                    # will flag the errored setup. Do not treat it as blind.
+                    vs.detail += " (probe checker error on %s: %s)" % (
+                        os.path.basename(first), str(e)[:120])
+        # Carry the "since" time forward from the previous run; if newly
+        # offline/expired/blind, the "since" time is this run's start time.
+        # The carry-forward only matches the SAME internal status: an
+        # offline venue that becomes expired (or vice versa) gets a fresh
+        # "since", because the failure kind changed.
+        if vs.status != "ok":
+            prev_status, prev_since = prev.get(venue, (None, None))
+            if prev_status == vs.status and prev_since is not None:
+                vs.since = prev_since
+            else:
+                vs.since = now
+        out[venue] = vs
+    return out
+

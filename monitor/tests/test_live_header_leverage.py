@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _harness import load_monitor
 
 monitor = load_monitor()
+import report  # noqa: E402  (lib/report.py, the Reporter)
 
 
 def live_entry(**overrides):
@@ -37,14 +38,14 @@ def live_entry(**overrides):
 
 class TestLiveHeader(unittest.TestCase):
     def test_50x_header(self):
-        block = monitor.render_block(
+        block = report.render_block(
             live_entry(leverage=50, margin_mode="CROSS"), "live")
         self.assertTrue(
             block.startswith("**XRPUSDT long — Bitunix, 50x**"), block)
         self.assertNotIn("Cross", block.splitlines()[0])
 
     def test_5x_header(self):
-        block = monitor.render_block(
+        block = report.render_block(
             live_entry(ticker="BTC", entry=60617, now_price=61454.36,
                        tp=None, exit="30m close below 60400",
                        unrealized=0.33, leverage=5, margin_mode="CROSS"),
@@ -56,27 +57,27 @@ class TestLiveHeader(unittest.TestCase):
     def test_margin_mode_not_shown(self):
         # The margin mode is in the entry dict (still read from the
         # position payload) but is NOT rendered in the header.
-        block = monitor.render_block(
+        block = report.render_block(
             live_entry(leverage=50, margin_mode="CROSS"), "live")
         self.assertNotIn("Cross", block.splitlines()[0])
         self.assertNotIn("CROSS", block.splitlines()[0])
 
     def test_no_known_leverage_plain_header(self):
         # No leverage key at all: the plain header, never a guessed value.
-        block = monitor.render_block(live_entry(), "live")
+        block = report.render_block(live_entry(), "live")
         self.assertTrue(
             block.startswith("**XRPUSDT long — Bitunix**"), block)
         self.assertNotIn("50x", block.splitlines()[0])
 
     def test_leverage_none_plain_header(self):
-        block = monitor.render_block(
+        block = report.render_block(
             live_entry(leverage=None, margin_mode="CROSS"), "live")
         self.assertTrue(
             block.startswith("**XRPUSDT long — Bitunix**"), block)
 
     def test_leverage_without_margin_mode(self):
         # Leverage known, margin mode unknown: leverage still shows.
-        block = monitor.render_block(
+        block = report.render_block(
             live_entry(leverage=50, margin_mode=None), "live")
         self.assertTrue(
             block.startswith("**XRPUSDT long — Bitunix, 50x**"), block)
@@ -84,7 +85,7 @@ class TestLiveHeader(unittest.TestCase):
     def test_body_lines_unchanged_with_exit_and_tp(self):
         # The header is the only change: Entry, Current, TP (with signed
         # distance), Exit, Unrealized all render exactly as before.
-        block = monitor.render_block(
+        block = report.render_block(
             live_entry(leverage=50, margin_mode="CROSS"), "live")
         lines = block.splitlines()
         self.assertEqual(lines[0], "**XRPUSDT long — Bitunix, 50x**")
@@ -97,7 +98,7 @@ class TestLiveHeader(unittest.TestCase):
     def test_unverified_block_plain_header_when_unknown(self):
         # A down-venue unverified block with no recorded leverage renders
         # the plain header (plus the Unverified line).
-        block = monitor.render_block(
+        block = report.render_block(
             live_entry(leverage=None, margin_mode=None, now_price=None,
                        unrealized=None, unverified=True), "live")
         self.assertTrue(
@@ -106,7 +107,7 @@ class TestLiveHeader(unittest.TestCase):
 
     def test_unverified_block_header_when_recorded(self):
         # A down-venue unverified block WITH recorded leverage shows it.
-        block = monitor.render_block(
+        block = report.render_block(
             live_entry(leverage=50, margin_mode="CROSS", now_price=None,
                        unrealized=None, unverified=True), "live")
         self.assertTrue(
@@ -116,7 +117,7 @@ class TestLiveHeader(unittest.TestCase):
 
 class TestOtherBlocksUnchanged(unittest.TestCase):
     def test_waiting_block_unchanged(self):
-        block = monitor.render_block({
+        block = report.render_block({
             "venue": "Bitunix", "ticker": "XRPUSDT", "direction": "long",
             "trigger": "1d close above 0.94", "now_price": 0.9493,
             "tp": 0.98, "exit": None}, "wait")
@@ -126,7 +127,7 @@ class TestOtherBlocksUnchanged(unittest.TestCase):
         self.assertNotIn("Cross", block)
 
     def test_skip_block_unchanged(self):
-        block = monitor.render_block({
+        block = report.render_block({
             "venue": "Bitunix", "ticker": "LTCUSDT", "direction": "short",
             "trigger": "30m close below the line", "target": 41.08,
             "current": 44.5, "reason": "Expired"}, "skip")
@@ -136,7 +137,7 @@ class TestOtherBlocksUnchanged(unittest.TestCase):
         self.assertNotIn("50x", block)
 
     def test_error_block_unchanged(self):
-        block = monitor.render_block({
+        block = report.render_block({
             "venue": "Bitunix", "ticker": "LTCUSDT", "direction": "short",
             "trigger": "30m close below the line", "target": 41.08,
             "current": 44.5,

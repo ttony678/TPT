@@ -9,6 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _harness import (load_checker, load_monitor, make_ctx, run_checker)
 
 monitor = load_monitor()
+import setup as store  # noqa: E402  (lib/setup.py, the Store + Setup)
 BITUNIX = load_checker("bitunix")
 IBKR = load_checker("ibkr")
 
@@ -350,7 +351,7 @@ class ArchiveMoveTests(unittest.TestCase):
         path = os.path.join(self.bitunix_dir, "aaa-btc-short-test.json")
         with open(path) as f:
             setup = json.load(f)
-        monitor.move_setup_images(path, setup, True, ctx,
+        store.move_setup_images(path, setup, True, ctx,
                                   "aaa-btc-short-test")
         self.assertEqual(ctx.dry_run_actions, [{
             "setup_id": "aaa-btc-short-test",
@@ -369,7 +370,7 @@ class ArchiveMoveTests(unittest.TestCase):
         with open(path) as f:
             setup = json.load(f)
         setup["images"] = [{"file": "../escape.jpg", "role": "review"}]
-        monitor.move_setup_images(path, setup, False, ctx,
+        store.move_setup_images(path, setup, False, ctx,
                                   "aaa-btc-short-test")
         self.assertFalse(os.path.exists(os.path.join(
             self.bitunix_dir, "completed", "escape.jpg")))

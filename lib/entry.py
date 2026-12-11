@@ -3,24 +3,26 @@
 Each entry type is a class behind one interface (watch / place / adjust /
 detect_fill). The monitor routes a watching/trigger_retry setup to
 `entry_for(setup).watch(ctx, setup, checker_out)` instead of branching on
-entry type. The strategies call the Broker (via the monitor's
-broker_for_setup) and the monitor's shared helpers (run_entry_guards,
-record_placement_failure, detect_limit_fill); they never call venue
-helpers directly.
+entry type.
 
-The shared helpers live in monitor.py; the monitor binds itself here at
-import (`entry.bind(module)`), so there is no circular import and test
-patches on monitor attributes still apply.
+Entry keeps the STRATEGY: which price to place at (a market order on a
+fired close trigger, the fixed `limit_price`, the checker's
+`line_limit_price`), when to place or move, and what counts as a fill.
+The guarded execution (entry guards, account state, the Broker call,
+recording the order, failure counting, fill detection) is Placement
+(lib/placement.py, the Dec 10 monitor split); Entry calls it and never
+touches the Broker directly. The strategies import their collaborators
+(placement, the checker runner, the Reporter, the Store) as modules, so
+test patches on those modules' attributes apply here too.
 
 A future PIPELINE is a sequence of Entry stages; it is NOT built here.
 """
 
-_m = None  # the monitor module, bound by monitor.py at import
-
-
-def bind(monitor_module):
-    global _m
-    _m = monitor_module
+import checker as checker_runner  # lib/checker.py (aliased: `checker` is a path)
+import placement  # lib/placement.py
+import report  # lib/report.py
+import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
+from setup import SetupError
 
 
 class Entry:
@@ -59,89 +61,43 @@ class TriggerEntry(Entry):
                 setup["entry_attempts"] = 0
             return "watching"
         if cstatus == "past_target":
-            _m.collect_skip(ctx, setup, "TP exceeded",
-                            checker_out.get("now_price")
-                            or checker_out.get("close"))
+            report.collect_skip(ctx, setup, "TP exceeded",
+                                checker_out.get("now_price")
+                                or checker_out.get("close"))
             ctx.main_notes.append("%s past target; closed" % sid)
             ctx.log("%s past target (checker); closed" % sid)
             return "closed_past_target"
         if cstatus == "trigger":
             return self.place(ctx, setup, checker_out)
         if cstatus == "error":
-            raise _m.SetupError("checker error: %s"
-                                % checker_out.get("reason", "?"))
-        raise _m.SetupError("checker returned unrecognized status: %r"
-                            % (cstatus,))
+            raise SetupError("checker error: %s"
+                             % checker_out.get("reason", "?"))
+        raise SetupError("checker returned unrecognized status: %r"
+                         % (cstatus,))
 
     def place(self, ctx, setup, checker_out=None):
+        """A MARKET order through Placement (guards, account state,
+        place_market, the fill read); then seed the exit watermark,
+        advance the trigger watermark, count the cap slot."""
         venue = setup["venue"]
         sid = setup["id"]
-        guard_status, current = _m.run_entry_guards(
-            ctx, setup, checker_out, check_market_close=True)
-        if guard_status is not None:
-            return guard_status
-        # A limit entry must never reach the market path: stop loudly.
-        etype = _m.entry_type(setup)
-        if etype not in ("line", "price"):
-            raise _m.SetupError("do_entry saw entry type %r; limit entries "
-                                "route to the limit flows" % etype)
-        try:
-            entry_id, tp_id = _m.split_entry_result(
-                _m.broker_for_setup(ctx, setup).place_market(ctx, setup))
-        except (RuntimeError, _m.SetupError) as e:
-            return _m.record_placement_failure(ctx, setup, e, "entry",
-                                               "trigger_retry", current)
-        setup["order_id"] = entry_id
-        if tp_id:
-            setup["tp_order_id"] = tp_id
-        guard_price = checker_out.get("close") or checker_out.get("now_price")
-        _m.record_entry_fill(ctx, setup, venue, entry_id, guard_price)
-        setup["entry_attempts"] = 0
-        seeded = _m.set_exit_watermark(setup, checker_out)
-        _m.advance_watermark(setup, checker_out)
+        result = placement.place(ctx, setup, checker_out)
+        if not result.placed:
+            return result.status
+        seeded = store.set_exit_watermark(setup, checker_out)
+        store.advance_watermark(setup, checker_out)
         if ctx.dry_run and seeded:
             ctx.would(sid, "seed the exit watermark to %s" % seeded)
         ctx.in_trade_count[venue] += 1
         ctx.main_notes.append("%s entered %s %s"
                               % (sid, setup.get("direction"),
                                  setup.get("symbol")))
-        return "in_trade"
+        return result.status
 
     def detect_fill(self, ctx, setup, checker_out):
         """Not used for a market entry: the fill is recorded from the
         position at placement time."""
         return None
-
-
-def _detect_order_fill(ctx, setup, brk, oid, label, checker_fn):
-    """Order-status fill detection shared by both limit strategies.
-    `checker_fn` returns the checker output (lazily for the plain limit,
-    which only runs the checker on a fill). Returns the new status."""
-    venue = setup["venue"]
-    sid = setup["id"]
-    if venue == "ibkr":
-        ctx.ibkr_account()
-        st = brk.order_detail(oid)
-        status = (st.get("status") or "").lower()
-        if status == "filled":
-            return _m.detect_limit_fill(ctx, setup, oid, checker_fn(), label)
-        if status in ("cancelled", "canceled", "rejected"):
-            _m.collect_skip(ctx, setup,
-                            "Limit order %s on the exchange; no auto-retry"
-                            % status)
-            ctx.main_notes.append("%s %s order %s" % (sid, label, status))
-            return "trigger_failed"
-        return "watching"
-    detail = brk.order_detail(oid)
-    status = detail.get("status") or ""
-    if status == "FILLED":
-        return _m.detect_limit_fill(ctx, setup, oid, checker_fn(), label)
-    if status == "CANCELED":
-        _m.collect_skip(ctx, setup,
-                        "Limit order cancelled on the exchange; no auto-retry")
-        ctx.main_notes.append("%s %s order cancelled" % (sid, label))
-        return "trigger_failed"
-    return "watching"
 
 
 class PlainLimitEntry(Entry):
@@ -154,33 +110,21 @@ class PlainLimitEntry(Entry):
         return self.detect_fill(ctx, setup, checker_out)
 
     def place(self, ctx, setup, checker_out=None):
-        sid = setup["id"]
+        """A LIMIT at the setup's fixed limit_price, through Placement."""
         if checker_out is None:
-            checker_out = _m.run_checker_cached(ctx, setup["venue"], sid)
-        guard_status, _current = _m.run_entry_guards(ctx, setup, checker_out)
-        if guard_status is not None:
-            return guard_status
-        try:
-            entry_id, tp_id = _m.split_entry_result(
-                _m.broker_for_setup(ctx, setup).place_limit(
-                    ctx, setup, price=setup["limit_price"]))
-        except (RuntimeError, _m.SetupError) as e:
-            return _m.record_placement_failure(ctx, setup, e,
-                                               "limit placement", "watching")
-        setup["order_id"] = entry_id
-        if tp_id:
-            setup["tp_order_id"] = tp_id
-        setup["entry_attempts"] = 0
-        ctx.main_notes.append("%s limit order placed @ %s"
-                              % (sid, setup["limit_price"]))
-        return "watching"
+            checker_out = checker_runner.run_checker_cached(
+                ctx, setup["venue"], setup["id"])
+        return placement.place(ctx, setup, checker_out,
+                               price=setup["limit_price"]).status
 
     def detect_fill(self, ctx, setup, checker_out=None):
-        brk = _m.broker_for_setup(ctx, setup)
-        return _detect_order_fill(
-            ctx, setup, brk, setup["order_id"], "limit",
+        """Order status through Placement; the checker runs only on a
+        fill (lazily)."""
+        return placement.check_order_fill(
+            ctx, setup, setup["order_id"], "limit",
             lambda: checker_out if checker_out is not None else
-            _m.run_checker_cached(ctx, setup["venue"], setup["id"]))
+            checker_runner.run_checker_cached(ctx, setup["venue"],
+                                              setup["id"]))
 
 
 class LineLimitEntry(Entry):
@@ -190,13 +134,13 @@ class LineLimitEntry(Entry):
 
     def watch(self, ctx, setup, checker_out=None):
         if checker_out is None:
-            checker_out = _m.run_checker_cached(ctx, setup["venue"],
-                                                setup["id"])
+            checker_out = checker_runner.run_checker_cached(
+                ctx, setup["venue"], setup["id"])
         if checker_out.get("status") == "error":
-            raise _m.SetupError("checker error: %s"
-                                % checker_out.get("reason", "?"))
+            raise SetupError("checker error: %s"
+                             % checker_out.get("reason", "?"))
         if checker_out.get("line_limit_price") is None:
-            raise _m.SetupError("checker gave no line_limit_price")
+            raise SetupError("checker gave no line_limit_price")
         if not setup.get("order_id"):
             return self.place(ctx, setup, checker_out)
         status = self.detect_fill(ctx, setup, checker_out)
@@ -206,57 +150,23 @@ class LineLimitEntry(Entry):
         return self.adjust(ctx, setup, checker_out) or "watching"
 
     def place(self, ctx, setup, checker_out=None):
-        sid = setup["id"]
-        ll_price = checker_out["line_limit_price"]
-        guard_status, _current = _m.run_entry_guards(ctx, setup, checker_out)
-        if guard_status is not None:
-            return guard_status
-        try:
-            entry_id, _tp = _m.split_entry_result(
-                _m.broker_for_setup(ctx, setup).place_limit(
-                    ctx, setup, price=ll_price))
-        except (RuntimeError, _m.SetupError) as e:
-            return _m.record_placement_failure(ctx, setup, e,
-                                               "line-limit placement",
-                                               "watching")
-        setup["order_id"] = entry_id
-        setup["line_limit_price"] = ll_price
-        setup["entry_attempts"] = 0
-        ctx.main_notes.append("%s line-limit order placed @ %s"
-                              % (sid, ll_price))
-        return "watching"
+        """A LIMIT at the line's value for the forming bar (the
+        checker's line_limit_price), through Placement."""
+        return placement.place(ctx, setup, checker_out,
+                               price=checker_out["line_limit_price"]).status
 
     def adjust(self, ctx, setup, checker_out):
-        sid = setup["id"]
-        oid = setup.get("order_id")
+        """Move the limit (cancel + re-place through Placement) only when
+        the line's value moved (a new bar); otherwise keep it."""
         ll_price = checker_out["line_limit_price"]
         stored_price = setup.get("line_limit_price")
         if stored_price is not None and round(stored_price, 4) == round(ll_price, 4):
             return "watching"
-        brk = _m.broker_for_setup(ctx, setup)
-        # Account state BEFORE touching the live order.
-        brk.ensure_account(ctx, setup)
-        brk.cancel_order(ctx, setup, oid,
-                         "line moved; re-place at %s" % ll_price)
-        try:
-            entry_id, _tp = _m.split_entry_result(
-                brk.place_limit(ctx, setup, price=ll_price))
-        except (RuntimeError, _m.SetupError) as e:
-            setup.pop("order_id", None)
-            setup.pop("line_limit_price", None)
-            return _m.record_placement_failure(ctx, setup, e,
-                                               "line-limit re-place",
-                                               "watching")
-        setup["order_id"] = entry_id
-        setup["line_limit_price"] = ll_price
-        setup["entry_attempts"] = 0
-        ctx.main_notes.append("%s line-limit moved to %s" % (sid, ll_price))
-        return "watching"
+        return placement.move_limit(ctx, setup, ll_price).status
 
     def detect_fill(self, ctx, setup, checker_out):
-        brk = _m.broker_for_setup(ctx, setup)
-        return _detect_order_fill(ctx, setup, brk, setup["order_id"],
-                                  "line-limit", lambda: checker_out)
+        return placement.check_order_fill(ctx, setup, setup["order_id"],
+                                          "line-limit", checker_out)
 
 
 ENTRY_CLASSES = {
@@ -271,12 +181,12 @@ ENTRY_CLASSES = {
 
 
 def entry_for(setup):
-    """Resolve a setup to its Entry strategy via the monitor's
+    """Resolve a setup to its Entry strategy via the Store's
     entry_type (single-entry validation stays in one place)."""
-    etype = _m.entry_type(setup)
+    etype = store.entry_type(setup)
     cls = ENTRY_CLASSES.get(etype)
     if cls is None:
-        raise _m.SetupError("unknown entry type: %r" % (etype,))
+        raise SetupError("unknown entry type: %r" % (etype,))
     e = cls()
     e.entry_type = etype
     return e

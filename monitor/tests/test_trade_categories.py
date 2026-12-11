@@ -7,6 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _harness import (load_checker, load_monitor, run_checker)
 
 monitor = load_monitor()
+import report  # noqa: E402  (lib/report.py, the Reporter)
 BITUNIX = load_checker("bitunix")
 IBKR = load_checker("ibkr")
 
@@ -233,26 +234,26 @@ class ThesisExitGuardTests(unittest.TestCase):
         # The motivating case: short, exit 4h close above 59,500,
         # invalidation the FVG top at 61,984. The exit fires on chop
         # well below the level that would prove the thesis wrong.
-        self.assertTrue(monitor.thesis_exit_too_tight("short", 59500, 61984))
+        self.assertTrue(report.thesis_exit_too_tight("short", 59500, 61984))
 
     def test_short_exit_at_invalidation_is_not_tight(self):
-        self.assertFalse(monitor.thesis_exit_too_tight("short", 61984, 61984))
+        self.assertFalse(report.thesis_exit_too_tight("short", 61984, 61984))
 
     def test_short_exit_beyond_invalidation_is_not_tight(self):
-        self.assertFalse(monitor.thesis_exit_too_tight("short", 63000, 61984))
+        self.assertFalse(report.thesis_exit_too_tight("short", 63000, 61984))
 
     def test_long_exit_above_invalidation_is_tight(self):
-        self.assertTrue(monitor.thesis_exit_too_tight("long", 59000, 57000))
+        self.assertTrue(report.thesis_exit_too_tight("long", 59000, 57000))
 
     def test_long_exit_at_invalidation_is_not_tight(self):
-        self.assertFalse(monitor.thesis_exit_too_tight("long", 57000, 57000))
+        self.assertFalse(report.thesis_exit_too_tight("long", 57000, 57000))
 
     def test_long_exit_below_invalidation_is_not_tight(self):
-        self.assertFalse(monitor.thesis_exit_too_tight("long", 55000, 57000))
+        self.assertFalse(report.thesis_exit_too_tight("long", 55000, 57000))
 
     def test_direction_case_insensitive(self):
-        self.assertTrue(monitor.thesis_exit_too_tight("SHORT", 59500, 61984))
-        self.assertTrue(monitor.thesis_exit_too_tight("Long", 59000, 57000))
+        self.assertTrue(report.thesis_exit_too_tight("SHORT", 59500, 61984))
+        self.assertTrue(report.thesis_exit_too_tight("Long", 59000, 57000))
 
 
 # ---------------------------------------------------------------- rendering
@@ -299,19 +300,19 @@ class RenderCategoryTests(unittest.TestCase):
     only; the report renders the old format even when it is present."""
 
     def test_live_header_with_leverage_ignores_category(self):
-        block = monitor.render_block(
+        block = report.render_block(
             live_entry(category="thesis"), "live")
         self.assertIn("**BTC short — Bitunix, 50x**", block)
         self.assertNotIn("(thesis)", block)
 
     def test_live_header_reps_no_leverage_ignores_category(self):
-        block = monitor.render_block(
+        block = report.render_block(
             live_entry(category="reps", leverage=None), "live")
         self.assertIn("**BTC short — Bitunix**", block)
         self.assertNotIn("(reps)", block)
 
     def test_live_header_no_category_unchanged(self):
-        block = monitor.render_block(live_entry(), "live")
+        block = report.render_block(live_entry(), "live")
         self.assertIn("**BTC short — Bitunix, 50x**", block)
         self.assertNotIn("thesis", block)
         self.assertNotIn("reps", block)
@@ -319,20 +320,20 @@ class RenderCategoryTests(unittest.TestCase):
     def test_live_header_invalid_category_no_suffix(self):
         # The checker is the enforcement point; the renderer never
         # prints a category value in the header.
-        block = monitor.render_block(
+        block = report.render_block(
             live_entry(category="long_term"), "live")
         self.assertIn("**BTC short — Bitunix, 50x**", block)
         self.assertNotIn("long_term", block)
 
     def test_wait_header_ignores_category(self):
-        block = monitor.render_block(
+        block = report.render_block(
             wait_entry(category="thesis"), "wait")
         self.assertIn("**BTC short — Bitunix (waiting)**", block)
         self.assertNotIn("(thesis)", block)
         self.assertIn("Trigger: 4h close below 59500", block)
 
     def test_wait_header_no_category_unchanged(self):
-        block = monitor.render_block(wait_entry(), "wait")
+        block = report.render_block(wait_entry(), "wait")
         self.assertIn("**BTC short — Bitunix (waiting)**", block)
         self.assertNotIn("thesis", block)
 
@@ -341,10 +342,10 @@ class RenderCategoryTests(unittest.TestCase):
                  "setup_id": "btc-short-20261129", "trigger": "x",
                  "target": 57750, "current": 59000.0, "reason": "Expired",
                  "category": "thesis"}
-        skip = monitor.render_block(entry, "skip")
+        skip = report.render_block(entry, "skip")
         self.assertIn("**BTC short — Bitunix**", skip)
         self.assertNotIn("thesis", skip)
-        error = monitor.render_block(entry, "error")
+        error = report.render_block(entry, "error")
         self.assertIn("**BTC short — Bitunix (error)**", error)
         self.assertNotIn("thesis", error)
 
@@ -355,7 +356,7 @@ class RenderReviewTests(unittest.TestCase):
     setup carries a review; the review lives in the file only."""
 
     def test_closed_block_with_review_has_no_review_line(self):
-        block = monitor.render_block(closed_entry(
+        block = report.render_block(closed_entry(
             review={"direction": "right", "exit": "too_tight"}), "exit")
         self.assertIn("**BTC short closed (L) — Bitunix**", block)
         self.assertIn("Realized: -0.85 USDT", block)
@@ -363,14 +364,14 @@ class RenderReviewTests(unittest.TestCase):
         self.assertNotIn("too tight", block)
 
     def test_closed_block_with_review_and_note_has_no_review_line(self):
-        block = monitor.render_block(closed_entry(
+        block = report.render_block(closed_entry(
             review={"direction": "right", "exit": "too_tight",
                     "note": "FVG top 61984 never closed above"}), "exit")
         self.assertNotIn("Review:", block)
         self.assertNotIn("FVG top", block)
 
     def test_closed_block_no_review_no_line(self):
-        block = monitor.render_block(closed_entry(), "exit")
+        block = report.render_block(closed_entry(), "exit")
         self.assertNotIn("Review:", block)
 
 

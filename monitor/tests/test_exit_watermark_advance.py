@@ -8,6 +8,8 @@ from _harness import (load_checker, load_monitor, make_ctx,
                       run_checker)
 
 monitor = load_monitor()
+import position as position_mgr  # noqa: E402  (lib/position.py)
+import setup as store  # noqa: E402  (lib/setup.py, the Store + Setup)
 BITUNIX = load_checker("bitunix")
 IBKR = load_checker("ibkr")
 
@@ -45,7 +47,7 @@ def checker_out_no_hit(newest_open="2026-11-27T09:30:00Z"):
 class SetExitWatermarkTests(unittest.TestCase):
     def test_advances_to_newest_closed_bar(self):
         setup = in_trade_setup(watermarks={"30m": "2026-11-27T09:00:00Z"})
-        got = monitor.set_exit_watermark(
+        got = store.set_exit_watermark(
             setup, checker_out_no_hit("2026-11-27T09:30:00Z"))
         self.assertEqual(got, "2026-11-27T09:30:00Z")
         self.assertEqual(setup["watermarks"]["30m"], "2026-11-27T09:30:00Z")
@@ -58,14 +60,14 @@ class SetExitWatermarkTests(unittest.TestCase):
             "1h": "2026-11-27T08:00:00Z"})
         out = checker_out_no_hit("2026-11-27T09:00:00Z")
         out["watermark"]["exit"]["timeframe"] = "1h"
-        got = monitor.set_exit_watermark(setup, out)
+        got = store.set_exit_watermark(setup, out)
         self.assertEqual(got, "2026-11-27T09:00:00Z")
         self.assertEqual(setup["watermarks"]["1h"], "2026-11-27T09:00:00Z")
         self.assertEqual(setup["watermarks"]["30m"], "2026-11-27T09:00:00Z")
 
     def test_no_exit_watermark_returns_none_and_changes_nothing(self):
         setup = in_trade_setup(watermarks={"30m": "2026-11-27T09:00:00Z"})
-        got = monitor.set_exit_watermark(setup, {"exit_hit": False})
+        got = store.set_exit_watermark(setup, {"exit_hit": False})
         self.assertIsNone(got)
         self.assertEqual(setup["watermarks"]["30m"], "2026-11-27T09:00:00Z")
 
@@ -74,7 +76,7 @@ class SetExitWatermarkTests(unittest.TestCase):
         # normalized to ISO with Z, mirroring set_exit_watermark: the
         # input has no seconds, so the output has none either).
         setup = in_trade_setup(watermarks={"30m": "2026-11-27T09:00:00Z"})
-        got = monitor.set_exit_watermark(
+        got = store.set_exit_watermark(
             setup, {"exit_hit": False, "exit_bar_utc": "2026-11-27 09:30"})
         self.assertEqual(got, "2026-11-27T09:30Z")
         self.assertEqual(setup["watermarks"]["30m"], "2026-11-27T09:30Z")
@@ -84,7 +86,7 @@ class SetExitWatermarkTests(unittest.TestCase):
         # exit watermark writes the same key, which is harmless for an
         # in_trade setup because the trigger is done.
         setup = in_trade_setup(watermarks={"30m": "2026-11-27T09:00:00Z"})
-        monitor.set_exit_watermark(
+        store.set_exit_watermark(
             setup, checker_out_no_hit("2026-11-27T09:30:00Z"))
         self.assertEqual(setup["watermarks"]["30m"], "2026-11-27T09:30:00Z")
 
@@ -97,7 +99,7 @@ class EvaluateAdvancesTests(unittest.TestCase):
         ctx = fake_ctx()
         position = {"positionId": "1", "unrealizedPNL": 0.05,
                     "leverage": 50, "marginMode": "CROSS"}
-        status = monitor.evaluate_exit_bitunix(
+        status = position_mgr.evaluate_exit_bitunix(
             ctx, setup, checker_out_no_hit("2026-11-27T09:30:00Z"), position)
         self.assertEqual(status, "in_trade")
         self.assertEqual(setup["watermarks"]["30m"], "2026-11-27T09:30:00Z")
@@ -108,7 +110,7 @@ class EvaluateAdvancesTests(unittest.TestCase):
         setup = in_trade_setup(symbol="MES", venue="IBKR", exit_price=7200,
                                watermarks={"30m": "2026-11-27T09:00:00Z"})
         ctx = fake_ctx()
-        status = monitor.evaluate_exit_ibkr(
+        status = position_mgr.evaluate_exit_ibkr(
             ctx, setup, checker_out_no_hit("2026-11-27T09:30:00Z"), 12.5)
         self.assertEqual(status, "in_trade")
         self.assertEqual(setup["watermarks"]["30m"], "2026-11-27T09:30:00Z")

@@ -1,0 +1,570 @@
+"""Placement (Dec 10, 2026, monitor split step 4).
+
+The guarded single-order execution, the one new component of the monitor
+split (design-monitor-split-workflows.md §4). Placement owns:
+
+- the entry guards (run_entry_guards): idempotency, pairing, the
+  market-close trigger (market entries only), the placement guard, the
+  position cap, and the account state (Broker.ensure_account: the
+  setup's declared leverage/margin mode or the 5x Cross default);
+- the Broker call (place_market / place_limit) and recording the order
+  id and price on the setup (place, move_limit);
+- the placement-failure path (record_placement_failure: retry counting,
+  3 failures -> trigger_failed);
+- fill detection (check_order_fill: the order status via the Broker;
+  detect_fill: a confirmed fill; record_fill: the fill price, the
+  positionId matched by side + qty, the actual leverage/margin mode).
+
+Entry (lib/entry.py) keeps the strategy (which price, when to place or
+move) and calls Placement; it never touches the Broker directly. The
+creation flow places through the same code via bin/place.py (W3).
+
+Placement takes the Broker from the run context (ctx.broker_for), never
+from a module global, so tests inject a fake Broker through the context.
+Dry-run places nothing: the Broker records what it would have done.
+"""
+
+import checker as checker_runner  # lib/checker.py (aliased: `checker` is a path)
+import report  # lib/report.py (SKIP/ERROR items for guard refusals, failures)
+import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
+from setup import SetupError
+
+# --- Constants (skill §4, §7; do not change without changing the skill) ---
+
+MAX_POSITIONS_PER_VENUE = 10         # §7 invariant 6, §4 entry flow step 5
+MAX_ENTRY_ATTEMPTS = 3               # §4 Retry: 3 attempts per trigger event
+SETTLEMENT_EXCEPTION_ACTIVE = False  # §4 step 3, §6: gated, pending Nov 30 test
+
+
+def broker_for_setup(ctx, setup):
+    """The setup's Broker from the run context (tests inject a fake one
+    via ctx.brokers)."""
+    return ctx.broker_for(setup)
+
+
+# --- Guards ----------------------------------------------------------------
+
+def placement_guard_passes(setup, checker_out):
+    """Placement guard (§4 step 4, §2): re-read current price immediately
+    before placing; if it has reached the target, treat as past_target.
+    Returns (passes, current_price)."""
+    current = checker_out.get("now_price")
+    if current is None:
+        current = checker_out.get("close")
+    if current is None:
+        raise SetupError("checker gave no current price for the placement guard")
+    target = setup.get("target")
+    if target is None:
+        return True, current
+    direction = store.direction_of(setup)
+    if direction == "long" and current >= target:
+        return False, current
+    if direction == "short" and current <= target:
+        return False, current
+    return True, current
+
+
+def check_idempotency(ctx, setup):
+    """Idempotency first (§4 entry flow step 1): check whether THIS setup
+    already has an order or position. The setup's own order_id / position_id
+    are the identifiers. A venue-wide signal (the IBKR ledger's total
+    unrealizedpnl, or another setup's position on the same symbol) does NOT
+    establish that THIS setup placed an order — it only shows the venue has
+    a position, which may belong to a different setup. Treating a venue-wide
+    signal as this setup's duplicate would wrongly block every fresh trigger
+    while any position is open on the venue. If this setup's order or
+    position already exists, treat entry as placed. Returns True if a
+    duplicate exists."""
+    venue = setup["venue"]
+    brk = broker_for_setup(ctx, setup)
+    oid = setup.get("order_id")
+    pid = setup.get("position_id")
+    if venue == "ibkr":
+        ctx.ibkr_account()
+        if oid:
+            st = brk.order_detail(oid)
+            status = (st.get("status") or "").lower()
+            if status in ("submitted", "presubmitted", "filled",
+                          "partiallyfilled"):
+                return True
+        # A position_id on IBKR cannot be attributed from the ledger (the
+        # ledger gives a venue-wide total, not a per-setup position), so the
+        # order_id is the identifier here.
+        return False
+    # Bitunix: the setup's own order, or its own position by position_id.
+    if pid and store.find_by_position_id(
+            brk.positions(setup["symbol"]), pid) is not None:
+        return True
+    if oid:
+        detail = brk.order_detail(oid)
+        if (detail.get("status") or "") in ("NEW_", "PART_FILLED", "FILLED"):
+            return True
+    return False
+
+
+def pairing_check(ctx, setup, checker_out):
+    """Pairing check (§4 entry flow step 2): chart_feed must match the
+    class's bar source and anchor_check must match each anchor price to an
+    exact OHLC value on its own bar, to the cent. Run via the checker's
+    --anchor-check. For a price/market entry there is no line, so this is a
+    no-op. Returns True if the pairing passes. Raises SetupError if the
+    checker cannot evaluate it."""
+    if store.entry_type(setup) in ("price", "market"):
+        return True
+    venue = setup["venue"]
+    path = ctx.setup_paths[setup["id"]]
+    out = checker_runner.run_checker(venue, path, anchor_check=True,
+                      checker_mock=getattr(ctx, "checker_mock", None))
+    status = out.get("status")
+    if status == "anchor_ok":
+        return True
+    if status == "anchor_refused":
+        return False
+    raise SetupError("anchor check returned unrecognized status: %r" % (status,))
+
+
+def record_fill(ctx, setup, venue, entry_id, guard_price,
+                      read_in_dry_run=False):
+    """Record the actual fill as entry_price (bug 1) and, for Bitunix, the
+    positionId (bug 2a) and the position's actual leverage/margin mode
+    (Nov 26, for the live-block header). Mutates the setup dict.
+    Bitunix: read get_pending_positions for the symbol and match the position
+    this order opened (side + qty); record its avgOpenPrice as entry_price,
+    its positionId, and its leverage/marginMode under position_leverage /
+    position_margin_mode (distinct from the setup's declared leverage /
+    margin_mode and from the global default, so the header shows what the
+    position actually is). IBKR: read the entry order status; if Filled, record
+    its average_price. If the fill cannot be read, keep the guard price and
+    set entry_price_unverified: true so a later run can correct it (the
+    in-trade check does that correction). In dry-run, log the WOULD action
+    and keep the guard price with the unverified marker (no real order
+    exists to read), unless `read_in_dry_run` is set: a limit fill's
+    order was placed at creation (a real order id), so the fill IS
+    readable in dry-run, and detect_fill passes True to keep
+    reading it (a trigger entry's dry-run order id is fake, so
+    the market placement leaves it False)."""
+    sid = setup["id"]
+    setup["entry_price"] = guard_price
+    if ctx.dry_run and not read_in_dry_run:
+        if venue == "bitunix":
+            ctx.would(sid, "read the fill (avgOpenPrice) and record it as "
+                           "entry_price, and record the positionId")
+        else:
+            ctx.would(sid, "read the fill price (average_price) from the "
+                           "entry order status and record it as entry_price")
+        setup["entry_price_unverified"] = True
+        return
+    brk = broker_for_setup(ctx, setup)
+    if venue == "bitunix":
+        pos = brk.find_position_for_entry(setup)
+        if pos is not None:
+            avg = pos.get("avgOpenPrice")
+            if avg is not None:
+                setup["entry_price"] = float(avg)
+            pid = pos.get("positionId")
+            if pid is not None:
+                setup["position_id"] = str(pid)
+            # The position's actual leverage/margin mode (Nov 26):
+            # recorded under position_* keys (distinct from the setup's
+            # declared leverage/margin_mode and from the global default),
+            # so the entry-run and unverified live blocks can show the
+            # header with the real values. Persisted in the setup file
+            # like position_id.
+            if pos.get("leverage") is not None:
+                setup["position_leverage"] = pos.get("leverage")
+            if pos.get("marginMode") is not None:
+                setup["position_margin_mode"] = pos.get("marginMode")
+            setup.pop("entry_price_unverified", None)
+        else:
+            setup["entry_price_unverified"] = True
+            ctx.log("%s: could not read the fill position after entry; "
+                    "entry_price is the guard price (unverified)" % sid)
+    else:
+        try:
+            st = brk.order_detail(entry_id)
+        except RuntimeError as e:
+            st = None
+            ctx.log("%s: could not read the entry order status: %s" % (sid, e))
+        if isinstance(st, dict) and (st.get("status") or "").lower() == "filled":
+            avg = st.get("average_price")
+            if avg is not None:
+                setup["entry_price"] = float(avg)
+                setup.pop("entry_price_unverified", None)
+            else:
+                setup["entry_price_unverified"] = True
+        else:
+            setup["entry_price_unverified"] = True
+            ctx.log("%s: entry order not yet Filled; entry_price is the "
+                    "guard price (unverified)" % sid)
+
+
+def detect_fill(ctx, setup, oid, checker_out, label):
+    """Shared fill detection for limit and line-limit entries (Dec 9
+    refactor, item 2). The caller has already confirmed the order
+    status is FILLED (Bitunix) / filled (IBKR). Records the actual
+    fill via record_fill, so a limit fill writes the same fields
+    as a trigger entry: the position matched by side + qty (never
+    positions[0]), its positionId, and its actual leverage/margin
+    mode, so the LIVE header is the same however the trade was
+    entered. A fill that cannot be read keeps the guard price
+    (close, else now_price) with the entry_price_unverified marker
+    instead of raising, matching record_fill. Then seeds the
+    exit watermark, counts the cap slot, and returns "in_trade".
+    `label` is the fill phrase for the main-chat note, e.g. "limit"
+    or "line-limit". Does NOT set setup["status"] directly (the IBKR
+    limit fill used to); the caller returns "in_trade" and the run
+    loop persists it. Passes read_in_dry_run=True: a limit fill's
+    order was placed at creation (a real order id), so the fill is
+    readable in dry-run and the dry-run LIVE block keeps showing the
+    actual fill price."""
+    venue = setup["venue"]
+    sid = setup["id"]
+    guard_price = checker_out.get("close") or checker_out.get("now_price")
+    record_fill(ctx, setup, venue, oid, guard_price,
+                      read_in_dry_run=True)
+    fill = setup.get("entry_price")
+    store.set_exit_watermark(setup, checker_out)
+    ctx.in_trade_count[venue] += 1
+    # No event line: the fill renders as a LIVE block on this run
+    # (added by the main loop from the status change). The main-chat
+    # one-liner is kept.
+    ctx.main_notes.append("%s %s filled @ %s" % (sid, label, fill))
+    return "in_trade"
+
+
+def run_entry_guards(ctx, setup, checker_out, check_market_close=False):
+    """Shared entry guards (§4 entry flow steps 1, 2, 4, 5, 6), used by
+    the market placement and both limit placement paths (Dec 9 refactor, item 1).
+    Returns (early_status, current): the status to return early when a
+    guard stops the entry ("in_trade" on idempotency, "watching" on a
+    pairing refusal, cap, or market-close trigger, "closed_past_target"
+    on the placement guard), or (None, current) when all guards pass
+    and the caller should place the order. `current` is the
+    placement-guard price (now_price, else close); it is None until
+    the placement guard has run, and the caller passes it to
+    record_placement_failure for the SKIP/ERROR items. The
+    market-close guard runs only when `check_market_close` is set
+    (the market placement; limit placements have no trigger event to be at market
+    close). The account-state check (Bitunix only) runs last,
+    immediately before placement, so a new position takes the setup's
+    declared leverage/margin mode or the 5x Cross default. A guard
+    failure here is the same in every flow; any intentional difference
+    between flows is a parameter (check_market_close, the retry status
+    passed to record_placement_failure), never a quiet divergence."""
+    venue = setup["venue"]
+    sid = setup["id"]
+    # 1. Idempotency first.
+    if check_idempotency(ctx, setup):
+        ctx.log("%s: order/position already exists (idempotency); treating "
+                "entry as placed" % sid)
+        return "in_trade", None
+    # 2. Pairing check (no-op for price/market entries).
+    if not pairing_check(ctx, setup, checker_out):
+        # ERROR, not an event line: the setup cannot arm (chart_feed/
+        # anchor mismatch). It stays watching, but the WAIT append is
+        # skipped for a setup with an ERROR item this run, so the ERROR
+        # item is its only report presence.
+        report.collect_error(ctx, setup,
+                      "Pairing refused (chart_feed/anchor mismatch); "
+                      "not arming",
+                      checker_out.get("now_price"))
+        ctx.main_notes.append("%s pairing refused; not arming" % sid)
+        return "watching", None
+    # 3. Market-close trigger (IBKR only; settlement exception gated).
+    #    Trigger entries only (the market placement); a limit placement has no
+    #    trigger event to be at market close.
+    if check_market_close and checker_out.get("market_close_trigger"):
+        if checker_out.get("evaluated_on_settlement") and SETTLEMENT_EXCEPTION_ACTIVE:
+            pass  # settlement exception: the market is still open, proceed
+        else:
+            # ERROR, not an event line: the setup triggered but the
+            # market is closed, so it needs a manual entry. It stays
+            # watching, but the WAIT append is skipped for a setup with
+            # an ERROR item this run, so the ERROR item is its only
+            # report presence.
+            report.collect_error(ctx, setup,
+                          "Triggered at market close; manual entry required",
+                          checker_out.get("now_price"))
+            ctx.main_notes.append("%s triggered at market close; manual entry"
+                                  % sid)
+            store.advance_watermark(setup, checker_out)
+            return "watching", None
+    # 4. Placement guard.
+    passes, current = placement_guard_passes(setup, checker_out)
+    if not passes:
+        # SKIP, not an event line: the past-target skip renders in the
+        # SKIP section (Trigger/Target/Current/Reason), and the raw
+        # "<id> past target at placement guard ..." line no longer
+        # appears in the report. The main-chat one-liner is kept.
+        report.collect_skip(ctx, setup, "TP exceeded", current)
+        ctx.main_notes.append("%s past target; closed" % sid)
+        ctx.log("%s past target at placement guard (now %s, target %s)"
+                % (sid, current, setup.get("target")))
+        return "closed_past_target", current
+    # 5. Position cap (10 per venue, count-based).
+    if ctx.in_trade_count[venue] >= MAX_POSITIONS_PER_VENUE:
+        # SKIP, not an event line: the cap skip renders in the SKIP
+        # section each run it is skipped, until a slot frees. The
+        # main-chat one-liner is kept.
+        report.collect_skip(ctx, setup,
+                     "At cap (%d/%d)" % (ctx.in_trade_count[venue],
+                                         MAX_POSITIONS_PER_VENUE),
+                     current)
+        ctx.main_notes.append("%s entry skipped: %s at cap" % (sid, venue))
+        ctx.log("%s entry skipped: %s at cap (%d/%d)"
+                % (sid, venue, ctx.in_trade_count[venue],
+                   MAX_POSITIONS_PER_VENUE))
+        return "watching", current
+    # 6. Account state, through the Broker (Bitunix: leverage/margin
+    #    mode, set-if-differ, 5x Cross default; IBKR: the paper-account
+    #    readiness check, i.e. the account id, already resolved by the
+    #    idempotency check, so no extra gateway call).
+    broker_for_setup(ctx, setup).ensure_account(ctx, setup)
+    return None, current
+
+
+def record_placement_failure(ctx, setup, err, label, retry_status,
+                             current=None):
+    """Shared placement-failure accounting (§4 Retry), used by the market placement
+    and both limit placement paths (Dec 9 refactor, item 1). Increments
+    entry_attempts, records last_entry_error and last_entry_attempt
+    (the last was previously only set by the market placement; now uniform), and
+    reports the failure: SKIP "Entry failed: ..." after the 3rd
+    failure (returns "trigger_failed"), else an ERROR item (returns
+    `retry_status`: "trigger_retry" for a trigger entry, "watching"
+    for a limit placement, where no order was placed so the setup is
+    not in WAIT). `label` is the failure phrase used in the main-chat
+    note and the ERROR text, e.g. "entry", "limit placement",
+    "line-limit placement" (capitalized for the ERROR text).
+    `current` is the placement-guard price; the market placement passes it, the
+    limit flows pass None (their SKIP/ERROR items carry no Current,
+    as before). Returns the status the caller should return."""
+    sid = setup["id"]
+    attempts = setup.get("entry_attempts", 0) + 1
+    setup["entry_attempts"] = attempts
+    setup["last_entry_error"] = str(err)[:300]
+    setup["last_entry_attempt"] = attempts
+    next_step = ("retrying next run" if attempts < MAX_ENTRY_ATTEMPTS
+                 else "giving up; re-arm to retry")
+    ctx.main_notes.append("%s %s failed (attempt %d of %d)"
+                          % (sid, label, attempts, MAX_ENTRY_ATTEMPTS))
+    if attempts >= MAX_ENTRY_ATTEMPTS:
+        # Terminal: SKIP only (Reason: the failure, short form). No
+        # event line and no ERROR item: SKIP already carries it.
+        report.collect_skip(ctx, setup,
+                     "Entry failed: %s" % str(err)[:100], current)
+        return "trigger_failed"
+    # Retryable: ERROR. The ERROR item is the setup's only report
+    # presence for this run (a trigger_retry setup is in no state
+    # line; a limit placement has no order yet, so it is not in WAIT).
+    report.collect_error(ctx, setup,
+                  "%s failed (attempt %d of %d): %s, %s"
+                  % (label.capitalize(), attempts, MAX_ENTRY_ATTEMPTS,
+                     str(err)[:100], next_step),
+                  current)
+    return retry_status
+
+
+def split_entry_result(result):
+    """Normalize a Broker placement result to (entry_order_id,
+    tp_order_id). A Bitunix placement returns the order id (the TP/SL
+    rides on the order); an IBKR bracket returns (entry_id, tp_id)
+    because the TP is a separate bracket child."""
+    if isinstance(result, tuple):
+        return result[0], result[1]
+    return result, None
+
+
+
+# --- Placing one order -----------------------------------------------------
+
+class PlacementResult:
+    """What one placement did.
+
+    placed:      True when the order went in (in dry-run: the Broker
+                 recorded what it would have placed).
+    status:      the status the caller returns for the setup: "in_trade"
+                 (market entry placed, or idempotency found this setup's
+                 order/position), "watching" (limit placed, or a guard
+                 kept it watching), "closed_past_target" (placement
+                 guard), "trigger_retry" / "watching" (retryable
+                 failure), "trigger_failed" (third failure).
+    order_id:    the entry order id when placed.
+    tp_order_id: the IBKR bracket TP id (market and plain limit only).
+    price:       the limit price placed at (None for a market order).
+    current:     the placement-guard price (None until that guard ran).
+    """
+
+    def __init__(self, placed, status, order_id=None, tp_order_id=None,
+                 price=None, current=None):
+        self.placed = placed
+        self.status = status
+        self.order_id = order_id
+        self.tp_order_id = tp_order_id
+        self.price = price
+        self.current = current
+
+    def as_dict(self):
+        return {"placed": self.placed, "status": self.status,
+                "order_id": self.order_id, "tp_order_id": self.tp_order_id,
+                "price": self.price, "current": self.current}
+
+    def __repr__(self):
+        return "PlacementResult(%r)" % (self.as_dict(),)
+
+
+def place(ctx, setup, checker_out, price=None):
+    """Place one entry order for the setup, guarded (§4 entry flow).
+
+    `price` None places a MARKET order (a close trigger fired: line or
+    price entry); a price places a LIMIT at that price (a plain limit's
+    `limit_price`, or a line limit's checker `line_limit_price`). The
+    caller (Entry, or bin/place.py at creation) chooses the price; this
+    function never picks one.
+
+    1. The entry guards (run_entry_guards) run first, every time. Any
+       guard stop returns a result with placed=False and the status
+       the guard decided; nothing is placed.
+    2. The Broker comes from ctx (ctx.broker_for).
+    3. place_market / place_limit. A limit entry reaching the market
+       path raises SetupError loudly (the Dec 9 item-8 guard): a snipe
+       never becomes a market order.
+    4. On success: records order_id (and the IBKR bracket tp_order_id
+       for market and plain-limit entries; line_limit_price for a line
+       limit), records the fill for a market entry (record_fill), and
+       resets entry_attempts.
+    5. On a Broker failure: record_placement_failure (retry counting;
+       the third failure is trigger_failed).
+
+    A market entry's post-fill steps (watermarks, cap count, main-chat
+    note) stay with the caller (TriggerEntry); a limit placement's
+    main-chat note is added here. Returns a PlacementResult."""
+    sid = setup["id"]
+    venue = setup["venue"]
+    market = price is None
+    guard_status, current = run_entry_guards(
+        ctx, setup, checker_out, check_market_close=market)
+    if guard_status is not None:
+        return PlacementResult(False, guard_status, current=current)
+    etype = store.entry_type(setup)
+    brk = broker_for_setup(ctx, setup)
+    if market:
+        # A limit entry must never reach the market path: stop loudly.
+        # (The message keeps its pre-split wording, "do_entry", so the
+        # NEEDS AGENT text in the run log and handoff is unchanged.)
+        if etype not in ("line", "price"):
+            raise SetupError("do_entry saw entry type %r; limit entries "
+                             "route to the limit flows" % etype)
+        label, retry_status, fail_current = "entry", "trigger_retry", current
+    elif etype == "line_limit":
+        label, retry_status, fail_current = ("line-limit placement",
+                                             "watching", None)
+    else:
+        label, retry_status, fail_current = ("limit placement", "watching",
+                                             None)
+    try:
+        if market:
+            entry_id, tp_id = split_entry_result(brk.place_market(ctx, setup))
+        else:
+            entry_id, tp_id = split_entry_result(
+                brk.place_limit(ctx, setup, price=price))
+    except (RuntimeError, SetupError) as e:
+        status = record_placement_failure(ctx, setup, e, label, retry_status,
+                                          fail_current)
+        return PlacementResult(False, status, current=current)
+    setup["order_id"] = entry_id
+    if etype == "line_limit":
+        # The line limit's TP rides on the order; its stored price is
+        # the line value it was placed at (compared on the next bar).
+        tp_id = None
+        setup["line_limit_price"] = price
+    elif tp_id:
+        setup["tp_order_id"] = tp_id
+    if market:
+        guard_price = checker_out.get("close") or checker_out.get("now_price")
+        record_fill(ctx, setup, venue, entry_id, guard_price)
+        setup["entry_attempts"] = 0
+        return PlacementResult(True, "in_trade", entry_id, tp_id,
+                               current=current)
+    setup["entry_attempts"] = 0
+    if etype == "line_limit":
+        ctx.main_notes.append("%s line-limit order placed @ %s" % (sid, price))
+    else:
+        ctx.main_notes.append("%s limit order placed @ %s" % (sid, price))
+    return PlacementResult(True, "watching", entry_id, tp_id, price=price,
+                           current=current)
+
+
+def move_limit(ctx, setup, price):
+    """Move a resting line-limit order to `price` (W4, a new bar moved
+    the line): account state first (before touching the live order),
+    cancel the old order, place the new one, record it. If the re-place
+    fails after a successful cancel, the order id and stored price are
+    cleared so the next run places from scratch, and the failure counts
+    like any placement failure (record_placement_failure). The caller
+    (LineLimitEntry.adjust) has already decided the price differs.
+    Returns a PlacementResult (status "watching" on success)."""
+    sid = setup["id"]
+    oid = setup.get("order_id")
+    brk = broker_for_setup(ctx, setup)
+    # Account state BEFORE touching the live order.
+    brk.ensure_account(ctx, setup)
+    brk.cancel_order(ctx, setup, oid, "line moved; re-place at %s" % price)
+    try:
+        entry_id, _tp = split_entry_result(
+            brk.place_limit(ctx, setup, price=price))
+    except (RuntimeError, SetupError) as e:
+        setup.pop("order_id", None)
+        setup.pop("line_limit_price", None)
+        status = record_placement_failure(ctx, setup, e,
+                                          "line-limit re-place", "watching")
+        return PlacementResult(False, status)
+    setup["order_id"] = entry_id
+    setup["line_limit_price"] = price
+    setup["entry_attempts"] = 0
+    ctx.main_notes.append("%s line-limit moved to %s" % (sid, price))
+    return PlacementResult(True, "watching", entry_id, price=price)
+
+
+# --- Watching a resting order ----------------------------------------------
+
+def check_order_fill(ctx, setup, oid, label, checker_out):
+    """Order-status fill detection for a resting limit (W5), shared by
+    the plain limit and the line limit. Reads the order through the
+    Broker: filled -> detect_fill (records the fill, returns
+    "in_trade"); cancelled/rejected on the exchange -> SKIP and
+    "trigger_failed" (no auto-retry); otherwise "watching".
+
+    `checker_out` is the checker output, or a zero-argument callable
+    returning it: the plain limit passes a callable so the checker only
+    runs when the order actually filled (as before the split)."""
+    venue = setup["venue"]
+    sid = setup["id"]
+    brk = broker_for_setup(ctx, setup)
+
+    def _checker_out():
+        return checker_out() if callable(checker_out) else checker_out
+
+    if venue == "ibkr":
+        ctx.ibkr_account()
+        st = brk.order_detail(oid)
+        status = (st.get("status") or "").lower()
+        if status == "filled":
+            return detect_fill(ctx, setup, oid, _checker_out(), label)
+        if status in ("cancelled", "canceled", "rejected"):
+            report.collect_skip(ctx, setup,
+                                "Limit order %s on the exchange; no auto-retry"
+                                % status)
+            ctx.main_notes.append("%s %s order %s" % (sid, label, status))
+            return "trigger_failed"
+        return "watching"
+    detail = brk.order_detail(oid)
+    status = detail.get("status") or ""
+    if status == "FILLED":
+        return detect_fill(ctx, setup, oid, _checker_out(), label)
+    if status == "CANCELED":
+        report.collect_skip(ctx, setup,
+                            "Limit order cancelled on the exchange; no auto-retry")
+        ctx.main_notes.append("%s %s order cancelled" % (sid, label))
+        return "trigger_failed"
+    return "watching"
