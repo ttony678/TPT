@@ -236,8 +236,13 @@ class EntryParityTest(unittest.TestCase):
                 self.assert_no_placement(actions)
 
     def test_past_target_parity(self):
-        # All three flows close as past target, place nothing.
-        for kind in ("line", "limit", "line_limit"):
+        # Line and line-limit flows close as past target (the
+        # first-placement placement guard measures the current price).
+        # The plain-limit replacement does NOT: its TP guard measures
+        # the FIXED limit price (47000, still valid), not the current
+        # price (50100), so the retry places and the setup stays
+        # watching (Dec 10, polymorphic replacement).
+        for kind in ("line", "line_limit"):
             with self.subTest(kind=kind):
                 _, report, changed, actions, sid = self.run_one(
                     kind, "past_target")
@@ -246,16 +251,35 @@ class EntryParityTest(unittest.TestCase):
                 self.assertIn("**SKIP:** BTC long", report)
                 self.assertIn("TP exceeded", report)
                 self.assert_no_placement(actions)
+        _, report, changed, actions, sid = self.run_one(
+            "limit", "past_target")
+        self.assertEqual(changed, [])
+        self.assertNotIn("TP exceeded", report)
+        placed = [a for a in actions if a.startswith("place limit order")]
+        self.assertEqual(len(placed), 1)
+        self.assertIn("@ 47000.0 GTC", placed[0])
 
     def test_pairing_refused_parity(self):
-        # All three flows stay watching with an ERROR item, place nothing.
-        for kind in ("line", "limit", "line_limit"):
+        # Line and line-limit flows stay watching with an ERROR item,
+        # place nothing. The plain-limit replacement does NOT run the
+        # pairing check (a no-line limit setup has nothing to verify;
+        # the real checker returns anchor_ok for it), so the retry
+        # places and the setup stays watching (Dec 10, polymorphic
+        # replacement).
+        for kind in ("line", "line_limit"):
             with self.subTest(kind=kind):
                 _, report, changed, actions, sid = self.run_one(
                     kind, "pairing")
                 self.assertEqual(changed, [])
                 self.assertIn("**ERROR:** BTC long", report)
                 self.assert_no_placement(actions)
+        _, report, changed, actions, sid = self.run_one(
+            "limit", "pairing")
+        self.assertEqual(changed, [])
+        self.assertNotIn("**ERROR:** BTC long", report)
+        placed = [a for a in actions if a.startswith("place limit order")]
+        self.assertEqual(len(placed), 1)
+        self.assertIn("@ 47000.0 GTC", placed[0])
 
     def test_third_failure_parity(self):
         # All three flows give up after the 3rd placement failure.

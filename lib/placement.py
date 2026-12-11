@@ -7,8 +7,12 @@ split (design-monitor-split-workflows.md §4). Placement owns:
   market-close trigger (market entries only), the placement guard, the
   position cap, and the account state (Broker.ensure_account: the
   setup's declared leverage/margin mode or the 5x Cross default);
+- the replacements (Dec 10, polymorphic replacement): each limit
+  entry type's own re-place guard set (move_limit for the line-limit
+  bar-roll move, replace_limit for the plain-limit re-place), with
+  the TP guard measured on the limit price, not the current price;
 - the Broker call (place_market / place_limit) and recording the order
-  id and price on the setup (place, move_limit);
+  id and price on the setup (place, move_limit, replace_limit);
 - the placement-failure path (record_placement_failure: retry counting,
   3 failures -> trigger_failed);
 - fill detection (check_order_fill: the order status via the Broker;
@@ -64,6 +68,24 @@ def placement_guard_passes(setup, checker_out):
     return True, current
 
 
+def price_past_target(setup, price):
+    """TP guard measured on a LIMIT price (a fill price), not the
+    current price (Dec 10, polymorphic replacement). A limit fills at
+    its price, so the price that matters is the price that would fill.
+    Long: price >= target refuses. Short: price <= target refuses.
+    No target -> never refuses. Returns True when the price is past
+    the target. (The first-placement placement_guard_passes measures
+    the CURRENT price instead: a market/trigger entry fills at the
+    current price, so that is the right price there.)"""
+    target = setup.get("target")
+    if target is None:
+        return False
+    direction = store.direction_of(setup)
+    if direction == "long":
+        return price >= target
+    return price <= target
+
+
 def check_idempotency(ctx, setup):
     """Idempotency first (§4 entry flow step 1): check whether THIS setup
     already has an order or position. The setup's own order_id / position_id
@@ -100,6 +122,40 @@ def check_idempotency(ctx, setup):
         if (detail.get("status") or "") in ("NEW_", "PART_FILLED", "FILLED"):
             return True
     return False
+
+
+def old_order_state(ctx, setup, oid):
+    """State of the setup's own order before a replacement: "live"
+    (resting on the exchange), "filled" (the order filled, or a
+    position exists for this setup), or "gone" (cancelled, rejected,
+    or otherwise not on the exchange). The replacement's idempotency
+    is this read, not run_entry_guards' check: on a move the old
+    order existing is expected, a filled one means the setup is
+    in_trade, and a gone one means place from scratch. A read error
+    propagates (fail closed): guessing "gone" on a transport failure
+    would risk a second live order. Statuses mirror
+    check_order_fill (a fill is FILLED / filled; a partial fill is
+    still live)."""
+    venue = setup["venue"]
+    brk = broker_for_setup(ctx, setup)
+    pid = setup.get("position_id")
+    if venue == "bitunix" and pid and store.find_by_position_id(
+            brk.positions(setup["symbol"]), pid) is not None:
+        return "filled"
+    detail = brk.order_detail(oid)
+    status = (detail.get("status") or "")
+    if venue == "ibkr":
+        status = status.lower()
+        if status == "filled":
+            return "filled"
+        if status in ("submitted", "presubmitted", "partiallyfilled"):
+            return "live"
+        return "gone"
+    if status == "FILLED":
+        return "filled"
+    if status in ("NEW_", "PART_FILLED"):
+        return "live"
+    return "gone"
 
 
 def pairing_check(ctx, setup, checker_out):
@@ -495,21 +551,79 @@ def place(ctx, setup, checker_out, price=None):
                            current=current)
 
 
+def _close_past_target(ctx, setup, price):
+    """Close the setup past-target (SKIP "TP exceeded"), measured on
+    `price` (a limit price, not the current price). The caller cancels
+    any resting order first, so nothing is left resting on a closed
+    setup. Returns "closed_past_target"."""
+    sid = setup["id"]
+    report.collect_skip(ctx, setup, "TP exceeded", price)
+    ctx.main_notes.append("%s past target; closed" % sid)
+    ctx.log("%s past target at replacement guard (price %s, target %s)"
+            % (sid, price, setup.get("target")))
+    return "closed_past_target"
+
+
 def move_limit(ctx, setup, price):
     """Move a resting line-limit order to `price` (W4, a new bar moved
-    the line): account state first (before touching the live order),
-    cancel the old order, place the new one, record it. If the re-place
-    fails after a successful cancel, the order id and stored price are
-    cleared so the next run places from scratch, and the failure counts
-    like any placement failure (record_placement_failure). The caller
+    the line): the line-limit REPLACEMENT (Dec 10, polymorphic
+    replacement). Its guard set is its own, not run_entry_guards':
+    the TP guard measures the NEW limit price (a fill happens at the
+    line value, not the current price); the old order existing is
+    expected, so idempotency as written does not apply (its state is
+    verified instead: a filled order means in_trade, a gone order
+    means place from scratch); there is no cap check (a move opens
+    no new position). Account state runs before touching the live
+    order, as before. Cancel the old order (the Broker verifies the
+    cancel and raises if it does not take), place the new one,
+    record it. If the re-place fails after a successful cancel, the
+    order id and stored price are cleared so the next run places
+    from scratch, and the failure counts like any placement failure
+    (record_placement_failure). A cancel failure keeps the old order
+    recorded (it is still live) and counts the same way. The caller
     (LineLimitEntry.adjust) has already decided the price differs.
-    Returns a PlacementResult (status "watching" on success)."""
+    Returns a PlacementResult (status "watching" on success,
+    "in_trade" when the old order already filled,
+    "closed_past_target" when the new price is past the target)."""
     sid = setup["id"]
     oid = setup.get("order_id")
     brk = broker_for_setup(ctx, setup)
-    # Account state BEFORE touching the live order.
+    # 1. Verify the old order's state before touching it. A filled
+    #    order means the setup is in_trade (the fill itself is
+    #    recorded by detect_fill, which runs before the move); a gone
+    #    order means place from scratch, with no cancel.
+    state = old_order_state(ctx, setup, oid) if oid else "gone"
+    if state == "filled":
+        return PlacementResult(False, "in_trade")
+    # 2. Account state BEFORE touching the live order.
     brk.ensure_account(ctx, setup)
-    brk.cancel_order(ctx, setup, oid, "line moved; re-place at %s" % price)
+    # 3. TP guard on the NEW limit price, not the current price. On
+    #    refusal the old order is cancelled as part of closing, so
+    #    no stale order is left resting.
+    if price_past_target(setup, price):
+        if state == "live":
+            try:
+                brk.cancel_order(ctx, setup, oid, "past target; closing")
+            except (RuntimeError, SetupError) as e:
+                # The old order is still live: keep it recorded and
+                # count the failure; the next run retries the close.
+                status = record_placement_failure(
+                    ctx, setup, e, "line-limit re-place", "watching")
+                return PlacementResult(False, status)
+        return PlacementResult(False, _close_past_target(ctx, setup, price),
+                               current=price)
+    # 4. Cancel the old order (verified by the Broker), then re-place
+    #    at the new price.
+    if state == "live":
+        try:
+            brk.cancel_order(ctx, setup, oid,
+                             "line moved; re-place at %s" % price)
+        except (RuntimeError, SetupError) as e:
+            # The old order is still live: keep it recorded and count
+            # the failure; the next run retries the move.
+            status = record_placement_failure(
+                ctx, setup, e, "line-limit re-place", "watching")
+            return PlacementResult(False, status)
     try:
         entry_id, _tp = split_entry_result(
             brk.place_limit(ctx, setup, price=price))
@@ -524,6 +638,65 @@ def move_limit(ctx, setup, price):
     setup["entry_attempts"] = 0
     ctx.main_notes.append("%s line-limit moved to %s" % (sid, price))
     return PlacementResult(True, "watching", entry_id, price=price)
+
+
+def replace_limit(ctx, setup, checker_out):
+    """Re-place a plain limit after the order is gone (the plain-limit
+    REPLACEMENT, Dec 10, polymorphic replacement). The retry /
+    re-place path for a `limit_price` setup with no live order
+    (creation placement failed, or the order was cancelled/rejected
+    and the setup is being re-armed from scratch). Its guard set is
+    its own, not run_entry_guards': the TP guard measures the FIXED
+    limit price (a fill happens at that price, not the current
+    price); idempotency is adapted (refuse only when a live order is
+    actually still resting); the position cap applies (a re-place is
+    a new placement and needs a slot); account state runs before
+    placing, as before. Place the limit, record the order id.
+    `checker_out` is accepted for the Entry's uniform replace
+    signature; the replacement does not read the current price.
+    Returns a PlacementResult (status "watching" on success,
+    "closed_past_target" when the fixed price is past the target)."""
+    sid = setup["id"]
+    venue = setup["venue"]
+    price = setup["limit_price"]
+    brk = broker_for_setup(ctx, setup)
+    # 1. Adapted idempotency: refuse only when a live order is
+    #    actually still resting. (No order_id at all is the common
+    #    case: creation placement failed, nothing to refuse on.)
+    if check_idempotency(ctx, setup):
+        ctx.log("%s: live order still resting; not re-placing" % sid)
+        return PlacementResult(False, "watching")
+    # 2. TP guard on the FIXED limit price, not the current price.
+    if price_past_target(setup, price):
+        return PlacementResult(False, _close_past_target(ctx, setup, price),
+                               current=price)
+    # 3. Position cap: a re-place is a new placement, needs a slot.
+    if ctx.in_trade_count[venue] >= MAX_POSITIONS_PER_VENUE:
+        report.collect_skip(ctx, setup,
+                     "At cap (%d/%d)" % (ctx.in_trade_count[venue],
+                                         MAX_POSITIONS_PER_VENUE),
+                     price)
+        ctx.main_notes.append("%s entry skipped: %s at cap" % (sid, venue))
+        ctx.log("%s entry skipped: %s at cap (%d/%d)"
+                % (sid, venue, ctx.in_trade_count[venue],
+                   MAX_POSITIONS_PER_VENUE))
+        return PlacementResult(False, "watching", current=price)
+    # 4. Account state, then place.
+    brk.ensure_account(ctx, setup)
+    try:
+        entry_id, tp_id = split_entry_result(
+            brk.place_limit(ctx, setup, price=price))
+    except (RuntimeError, SetupError) as e:
+        status = record_placement_failure(ctx, setup, e, "limit placement",
+                                          "watching", None)
+        return PlacementResult(False, status)
+    setup["order_id"] = entry_id
+    if tp_id:
+        setup["tp_order_id"] = tp_id
+    setup["entry_attempts"] = 0
+    ctx.main_notes.append("%s limit order placed @ %s" % (sid, price))
+    return PlacementResult(True, "watching", entry_id, tp_id, price=price,
+                           current=price)
 
 
 # --- Watching a resting order ----------------------------------------------
