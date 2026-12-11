@@ -76,6 +76,7 @@ bin/place.py runs Placement at setup creation (W3).
 
 import argparse
 import datetime as dt
+import fcntl
 import json
 import os
 import sys
@@ -114,6 +115,12 @@ BITUNIX_SETUPS = os.path.join(
     HOME, "workspace/bitunix/setups")
 IBKR_SETUPS = os.path.join(
     HOME, "workspace/ibkr/setups")
+
+
+# Run lock (Item 2): the lockfile a run holds for its whole duration,
+# so two overlapping runs can never place the same setup's order twice.
+# An flock (not a pidfile): the OS releases it if the process crashes.
+LOCK_FILENAME = "monitor.lock"
 
 
 # --- Testing mocks (flags only; never used in a live run) -------------------
@@ -173,6 +180,11 @@ class RunContext:
         self.checker_cache = {}     # setup path -> checker output (probe reuse)
         self.watching_count = 0
         self.in_trade_total = 0
+        # (venue, symbol, direction, size, setup id) claims placed by
+        # this run (Item 6): a duplicate setup processed later in the
+        # same run sees the claim even before the first setup's file
+        # is saved. Populated by Placement on a successful placement.
+        self.placed_claims = set()
         # venue -> Broker (execution, Dec 10). Seeded from _BROKER_MOCK
         # (testing only: a fake Broker per venue for whole-run tests).
         self.brokers = dict(_BROKER_MOCK or {})
@@ -318,7 +330,58 @@ def discover_setups(setup_dir):
     return out
 
 
+def _acquire_run_lock(hidden):
+    """Acquire the run lock (exclusive, non-blocking) on
+    <hidden>/monitor.lock. Returns the fd, or None when another run
+    holds it. Raises SystemicError when the lockfile cannot be created
+    (fail closed: never run unlocked, so a second run can never place
+    the same setup's order twice)."""
+    lock_path = os.path.join(hidden, LOCK_FILENAME)
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError as e:
+        raise SystemicError("cannot create run lock %s: %s" % (lock_path, e))
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _release_run_lock(fd):
+    """Release a run lock acquired by _acquire_run_lock."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
+        force_expired=None, ignore_ibkr_file=None,
+        bitunix_defaults_file=None, checker_mock=None, venue_mock=None):
+    """One monitor run (see _run_inner). Serialized by an flock on
+    <hidden>/monitor.lock, held for the whole run: a second run starting
+    while one holds the lock returns a skipped handoff and places
+    nothing, writes no run log and no last-run.json (so it cannot
+    clobber the running run's handoff), and exits cleanly. The OS
+    releases the lock if the process crashes."""
+    hidden = out_dir or DEFAULT_HIDDEN
+    os.makedirs(hidden, exist_ok=True)
+    lock_fd = _acquire_run_lock(hidden)
+    if lock_fd is None:
+        return {"run_time": now.astimezone(PT).isoformat(),
+                "skipped": True,
+                "reason": "another monitor run is in progress"}
+    try:
+        return _run_inner(now, dry_run, setup_dir, out_dir, force_down,
+                          force_expired, ignore_ibkr_file,
+                          bitunix_defaults_file, checker_mock, venue_mock)
+    finally:
+        _release_run_lock(lock_fd)
+
+
+def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
         force_expired=None, ignore_ibkr_file=None,
         bitunix_defaults_file=None, checker_mock=None, venue_mock=None):
     """One monitor run. Returns the handoff dict. Writes the run log and
