@@ -170,7 +170,6 @@ class EntryParityTest(unittest.TestCase):
         mock[setup["id"] + ":anchor-check"] = {"status": anchor}
         if scenario == "third_failure":
             setup["entry_attempts"] = 2
-        old_checker, old_venue = monitor._CHECKER_MOCK, monitor._VENUE_MOCK
         old_max = monitor.MAX_POSITIONS_PER_VENUE
         old_brokers = monitor._BROKER_MOCK
         try:
@@ -193,8 +192,6 @@ class EntryParityTest(unittest.TestCase):
                     return {"code": 0, "data": {}}
                 # The real BitunixBroker on the failing transport.
                 monitor._BROKER_MOCK = {"bitunix": bitunix_broker(_down)}
-            monitor._CHECKER_MOCK = mock
-            monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
             with tempfile.TemporaryDirectory() as tmp:
                 setup_dir = os.path.join(tmp, "setups")
                 out_dir = os.path.join(tmp, "out")
@@ -210,10 +207,10 @@ class EntryParityTest(unittest.TestCase):
                     setup_dir=setup_dir, out_dir=out_dir,
                     ignore_ibkr_file=os.path.join(tmp, "no-such-flag"),
                     bitunix_defaults_file=os.path.join(tmp,
-                                                       "no-such-defaults"))
+                                                       "no-such-defaults"),
+                    # Per-run mocks (Dec 10), carried on the RunContext.
+                    checker_mock=mock, venue_mock=dict(VENUE_ACCOUNT))
         finally:
-            monitor._CHECKER_MOCK = old_checker
-            monitor._VENUE_MOCK = old_venue
             monitor.MAX_POSITIONS_PER_VENUE = old_max
             monitor._BROKER_MOCK = old_brokers
         report = handoff["report"] or ""
@@ -533,22 +530,18 @@ class DoEntryGuardTest(unittest.TestCase):
         ctx = monitor.RunContext(utc(2026, 12, 9, 18, 1), dry_run=True)
         ctx.bitunix_defaults = {}
         ctx.ibkr_paused = False
-        old_checker, old_venue = monitor._CHECKER_MOCK, monitor._VENUE_MOCK
-        try:
-            monitor._CHECKER_MOCK = {
-                setup["id"] + ":anchor-check": {"status": "anchor_ok"}}
-            monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
-            with tempfile.TemporaryDirectory() as tmp:
-                path = os.path.join(tmp, setup["id"] + ".json")
-                with open(path, "w", encoding="utf-8") as f:
-                    json.dump(setup, f)
-                ctx.setup_paths = {setup["id"]: path}
-                with self.assertRaises(monitor.SetupError) as cm:
-                    entry.TriggerEntry().place(ctx, setup,
-                                     checker_out("no_trigger", 48000.0))
-        finally:
-            monitor._CHECKER_MOCK = old_checker
-            monitor._VENUE_MOCK = old_venue
+        # Per-run mocks on the RunContext (Dec 10).
+        ctx.checker_mock = {
+            setup["id"] + ":anchor-check": {"status": "anchor_ok"}}
+        ctx.venue_mock = dict(VENUE_ACCOUNT)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, setup["id"] + ".json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(setup, f)
+            ctx.setup_paths = {setup["id"]: path}
+            with self.assertRaises(monitor.SetupError) as cm:
+                entry.TriggerEntry().place(ctx, setup,
+                                 checker_out("no_trigger", 48000.0))
         self.assertIn("limit entries route to the limit flows",
                       str(cm.exception))
         # No order was placed and the setup is unchanged.
@@ -592,19 +585,16 @@ class IdempotencyGuardTest(unittest.TestCase):
         ctx = fake_ctx()
         # The real BitunixBroker on the fake signer, on the context.
         inject_broker(ctx, bitunix_broker(signer))
-        old_checker = monitor._CHECKER_MOCK
-        try:
-            monitor._CHECKER_MOCK = {
-                setup["id"] + ":anchor-check": {"status": "anchor_ok"}}
-            with tempfile.TemporaryDirectory() as tmp:
-                path = os.path.join(tmp, setup["id"] + ".json")
-                with open(path, "w", encoding="utf-8") as f:
-                    json.dump(setup, f)
-                ctx.setup_paths = {setup["id"]: path}
-                return monitor.run_entry_guards(
-                    ctx, setup, checker_out("no_trigger", 48000.0))
-        finally:
-            monitor._CHECKER_MOCK = old_checker
+        # The run's checker mock, on the RunContext (Dec 10).
+        ctx.checker_mock = {
+            setup["id"] + ":anchor-check": {"status": "anchor_ok"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, setup["id"] + ".json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(setup, f)
+            ctx.setup_paths = {setup["id"]: path}
+            return monitor.run_entry_guards(
+                ctx, setup, checker_out("no_trigger", 48000.0))
 
     def test_position_id_match_returns_in_trade(self):
         setup = limit_setup(position_id="pos-1")

@@ -373,8 +373,11 @@ def limit_setup_file(**overrides):
 
 class MonitorLineLimitTest(unittest.TestCase):
     def setUp(self):
-        self._old_checker = monitor._CHECKER_MOCK
-        self._old_venue = monitor._VENUE_MOCK
+        # Per-run mocks (Dec 10): each test sets these, run_monitor
+        # passes them to monitor.run(), which carries them on the
+        # RunContext.
+        self.checker_mock = None
+        self.venue_mock = None
         self.tmp = tempfile.TemporaryDirectory()
         self.setup_dir = os.path.join(self.tmp.name, "setups")
         self.out_dir = os.path.join(self.tmp.name, "out")
@@ -385,8 +388,6 @@ class MonitorLineLimitTest(unittest.TestCase):
         self.bitunix_dir = bitunix_dir
 
     def tearDown(self):
-        monitor._CHECKER_MOCK = self._old_checker
-        monitor._VENUE_MOCK = self._old_venue
         self.tmp.cleanup()
 
     def write_setup(self, setup):
@@ -400,7 +401,8 @@ class MonitorLineLimitTest(unittest.TestCase):
             setup_dir=self.setup_dir, out_dir=self.out_dir,
             ignore_ibkr_file=os.path.join(self.tmp.name, "no-such-flag"),
             bitunix_defaults_file=os.path.join(self.tmp.name,
-                                               "no-such-defaults"))
+                                               "no-such-defaults"),
+            checker_mock=self.checker_mock, venue_mock=self.venue_mock)
 
     def test_entry_type_line_limit(self):
         self.assertEqual(monitor.entry_type(ll_setup_file()), "line_limit")
@@ -416,11 +418,11 @@ class MonitorLineLimitTest(unittest.TestCase):
 
     def test_placement_at_line_value(self):
         self.write_setup(ll_setup_file())
-        monitor._CHECKER_MOCK = {
+        self.checker_mock = {
             "btc-long-ll": ll_checker_out(47000.0, 48000.0),
             "btc-long-ll:anchor-check": {"status": "anchor_ok"},
         }
-        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        self.venue_mock = dict(VENUE_ACCOUNT)
         handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
         actions = [a["action"] for a in handoff["dry_run_actions"]]
         placed = [a for a in actions if a.startswith("place limit order")]
@@ -441,11 +443,11 @@ class MonitorLineLimitTest(unittest.TestCase):
         # moves at most once per 8 polls.
         self.write_setup(ll_setup_file(order_id="ord-1",
                                        line_limit_price=47000.0))
-        monitor._CHECKER_MOCK = {
+        self.checker_mock = {
             "btc-long-ll": ll_checker_out(47000.0, 48000.0),
         }
-        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
-        monitor._VENUE_MOCK["GET /api/v1/futures/trade/get_order_detail"] = {
+        self.venue_mock = dict(VENUE_ACCOUNT)
+        self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
             "code": 0, "data": {"status": "NEW_"}}
         for t in (utc(2026, 12, 9, 18, 1), utc(2026, 12, 9, 18, 31)):
             handoff = self.run_monitor(t)
@@ -465,11 +467,11 @@ class MonitorLineLimitTest(unittest.TestCase):
         # checker's rounding alone).
         self.write_setup(ll_setup_file(order_id="ord-1",
                                        line_limit_price=47000.00004))
-        monitor._CHECKER_MOCK = {
+        self.checker_mock = {
             "btc-long-ll": ll_checker_out(47000.0, 48000.0),
         }
-        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
-        monitor._VENUE_MOCK["GET /api/v1/futures/trade/get_order_detail"] = {
+        self.venue_mock = dict(VENUE_ACCOUNT)
+        self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
             "code": 0, "data": {"status": "NEW_"}}
         handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
         actions = [a["action"] for a in handoff["dry_run_actions"]]
@@ -487,8 +489,8 @@ class MonitorLineLimitTest(unittest.TestCase):
                                setup["id"] + ".json"),
                   "w", encoding="utf-8") as f:
             json.dump(setup, f)
-        monitor._CHECKER_MOCK = {}
-        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        self.checker_mock = {}
+        self.venue_mock = dict(VENUE_ACCOUNT)
         handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
         self.assertEqual(len(handoff["errors"]), 1)
         self.assertEqual(handoff["errors"][0]["setup_id"], "btc-long-ll")
@@ -502,11 +504,11 @@ class MonitorLineLimitTest(unittest.TestCase):
     def test_move_when_line_moves(self):
         self.write_setup(ll_setup_file(order_id="ord-1",
                                        line_limit_price=47000.0))
-        monitor._CHECKER_MOCK = {
+        self.checker_mock = {
             "btc-long-ll": ll_checker_out(47100.0, 48000.0),
         }
-        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
-        monitor._VENUE_MOCK["GET /api/v1/futures/trade/get_order_detail"] = {
+        self.venue_mock = dict(VENUE_ACCOUNT)
+        self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
             "code": 0, "data": {"status": "NEW_"}}
         handoff = self.run_monitor(utc(2026, 12, 9, 18, 31))
         actions = [a["action"] for a in handoff["dry_run_actions"]]
@@ -524,13 +526,13 @@ class MonitorLineLimitTest(unittest.TestCase):
     def test_fill_flips_to_in_trade(self):
         self.write_setup(ll_setup_file(order_id="ord-1",
                                        line_limit_price=47000.0))
-        monitor._CHECKER_MOCK = {
+        self.checker_mock = {
             "btc-long-ll": ll_checker_out(47000.0, 48000.0),
         }
-        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
-        monitor._VENUE_MOCK["GET /api/v1/futures/trade/get_order_detail"] = {
+        self.venue_mock = dict(VENUE_ACCOUNT)
+        self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
             "code": 0, "data": {"status": "FILLED"}}
-        monitor._VENUE_MOCK["GET /api/v1/futures/position/get_pending_positions"] = {
+        self.venue_mock["GET /api/v1/futures/position/get_pending_positions"] = {
             "code": 0, "data": [{"positionId": "pos-1",
                                  "avgOpenPrice": 47000.0,
                                  "qty": "0.02", "side": "BUY"}]}
@@ -544,11 +546,11 @@ class MonitorLineLimitTest(unittest.TestCase):
     def test_cancelled_order_trigger_failed(self):
         self.write_setup(ll_setup_file(order_id="ord-1",
                                        line_limit_price=47000.0))
-        monitor._CHECKER_MOCK = {
+        self.checker_mock = {
             "btc-long-ll": ll_checker_out(47000.0, 48000.0),
         }
-        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
-        monitor._VENUE_MOCK["GET /api/v1/futures/trade/get_order_detail"] = {
+        self.venue_mock = dict(VENUE_ACCOUNT)
+        self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
             "code": 0, "data": {"status": "CANCELED"}}
         handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
         report = handoff["report"] or ""
@@ -563,10 +565,10 @@ class MonitorLineLimitTest(unittest.TestCase):
         self.write_setup(ll_setup_file(
             order_id="ord-1", line_limit_price=47000.0,
             created="2026-12-06T10:00:00-08:00"))
-        monitor._CHECKER_MOCK = {
+        self.checker_mock = {
             "btc-long-ll": ll_checker_out(47000.0, 48000.0),
         }
-        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        self.venue_mock = dict(VENUE_ACCOUNT)
         handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
         actions = [a["action"] for a in handoff["dry_run_actions"]]
         cancels = [a for a in actions if a.startswith("cancel order")]
@@ -584,11 +586,11 @@ class MonitorLineLimitTest(unittest.TestCase):
         # Now price already at/beyond the target: close as
         # closed_past_target, no order placed.
         self.write_setup(ll_setup_file())
-        monitor._CHECKER_MOCK = {
+        self.checker_mock = {
             "btc-long-ll": ll_checker_out(47000.0, 50100.0),
             "btc-long-ll:anchor-check": {"status": "anchor_ok"},
         }
-        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        self.venue_mock = dict(VENUE_ACCOUNT)
         handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
         actions = [a["action"] for a in handoff["dry_run_actions"]]
         self.assertEqual([a for a in actions
@@ -603,11 +605,11 @@ class MonitorLineLimitTest(unittest.TestCase):
 
     def test_pairing_refusal_stays_watching_with_error(self):
         self.write_setup(ll_setup_file())
-        monitor._CHECKER_MOCK = {
+        self.checker_mock = {
             "btc-long-ll": ll_checker_out(47000.0, 48000.0),
             "btc-long-ll:anchor-check": {"status": "anchor_refused"},
         }
-        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        self.venue_mock = dict(VENUE_ACCOUNT)
         handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
         actions = [a["action"] for a in handoff["dry_run_actions"]]
         self.assertEqual([a for a in actions
@@ -624,14 +626,14 @@ class MonitorLineLimitTest(unittest.TestCase):
         # to trigger and line-limit entries.)
         self.write_setup(limit_setup_file(leverage=10,
                                           margin_mode="ISOLATED"))
-        monitor._CHECKER_MOCK = {
+        self.checker_mock = {
             "btc-long-limit": {"status": "no_trigger", "timeframe": "4h",
                                "now_price": 48000.0},
             # Pairing check for the plain-limit retry (item 1): a
             # no-line limit setup has nothing to verify, anchor_ok.
             "btc-long-limit:anchor-check": {"status": "anchor_ok"},
         }
-        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        self.venue_mock = dict(VENUE_ACCOUNT)
         signer = RecordingSigner({"marginMode": "CROSS", "leverage": 5})
         old = monitor._BROKER_MOCK
         monitor._BROKER_MOCK = {"bitunix": bitunix_broker(signer)}
@@ -664,14 +666,14 @@ class MonitorLineLimitTest(unittest.TestCase):
         # default is honored (account is 50x Cross, so leverage is set
         # to 5 and the margin mode is left alone). Placement proceeds.
         self.write_setup(limit_setup_file())
-        monitor._CHECKER_MOCK = {
+        self.checker_mock = {
             "btc-long-limit": {"status": "no_trigger", "timeframe": "4h",
                                "now_price": 48000.0},
             # Pairing check for the plain-limit retry (item 1): a
             # no-line limit setup has nothing to verify, anchor_ok.
             "btc-long-limit:anchor-check": {"status": "anchor_ok"},
         }
-        monitor._VENUE_MOCK = dict(VENUE_ACCOUNT)
+        self.venue_mock = dict(VENUE_ACCOUNT)
         defaults_path = os.path.join(self.tmp.name, "bitunix-defaults.json")
         with open(defaults_path, "w", encoding="utf-8") as f:
             json.dump({"leverage": 5, "margin_mode": "CROSS"}, f)
@@ -683,7 +685,8 @@ class MonitorLineLimitTest(unittest.TestCase):
                 utc(2026, 12, 9, 18, 1), dry_run=True,
                 setup_dir=self.setup_dir, out_dir=self.out_dir,
                 ignore_ibkr_file=os.path.join(self.tmp.name, "no-such-flag"),
-                bitunix_defaults_file=defaults_path)
+                bitunix_defaults_file=defaults_path,
+                checker_mock=self.checker_mock, venue_mock=self.venue_mock)
         finally:
             monitor._BROKER_MOCK = old
         lev = signer.posts("change_leverage")
@@ -704,16 +707,12 @@ class LineLimitReplaceTest(unittest.TestCase):
     signer (monitor.run in dry-run returns early from cancel/place,
     so the path is unreachable there)."""
 
-    def setUp(self):
-        self._old_checker = monitor._CHECKER_MOCK
-        self.addCleanup(setattr, monitor, "_CHECKER_MOCK",
-                        self._old_checker)
-
     def run_replace(self, setup, ll_price, place_error=None):
         signer = RecordingSigner(place_error=place_error)
-        monitor._CHECKER_MOCK = {
-            setup["id"]: ll_checker_out(ll_price, 48000.0)}
-        ctx = monitor.RunContext(utc(2026, 12, 9, 18, 1), dry_run=False)
+        # The run's checker mock, on the RunContext (Dec 10).
+        ctx = monitor.RunContext(
+            utc(2026, 12, 9, 18, 1), dry_run=False,
+            checker_mock={setup["id"]: ll_checker_out(ll_price, 48000.0)})
         ctx.bitunix_defaults = {}
         ctx.ibkr_paused = False
         inject_broker(ctx, bitunix_broker(signer))
@@ -733,13 +732,16 @@ class LineLimitReplaceTest(unittest.TestCase):
         ctx = monitor.RunContext(utc(2026, 12, 9, 18, 1), dry_run=True)
         with self.assertRaises(TypeError):
             bitunix_broker(RecordingSigner()).place_limit(ctx, setup)
-        # The thin module adapter keeps the same required argument.
+        # The Broker the monitor resolves for the setup (the run's
+        # BitunixBroker on its VenueClient; the old module adapter
+        # place_bitunix_limit is gone, Dec 10) has the same required
+        # argument. TypeError fires before any transport call.
         with self.assertRaises(TypeError):
-            monitor.place_bitunix_limit(ctx, setup)
+            monitor.broker_for_setup(ctx, setup).place_limit(ctx, setup)
 
     def test_cancel_verify_raises_when_cancel_does_not_take(self):
         # The cancel-verify step (item 11): if the order detail still
-        # reads NEW_ after the cancel POST, cancel_bitunix_order
+        # reads NEW_ after the cancel POST, the Broker's cancel_order
         # raises instead of proceeding to re-place on a live order.
         class StubbornSigner:
             def __init__(self):

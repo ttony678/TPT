@@ -244,8 +244,6 @@ class ArchiveMoveTests(unittest.TestCase):
     listed image does not block the archive."""
 
     def setUp(self):
-        self._old_checker = monitor._CHECKER_MOCK
-        self._old_venue = monitor._VENUE_MOCK
         self.tmp = tempfile.TemporaryDirectory()
         self.setup_dir = os.path.join(self.tmp.name, "setups")
         self.out_dir = os.path.join(self.tmp.name, "out")
@@ -253,11 +251,13 @@ class ArchiveMoveTests(unittest.TestCase):
             self.setup_dir, "bitunix", "setups")
         os.makedirs(os.path.join(self.setup_dir, "ibkr", "setups"))
         os.makedirs(self.bitunix_dir)
-        monitor._CHECKER_MOCK = {
+        # Per-run mocks (Dec 10): passed to monitor.run(), carried on
+        # the RunContext.
+        self.checker_mock = {
             "aaa-btc-short-test": {"status": "no_trigger",
                                    "now_price": 59000.0},
         }
-        monitor._VENUE_MOCK = {
+        self.venue_mock = {
             "GET /api/v1/futures/account": {
                 "code": 0, "data": {"marginCoin": "USDT"}},
             "GET /iserver/accounts": {
@@ -266,8 +266,6 @@ class ArchiveMoveTests(unittest.TestCase):
         }
 
     def tearDown(self):
-        monitor._CHECKER_MOCK = self._old_checker
-        monitor._VENUE_MOCK = self._old_venue
         self.tmp.cleanup()
 
     def _write_setup(self, with_image_file=True):
@@ -305,7 +303,8 @@ class ArchiveMoveTests(unittest.TestCase):
             dry_run=False, setup_dir=self.setup_dir, out_dir=self.out_dir,
             ignore_ibkr_file=os.path.join(self.tmp.name, "no-such-flag"),
             bitunix_defaults_file=os.path.join(self.tmp.name,
-                                               "no-such-defaults"))
+                                               "no-such-defaults"),
+            checker_mock=self.checker_mock, venue_mock=self.venue_mock)
 
     def test_listed_image_moves_with_setup(self):
         self._write_setup(with_image_file=True)

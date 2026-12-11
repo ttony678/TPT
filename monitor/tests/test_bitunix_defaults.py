@@ -1,7 +1,7 @@
 """Inheritance unit tests for the Bitunix leverage default (Nov 26).
 
 The global default lives in hidden_files/bitunix-defaults.json
-({"leverage": 5, "margin_mode": "CROSS"}). ensure_bitunix_account resolves
+({"leverage": 5, "margin_mode": "CROSS"}). BitunixBroker.ensure_account resolves
 the effective leverage/margin mode per field: the setup's declared value
 wins when present, otherwise the default. A missing/unparseable defaults
 file means no default (current behavior: only set what the setup declares).
@@ -49,12 +49,13 @@ DEFAULTS = {"leverage": 5, "margin_mode": "CROSS"}
 
 
 def run_ensure(setup, get_data, defaults, fail_on=None):
-    """Run ensure_bitunix_account with a real ctx + fake signer; return
+    """Run BitunixBroker.ensure_account with a real ctx + fake signer; return
     (ctx, signer)."""
     ctx = make_ctx(bitunix_defaults=defaults)
     signer = FakeSigner(get_data, fail_on=fail_on)
     inject_broker(ctx, bitunix_broker(signer))
-    monitor.venue_broker(ctx, "bitunix").ensure_account(ctx, setup)
+    monitor.broker_for_setup(ctx, {"venue": "bitunix"}).ensure_account(
+        ctx, setup)
     return ctx, signer
 
 
