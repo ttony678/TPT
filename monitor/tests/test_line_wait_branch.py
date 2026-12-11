@@ -25,11 +25,11 @@ import os
 import sys
 import tempfile
 import unittest
-from types import SimpleNamespace
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness import load_monitor, make_ctx
 
-import monitor
+monitor = load_monitor()
 
 
 def utc(y, m, d, hh, mm):
@@ -38,15 +38,12 @@ def utc(y, m, d, hh, mm):
 
 def fake_ctx(now_utc, waiting=None, exits=None, live=None, skipped=None,
              error_items=None, checker_cache=None):
-    venues = {
-        "ibkr": SimpleNamespace(status="ok", label=lambda: "ok"),
-        "bitunix": SimpleNamespace(status="ok", label=lambda: "ok"),
-    }
-    return SimpleNamespace(
-        now=now_utc, venues=venues,
-        exits=exits or [], live=live or [], waiting=waiting or [],
-        skipped=skipped or [], error_items=error_items or [],
-        checker_cache=checker_cache or {})
+    # A real RunContext (a superset of the old SimpleNamespace fake);
+    # the render functions only read now, venues, and the lists.
+    return make_ctx(now_utc, waiting=waiting or [], exits=exits or [],
+                    live=live or [], skipped=skipped or [],
+                    error_items=error_items or [],
+                    checker_cache=checker_cache or {})
 
 
 def line_wait(**overrides):

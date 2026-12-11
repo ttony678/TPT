@@ -1,124 +1,31 @@
-#!/usr/bin/env python3
-"""Unit tests for trade categories (thesis vs reps) and close review
-tags (Dec 3, 2026).
-
-Motivation: the user's BTC shorts (Nov 29 and Nov 30) had the direction
-right but the close conditions too tight. The exits fired on chop (4h
-close above 59,500; 1d close above the entry line) while the structural
-level that would have proved him wrong, 61,984 / the FVG top, never got
-closed above. Both TPs (57,750 and 55,300) would have filled on the Dec
-3 dump to ~52.6k. His diagnosis: the trades were thesis trades given
-reps-trade exits. Decision (Dec 3, 16:20 PT): categorize trades BOTH
-ways, intent at creation (`category`: thesis | reps) and review tags at
-close (`review`: direction right|wrong, exit too_tight|right|too_wide,
-optional note).
-
-Covered here:
-  1. Checker validation (both checkers): good and bad `category` and
-     `review` values, via the validator directly and wired through
-     main() and --anchor-check. Missing fields are fine (old files are
-     uncategorized, unreviewed).
-  2. The creation-time thesis-exit guard: `thesis_exit_too_tight`
-     flags an exit that fires before price reaches the structural
-     invalidation level the user named.
-  3. Report rendering (reverted Dec 3, 21:51 PT, the user's standing
-     rule: the periodic monitoring message format never changes
-     without his word): the report renders the OLD format — no
-     category suffix on live and waiting block headers, no Review line
-     on closed blocks — even when the setup carries a category or a
-     review. Those live in the setup files only.
-
-The checker main() tests run the real main() in-process with the fetch
-layer monkey-patched to canned bars (no live API), following the
-pattern of tests/test_checkers_no_target.py. The anchor-check tests
-use a price-entry setup (no line), which returns anchor_ok early with
-no fetch.
-
-Run from the trading goal dir:
-    python3 tests/test_trade_categories.py
-"""
-import contextlib
 import datetime as dt
-import importlib.util
-import io
-import json
 import os
 import sys
-import tempfile
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness import (load_checker, load_monitor, run_checker)
 
-import monitor
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-BITUNIX_CHECKER = os.path.join(
-    os.path.expanduser("~"), "workspace", "bitunix", "check_setup.py")
-IBKR_CHECKER = os.path.join(
-    os.path.expanduser("~"), "workspace", "ibkr", "check_setup.py")
+monitor = load_monitor()
+BITUNIX = load_checker("bitunix")
+IBKR = load_checker("ibkr")
 
 
-def load_module(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-BITUNIX = load_module("bitunix_checker_categories", BITUNIX_CHECKER)
-IBKR = load_module("ibkr_checker_categories", IBKR_CHECKER)
-
-
-def run_main(mod, setup, patches=None):
+def run_main(mod, setup, patches=None, expect_exit=None):
     """Run a checker's main() on `setup` (a dict) with `patches`
     applied. Returns (exit_code, parsed_json). Exit 0 is a normal run;
-    exit 1 is err() (SystemExit)."""
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump(setup, f)
-        path = f.name
-    saved_argv = sys.argv
-    saved = {}
-    try:
-        for name, fn in (patches or {}).items():
-            saved[name] = getattr(mod, name)
-            setattr(mod, name, fn)
-        sys.argv = ["check_setup.py", path]
-        buf = io.StringIO()
-        code = 0
-        with contextlib.redirect_stdout(buf):
-            try:
-                mod.main()
-            except SystemExit as e:
-                code = e.code
-        return code, json.loads(buf.getvalue())
-    finally:
-        for name, fn in saved.items():
-            setattr(mod, name, fn)
-        sys.argv = saved_argv
-        os.unlink(path)
+    a test that expects an error exit passes expect_exit=1."""
+    return run_checker(mod, setup, patches, expect_exit=expect_exit,
+                       return_code=True)
 
 
-def run_anchor_check(mod, setup):
+def run_anchor_check(mod, setup, expect_exit=None):
     """Run a checker's --anchor-check on `setup` (a dict). Returns
     (exit_code, parsed_json). No fetch patching needed for a price
-    entry (no line): it returns anchor_ok early."""
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump(setup, f)
-        path = f.name
-    saved_argv = sys.argv
-    try:
-        sys.argv = ["check_setup.py", "--anchor-check", path]
-        buf = io.StringIO()
-        code = None
-        with contextlib.redirect_stdout(buf):
-            try:
-                mod.main()
-            except SystemExit as e:
-                code = e.code
-        return code, json.loads(buf.getvalue())
-    finally:
-        sys.argv = saved_argv
-        os.unlink(path)
+    entry (no line): it returns anchor_ok early. A test that expects
+    a refusal passes expect_exit=1."""
+    return run_checker(mod, setup, None, expect_exit=expect_exit,
+                       anchor_check=True, return_code=True)
 
 
 def bitunix_price_setup(**overrides):
@@ -245,7 +152,7 @@ class CheckerWiringTests(unittest.TestCase):
 
     def test_bitunix_main_rejects_bad_category(self):
         code, out = run_main(BITUNIX, bitunix_price_setup(
-            category="long_term"), BITUNIX_PATCHES)
+            category="long_term"), BITUNIX_PATCHES, expect_exit=1)
         self.assertEqual(code, 1)
         self.assertEqual(out["status"], "error")
         self.assertIn("category", out["reason"])
@@ -267,14 +174,14 @@ class CheckerWiringTests(unittest.TestCase):
     def test_bitunix_main_rejects_bad_review(self):
         code, out = run_main(BITUNIX, bitunix_price_setup(
             review={"direction": "right", "exit": "tight"}),
-            BITUNIX_PATCHES)
+            BITUNIX_PATCHES, expect_exit=1)
         self.assertEqual(code, 1)
         self.assertEqual(out["status"], "error")
         self.assertIn("review.exit", out["reason"])
 
     def test_bitunix_anchor_check_rejects_bad_category(self):
         code, out = run_anchor_check(BITUNIX, bitunix_price_setup(
-            category="hold"))
+            category="hold"), expect_exit=1)
         self.assertEqual(code, 1)
         self.assertEqual(out["status"], "anchor_refused")
         self.assertIn("category", out["reason"])
@@ -288,7 +195,7 @@ class CheckerWiringTests(unittest.TestCase):
 
     def test_ibkr_main_rejects_bad_category(self):
         code, out = run_main(IBKR, ibkr_price_setup(category="thesis!"),
-                             IBKR_PATCHES)
+                             IBKR_PATCHES, expect_exit=1)
         self.assertEqual(code, 1)
         self.assertEqual(out["status"], "error")
         self.assertIn("category", out["reason"])
@@ -303,7 +210,7 @@ class CheckerWiringTests(unittest.TestCase):
 
     def test_ibkr_anchor_check_rejects_bad_review(self):
         code, out = run_anchor_check(IBKR, ibkr_price_setup(
-            review={"direction": "right", "exit": "wide"}))
+            review={"direction": "right", "exit": "wide"}), expect_exit=1)
         self.assertEqual(code, 1)
         self.assertEqual(out["status"], "anchor_refused")
         self.assertIn("review.exit", out["reason"])

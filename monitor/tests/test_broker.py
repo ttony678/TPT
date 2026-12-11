@@ -1,0 +1,571 @@
+"""Broker abstraction tests (Dec 10, 2026).
+
+Broker unit tests (lib/broker.py) on fake transports, and flow parity
+tests (the monitor's entry/exit flows through a fake Broker on the
+RunContext). No live network, no SSH, no orders: every transport is a
+fake, and dry-run paths are asserted to return before any call.
+
+Run from the goal dir: python3 tests/test_broker.py
+"""
+
+import datetime as dt
+import json
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness import (FakeBroker, RecordingSigner, bitunix_broker,  # noqa: E402
+                      inject_broker, load_broker_module, load_monitor,
+                      make_ctx)
+
+monitor = load_monitor()
+import entry  # noqa: E402  (Dec 10 Entry abstraction; lib/ on sys.path via monitor)
+broker = load_broker_module()
+
+
+def utc(*a):
+    return dt.datetime(*a, tzinfo=dt.timezone.utc)
+
+
+def bx_setup(**kw):
+    s = {"id": "btc-long-line", "venue": "bitunix", "symbol": "BTCUSDT",
+         "direction": "long", "timeframe": "4h", "status": "watching",
+         "target": 50000, "stop": 46000, "size": 0.02,
+         "line": {"timeframe": "4h"},
+         "exit": {"price": 46000, "timeframe": "1d"}}
+    s.update(kw)
+    return s
+
+
+def ib_setup(**kw):
+    s = {"id": "mes-long", "venue": "ibkr", "symbol": "MES",
+         "direction": "long", "timeframe": "30m", "status": "watching",
+         "target": 6100, "stop": 5950, "size": 1, "trigger_price": 6000}
+    s.update(kw)
+    return s
+
+
+class FakeGateway:
+    """Fake IBKR gateway transport: canned responses by path fragment;
+    records every call."""
+
+    def __init__(self, responses=None):
+        self.responses = responses or {}
+        self.calls = []
+
+    def __call__(self, method, path, data=None, timeout=30):
+        self.calls.append((method, path, data))
+        for frag, resp in self.responses.items():
+            if frag in path:
+                return resp(method, path) if callable(resp) else resp
+        return {}
+
+    def posts(self):
+        return [c for c in self.calls if c[0] in ("POST", "DELETE")]
+
+
+def ibkr_broker(gateway, post=None):
+    return broker.IBKRBroker(monitor, gateway=gateway,
+                             post_with_reply=post or (lambda p, d, timeout=30:
+                                                      gateway("POST", p, d)),
+                             sleep=lambda s: None)
+
+
+# ------------------------------------------------------------- factory
+
+class FactoryTest(unittest.TestCase):
+    def test_broker_for_resolves_venue(self):
+        self.assertIsInstance(broker.broker_for({"venue": "bitunix"}, ops=monitor),
+                              broker.BitunixBroker)
+        self.assertIsInstance(broker.broker_for({"venue": "ibkr"}, ops=monitor),
+                              broker.IBKRBroker)
+
+    def test_unknown_venue_raises_clearly(self):
+        with self.assertRaises(ValueError) as cm:
+            broker.broker_for({"venue": "kraken", "id": "x"}, ops=monitor)
+        self.assertIn("kraken", str(cm.exception))
+
+    def test_instrument_is_held_not_duplicated(self):
+        sentinel = object()
+        b = broker.broker_for({"venue": "bitunix"}, instrument=sentinel,
+                              ops=monitor)
+        self.assertIs(b.instrument, sentinel)
+
+    def test_ctx_carries_brokers_and_injection_wins(self):
+        ctx = make_ctx()
+        fake = inject_broker(ctx, FakeBroker("bitunix"))
+        self.assertIs(monitor.broker_for_setup(ctx, bx_setup()), fake)
+        real = monitor.broker_for_setup(ctx, ib_setup())
+        self.assertIsInstance(real, broker.IBKRBroker)
+        self.assertIs(monitor.broker_for_setup(ctx, ib_setup()), real)
+
+    def test_required_interface_methods(self):
+        for name in ("place_market", "place_limit", "cancel_order",
+                     "cancel_tpsl", "close_market", "positions",
+                     "find_position_for_entry", "order_detail",
+                     "read_close_fill", "ensure_account", "account_id"):
+            for cls in (broker.BitunixBroker, broker.IBKRBroker):
+                self.assertTrue(callable(getattr(cls, name)), (cls, name))
+
+
+# ------------------------------------------------------------- Bitunix
+
+class BitunixBrokerTest(unittest.TestCase):
+    def test_place_market_payload_and_id(self):
+        signer = RecordingSigner(order_id="ord-9")
+        ctx = make_ctx(dry_run=False)
+        oid = bitunix_broker(signer).place_market(ctx, bx_setup())
+        self.assertEqual(oid, "ord-9")
+        (_m, _p, _params, data), = signer.posts("place_order")
+        self.assertEqual(data, {
+            "symbol": "BTCUSDT", "side": "BUY", "tradeSide": "OPEN",
+            "orderType": "MARKET", "qty": "0.02",
+            "tpPrice": "50000", "tpStopType": "MARK_PRICE",
+            "tpOrderType": "MARKET", "slPrice": "46000",
+            "slStopType": "MARK_PRICE", "slOrderType": "MARKET"})
+
+    def test_place_limit_payload_requires_price(self):
+        signer = RecordingSigner(order_id="ord-3")
+        ctx = make_ctx(dry_run=False)
+        b = bitunix_broker(signer)
+        with self.assertRaises(TypeError):
+            b.place_limit(ctx, bx_setup())
+        self.assertEqual(b.place_limit(ctx, bx_setup(stop="none"), 47000.5),
+                         "ord-3")
+        data = signer.posts("place_order")[0][3]
+        self.assertEqual(data["orderType"], "LIMIT")
+        self.assertEqual(data["price"], "47000.5")
+        self.assertEqual(data["effect"], "GTC")
+        self.assertNotIn("slPrice", data)
+
+    def test_place_without_order_id_raises(self):
+        b = bitunix_broker(lambda *a, **k: {"code": 0, "data": {}})
+        with self.assertRaises(RuntimeError):
+            b.place_market(make_ctx(dry_run=False), bx_setup())
+
+    def test_dry_run_placement_returns_early(self):
+        signer = RecordingSigner()
+        ctx = make_ctx(dry_run=True)
+        b = bitunix_broker(signer)
+        self.assertEqual(b.place_market(ctx, bx_setup()), "dry-run-order")
+        self.assertEqual(b.place_limit(ctx, bx_setup(), 47000),
+                         "dry-run-order")
+        self.assertEqual(b.close_market(ctx, bx_setup(), "p1", "0.02"),
+                         "dry-run-close")
+        self.assertIsNone(b.cancel_order(ctx, bx_setup(), "o1", "why"))
+        self.assertEqual(signer.calls, [])
+        self.assertEqual(len(ctx.dry_run_actions), 4)
+
+    def test_cancel_order_verifies(self):
+        signer = RecordingSigner()
+        ctx = make_ctx(dry_run=False)
+        self.assertTrue(bitunix_broker(signer).cancel_order(
+            ctx, bx_setup(), "o1", "test"))
+        self.assertLess(signer.index_of("POST", "cancel_orders"),
+                        signer.index_of("GET", "get_order_detail"))
+
+    def test_cancel_tpsl_cancels_each_pending(self):
+        calls = []
+
+        def signer(method, path, params=None, data=None, timeout=30):
+            calls.append((method, path, data))
+            if "tpsl/get_pending_orders" in path:
+                return {"code": 0, "data": [{"orderId": "tp1"},
+                                            {"orderId": "sl1"}, {}]}
+            if "get_order_detail" in path:
+                return {"code": 0, "data": {"status": "CANCELED"}}
+            return {"code": 0, "data": {}}
+
+        bitunix_broker(signer).cancel_tpsl(make_ctx(dry_run=False), bx_setup())
+        cancelled = [c[2]["orderList"][0]["orderId"] for c in calls
+                     if "cancel_orders" in c[1]]
+        self.assertEqual(cancelled, ["tp1", "sl1"])
+
+    def test_close_market_binds_position(self):
+        signer = RecordingSigner(order_id="c1")
+        oid = bitunix_broker(signer).close_market(
+            make_ctx(dry_run=False), bx_setup(direction="short"), 77, "0.02")
+        self.assertEqual(oid, "c1")
+        data = signer.posts("place_order")[0][3]
+        self.assertEqual(data, {"symbol": "BTCUSDT", "side": "SELL",
+                                "tradeSide": "CLOSE", "orderType": "MARKET",
+                                "qty": "0.02", "positionId": "77"})
+
+    def _positions_signer(self, rows):
+        return lambda m, p, params=None, data=None, timeout=30: (
+            {"code": 0, "data": rows} if "get_pending_positions" in p
+            else {"code": 0, "data": {}})
+
+    def test_positions_are_unified_and_raw(self):
+        rows = [{"positionId": 5, "symbol": "BTCUSDT", "side": "SELL",
+                 "qty": "0.02", "avgOpenPrice": "47000", "markPrice": "46900",
+                 "unrealizedPNL": "2.5", "leverage": 5, "marginMode": "CROSS"}]
+        (p,) = bitunix_broker(self._positions_signer(rows)).positions("BTCUSDT")
+        self.assertIsInstance(p, broker.Position)
+        self.assertEqual((p.symbol, p.venue, p.side, p.qty, p.entry_price,
+                          p.current_price, p.unrealized, p.leverage,
+                          p.margin_mode, p.position_id),
+                         ("BTCUSDT", "bitunix", "short", 0.02, 47000.0,
+                          46900.0, 2.5, 5, "CROSS", "5"))
+        # Raw keys read exactly as before (the flows read them).
+        self.assertEqual(p.get("avgOpenPrice"), "47000")
+        self.assertEqual(p["positionId"], 5)
+
+    def test_find_position_side_and_qty_not_positions_zero(self):
+        rows = [{"positionId": "a", "side": "SELL", "qty": "0.02"},
+                {"positionId": "b", "side": "BUY", "qty": "0.05"},
+                {"positionId": "c", "side": "BUY", "qty": "0.02"}]
+        b = bitunix_broker(self._positions_signer(rows))
+        self.assertEqual(b.find_position_for_entry(bx_setup())["positionId"],
+                         "c")
+        # Ambiguous (two matches) -> None.
+        b2 = bitunix_broker(self._positions_signer(rows + [dict(rows[2])]))
+        self.assertIsNone(b2.find_position_for_entry(bx_setup()))
+
+    def test_order_detail(self):
+        b = bitunix_broker(lambda *a, **k: {"code": 0,
+                                            "data": {"status": "FILLED"}})
+        self.assertEqual(b.order_detail("o1"), {"status": "FILLED"})
+        bad = bitunix_broker(lambda *a, **k: {"code": 0, "data": []})
+        with self.assertRaises(RuntimeError):
+            bad.order_detail("o1")
+
+    def test_read_close_fill_prefers_history(self):
+        def signer(method, path, params=None, data=None, timeout=30):
+            if "get_order_detail" in path:
+                return {"code": 0, "data": {"status": "FILLED",
+                                            "avgPrice": "46010"}}
+            if "get_history_positions" in path:
+                return {"code": 0, "data": {"positionList": [
+                    {"positionId": "p1", "closePrice": "46000.5",
+                     "realizedPNL": "-20.456"}]}}
+            return {"code": 0, "data": {}}
+
+        fill, realized = bitunix_broker(signer).read_close_fill(
+            make_ctx(dry_run=False), bx_setup(position_id="p1"), "c1")
+        self.assertEqual((fill, realized), (46000.5, -20.46))
+
+    def test_read_close_fill_unavailable_raises(self):
+        b = bitunix_broker(lambda *a, **k: {"code": 0,
+                                            "data": {"status": "NEW_"}})
+        with self.assertRaises(monitor.SetupError):
+            b.read_close_fill(make_ctx(dry_run=False), bx_setup(), "c1")
+
+    def test_ensure_account_default_5x_cross_enforced(self):
+        signer = RecordingSigner({"marginMode": "ISOLATED", "leverage": 50})
+        ctx = make_ctx(bitunix_defaults={"leverage": 5,
+                                         "margin_mode": "CROSS"})
+        bitunix_broker(signer).ensure_account(ctx, bx_setup())
+        self.assertEqual(signer.posts("change_margin_mode")[0][3]["marginMode"],
+                         "CROSS")
+        self.assertEqual(signer.posts("change_leverage")[0][3]["leverage"], 5)
+
+    def test_ensure_account_setup_level_wins(self):
+        signer = RecordingSigner({"marginMode": "CROSS", "leverage": 5})
+        ctx = make_ctx(bitunix_defaults={"leverage": 5,
+                                         "margin_mode": "CROSS"})
+        bitunix_broker(signer).ensure_account(ctx, bx_setup(leverage=10))
+        self.assertEqual(signer.posts("change_margin_mode"), [])
+        self.assertEqual(signer.posts("change_leverage")[0][3]["leverage"], 10)
+
+    def test_account_id_is_none(self):
+        signer = RecordingSigner()
+        self.assertIsNone(bitunix_broker(signer).account_id(make_ctx()))
+        self.assertEqual(signer.calls, [])
+
+
+# ------------------------------------------------------------- IBKR
+
+ACCOUNTS = {"accounts": ["DU123"], "isPaper": True}
+
+
+class IBKRBrokerTest(unittest.TestCase):
+    def test_account_id_resolved_once_and_cached(self):
+        gw = FakeGateway({"/iserver/accounts": ACCOUNTS})
+        ctx = make_ctx()
+        b = ibkr_broker(gw)
+        self.assertEqual(b.account_id(ctx), "DU123")
+        self.assertEqual(b.account_id(ctx), "DU123")
+        self.assertEqual(len(gw.calls), 1)
+        self.assertEqual(ctx.account_id, "DU123")
+
+    def test_ensure_account_is_paper_readiness_check(self):
+        gw = FakeGateway({"/iserver/accounts": ACCOUNTS})
+        ctx = make_ctx()
+        ibkr_broker(gw).ensure_account(ctx, ib_setup())
+        self.assertEqual(ctx.account_id, "DU123")
+        self.assertEqual(gw.posts(), [])  # no leverage enforcement
+
+    def test_order_detail_normalizes_status(self):
+        gw = FakeGateway({"order/status": {"order_status": "Filled"}})
+        self.assertEqual(ibkr_broker(gw).order_detail("1")["status"], "Filled")
+
+    def test_read_close_fill_three_attempts(self):
+        gw = FakeGateway({"order/status": {"order_status": "Submitted"}})
+        with self.assertRaises(monitor.SetupError):
+            ibkr_broker(gw).read_close_fill(make_ctx(), ib_setup(), "c1")
+        self.assertEqual(len(gw.calls), 3)
+        gw2 = FakeGateway({"order/status": {"status": "Filled",
+                                            "average_price": "6010.25"}})
+        self.assertEqual(ibkr_broker(gw2).read_close_fill(
+            make_ctx(), ib_setup(), "c1"), (6010.25, None))
+
+    def test_positions_from_ledger(self):
+        gw = FakeGateway({"/iserver/accounts": ACCOUNTS,
+                          "/ledger": {"unrealizedpnl": "12.5"}})
+        (p,) = ibkr_broker(gw).positions("MES", ctx=make_ctx())
+        self.assertEqual((p.venue, p.unrealized), ("ibkr", 12.5))
+        gw0 = FakeGateway({"/iserver/accounts": ACCOUNTS,
+                           "/ledger": {"unrealizedpnl": 0}})
+        self.assertEqual(ibkr_broker(gw0).positions(ctx=make_ctx()), [])
+        self.assertIsNone(ibkr_broker(gw).find_position_for_entry(ib_setup()))
+
+    def _conid_gw(self, post_resp):
+        return FakeGateway({
+            "/iserver/accounts": ACCOUNTS,
+            "secdef/search": [{"symbol": "MES", "conid": 1, "sections": [
+                {"secType": "FUT", "exchange": "CME", "months": "DEC26;MAR27"}]}],
+            "secdef/info": [{"conid": 555, "multiplier": "5"}],
+            "/orders": post_resp,
+            "order/status": {"status": "Cancelled"},
+        })
+
+    def test_place_market_and_limit_brackets(self):
+        gw = self._conid_gw([{"order_id": "e1", "orderType": "MKT"},
+                             {"order_id": "t1", "orderType": "LMT",
+                              "parentId": "mes-long-e1"}])
+        ctx = make_ctx(dry_run=False)
+        b = ibkr_broker(gw)
+        self.assertEqual(b.place_market(ctx, ib_setup()), ("e1", "t1"))
+        orders = gw.posts()[-1][2]["orders"]
+        self.assertEqual([o["orderType"] for o in orders], ["MKT", "LMT", "STP"])
+        self.assertEqual(orders[0]["tif"], "DAY")
+        with self.assertRaises(TypeError):
+            b.place_limit(ctx, ib_setup())
+        gw.responses["/orders"] = [{"order_id": "e2", "orderType": "LMT"}]
+        b.place_limit(ctx, ib_setup(), 5990)
+        entry = gw.posts()[-1][2]["orders"][0]
+        self.assertEqual((entry["orderType"], entry["price"], entry["tif"]),
+                         ("LMT", 5990, "GTC"))
+
+    def test_cancel_close_and_cancel_tpsl(self):
+        gw = self._conid_gw({"order_id": "c9"})
+        ctx = make_ctx(dry_run=False)
+        b = ibkr_broker(gw)
+        self.assertTrue(b.cancel_order(ctx, ib_setup(), "o1", "test"))
+        self.assertIn(("DELETE", "/iserver/account/DU123/order/o1", None),
+                      gw.calls)
+        b.cancel_tpsl(ctx, ib_setup())  # no tp_order_id: no-op
+        self.assertEqual(len([c for c in gw.calls if c[0] == "DELETE"]), 1)
+        b.cancel_tpsl(ctx, ib_setup(tp_order_id="tp7"))
+        self.assertIn(("DELETE", "/iserver/account/DU123/order/tp7", None),
+                      gw.calls)
+        self.assertEqual(b.close_market(ctx, ib_setup(), None, None), "c9")
+        order = gw.posts()[-1][2]["orders"][0]
+        self.assertEqual((order["orderType"], order["side"]), ("MKT", "SELL"))
+
+    def test_dry_run_placement_returns_early(self):
+        gw = self._conid_gw({})
+        ctx = make_ctx(dry_run=True)
+        b = ibkr_broker(gw)
+        self.assertEqual(b.place_market(ctx, ib_setup()),
+                         ("dry-run-entry", "dry-run-tp"))
+        self.assertIsNone(b.cancel_order(ctx, ib_setup(), "o1", "x"))
+        self.assertEqual(gw.posts(), [])
+
+    def test_paused_flag_refuses_placement(self):
+        gw = self._conid_gw([{"order_id": "e1", "orderType": "MKT"}])
+        for dry in (False, True):
+            ctx = make_ctx(dry_run=dry, ibkr_paused=True)
+            b = ibkr_broker(gw)
+            with self.assertRaises(broker.BrokerPausedError):
+                b.place_market(ctx, ib_setup())
+            with self.assertRaises(broker.BrokerPausedError):
+                b.place_limit(ctx, ib_setup(), 5990)
+        self.assertEqual(gw.posts(), [])
+        # The Broker never clears the flag.
+        self.assertTrue(ctx.ibkr_paused)
+
+
+# ------------------------------------------------------------- flows
+
+def checker_out(close=48000.0, **kw):
+    out = {"status": "no_trigger", "close": close, "now_price": close,
+           "timeframe": "4h",
+           "watermark": {"exit": {"stored": None,
+                                  "newest_open_utc": "2026-12-09T00:00:00Z"}},
+           "exit_bar_utc": "2026-12-09 00:00"}
+    out.update(kw)
+    return out
+
+
+class FlowParityTest(unittest.TestCase):
+    """The flows through a FakeBroker on the RunContext."""
+
+    def setUp(self):
+        self._old = monitor._CHECKER_MOCK
+        self.addCleanup(setattr, monitor, "_CHECKER_MOCK", self._old)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def ctx_for(self, setup, fake, mock=None, dry_run=False):
+        ctx = make_ctx(utc(2026, 12, 9, 18, 1), dry_run=dry_run)
+        inject_broker(ctx, fake)
+        path = os.path.join(self.tmp.name, setup["id"] + ".json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(setup, f)
+        ctx.setup_paths = {setup["id"]: path}
+        m = {setup["id"] + ":anchor-check": {"status": "anchor_ok"}}
+        m.update(mock or {})
+        monitor._CHECKER_MOCK = m
+        return ctx
+
+    def assert_account_before_place(self, fake, place_name):
+        names = fake.names()
+        self.assertIn("ensure_account", names)
+        self.assertIn(place_name, names)
+        self.assertLess(names.index("ensure_account"), names.index(place_name))
+
+    def test_do_entry_calls_ensure_account_before_place(self):
+        setup = bx_setup()
+        fake = FakeBroker("bitunix", place_result="ord-1", positions=[
+            {"positionId": "p1", "side": "BUY", "qty": "0.02",
+             "avgOpenPrice": "47950", "leverage": 5, "marginMode": "CROSS"}])
+        ctx = self.ctx_for(setup, fake)
+        status = entry.TriggerEntry().place(ctx, setup, checker_out())
+        self.assertEqual(status, "in_trade")
+        self.assert_account_before_place(fake, "place_market")
+        self.assertEqual(setup["order_id"], "ord-1")
+        self.assertEqual(setup["entry_price"], 47950.0)
+        self.assertEqual(setup["position_id"], "p1")
+        self.assertEqual(setup["position_leverage"], 5)
+
+    def test_plain_limit_retry_calls_ensure_account_before_place(self):
+        setup = bx_setup(id="btc-long-limit", limit_price=47000.0)
+        setup.pop("line")
+        fake = FakeBroker("bitunix", place_result="ord-2")
+        ctx = self.ctx_for(setup, fake, {setup["id"]: checker_out()})
+        self.assertEqual(entry.PlainLimitEntry().watch(ctx, setup), "watching")
+        self.assert_account_before_place(fake, "place_limit")
+        self.assertIn(("place_limit", setup["id"], 47000.0), fake.calls)
+        self.assertEqual(setup["order_id"], "ord-2")
+
+    def test_line_limit_retry_calls_ensure_account_before_place(self):
+        setup = bx_setup(id="btc-long-ll", line_limit={"timeframe": "4h"})
+        setup.pop("line")
+        fake = FakeBroker("bitunix", place_result="ord-3")
+        ctx = self.ctx_for(setup, fake, {
+            setup["id"]: checker_out(line_limit_price=47123.4567)})
+        self.assertEqual(entry.LineLimitEntry().watch(ctx, setup),
+                         "watching")
+        self.assert_account_before_place(fake, "place_limit")
+        self.assertIn(("place_limit", setup["id"], 47123.4567), fake.calls)
+
+    def test_line_limit_move_ensures_account_before_cancel(self):
+        setup = bx_setup(id="btc-long-ll", line_limit={"timeframe": "4h"},
+                         order_id="old", line_limit_price=47000.0)
+        setup.pop("line")
+        fake = FakeBroker("bitunix", place_result="new")
+        ctx = self.ctx_for(setup, fake, {
+            setup["id"]: checker_out(line_limit_price=47100.0)})
+        entry.LineLimitEntry().watch(ctx, setup)
+        names = fake.names()
+        self.assertLess(names.index("ensure_account"),
+                        names.index("cancel_order"))
+        self.assertLess(names.index("cancel_order"), names.index("place_limit"))
+        self.assertEqual(setup["order_id"], "new")
+
+    def test_account_failure_places_nothing(self):
+        setup = bx_setup()
+        fake = FakeBroker("bitunix", account_error="could not read leverage")
+        ctx = self.ctx_for(setup, fake)
+        with self.assertRaises(monitor.SetupError):
+            entry.TriggerEntry().place(ctx, setup, checker_out())
+        self.assertNotIn("place_market", fake.names())
+
+    def test_limit_reaching_market_path_stops_loudly(self):
+        setup = bx_setup(id="btc-long-limit", limit_price=47000.0)
+        setup.pop("line")
+        fake = FakeBroker("bitunix")
+        ctx = self.ctx_for(setup, fake)
+        with self.assertRaises(monitor.SetupError) as cm:
+            entry.TriggerEntry().place(ctx, setup, checker_out())
+        self.assertIn("limit entries route to the limit flows",
+                      str(cm.exception))
+        self.assertNotIn("place_market", fake.names())
+        self.assertNotIn("place_limit", fake.names())
+
+    def test_placement_failure_parity(self):
+        setup = bx_setup()
+        fake = FakeBroker("bitunix", place_error="boom")
+        ctx = self.ctx_for(setup, fake)
+        self.assertEqual(entry.TriggerEntry().place(ctx, setup, checker_out()),
+                         "trigger_retry")
+        self.assertEqual(setup["entry_attempts"], 1)
+        self.assertTrue(ctx.error_items[0]["reason"].startswith(
+            "Entry failed (attempt 1 of 3): boom"))
+
+    def test_ibkr_paused_do_entry_places_no_order(self):
+        setup = ib_setup(line={"timeframe": "30m"})
+        setup.pop("trigger_price")
+        fake = FakeBroker("ibkr")
+        ctx = self.ctx_for(setup, fake)
+        ctx.ibkr_paused = True
+        status = entry.TriggerEntry().place(ctx, setup, checker_out(6000.0))
+        self.assertEqual(status, "trigger_retry")
+        self.assertNotIn("order_id", setup)
+        self.assertIn("IBKR is paused", setup["last_entry_error"])
+
+    def test_exit_bitunix_uses_exchange_fill(self):
+        setup = bx_setup(status="in_trade", position_id="p1",
+                         entry_price=48000.0)
+        fake = FakeBroker("bitunix", close_fill=(46005.0, -40.1), positions=[
+            {"positionId": "p1", "side": "BUY", "qty": "0.02",
+             "unrealizedPNL": "-30"}])
+        ctx = self.ctx_for(setup, fake, {setup["id"]: checker_out(
+            46100.0, exit_hit=True, exit_close=46100.0)})
+        status = monitor.process_in_trade(ctx, setup)
+        self.assertEqual(status, "closed_exit")
+        names = fake.names()
+        self.assertLess(names.index("cancel_tpsl"), names.index("close_market"))
+        self.assertIn(("close_market", "p1", "0.02"), fake.calls)
+        self.assertEqual(ctx.exits[0]["realized"], -40.1)
+
+    def test_in_trade_live_block_from_broker_position(self):
+        setup = bx_setup(status="in_trade", position_id="p1",
+                         entry_price=48000.0)
+        fake = FakeBroker("bitunix", positions=[
+            {"positionId": "p1", "side": "BUY", "qty": "0.02",
+             "unrealizedPNL": "12.5", "leverage": 5, "marginMode": "CROSS"}])
+        ctx = self.ctx_for(setup, fake, {setup["id"]: checker_out()})
+        self.assertEqual(monitor.process_in_trade(ctx, setup), "in_trade")
+        live = ctx.live[0]
+        self.assertEqual((live["unrealized"], live["leverage"],
+                          live["margin_mode"]), (12.5, 5, "CROSS"))
+
+    def test_position_gone_reconciles_from_history(self):
+        setup = bx_setup(status="in_trade", position_id="p1",
+                         entry_price=48000.0)
+        fake = FakeBroker("bitunix", positions=[], history=[
+            {"positionId": "p1", "closePrice": "50001", "realizedPNL": "39.9"}])
+        ctx = self.ctx_for(setup, fake, {setup["id"]: checker_out(49000.0)})
+        status = monitor.process_in_trade(ctx, setup)
+        self.assertEqual(status, "closed_tp")
+        self.assertEqual(ctx.exits[0]["realized"], 39.9)
+
+    def test_max_wait_expiry_cancels_through_broker(self):
+        setup = bx_setup(id="btc-long-limit", limit_price=47000.0,
+                         order_id="o5", max_wait="1 day",
+                         created="2026-12-01T00:00:00Z")
+        setup.pop("line")
+        fake = FakeBroker("bitunix")
+        ctx = self.ctx_for(setup, fake)
+        self.assertTrue(monitor.max_wait_expired(setup, ctx.now))
+        self.assertEqual(monitor.process_setup(ctx, setup, "x.json"), "expired")
+        self.assertIn(("cancel_order", "o5", "max_wait expiry"), fake.calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -71,6 +71,16 @@ import time
 import urllib.parse
 from zoneinfo import ZoneInfo
 
+# The shared Instrument abstraction (Dec 10): <goal>/lib/instrument.py,
+# derived from this file's own location (bin/ -> ../lib), the same
+# module the checkers import. Owns checker selection, venue labels,
+# units, and supported timeframes; execution stays venue-based here.
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib"))
+import instrument  # noqa: E402
+import broker  # noqa: E402
+import entry  # noqa: E402
+
 # --- Paths -----------------------------------------------------------------
 
 HOME = os.path.expanduser("~")
@@ -92,10 +102,41 @@ BITUNIX_SETUPS = os.path.join(
     HOME, "workspace/bitunix/setups")
 IBKR_SETUPS = os.path.join(
     HOME, "workspace/ibkr/setups")
-IBKR_CHECKER = os.path.join(
-    HOME, "workspace/ibkr/check_setup.py")
-BITUNIX_CHECKER = os.path.join(
-    HOME, "workspace/bitunix/check_setup.py")
+# Checker paths come from the instrument (derived from lib/'s location,
+# the same live-layout paths as before); kept as names for callers.
+IBKR_CHECKER = instrument.CMEInstrument.checker_path()
+BITUNIX_CHECKER = instrument.CryptoInstrument.checker_path()
+
+
+def instrument_class_for(venue):
+    """The Instrument class for a setup's venue. A venue other than
+    "ibkr" resolves to the crypto (Bitunix) instrument, exactly as the
+    old `"IBKR" if venue == "ibkr" else "Bitunix"` branches did; venue
+    validation (process_setup) refuses an unknown venue before this
+    matters."""
+    return instrument.INSTRUMENT_CLASSES.get(venue, instrument.CryptoInstrument)
+
+
+def checker_for(venue):
+    """The venue's checker script, from its instrument."""
+    return instrument_class_for(venue).checker_path()
+
+
+def venue_label(venue):
+    """'IBKR' or 'Bitunix' for the report, from the instrument."""
+    return instrument_class_for(venue).venue_label()
+
+
+def realized_unit(venue):
+    """'paper' (IBKR) or 'USDT' (Bitunix), from the instrument."""
+    return instrument_class_for(venue).realized_unit()
+
+
+def supported_timeframes(venue):
+    """Close-trigger timeframes the venue's instrument supports (crypto
+    30m/1h/4h/1d/1w; CME 30m/1h). Informational for the setup
+    workflow; the monitor does not refuse on it (see SKILL.md)."""
+    return instrument_class_for(venue).supported_timeframes()
 
 # --- Constants (skill §4, §7; do not change without changing the skill) ---
 
@@ -349,39 +390,9 @@ def ibkr_gateway_post_with_reply(path, data, timeout=30):
 
 
 def _reread_ibkr_bracket(conid, entry_order_type, entry_side):
-    """Re-read the live orders (GET /iserver/account/orders) and match the
-    bracket just placed, for when the reply response did not carry the order
-    ids (bug 3 fallback). The entry is the live order with this conid, order
-    type and side, most recently placed (highest orderId); the TP is its
-    child (parentId == entry orderId, orderType Limit). Returns
-    (entry_order_id, tp_order_id) or (None, None)."""
-    try:
-        d = ibkr_gateway("GET", "/iserver/account/orders")
-    except RuntimeError:
-        return None, None
-    orders = d.get("orders") if isinstance(d, dict) else None
-    if not isinstance(orders, list):
-        return None, None
-    want_type = "Market" if entry_order_type == "MKT" else "Limit"
-    live = [o for o in orders
-            if isinstance(o, dict)
-            and o.get("conid") == conid
-            and (o.get("orderType") or "") == want_type
-            and (o.get("side") or "").upper() == entry_side
-            and (o.get("status") or "") not in ("Inactive", "Cancelled",
-                                                "Canceled")]
-    if not live:
-        return None, None
-    entry = max(live, key=lambda o: o.get("orderId") or 0)
-    entry_id = entry.get("orderId")
-    tp_id = None
-    for o in orders:
-        if (isinstance(o, dict) and o.get("parentId") == entry_id
-                and (o.get("orderType") or "") == "Limit"):
-            tp_id = o.get("orderId")
-            break
-    return (str(entry_id) if entry_id is not None else None,
-            str(tp_id) if tp_id is not None else None)
+    """Thin adapter: IBKRBroker._reread_bracket (bug 3 fallback)."""
+    return default_broker("ibkr")._reread_bracket(conid, entry_order_type,
+                                                  entry_side)
 
 
 def bitunix_signer(method, path, params=None, data=None, timeout=30):
@@ -441,7 +452,7 @@ def run_checker(venue, setup_path, anchor_check=False):
                                  % out.get("reason", "?"))
             return out
         # No canned output for this setup: fall through to the real checker.
-    checker = IBKR_CHECKER if venue == "ibkr" else BITUNIX_CHECKER
+    checker = checker_for(venue)
     cmd = ["python3", checker]
     if anchor_check:
         cmd.append("--anchor-check")
@@ -610,7 +621,7 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
     force_down / force_expired simulate those two cases (testing only)."""
     prev = read_previous_venue_status(DEFAULT_HIDDEN)
     out = {}
-    for venue, display in (("ibkr", "IBKR"), ("bitunix", "Bitunix")):
+    for venue, display in ((v, venue_label(v)) for v in ("ibkr", "bitunix")):
         vs = VenueStatus(display)
         if venue == "ibkr" and ibkr_paused:
             vs.status = "paused"
@@ -771,16 +782,83 @@ def move_setup_images(path, setup, dry_run, ctx, sid):
         ctx.log("%s: moved image %s to completed/" % (sid, name))
 
 
-def entry_type(setup):
-    """The setup's entry type from which fields are present (§1 dispatch)."""
-    present = [n for n, v in (
-        ("line", setup.get("line")),
-        ("limit_price", setup.get("limit_price")),
-        ("trigger_price", setup.get("trigger_price"))) if v is not None]
+# Entry-type fields, in the order the error message names them (skill §1
+# dispatch). Same list as the Bitunix checker's ENTRY_TYPE_FIELDS, and
+# pinned to it by the truth-table test (tests/test_entry_dispatch.py):
+# a fifth entry type must be added in both places, or the test fails.
+ENTRY_TYPE_FIELDS = ("line", "limit_price", "trigger_price", "line_limit")
+
+
+def present_entry_types(setup):
+    """The entry types present in the setup: which of the entry-type
+    fields are set. Detection only — it does NOT validate. It is
+    separate from validate_single_entry_type on purpose (see below)."""
+    return [n for n in ENTRY_TYPE_FIELDS if setup.get(n) is not None]
+
+
+def validate_single_entry_type(setup):
+    """Single-stage schema rule (skill §1 dispatch): at most one entry
+    type may be present in a setup. Returns the error string, or None
+    when the setup has zero or one entry types.
+
+    Detection (present_entry_types, which entry types are present) and
+    this validation (at most one) are separate on purpose. The
+    single-entry rule is a property of the CURRENT single-stage schema,
+    not a permanent invariant: a future pipeline of sequential
+    conditions in one setup (e.g. a close over a trend, then a line
+    limit on the same line) can replace or extend this validation with
+    a stages rule without rewriting the detection. The line +
+    limit_price pair keeps its existing message."""
+    present = present_entry_types(setup)
     if len(present) > 1:
-        raise SetupError(
-            "setup has multiple entry types; only one of line, limit_price, "
-            "trigger_price (%s present)" % ", ".join(present))
+        if set(present) == {"line", "limit_price"}:
+            return "setup has both line and limit_price; never both"
+        return ("setup has multiple entry types; only one of line, "
+                "limit_price, trigger_price, line_limit (%s)"
+                % ", ".join(present))
+    return None
+
+
+def direction_of(setup):
+    """The setup's direction, lowercase, defaulting to long (Dec 9,
+    item 12)."""
+    return (setup.get("direction") or "long").lower()
+
+
+def stop_of(setup):
+    """The setup's stop price, or None when there is none (stop is
+    "none" by default, or absent). (Dec 9, item 12.)"""
+    stop = setup.get("stop")
+    return None if stop in (None, "none") else stop
+
+
+def find_by_position_id(items, pid):
+    """The first position in `items` whose positionId matches `pid`
+    (compared as strings), or None. (Dec 9, item 12.)"""
+    for p in items or []:
+        if str(p.get("positionId")) == str(pid):
+            return p
+    return None
+
+
+def entry_type(setup):
+    """The setup's entry type from which fields are present (§1 dispatch).
+
+    A line-limit entry is Bitunix only: an IBKR (or venue-less)
+    line-limit setup is refused here, at validation, with a clear
+    message — not mid-flow in process_line_limit_watching. The entry
+    types are mutually exclusive in the current single-stage schema;
+    see validate_single_entry_type for the pipeline note."""
+    present = present_entry_types(setup)
+    err_reason = validate_single_entry_type(setup)
+    if err_reason is not None:
+        raise SetupError(err_reason)
+    if "line_limit" in present:
+        if setup.get("venue") != "bitunix":
+            raise SetupError(
+                "line_limit entry is Bitunix only; setup venue is %s"
+                % setup.get("venue"))
+        return "line_limit"
     if "line" in present:
         return "line"
     if "limit_price" in present:
@@ -831,92 +909,42 @@ def ibkr_account_from_response(resp):
 
 
 def ibkr_account_id():
-    accounts = ibkr_gateway("GET", "/iserver/accounts")
-    acct_id, _is_paper = ibkr_account_from_response(accounts)
-    return acct_id
+    """Thin adapter: IBKRBroker.account_id (no ctx cache)."""
+    return default_broker("ibkr").account_id(None)
 
 
 def ibkr_ledger(account_id):
-    """The ledger is the source of truth for closes (§6). Returns the ledger
-    dict. A non-zero unrealizedpnl confirms a position is open."""
-    return ibkr_gateway("GET", "/portfolio/%s/ledger" % account_id)
+    """Thin adapter: the ledger dict for an account (§6). Flows call
+    IBKRBroker.ledger(ctx) instead."""
+    return default_broker("ibkr").gateway("GET", "/portfolio/%s/ledger" % account_id)
 
 
 def ibkr_order_status(order_id):
-    """GET /iserver/account/order/status/{order_id}. The gateway returns the
-    status as `order_status` (e.g. 'Filled', 'Cancelled'), not `status` —
-    normalize it to `status` so every caller reads one key. (Bug 1, Nov 26:
-    the TP-fill check, the limit-fill check, the idempotency check, and the
-    entry-price correction all read `status`, got None, and silently missed
-    filled/live orders — the MES short's filled TP was treated as still
-    open by the breakeven guard.)"""
-    d = ibkr_gateway("GET", "/iserver/account/order/status/%s" % order_id)
-    if (isinstance(d, dict) and d.get("status") is None
-            and d.get("order_status") is not None):
-        d = dict(d)
-        d["status"] = d["order_status"]
-    return d
-
-
-def ibkr_open_orders_count(account_id):
-    """Count of open positions on the venue (for the 10-per-venue cap). Uses
-    the ledger's unrealizedpnl per position is not available, so count via
-    the positions snapshot is stale; instead count live orders + ledger.
-    For the cap, count positions with a non-zero unrealizedpnl is not
-    per-position in the ledger, so use the open-orders endpoint count of
-    distinct symbols with a live position is not available either. The
-    practical cap count: number of setups currently in_trade on this venue
-    (the script tracks it in the run context)."""
-    return None  # cap counting is done from setup statuses, see RunContext
+    """Thin adapter: IBKRBroker.order_detail (status normalized from
+    order_status, bug 1 Nov 26)."""
+    return default_broker("ibkr").order_detail(order_id)
 
 
 def bitunix_positions(symbol=None):
-    """Pending positions. Returns a list of position dicts."""
-    params = {}
-    if symbol:
-        params["symbol"] = symbol
-    d = bitunix_signer("GET", "/api/v1/futures/position/get_pending_positions",
-                       params=params)
-    data = d.get("data") if isinstance(d, dict) else None
-    if isinstance(data, list):
-        return data
-    if isinstance(data, dict):
-        return [data]
-    return []
+    """Thin adapter: BitunixBroker.positions (Position objects, which are
+    the raw position dicts)."""
+    return default_broker("bitunix").positions(symbol)
 
 
 def bitunix_order_detail(order_id):
-    d = bitunix_signer("GET", "/api/v1/futures/trade/get_order_detail",
-                       params={"orderId": order_id})
-    data = d.get("data") if isinstance(d, dict) else None
-    if isinstance(data, dict):
-        return data
-    raise RuntimeError("get_order_detail returned unexpected shape: %s"
-                       % json.dumps(d)[:200])
+    """Thin adapter: BitunixBroker.order_detail."""
+    return default_broker("bitunix").order_detail(order_id)
 
 
 def bitunix_pending_tpsl(symbol):
-    d = bitunix_signer("GET", "/api/v1/futures/tpsl/get_pending_orders",
-                       params={"symbol": symbol})
-    data = d.get("data") if isinstance(d, dict) else None
-    if isinstance(data, list):
-        return data
-    return []
+    """Thin adapter: BitunixBroker.pending_tpsl."""
+    return default_broker("bitunix").pending_tpsl(symbol)
 
 
 def bitunix_history_positions(symbol):
-    """Closed positions for a symbol (the reconcile source). Returns a
-    list of position dicts, each with positionId, closePrice, realizedPNL
-    (net, includes fee and funding)."""
-    d = bitunix_signer("GET",
-                       "/api/v1/futures/position/get_history_positions",
-                       params={"symbol": symbol})
-    data = d.get("data") if isinstance(d, dict) else None
-    if isinstance(data, dict):
-        lst = data.get("positionList")
-        if isinstance(lst, list):
-            return lst
-    return []
+    """Thin adapter: BitunixBroker.history_positions (the reconcile
+    source: positionId, closePrice, realizedPNL)."""
+    return default_broker("bitunix").history_positions(symbol)
 
 
 CLOSE_LEVEL_TOL = 0.005  # 0.5% slippage tolerance for fill-vs-level matching
@@ -931,11 +959,10 @@ def classify_bitunix_close(setup, fill):
     as such. This resolves the Nov 25 BTC tp61000 question: a TP that
     filled on mark while the spot close never reached it now reads as a
     TP fill, because the fill is near the TP level."""
-    direction = (setup.get("direction") or "long").lower()
+    direction = direction_of(setup)
     entry = setup.get("entry_price")
     target = setup.get("target")
-    stop = setup.get("stop")
-    stop = None if stop in (None, "none") else stop
+    stop = stop_of(setup)
     try:
         fill_f = float(fill)
     except (TypeError, ValueError):
@@ -1007,6 +1034,28 @@ class RunContext:
         self.checker_cache = {}     # setup path -> checker output (probe reuse)
         self.watching_count = 0
         self.in_trade_total = 0
+        # venue -> Broker (execution, Dec 10). Seeded from _BROKER_MOCK
+        # (testing only: a fake Broker per venue for whole-run tests).
+        self.brokers = dict(_BROKER_MOCK or {})
+
+    def ibkr_account(self):
+        """The IBKR account id, resolved lazily once (the gateway call
+        is only needed when an IBKR setup is actually processed), via
+        the IBKR Broker's account_id."""
+        if self.account_id is None:
+            self.account_id = self.broker_for({"venue": "ibkr"}).account_id(self)
+        return self.account_id
+
+    def broker_for(self, setup):
+        """The Broker that executes this setup's orders (Dec 10). One
+        Broker per venue per run, cached in self.brokers. Tests inject a
+        fake Broker by setting ctx.brokers[venue] before the flow runs."""
+        venue = setup.get("venue")
+        b = self.brokers.get(venue)
+        if b is None:
+            b = broker.broker_for(setup, ops=sys.modules[__name__])
+            self.brokers[venue] = b
+        return b
 
     def log(self, line):
         self.log_lines.append(line)
@@ -1032,309 +1081,136 @@ class RunContext:
             "new_status": new_status})
 
 
+# --- Broker wiring (Dec 10) -------------------------------------------------
+#
+# Execution goes through lib/broker.py: the flows call
+# broker_for_setup(ctx, setup) (the RunContext's Broker for the setup's
+# venue) and never a venue wrapper directly. The module-level
+# place_*/close_*/cancel_*/bitunix_*/ibkr_* functions below are thin
+# adapters onto the Brokers, kept for callers outside the flows.
+
+_DEFAULT_BROKERS = {}
+
+# Testing only (like _CHECKER_MOCK / _VENUE_MOCK): venue -> Broker that
+# every new RunContext starts with, so a test of monitor.run() can inject
+# a fake Broker. None in production.
+_BROKER_MOCK = None
+
+
+def default_broker(venue):
+    """A context-free Broker for `venue` with the default transports
+    (bitunix_signer / ibkr_gateway, resolved at call time). Used by the
+    thin module-level adapters that take no ctx."""
+    b = _DEFAULT_BROKERS.get(venue)
+    if b is None:
+        b = broker.broker_for({"venue": venue}, ops=sys.modules[__name__])
+        _DEFAULT_BROKERS[venue] = b
+    return b
+
+
+def venue_broker(ctx, venue):
+    """The RunContext's Broker for a named venue (the thin venue adapters
+    use it, so an adapter always reaches its own venue's Broker even for a
+    setup dict without a venue field)."""
+    return broker_for_setup(ctx, {"venue": venue})
+
+
+def broker_for_setup(ctx, setup):
+    """The setup's Broker from the RunContext (tests inject a fake one
+    via ctx.brokers). A ctx without the Broker wiring falls back to the
+    default Broker for the venue."""
+    fn = getattr(ctx, "broker_for", None)
+    if fn is not None and isinstance(getattr(ctx, "brokers", None), dict):
+        return fn(setup)
+    return default_broker(setup.get("venue"))
+
+
 # --- Order placement (the code check 5 reviews against the skill) ----------
 
 def place_ibkr_bracket(ctx, setup, account_id, entry_order_type, entry_price):
-    """IBKR bracket entry (§6 Bracket): one POST to
-    /iserver/account/{accountId}/orders with {"orders": [entry, TP, stop]}.
-    Entry is MKT tif DAY (market) or LMT tif GTC at limit_price (limit).
-    TP is LMT (closing side, price = target, tif GTC, parentId = entry cOID).
-    Stop is STP (closing side, price = stop in the `price` field, tif GTC,
-    parentId = entry cOID), included only if the setup has a stop. No
-    ocaGroup/ocaType; the bracket's parentId linkage creates the OCA group.
-    Returns (entry_order_id, tp_order_id) as reported by the gateway.
-    In dry-run, logs the WOULD action and returns placeholder ids."""
-    symbol = setup["symbol"]
-    direction = (setup.get("direction") or "long").lower()
-    size = setup.get("size", 1)
-    conid, _mult = resolve_ibkr_conid(ctx, symbol)
-    coid = "%s-e%d" % (setup["id"], setup.get("entry_attempts", 0) + 1)
-    entry_side = "BUY" if direction == "long" else "SELL"
-    close_side = closing_side(direction)
-    orders = []
-    entry = {"conid": conid, "orderType": entry_order_type,
-             "side": entry_side, "tif": "DAY" if entry_order_type == "MKT" else "GTC",
-             "quantity": size, "cOID": coid}
-    if entry_order_type == "LMT":
-        entry["price"] = entry_price
-    orders.append(entry)
-    tp_order = None
-    if setup.get("target") is not None:
-        tp_order = {"conid": conid, "orderType": "LMT", "side": close_side,
-                    "price": setup["target"], "tif": "GTC", "quantity": size,
-                    "parentId": coid}
-        orders.append(tp_order)
-    stop_order = None
-    stop = setup.get("stop")
-    if stop not in (None, "none"):
-        stop_order = {"conid": conid, "orderType": "STP", "side": close_side,
-                      "price": stop, "tif": "GTC", "quantity": size,
-                      "parentId": coid}
-        orders.append(stop_order)
-    payload = {"orders": orders}
-    desc = ("place bracket: %s %s %s %s, TP %s, stop %s (conid %s, cOID %s)"
-            % (entry_order_type, entry_side, size, symbol,
-               setup.get("target"), stop, conid, coid))
-    if ctx.dry_run:
-        ctx.would(setup["id"], desc)
-        return ("dry-run-entry", "dry-run-tp")
-    resp = ibkr_gateway_post_with_reply(
-        "/iserver/account/%s/orders" % account_id, payload)
-    # The gateway returns a list of order confirmations, or a dict with
-    # order_id / orderId. Accept either shape; anything else is an error.
-    entry_id, tp_id = None, None
-    if isinstance(resp, list):
-        for o in resp:
-            oid = o.get("order_id") or o.get("orderId")
-            if o.get("orderType") == entry_order_type and entry_id is None:
-                entry_id = oid
-            if o.get("orderType") == "LMT" and o.get("parentId") == coid:
-                tp_id = oid
-    elif isinstance(resp, dict):
-        entry_id = resp.get("order_id") or resp.get("orderId")
-    if not entry_id:
-        # The reply response did not carry the order ids (bug 3 fallback):
-        # re-read the live orders and match the bracket just placed.
-        entry_id, tp_id = _reread_ibkr_bracket(conid, entry_order_type,
-                                               entry_side)
-    if not entry_id:
-        raise RuntimeError("bracket POST returned no entry order id: %s"
-                           % json.dumps(resp)[:300])
-    return (str(entry_id), str(tp_id) if tp_id else None)
+    """Thin adapter: IBKRBroker.place_bracket (§6 Bracket). `account_id`
+    is kept for the old signature; the Broker resolves it from ctx."""
+    if account_id is not None and getattr(ctx, "account_id", None) is None:
+        ctx.account_id = account_id
+    return venue_broker(ctx, "ibkr").place_bracket(
+        ctx, setup, entry_order_type, entry_price)
 
 
 def resolve_ibkr_conid(ctx, symbol):
-    """Resolve a symbol to (conid, multiplier) for the front-month future,
-    via secdef (§6 step 2). Cached on the context."""
-    cache = getattr(ctx, "_conid_cache", None)
-    if cache is None:
-        cache = ctx._conid_cache = {}
-    if symbol in cache:
-        return cache[symbol]
-    search = ibkr_gateway("GET", "/iserver/secdef/search?symbol=%s"
-                          % urllib.parse.quote(symbol))
-    if not isinstance(search, list):
-        raise RuntimeError("secdef/search returned unexpected shape")
-    underlying, months = None, None
-    for entry in search:
-        if (entry.get("symbol") or "").upper() != symbol.upper():
-            continue
-        for sec in entry.get("sections") or []:
-            if sec.get("secType") == "FUT" and "CME" in (sec.get("exchange") or ""):
-                underlying = entry.get("conid")
-                months = (sec.get("months") or "").split(";")
-                break
-        if underlying:
-            break
-    if not underlying or not months:
-        raise RuntimeError("no CME FUT found for symbol %s" % symbol)
-    # secdef lists months in order, front month first; take the first one.
-    front = None
-    for month in months:
-        month = month.strip()
-        if month:
-            front = month
-            break
-    if not front:
-        raise RuntimeError("no front month found for symbol %s" % symbol)
-    info = ibkr_gateway(
-        "GET", "/iserver/secdef/info?conid=%s&secType=FUT&month=%s&exchange=CME"
-        % (underlying, front))
-    if not isinstance(info, list) or not info:
-        raise RuntimeError("secdef/info returned no contract for %s %s"
-                           % (symbol, front))
-    conid = info[0].get("conid")
-    mult = info[0].get("multiplier")
-    if not conid:
-        raise RuntimeError("secdef/info returned no conid for %s %s"
-                           % (symbol, front))
-    cache[symbol] = (conid, float(mult) if mult else 5.0)
-    return cache[symbol]
+    """Thin adapter: IBKRBroker.resolve_conid (cached on the context)."""
+    return default_broker("ibkr").resolve_conid(ctx, symbol)
 
 
 def place_bitunix_market(ctx, setup):
-    """Bitunix market entry (§5): POST /api/v1/futures/trade/place_order with
-    side = direction, tradeSide OPEN, orderType MARKET, qty = size, and the
-    TP attached via tpPrice/tpStopType MARK_PRICE/tpOrderType MARKET (only if
-    the setup has a target) and the stop via slPrice/slStopType/slOrderType
-    (only if the setup has a stop). Returns the order id."""
-    symbol = setup["symbol"]
-    direction = (setup.get("direction") or "long").lower()
-    data = {"symbol": symbol,
-            "side": "BUY" if direction == "long" else "SELL",
-            "tradeSide": "OPEN", "orderType": "MARKET",
-            "qty": str(setup.get("size"))}
-    if setup.get("target") is not None:
-        data["tpPrice"] = str(setup["target"])
-        data["tpStopType"] = "MARK_PRICE"
-        data["tpOrderType"] = "MARKET"
-    stop = setup.get("stop")
-    if stop not in (None, "none"):
-        data["slPrice"] = str(stop)
-        data["slStopType"] = "MARK_PRICE"
-        data["slOrderType"] = "MARKET"
-    desc = ("place market order: %s %s %s, TP %s, stop %s"
-            % (data["side"], setup.get("size"), symbol,
-               setup.get("target"), stop))
-    if ctx.dry_run:
-        ctx.would(setup["id"], desc)
-        return "dry-run-order"
-    resp = bitunix_signer("POST", "/api/v1/futures/trade/place_order", data=data)
-    data_out = resp.get("data") if isinstance(resp, dict) else None
-    oid = (data_out or {}).get("orderId") if isinstance(data_out, dict) else None
-    if not oid:
-        raise RuntimeError("place_order returned no orderId: %s"
-                           % json.dumps(resp)[:300])
-    return str(oid)
+    """Thin adapter: BitunixBroker.place_market (§5)."""
+    return venue_broker(ctx, "bitunix").place_market(ctx, setup)
 
 
-def place_bitunix_limit(ctx, setup):
-    """Bitunix limit entry (§5): POST /api/v1/futures/trade/place_order with
-    orderType LIMIT, price = limit_price, effect GTC, TP via the tpPrice
-    fields (only if the setup has a target), stop via slPrice fields (only
-    if the setup has a stop). Returns the order id."""
-    symbol = setup["symbol"]
-    direction = (setup.get("direction") or "long").lower()
-    data = {"symbol": symbol,
-            "side": "BUY" if direction == "long" else "SELL",
-            "tradeSide": "OPEN", "orderType": "LIMIT",
-            "price": str(setup["limit_price"]), "qty": str(setup.get("size")),
-            "effect": "GTC"}
-    if setup.get("target") is not None:
-        data["tpPrice"] = str(setup["target"])
-        data["tpStopType"] = "MARK_PRICE"
-        data["tpOrderType"] = "MARKET"
-    stop = setup.get("stop")
-    if stop not in (None, "none"):
-        data["slPrice"] = str(stop)
-        data["slStopType"] = "MARK_PRICE"
-        data["slOrderType"] = "MARKET"
-    desc = ("place limit order: %s %s %s @ %s GTC, TP %s, stop %s"
-            % (data["side"], setup.get("size"), symbol,
-               setup["limit_price"], setup.get("target"), stop))
-    if ctx.dry_run:
-        ctx.would(setup["id"], desc)
-        return "dry-run-order"
-    resp = bitunix_signer("POST", "/api/v1/futures/trade/place_order", data=data)
-    data_out = resp.get("data") if isinstance(resp, dict) else None
-    oid = (data_out or {}).get("orderId") if isinstance(data_out, dict) else None
-    if not oid:
-        raise RuntimeError("place_order returned no orderId: %s"
-                           % json.dumps(resp)[:300])
-    return str(oid)
+def place_bitunix_limit(ctx, setup, price):
+    """Thin adapter: BitunixBroker.place_limit (§5). `price` is required
+    (no default; Dec 9)."""
+    return venue_broker(ctx, "bitunix").place_limit(ctx, setup, price)
 
 
 def close_ibkr_market(ctx, setup, account_id):
-    """IBKR market close on exit (§4, §6): a market order on the closing
-    side for the position qty. Returns the close order id."""
-    symbol = setup["symbol"]
-    direction = (setup.get("direction") or "long").lower()
-    size = setup.get("size", 1)
-    conid, _mult = resolve_ibkr_conid(ctx, symbol)
-    coid = "%s-close" % setup["id"]
-    order = {"conid": conid, "orderType": "MKT",
-             "side": closing_side(direction), "tif": "DAY",
-             "quantity": size, "cOID": coid}
-    desc = ("close position: market %s %s %s (conid %s)"
-            % (closing_side(direction), size, symbol, conid))
-    if ctx.dry_run:
-        ctx.would(setup["id"], desc)
-        return "dry-run-close"
-    resp = ibkr_gateway_post_with_reply(
-        "/iserver/account/%s/orders" % account_id, {"orders": [order]})
-    oid = None
-    if isinstance(resp, list):
-        for o in resp:
-            oid = o.get("order_id") or o.get("orderId") or oid
-    elif isinstance(resp, dict):
-        oid = resp.get("order_id") or resp.get("orderId")
-    if not oid:
-        raise RuntimeError("close order returned no order id: %s"
-                           % json.dumps(resp)[:300])
-    return str(oid)
+    """Thin adapter: IBKRBroker.close_market."""
+    if account_id is not None and getattr(ctx, "account_id", None) is None:
+        ctx.account_id = account_id
+    return venue_broker(ctx, "ibkr").close_market(ctx, setup, None, None)
 
 
 def close_bitunix_market(ctx, setup, position_id, qty):
-    """Bitunix market close on exit (§5): POST place_order with side = the
-    POSITION side, tradeSide CLOSE, orderType MARKET, qty, positionId.
-    Returns the close order id."""
-    symbol = setup["symbol"]
-    direction = (setup.get("direction") or "long").lower()
-    data = {"symbol": symbol, "side": position_side(direction),
-            "tradeSide": "CLOSE", "orderType": "MARKET",
-            "qty": str(qty), "positionId": str(position_id)}
-    desc = ("close position: market close %s %s (position side %s, "
-            "positionId %s)" % (qty, symbol, data["side"], position_id))
-    if ctx.dry_run:
-        ctx.would(setup["id"], desc)
-        return "dry-run-close"
-    resp = bitunix_signer("POST", "/api/v1/futures/trade/place_order", data=data)
-    data_out = resp.get("data") if isinstance(resp, dict) else None
-    oid = (data_out or {}).get("orderId") if isinstance(data_out, dict) else None
-    if not oid:
-        raise RuntimeError("close order returned no orderId: %s"
-                           % json.dumps(resp)[:300])
-    return str(oid)
+    """Thin adapter: BitunixBroker.close_market (§5)."""
+    return venue_broker(ctx, "bitunix").close_market(ctx, setup,
+                                                     position_id, qty)
 
 
 def cancel_ibkr_order(ctx, setup, account_id, order_id, reason):
-    """Cancel an IBKR order: DELETE /iserver/account/{accountId}/order/{orderId}
-    (§6 fill detection). Verify by re-reading the order status."""
-    desc = "cancel order %s (%s)" % (order_id, reason)
-    if ctx.dry_run:
-        ctx.would(setup["id"], desc)
-        return
-    ibkr_gateway("DELETE", "/iserver/account/%s/order/%s" % (account_id, order_id))
-    st = ibkr_order_status(order_id)
-    status = (st.get("status") or st.get("order_status") or "").lower()
-    if status not in ("cancelled", "canceled", "cancelled."):
-        raise RuntimeError("cancel did not take: order %s status %s"
-                           % (order_id, st.get("status")))
+    """Thin adapter: IBKRBroker.cancel_order."""
+    if account_id is not None and getattr(ctx, "account_id", None) is None:
+        ctx.account_id = account_id
+    venue_broker(ctx, "ibkr").cancel_order(ctx, setup, order_id, reason)
 
 
 def cancel_bitunix_order(ctx, setup, order_id, reason):
-    """Cancel a Bitunix order: POST /api/v1/futures/trade/cancel_orders
-    (§5). Verify by re-reading the order detail (status must be CANCELED)."""
-    desc = "cancel order %s (%s)" % (order_id, reason)
-    if ctx.dry_run:
-        ctx.would(setup["id"], desc)
-        return
-    bitunix_signer("POST", "/api/v1/futures/trade/cancel_orders",
-                   data={"symbol": setup["symbol"],
-                         "orderList": [{"orderId": str(order_id)}]})
-    detail = bitunix_order_detail(order_id)
-    if (detail.get("status") or "") != "CANCELED":
-        raise RuntimeError("cancel did not take: order %s status %s"
-                           % (order_id, detail.get("status")))
+    """Thin adapter: BitunixBroker.cancel_order (§5)."""
+    venue_broker(ctx, "bitunix").cancel_order(ctx, setup, order_id, reason)
 
 
 def cancel_ibkr_tp(ctx, setup, account_id):
-    """Cancel the TP order on an exit (§4 exit flow). The TP is a standalone
-    order (bracket child); cancel it before closing at market so it cannot
-    open the opposite position. No-op if there is no TP order id."""
-    tp_id = setup.get("tp_order_id")
-    if not tp_id:
-        return
-    cancel_ibkr_order(ctx, setup, account_id, tp_id, "TP cancel on exit")
+    """Thin adapter: IBKRBroker.cancel_tpsl (the TP bracket child)."""
+    if account_id is not None and getattr(ctx, "account_id", None) is None:
+        ctx.account_id = account_id
+    venue_broker(ctx, "ibkr").cancel_tpsl(ctx, setup)
 
 
 def cancel_bitunix_tpsl(ctx, setup):
-    """Cancel the pending TP/SL order on a Bitunix exit (§5). The TP is bound
-    to the position, so this is a safety net and is expected to be a no-op
-    once the position closes; the script still calls it first."""
-    symbol = setup["symbol"]
-    pending = bitunix_pending_tpsl(symbol)
-    for o in pending:
-        oid = o.get("orderId")
-        if oid:
-            cancel_bitunix_order(ctx, setup, oid, "TP/SL cancel on exit")
+    """Thin adapter: BitunixBroker.cancel_tpsl (§5)."""
+    venue_broker(ctx, "bitunix").cancel_tpsl(ctx, setup)
 
 
 # --- Setup processing ------------------------------------------------------
 
-def seed_exit_watermark(setup, checker_out):
-    """Seed the exit watermark to the open of the last closed bar on the exit
-    timeframe at entry/fill time (§4 Watermark). Returns the seeded value."""
+def set_exit_watermark(setup, checker_out):
+    """Set the exit watermark to the open of the last closed bar on the
+    exit timeframe (§4 Watermark). Returns the new value, or None when
+    the checker returned no exit watermark. One function for both uses
+    (the old seed_exit_watermark and advance_exit_watermark had
+    byte-identical bodies): seeded once at entry/fill time, and
+    advanced after every run where an in_trade setup's exit is
+    evaluated and does NOT fire — see the comment at those call sites
+    for why the advance matters (Nov 27: raising an exit level without
+    re-seeding would have closed three positions on the next run, so
+    the watermark must already sit past the bars the new level would
+    have fired on). The checker reports the exit bar's open in
+    exit_bar_utc, or the newest closed bar on the exit timeframe in
+    the watermark block. The value is normalized to the checker's
+    watermark format (ISO with Z). The monitor persists the change via
+    the save_setup branch (watermarks is not None). Blind-window
+    behavior is preserved: the watermark sits at the last bar the
+    checker evaluated, so bars that closed while blind are still in
+    the walk when it comes back (bounded by the checker's 10-bar
+    fetch)."""
     exit_tf = ((setup.get("exit") or {}).get("timeframe")
                or setup.get("timeframe") or "30m").lower()
     # The checker reports the exit bar's open in exit_bar_utc, or the
@@ -1347,36 +1223,6 @@ def seed_exit_watermark(setup, checker_out):
     if not newest:
         return None
     # Normalize to the checker's watermark format (ISO with Z).
-    if "T" not in newest:
-        newest = newest.replace(" ", "T") + "Z"
-    setup.setdefault("watermarks", {})[exit_tf] = newest
-    return newest
-
-
-def advance_exit_watermark(setup, checker_out):
-    """Advance the exit watermark to the open of the last closed bar on the
-    exit timeframe (Nov 27). Mirrors seed_exit_watermark, which does
-    this once at entry; this runs after every run where an in_trade setup's
-    exit is evaluated and does NOT fire, so the missed-bars walk covers
-    only bars that closed after the last evaluation. After this, changing
-    an exit level is safe by construction: a raised level is never
-    evaluated against an old post-entry bar, because the watermark has
-    already advanced past it. Only advances when the checker actually
-    returned an exit watermark; returns the new value, or None. The
-    monitor persists the change via the save_setup branch (watermarks is
-    not None). Blind-window behavior is preserved: the watermark sits at
-    the last bar the checker evaluated, so bars that closed while blind
-    are still in the walk when it comes back (bounded by the checker's
-    10-bar fetch)."""
-    exit_tf = ((setup.get("exit") or {}).get("timeframe")
-               or setup.get("timeframe") or "30m").lower()
-    wm = checker_out.get("watermark") or {}
-    exit_wm = wm.get("exit") or {}
-    newest = exit_wm.get("newest_open_utc")
-    if not newest:
-        newest = checker_out.get("exit_bar_utc")
-    if not newest:
-        return None
     if "T" not in newest:
         newest = newest.replace(" ", "T") + "Z"
     setup.setdefault("watermarks", {})[exit_tf] = newest
@@ -1406,7 +1252,7 @@ def placement_guard_passes(setup, checker_out):
     target = setup.get("target")
     if target is None:
         return True, current
-    direction = (setup.get("direction") or "long").lower()
+    direction = direction_of(setup)
     if direction == "long" and current >= target:
         return False, current
     if direction == "short" and current <= target:
@@ -1426,13 +1272,13 @@ def check_idempotency(ctx, setup):
     position already exists, treat entry as placed. Returns True if a
     duplicate exists."""
     venue = setup["venue"]
+    brk = broker_for_setup(ctx, setup)
     oid = setup.get("order_id")
     pid = setup.get("position_id")
     if venue == "ibkr":
-        if ctx.account_id is None:
-            ctx.account_id = ibkr_account_id()
+        ctx.ibkr_account()
         if oid:
-            st = ibkr_order_status(oid)
+            st = brk.order_detail(oid)
             status = (st.get("status") or "").lower()
             if status in ("submitted", "presubmitted", "filled",
                           "partiallyfilled"):
@@ -1442,12 +1288,11 @@ def check_idempotency(ctx, setup):
         # order_id is the identifier here.
         return False
     # Bitunix: the setup's own order, or its own position by position_id.
-    if pid:
-        for p in bitunix_positions(setup["symbol"]):
-            if str(p.get("positionId")) == str(pid):
-                return True
+    if pid and find_by_position_id(
+            brk.positions(setup["symbol"]), pid) is not None:
+        return True
     if oid:
-        detail = bitunix_order_detail(oid)
+        detail = brk.order_detail(oid)
         if (detail.get("status") or "") in ("NEW_", "PART_FILLED", "FILLED"):
             return True
     return False
@@ -1474,42 +1319,18 @@ def pairing_check(ctx, setup, checker_out):
 
 
 def _bitunix_position_matches(setup, p):
-    """True if position dict p matches this setup (side + qty). A position
-    with no `side` field is not filtered on side (match on qty only). Used
-    both for the entry fill read and the in-trade self-healing adoption."""
-    if not isinstance(p, dict):
-        return False
-    direction = (setup.get("direction") or "long").lower()
-    want_side = "BUY" if direction == "long" else "SELL"
-    pside = p.get("side")
-    if pside is not None and (pside or "").upper() != want_side:
-        return False
-    size = setup.get("size")
-    if size is not None and p.get("qty") is not None:
-        try:
-            if abs(float(p["qty"]) - float(size)) > 1e-9:
-                return False
-        except (TypeError, ValueError):
-            return False
-    return True
+    """Thin adapter: BitunixBroker.position_matches (side + qty)."""
+    return default_broker("bitunix").position_matches(setup, p)
 
 
 def _find_bitunix_position_for_entry(setup):
-    """Find the position an entry order just opened: query
-    get_pending_positions for the symbol and match by side + qty. Returns
-    the position dict, or None if zero or more than one position matches
-    (ambiguous: do not guess)."""
-    try:
-        positions = bitunix_positions(setup["symbol"])
-    except RuntimeError:
-        return None
-    matches = [p for p in positions if _bitunix_position_matches(setup, p)]
-    if len(matches) == 1:
-        return matches[0]
-    return None
+    """Thin adapter: BitunixBroker.find_position_for_entry (side + qty,
+    never positions[0])."""
+    return default_broker("bitunix").find_position_for_entry(setup)
 
 
-def record_entry_fill(ctx, setup, venue, entry_id, guard_price):
+def record_entry_fill(ctx, setup, venue, entry_id, guard_price,
+                      read_in_dry_run=False):
     """Record the actual fill as entry_price (bug 1) and, for Bitunix, the
     positionId (bug 2a) and the position's actual leverage/margin mode
     (Nov 26, for the live-block header). Mutates the setup dict.
@@ -1523,10 +1344,14 @@ def record_entry_fill(ctx, setup, venue, entry_id, guard_price):
     set entry_price_unverified: true so a later run can correct it (the
     in-trade check does that correction). In dry-run, log the WOULD action
     and keep the guard price with the unverified marker (no real order
-    exists to read)."""
+    exists to read), unless `read_in_dry_run` is set: a limit fill's
+    order was placed at creation (a real order id), so the fill IS
+    readable in dry-run, and detect_limit_fill passes True to keep
+    reading it (a trigger entry's dry-run order id is fake, so
+    do_entry leaves it False)."""
     sid = setup["id"]
     setup["entry_price"] = guard_price
-    if ctx.dry_run:
+    if ctx.dry_run and not read_in_dry_run:
         if venue == "bitunix":
             ctx.would(sid, "read the fill (avgOpenPrice) and record it as "
                            "entry_price, and record the positionId")
@@ -1535,8 +1360,9 @@ def record_entry_fill(ctx, setup, venue, entry_id, guard_price):
                            "entry order status and record it as entry_price")
         setup["entry_price_unverified"] = True
         return
+    brk = broker_for_setup(ctx, setup)
     if venue == "bitunix":
-        pos = _find_bitunix_position_for_entry(setup)
+        pos = brk.find_position_for_entry(setup)
         if pos is not None:
             avg = pos.get("avgOpenPrice")
             if avg is not None:
@@ -1561,7 +1387,7 @@ def record_entry_fill(ctx, setup, venue, entry_id, guard_price):
                     "entry_price is the guard price (unverified)" % sid)
     else:
         try:
-            st = ibkr_order_status(entry_id)
+            st = brk.order_detail(entry_id)
         except RuntimeError as e:
             st = None
             ctx.log("%s: could not read the entry order status: %s" % (sid, e))
@@ -1578,19 +1404,66 @@ def record_entry_fill(ctx, setup, venue, entry_id, guard_price):
                     "guard price (unverified)" % sid)
 
 
-def do_entry(ctx, setup, checker_out):
-    """The entry flow (§4 Entry flow), on `trigger`. Returns the new status
-    ('in_trade' on success, 'trigger_retry' on a retryable failure,
-    'trigger_failed' after the 3rd failure, or 'watching' when the entry was
-    skipped without consuming a retry attempt). Raises SetupError on an
-    ambiguous state (the setup is left unchanged)."""
+def detect_limit_fill(ctx, setup, oid, checker_out, label):
+    """Shared fill detection for limit and line-limit entries (Dec 9
+    refactor, item 2). The caller has already confirmed the order
+    status is FILLED (Bitunix) / filled (IBKR). Records the actual
+    fill via record_entry_fill, so a limit fill writes the same fields
+    as a trigger entry: the position matched by side + qty (never
+    positions[0]), its positionId, and its actual leverage/margin
+    mode, so the LIVE header is the same however the trade was
+    entered. A fill that cannot be read keeps the guard price
+    (close, else now_price) with the entry_price_unverified marker
+    instead of raising, matching record_entry_fill. Then seeds the
+    exit watermark, counts the cap slot, and returns "in_trade".
+    `label` is the fill phrase for the main-chat note, e.g. "limit"
+    or "line-limit". Does NOT set setup["status"] directly (the IBKR
+    limit fill used to); the caller returns "in_trade" and the run
+    loop persists it. Passes read_in_dry_run=True: a limit fill's
+    order was placed at creation (a real order id), so the fill is
+    readable in dry-run and the dry-run LIVE block keeps showing the
+    actual fill price."""
+    venue = setup["venue"]
+    sid = setup["id"]
+    guard_price = checker_out.get("close") or checker_out.get("now_price")
+    record_entry_fill(ctx, setup, venue, oid, guard_price,
+                      read_in_dry_run=True)
+    fill = setup.get("entry_price")
+    set_exit_watermark(setup, checker_out)
+    ctx.in_trade_count[venue] += 1
+    # No event line: the fill renders as a LIVE block on this run
+    # (added by the main loop from the status change). The main-chat
+    # one-liner is kept.
+    ctx.main_notes.append("%s %s filled @ %s" % (sid, label, fill))
+    return "in_trade"
+
+
+def run_entry_guards(ctx, setup, checker_out, check_market_close=False):
+    """Shared entry guards (§4 entry flow steps 1, 2, 4, 5, 6), used by
+    do_entry and both limit placement paths (Dec 9 refactor, item 1).
+    Returns (early_status, current): the status to return early when a
+    guard stops the entry ("in_trade" on idempotency, "watching" on a
+    pairing refusal, cap, or market-close trigger, "closed_past_target"
+    on the placement guard), or (None, current) when all guards pass
+    and the caller should place the order. `current` is the
+    placement-guard price (now_price, else close); it is None until
+    the placement guard has run, and the caller passes it to
+    record_placement_failure for the SKIP/ERROR items. The
+    market-close guard runs only when `check_market_close` is set
+    (do_entry; limit placements have no trigger event to be at market
+    close). The account-state check (Bitunix only) runs last,
+    immediately before placement, so a new position takes the setup's
+    declared leverage/margin mode or the 5x Cross default. A guard
+    failure here is the same in every flow; any intentional difference
+    between flows is a parameter (check_market_close, the retry status
+    passed to record_placement_failure), never a quiet divergence."""
     venue = setup["venue"]
     sid = setup["id"]
     # 1. Idempotency first.
     if check_idempotency(ctx, setup):
         ctx.log("%s: order/position already exists (idempotency); treating "
                 "entry as placed" % sid)
-        return "in_trade"
+        return "in_trade", None
     # 2. Pairing check (no-op for price/market entries).
     if not pairing_check(ctx, setup, checker_out):
         # ERROR, not an event line: the setup cannot arm (chart_feed/
@@ -1602,9 +1475,11 @@ def do_entry(ctx, setup, checker_out):
                       "not arming",
                       checker_out.get("now_price"))
         ctx.main_notes.append("%s pairing refused; not arming" % sid)
-        return "watching"
+        return "watching", None
     # 3. Market-close trigger (IBKR only; settlement exception gated).
-    if checker_out.get("market_close_trigger"):
+    #    Trigger entries only (do_entry); a limit placement has no
+    #    trigger event to be at market close.
+    if check_market_close and checker_out.get("market_close_trigger"):
         if checker_out.get("evaluated_on_settlement") and SETTLEMENT_EXCEPTION_ACTIVE:
             pass  # settlement exception: the market is still open, proceed
         else:
@@ -1619,7 +1494,7 @@ def do_entry(ctx, setup, checker_out):
             ctx.main_notes.append("%s triggered at market close; manual entry"
                                   % sid)
             advance_watermark(setup, checker_out)
-            return "watching"
+            return "watching", None
     # 4. Placement guard.
     passes, current = placement_guard_passes(setup, checker_out)
     if not passes:
@@ -1631,7 +1506,7 @@ def do_entry(ctx, setup, checker_out):
         ctx.main_notes.append("%s past target; closed" % sid)
         ctx.log("%s past target at placement guard (now %s, target %s)"
                 % (sid, current, setup.get("target")))
-        return "closed_past_target"
+        return "closed_past_target", current
     # 5. Position cap (10 per venue, count-based).
     if ctx.in_trade_count[venue] >= MAX_POSITIONS_PER_VENUE:
         # SKIP, not an event line: the cap skip renders in the SKIP
@@ -1645,240 +1520,93 @@ def do_entry(ctx, setup, checker_out):
         ctx.log("%s entry skipped: %s at cap (%d/%d)"
                 % (sid, venue, ctx.in_trade_count[venue],
                    MAX_POSITIONS_PER_VENUE))
-        return "watching"
-    # 6. Account state (Bitunix only: leverage/margin mode, set-if-differ).
-    if venue == "bitunix":
-        ensure_bitunix_account(ctx, setup)
-    # 7. Place the order.
-    etype = entry_type(setup)
-    try:
-        if venue == "ibkr":
-            if ctx.account_id is None:
-                ctx.account_id = ibkr_account_id()
-            if etype == "limit":
-                entry_id, tp_id = place_ibkr_bracket(
-                    ctx, setup, ctx.account_id, "LMT", setup["limit_price"])
-            else:
-                entry_id, tp_id = place_ibkr_bracket(
-                    ctx, setup, ctx.account_id, "MKT", None)
-        else:
-            if etype == "limit":
-                entry_id = place_bitunix_limit(ctx, setup)
-                tp_id = None
-            else:
-                entry_id = place_bitunix_market(ctx, setup)
-                tp_id = None
-    except (RuntimeError, SetupError) as e:
-        # Placement failure: increment attempts, record the error, retry.
-        attempts = setup.get("entry_attempts", 0) + 1
-        setup["entry_attempts"] = attempts
-        setup["last_entry_error"] = str(e)[:300]
-        setup["last_entry_attempt"] = attempts
-        next_step = ("retrying next run" if attempts < MAX_ENTRY_ATTEMPTS
-                     else "giving up; re-arm to retry")
-        ctx.main_notes.append("%s entry failed (attempt %d of %d)"
-                              % (sid, attempts, MAX_ENTRY_ATTEMPTS))
-        if attempts >= MAX_ENTRY_ATTEMPTS:
-            # Terminal: SKIP only (Reason: the failure, short form). No
-            # event line and no ERROR item: SKIP already carries it.
-            collect_skip(ctx, setup,
-                         "Entry failed: %s" % str(e)[:100], current)
-            return "trigger_failed"
-        # Retryable: ERROR. The setup is trigger_retry (not watching), so
-        # it is in no state line; the ERROR item is its only presence.
-        collect_error(ctx, setup,
-                      "Entry failed (attempt %d of %d): %s, %s"
-                      % (attempts, MAX_ENTRY_ATTEMPTS, str(e)[:100],
-                         next_step),
-                      current)
-        return "trigger_retry"
-    # 8. Success: record ids, the actual fill as entry_price, seed the exit
-    # watermark, go in_trade.
-    setup["order_id"] = entry_id
-    if tp_id:
-        setup["tp_order_id"] = tp_id
-    guard_price = checker_out.get("close") or checker_out.get("now_price")
-    record_entry_fill(ctx, setup, venue, entry_id, guard_price)
-    setup["entry_attempts"] = 0
-    seeded = seed_exit_watermark(setup, checker_out)
-    advance_watermark(setup, checker_out)
-    if ctx.dry_run and seeded:
-        ctx.would(sid, "seed the exit watermark to %s" % seeded)
-    ctx.in_trade_count[venue] += 1
-    # No event line: an entry renders as a LIVE block on the entry run
-    # (added by the main loop from the status change). The main-chat
-    # one-liner is kept.
-    ctx.main_notes.append("%s entered %s %s" % (sid, setup.get("direction"),
-                                                setup.get("symbol")))
-    return "in_trade"
+        return "watching", current
+    # 6. Account state, through the Broker (Bitunix: leverage/margin
+    #    mode, set-if-differ, 5x Cross default; IBKR: the paper-account
+    #    readiness check, i.e. the account id, already resolved by the
+    #    idempotency check, so no extra gateway call).
+    broker_for_setup(ctx, setup).ensure_account(ctx, setup)
+    return None, current
+
+
+def record_placement_failure(ctx, setup, err, label, retry_status,
+                             current=None):
+    """Shared placement-failure accounting (§4 Retry), used by do_entry
+    and both limit placement paths (Dec 9 refactor, item 1). Increments
+    entry_attempts, records last_entry_error and last_entry_attempt
+    (the last was previously only set by do_entry; now uniform), and
+    reports the failure: SKIP "Entry failed: ..." after the 3rd
+    failure (returns "trigger_failed"), else an ERROR item (returns
+    `retry_status`: "trigger_retry" for a trigger entry, "watching"
+    for a limit placement, where no order was placed so the setup is
+    not in WAIT). `label` is the failure phrase used in the main-chat
+    note and the ERROR text, e.g. "entry", "limit placement",
+    "line-limit placement" (capitalized for the ERROR text).
+    `current` is the placement-guard price; do_entry passes it, the
+    limit flows pass None (their SKIP/ERROR items carry no Current,
+    as before). Returns the status the caller should return."""
+    sid = setup["id"]
+    attempts = setup.get("entry_attempts", 0) + 1
+    setup["entry_attempts"] = attempts
+    setup["last_entry_error"] = str(err)[:300]
+    setup["last_entry_attempt"] = attempts
+    next_step = ("retrying next run" if attempts < MAX_ENTRY_ATTEMPTS
+                 else "giving up; re-arm to retry")
+    ctx.main_notes.append("%s %s failed (attempt %d of %d)"
+                          % (sid, label, attempts, MAX_ENTRY_ATTEMPTS))
+    if attempts >= MAX_ENTRY_ATTEMPTS:
+        # Terminal: SKIP only (Reason: the failure, short form). No
+        # event line and no ERROR item: SKIP already carries it.
+        collect_skip(ctx, setup,
+                     "Entry failed: %s" % str(err)[:100], current)
+        return "trigger_failed"
+    # Retryable: ERROR. The ERROR item is the setup's only report
+    # presence for this run (a trigger_retry setup is in no state
+    # line; a limit placement has no order yet, so it is not in WAIT).
+    collect_error(ctx, setup,
+                  "%s failed (attempt %d of %d): %s, %s"
+                  % (label.capitalize(), attempts, MAX_ENTRY_ATTEMPTS,
+                     str(err)[:100], next_step),
+                  current)
+    return retry_status
+
+
+def split_entry_result(result):
+    """Normalize a Broker placement result to (entry_order_id,
+    tp_order_id). A Bitunix placement returns the order id (the TP/SL
+    rides on the order); an IBKR bracket returns (entry_id, tp_id)
+    because the TP is a separate bracket child."""
+    if isinstance(result, tuple):
+        return result[0], result[1]
+    return result, None
+
+
+def do_entry(ctx, setup, checker_out):
+    """Thin adapter (Dec 10 Entry abstraction): the close-trigger market
+    entry now lives in lib/entry.py TriggerEntry.place. Returns the new
+    status; raises SetupError for a limit entry reaching the market
+    path."""
+    return entry.TriggerEntry().place(ctx, setup, checker_out)
 
 
 def ensure_bitunix_account(ctx, setup):
-    """Bitunix account state (§5, §4 step 6): read leverage and margin mode,
-    set only the values that differ. The effective leverage is the setup's
-    declared `leverage` when present, otherwise the global default from
-    `hidden_files/bitunix-defaults.json` (Nov 26); the effective
-    margin mode is the setup's declared `margin_mode` when present,
-    otherwise the default. Setup-level always wins, per field. If neither
-    the setup nor the defaults declare a value, nothing is set (the
-    account keeps whatever it has). If a set fails because a position is
-    open on the symbol, proceed with the account's current values and note
-    the mismatch rather than failing the entry. Any other set failure is an
-    entry failure. Applies at entry time only, for new positions; it never
-    touches a live position's leverage for the default."""
-    symbol = setup["symbol"]
-    # Effective values: setup-declared wins per field, else the global
-    # default. A missing/unparseable defaults file means no default.
-    defaults = getattr(ctx, "bitunix_defaults", None) or {}
-    want_lev = setup.get("leverage")
-    if want_lev is None:
-        want_lev = defaults.get("leverage")
-    want_mode = setup.get("margin_mode")
-    if want_mode is None:
-        want_mode = defaults.get("margin_mode")
-    try:
-        cur = bitunix_signer(
-            "GET", "/api/v1/futures/account/get_leverage_margin_mode",
-            params={"symbol": symbol, "marginCoin": "USDT"})
-    except RuntimeError as e:
-        raise SetupError("could not read leverage/margin mode: %s" % e)
-    data = cur.get("data") if isinstance(cur, dict) else None
-    if not isinstance(data, dict):
-        raise SetupError("leverage/margin mode returned unexpected shape")
-    # Nothing to set unless the setup or the defaults declare a value.
-    if want_lev is None and want_mode is None:
-        return
-    if want_mode is not None and data.get("marginMode") != want_mode:
-        try:
-            bitunix_signer("POST", "/api/v1/futures/account/change_margin_mode",
-                           data={"marginMode": want_mode, "symbol": symbol,
-                                 "marginCoin": "USDT"})
-        except RuntimeError as e:
-            if "position" in str(e).lower() or "order" in str(e).lower():
-                ctx.log("%s: margin mode set failed (position/order open); "
-                        "proceeding with current values" % setup["id"])
-            else:
-                raise SetupError("margin mode set failed: %s" % e)
-    if want_lev is not None and data.get("leverage") != want_lev:
-        try:
-            bitunix_signer("POST", "/api/v1/futures/account/change_leverage",
-                           data={"symbol": symbol, "leverage": want_lev,
-                                 "marginCoin": "USDT"})
-        except RuntimeError as e:
-            if "position" in str(e).lower() or "order" in str(e).lower():
-                ctx.log("%s: leverage set failed (position/order open); "
-                        "proceeding with current values" % setup["id"])
-            else:
-                raise SetupError("leverage set failed: %s" % e)
+    """Thin adapter: BitunixBroker.ensure_account (§5, §4 step 6):
+    setup-level leverage/margin mode wins per field, else the global 5x
+    Cross default; neither -> nothing set."""
+    venue_broker(ctx, "bitunix").ensure_account(ctx, setup)
 
 
 def process_limit_watching(ctx, setup):
-    """Limit-entry setup in `watching` (§4 Limit entry flow): check the order
-    status each run. Filled -> in_trade (record fill price, seed watermark).
-    Still open -> waiting (reported, never re-place). Cancelled/rejected ->
-    trigger_failed, no auto-retry. No order_id -> place it (retry path, up to
-    3 attempts). Returns the new status."""
-    venue = setup["venue"]
-    sid = setup["id"]
-    oid = setup.get("order_id")
-    if not oid:
-        # Retry path: creation-time placement failed. Place it now.
-        try:
-            if venue == "ibkr":
-                if ctx.account_id is None:
-                    ctx.account_id = ibkr_account_id()
-                entry_id, tp_id = place_ibkr_bracket(
-                    ctx, setup, ctx.account_id, "LMT", setup["limit_price"])
-            else:
-                entry_id = place_bitunix_limit(ctx, setup)
-                tp_id = None
-        except (RuntimeError, SetupError) as e:
-            attempts = setup.get("entry_attempts", 0) + 1
-            setup["entry_attempts"] = attempts
-            setup["last_entry_error"] = str(e)[:300]
-            next_step = ("retrying next run" if attempts < MAX_ENTRY_ATTEMPTS
-                         else "giving up; re-arm to retry")
-            ctx.main_notes.append("%s limit placement failed (attempt %d of %d)"
-                                  % (sid, attempts, MAX_ENTRY_ATTEMPTS))
-            if attempts >= MAX_ENTRY_ATTEMPTS:
-                # Terminal: SKIP (like a terminal market entry failure).
-                collect_skip(ctx, setup,
-                             "Entry failed: %s" % str(e)[:100])
-                return "trigger_failed"
-            # Retryable: ERROR. No order was placed, so the setup is not
-            # in WAIT (the limit WAIT branch requires an order_id).
-            collect_error(ctx, setup,
-                          "Limit placement failed (attempt %d of %d): %s, %s"
-                          % (attempts, MAX_ENTRY_ATTEMPTS, str(e)[:100],
-                             next_step))
-            return "watching"
-        setup["order_id"] = entry_id
-        if tp_id:
-            setup["tp_order_id"] = tp_id
-        setup["entry_attempts"] = 0
-        # No event line: the setup renders as a WAIT block. The main-chat
-        # one-liner is kept.
-        ctx.main_notes.append("%s limit order placed @ %s"
-                              % (sid, setup["limit_price"]))
-        return "watching"
-    # Fill detection.
-    if venue == "ibkr":
-        if ctx.account_id is None:
-            ctx.account_id = ibkr_account_id()
-        st = ibkr_order_status(oid)
-        status = (st.get("status") or "").lower()
-        if status == "filled":
-            fill = st.get("average_price")
-            if fill is None:
-                raise SetupError("filled order %s has no average_price" % oid)
-            setup["entry_price"] = fill
-            setup["status"] = "in_trade"
-            # Seed the exit watermark from the checker's exit bar.
-            checker_out = run_checker_cached(ctx, venue, sid)
-            seed_exit_watermark(setup, checker_out)
-            ctx.in_trade_count[venue] += 1
-            # No event line: the fill renders as a LIVE block on this run
-            # (added by the main loop from the status change). The
-            # main-chat one-liner is kept.
-            ctx.main_notes.append("%s limit filled @ %s" % (sid, fill))
-            return "in_trade"
-        if status in ("cancelled", "canceled", "rejected"):
-            # SKIP: the order is gone on the exchange, no auto-retry.
-            collect_skip(ctx, setup,
-                         "Limit order %s on the exchange; no auto-retry"
-                         % status)
-            ctx.main_notes.append("%s limit order %s" % (sid, status))
-            return "trigger_failed"
-        # Still open (Submitted, PreSubmitted, PartiallyFilled, ...): waiting.
-        return "watching"
-    # Bitunix.
-    detail = bitunix_order_detail(oid)
-    status = detail.get("status") or ""
-    if status == "FILLED":
-        positions = bitunix_positions(setup["symbol"])
-        if not positions:
-            raise SetupError("order %s FILLED but no position found" % oid)
-        fill = positions[0].get("avgOpenPrice")
-        if fill is None:
-            raise SetupError("position has no avgOpenPrice for order %s" % oid)
-        setup["entry_price"] = fill
-        setup["position_id"] = positions[0].get("positionId")
-        checker_out = run_checker_cached(ctx, venue, sid)
-        seed_exit_watermark(setup, checker_out)
-        ctx.in_trade_count[venue] += 1
-        # No event line: the fill renders as a LIVE block on this run
-        # (added by the main loop from the status change). The main-chat
-        # one-liner is kept.
-        ctx.main_notes.append("%s limit filled @ %s" % (sid, fill))
-        return "in_trade"
-    if status == "CANCELED":
-        # SKIP: the order is gone on the exchange, no auto-retry.
-        collect_skip(ctx, setup,
-                     "Limit order cancelled on the exchange; no auto-retry")
-        ctx.main_notes.append("%s limit order cancelled" % sid)
-        return "trigger_failed"
-    # NEW_ / PART_FILLED: still waiting.
-    return "watching"
+    """Thin adapter (Dec 10 Entry abstraction): lib/entry.py
+    PlainLimitEntry.watch."""
+    return entry.PlainLimitEntry().watch(ctx, setup)
+
+
+def process_line_limit_watching(ctx, setup):
+    """Thin adapter (Dec 10 Entry abstraction): lib/entry.py
+    LineLimitEntry.watch (runs the checker, places / adjusts / detects
+    the fill)."""
+    return entry.LineLimitEntry().watch(ctx, setup)
 
 
 def run_checker_cached(ctx, venue, setup_id):
@@ -1898,13 +1626,13 @@ def process_in_trade(ctx, setup):
     ('in_trade', 'closed_exit', 'closed_tp', or 'closed_other')."""
     venue = setup["venue"]
     sid = setup["id"]
-    direction = (setup.get("direction") or "long").lower()
+    direction = direction_of(setup)
     checker_out = run_checker_cached(ctx, venue, sid)
+    brk = broker_for_setup(ctx, setup)
     # 1. Is the position still open?
     if venue == "ibkr":
-        if ctx.account_id is None:
-            ctx.account_id = ibkr_account_id()
-        ledger = ibkr_ledger(ctx.account_id)
+        ctx.ibkr_account()
+        ledger = brk.ledger(ctx)
         try:
             pnl = float(ledger.get("unrealizedpnl") or 0)
         except (TypeError, ValueError):
@@ -1917,7 +1645,7 @@ def process_in_trade(ctx, setup):
             tp_filled = False
             tp_price = None
             if tp_id:
-                st = ibkr_order_status(tp_id)
+                st = brk.order_detail(tp_id)
                 if (st.get("status") or "").lower() == "filled":
                     tp_filled = True
                     tp_price = st.get("average_price")
@@ -1927,7 +1655,7 @@ def process_in_trade(ctx, setup):
             # Check the stop, if one was attached.
             stop_id = setup.get("stop_order_id")
             if stop_id:
-                st = ibkr_order_status(stop_id)
+                st = brk.order_detail(stop_id)
                 if (st.get("status") or "").lower() == "filled":
                     return close_setup(ctx, setup, "closed_other",
                                        st.get("average_price"), checker_out)
@@ -1939,7 +1667,7 @@ def process_in_trade(ctx, setup):
         # the order was not yet Filled when it was read at entry time.
         if setup.get("entry_price_unverified") and setup.get("order_id"):
             try:
-                st = ibkr_order_status(setup["order_id"])
+                st = brk.order_detail(setup["order_id"])
             except RuntimeError:
                 st = None
             if (isinstance(st, dict)
@@ -1952,18 +1680,14 @@ def process_in_trade(ctx, setup):
         # Open: collect for the report and evaluate the exit.
         return evaluate_exit_ibkr(ctx, setup, checker_out, pnl)
     # Bitunix: position gone = closed. Check the position first.
-    positions = bitunix_positions(setup["symbol"])
-    mine = None
-    for p in positions:
-        if str(p.get("positionId")) == str(setup.get("position_id")):
-            mine = p
-            break
+    positions = brk.positions(setup["symbol"])
+    mine = find_by_position_id(positions, setup.get("position_id"))
     if mine is None and setup.get("position_id"):
         # Position gone: it closed. The TP is bound to the position, so a
         # closed position takes its TP order with it. If the TP order is
         # STILL pending while the position is gone, that is contradictory
         # (ambiguous state) — stop and flag it, never guess.
-        pending = bitunix_pending_tpsl(setup["symbol"])
+        pending = brk.pending_tpsl(setup["symbol"])
         target = setup.get("target")
         tp_still_pending = any(
             o.get("tpPrice") is not None and target is not None
@@ -1977,16 +1701,12 @@ def process_in_trade(ctx, setup):
         # realized P&L come from the exchange fill, never the spot close.
         # The spot close misreported four closes in a row (all SL fires).
         try:
-            hist = bitunix_history_positions(setup["symbol"])
+            hist = brk.history_positions(setup["symbol"])
         except RuntimeError as e:
             raise SetupError("could not read history positions for %s: %s; "
                              "close unreconciled, will retry next run"
                              % (setup["symbol"], e))
-        rec = None
-        for p in hist:
-            if str(p.get("positionId")) == str(setup.get("position_id")):
-                rec = p
-                break
+        rec = find_by_position_id(hist, setup.get("position_id"))
         if rec is None:
             raise SetupError(
                 "position %s gone but not in history; cannot reconcile "
@@ -2010,7 +1730,7 @@ def process_in_trade(ctx, setup):
         # error, do not guess.
         if not setup.get("position_id"):
             matches = [p for p in positions
-                       if _bitunix_position_matches(setup, p)]
+                       if brk.position_matches(setup, p)]
             if len(matches) == 1 and matches[0].get("positionId") is not None:
                 mine = matches[0]
                 setup["position_id"] = str(mine["positionId"])
@@ -2034,62 +1754,16 @@ def process_in_trade(ctx, setup):
 
 
 def read_bitunix_close_fill(ctx, setup, close_order_id):
-    """The fill for a monitor-placed market close (Bitunix, Nov 26 fix):
-    prefer the close order's avgPrice (fast), fall back to the history
-    position for the net realizedPNL. Returns (fill, realized_or_None).
-    Raises SetupError if neither is available — the position-gone path
-    reconciles it from history on the next run. Never the spot close."""
-    fill = None
-    try:
-        detail = bitunix_order_detail(close_order_id)
-        if ((detail.get("status") or "") == "FILLED"
-                and detail.get("avgPrice") is not None):
-            fill = float(detail["avgPrice"])
-    except (RuntimeError, ValueError, TypeError):
-        fill = None
-    realized = None
-    if setup.get("position_id"):
-        try:
-            hist = bitunix_history_positions(setup["symbol"])
-            for p in hist:
-                if str(p.get("positionId")) == str(setup.get("position_id")):
-                    if p.get("closePrice") is not None:
-                        fill = float(p["closePrice"])
-                    if p.get("realizedPNL") is not None:
-                        realized = round(float(p["realizedPNL"]), 2)
-                    break
-        except (RuntimeError, ValueError, TypeError):
-            pass
-    if fill is None:
-        raise SetupError("could not read the fill for close order %s; "
-                         "will reconcile from history next run"
-                         % close_order_id)
-    return fill, realized
+    """Thin adapter: BitunixBroker.read_close_fill -> (fill, realized)."""
+    return venue_broker(ctx, "bitunix").read_close_fill(ctx, setup,
+                                                        close_order_id)
 
 
 def read_ibkr_close_fill(ctx, close_order_id, attempts=3):
-    """The fill for a monitor-placed market close (IBKR, Nov 26 fix): the
-    close order's average_price, retried briefly for the fill to land.
-    Raises SetupError if the order never reads FILLED — never the spot
-    close."""
-    last = None
-    for _ in range(attempts):
-        try:
-            st = ibkr_order_status(close_order_id)
-        except RuntimeError as e:
-            last = str(e)
-            time.sleep(1)
-            continue
-        if (st.get("status") or "").lower() == "filled":
-            avg = st.get("average_price")
-            if avg is not None:
-                return float(avg)
-            last = "FILLED but no average_price"
-        else:
-            last = "status %s" % (st.get("status") or st.get("order_status"))
-        time.sleep(1)
-    raise SetupError("could not read the fill for close order %s (%s); "
-                     "will reconcile next run" % (close_order_id, last))
+    """Thin adapter: IBKRBroker.read_close_fill -> fill (attempts=3)."""
+    fill, _realized = default_broker("ibkr").read_close_fill(
+        ctx, None, close_order_id, attempts=attempts)
+    return fill
 
 
 def evaluate_exit_ibkr(ctx, setup, checker_out, pnl):
@@ -2097,10 +1771,10 @@ def evaluate_exit_ibkr(ctx, setup, checker_out, pnl):
     close at market -> closed_exit. Otherwise collect for the report."""
     sid = setup["id"]
     if checker_out.get("exit_hit"):
-        if ctx.account_id is None:
-            ctx.account_id = ibkr_account_id()
-        cancel_ibkr_tp(ctx, setup, ctx.account_id)
-        close_oid = close_ibkr_market(ctx, setup, ctx.account_id)
+        ctx.ibkr_account()
+        brk = broker_for_setup(ctx, setup)
+        brk.cancel_tpsl(ctx, setup)
+        close_oid = brk.close_market(ctx, setup, None, None)
         if ctx.dry_run:
             # No real order was placed; the checker close is the dry-run
             # placeholder, not a fill. The fill read is skipped.
@@ -2109,20 +1783,20 @@ def evaluate_exit_ibkr(ctx, setup, checker_out, pnl):
                     "close (placeholder, not a fill)" % sid)
         else:
             # The fill comes from the close order, not the checker close.
-            close_price = read_ibkr_close_fill(ctx, close_oid)
+            close_price, _realized = brk.read_close_fill(ctx, setup, close_oid)
         return close_setup(ctx, setup, "closed_exit", close_price, checker_out)
     # Still open: collect for the compact report. Advance the exit
     # watermark (Nov 27) so the missed-bars walk covers only bars
     # that closed after this evaluation; a later exit-level change is
     # then safe by construction.
-    advance_exit_watermark(setup, checker_out)
+    set_exit_watermark(setup, checker_out)
     ctx.live.append({
         "ticker": ticker_for(setup), "direction": setup.get("direction", "long").upper(),
-        "venue": "IBKR", "setup_id": sid,
+        "venue": venue_label("ibkr"), "setup_id": sid,
         "entry": setup.get("entry_price"), "tp": setup.get("target"),
-        "sl": setup.get("stop") if setup.get("stop") not in (None, "none") else None,
+        "sl": stop_of(setup),
         "exit": exit_text(setup),
-        "unrealized": pnl, "unrealized_unit": "paper",
+        "unrealized": pnl, "unrealized_unit": realized_unit("ibkr"),
         "now_price": checker_out.get("now_price"),
         "report_bar": checker_out.get("report_bar"),
         "unverified": ctx.venues["ibkr"].status != "ok",
@@ -2137,9 +1811,10 @@ def evaluate_exit_bitunix(ctx, setup, checker_out, position):
     the report."""
     sid = setup["id"]
     if checker_out.get("exit_hit"):
-        cancel_bitunix_tpsl(ctx, setup)
+        brk = broker_for_setup(ctx, setup)
+        brk.cancel_tpsl(ctx, setup)
         qty = position.get("qty") or setup.get("size")
-        close_oid = close_bitunix_market(ctx, setup, position.get("positionId"), qty)
+        close_oid = brk.close_market(ctx, setup, position.get("positionId"), qty)
         if ctx.dry_run:
             # No real order was placed; the checker close is the dry-run
             # placeholder, not a fill. The fill read is skipped.
@@ -2148,7 +1823,7 @@ def evaluate_exit_bitunix(ctx, setup, checker_out, position):
                     "close (placeholder, not a fill)" % sid)
             return close_setup(ctx, setup, "closed_exit", close_price, checker_out)
         # The fill comes from the close order / history, not the checker close.
-        close_price, realized = read_bitunix_close_fill(ctx, setup, close_oid)
+        close_price, realized = brk.read_close_fill(ctx, setup, close_oid)
         return close_setup(ctx, setup, "closed_exit", close_price, checker_out,
                            realized=realized)
     try:
@@ -2158,14 +1833,14 @@ def evaluate_exit_bitunix(ctx, setup, checker_out, position):
     # Still open: advance the exit watermark (Nov 27) so the
     # missed-bars walk covers only bars that closed after this
     # evaluation; a later exit-level change is then safe by construction.
-    advance_exit_watermark(setup, checker_out)
+    set_exit_watermark(setup, checker_out)
     ctx.live.append({
         "ticker": ticker_for(setup), "direction": setup.get("direction", "long").upper(),
-        "venue": "Bitunix", "setup_id": sid,
+        "venue": venue_label("bitunix"), "setup_id": sid,
         "entry": setup.get("entry_price"), "tp": setup.get("target"),
-        "sl": setup.get("stop") if setup.get("stop") not in (None, "none") else None,
+        "sl": stop_of(setup),
         "exit": exit_text(setup),
-        "unrealized": unreal, "unrealized_unit": "USDT",
+        "unrealized": unreal, "unrealized_unit": realized_unit("bitunix"),
         "now_price": checker_out.get("now_price"),
         "report_bar": checker_out.get("report_bar"),
         "basis": checker_out.get("basis"),
@@ -2190,7 +1865,7 @@ def close_setup(ctx, setup, new_status, close_price, checker_out,
     generated from the status as before."""
     sid = setup["id"]
     venue = setup["venue"]
-    direction = (setup.get("direction") or "long").lower()
+    direction = direction_of(setup)
     entry = setup.get("entry_price")
     if realized is None:
         if entry is not None and close_price is not None:
@@ -2237,10 +1912,10 @@ def close_setup(ctx, setup, new_status, close_price, checker_out,
     setup["close_reason"] = reason
     ctx.exits.append({
         "ticker": ticker_for(setup), "direction": direction.upper(),
-        "venue": "IBKR" if venue == "ibkr" else "Bitunix",
+        "venue": venue_label(venue),
         "setup_id": sid, "entry": entry, "close": close_price,
         "realized": realized, "wl": wl,
-        "realized_unit": "paper" if venue == "ibkr" else "USDT",
+        "realized_unit": realized_unit(venue),
         "report_bar": checker_out.get("report_bar"),
         "basis": checker_out.get("basis"),
         "status": new_status,
@@ -2266,7 +1941,7 @@ def process_setup(ctx, setup, path):
     sid = setup.get("id") or os.path.basename(path).replace(".json", "")
     setup["id"] = sid
     venue = setup.get("venue")
-    if venue not in ("ibkr", "bitunix"):
+    if venue not in instrument.INSTRUMENT_CLASSES:
         raise SetupError("unrecognized venue: %r" % (venue,))
     status = setup.get("status")
     if status not in KNOWN_STATUSES:
@@ -2277,15 +1952,13 @@ def process_setup(ctx, setup, path):
     # position past max_wait does not auto-close; max_wait ends the watch.
     if status in ("watching", "trigger_retry") and max_wait_expired(setup, ctx.now):
         etype = entry_type(setup)
-        if etype == "limit" and setup.get("order_id"):
-            if venue == "ibkr":
-                if ctx.account_id is None:
-                    ctx.account_id = ibkr_account_id()
-                cancel_ibkr_order(ctx, setup, ctx.account_id,
-                                  setup["order_id"], "max_wait expiry")
-            else:
-                cancel_bitunix_order(ctx, setup, setup["order_id"],
-                                     "max_wait expiry")
+        if etype in ("limit", "line_limit") and setup.get("order_id"):
+            brk = broker_for_setup(ctx, setup)
+            # Resolves the IBKR account id (as before, even in dry-run);
+            # Bitunix has none and makes no call.
+            brk.account_id(ctx)
+            brk.cancel_order(ctx, setup, setup["order_id"],
+                             "max_wait expiry")
         # SKIP with Reason "Expired": the setup reached a terminal
         # non-entry outcome. No Current is available here (the checker
         # has not run for this setup yet this run), so it is omitted.
@@ -2300,33 +1973,14 @@ def process_setup(ctx, setup, path):
         if new_status != "in_trade":
             ctx.in_trade_count[venue] -= 1
         return new_status
-    # watching / trigger_retry
-    etype = entry_type(setup)
-    if etype == "limit":
-        return process_limit_watching(ctx, setup)
-    # Line / price / market entry: run the checker.
-    checker_out = run_checker_cached(ctx, venue, sid)
-    cstatus = checker_out.get("status")
-    if cstatus == "no_trigger":
-        if status == "trigger_retry":
-            setup["entry_attempts"] = 0
-            return "watching"
-        return "watching"
-    if cstatus == "past_target":
-        # SKIP, not an event line: the checker's past-target verdict is
-        # a past-target skip (the trigger was met but the close is
-        # already past the target). Same treatment as the placement-guard
-        # past-target in do_entry. The main-chat one-liner is kept.
-        collect_skip(ctx, setup, "TP exceeded",
-                     checker_out.get("now_price") or checker_out.get("close"))
-        ctx.main_notes.append("%s past target; closed" % sid)
-        ctx.log("%s past target (checker); closed" % sid)
-        return "closed_past_target"
-    if cstatus == "trigger":
-        return do_entry(ctx, setup, checker_out)
-    if cstatus == "error":
-        raise SetupError("checker error: %s" % checker_out.get("reason", "?"))
-    raise SetupError("checker returned unrecognized status: %r" % (cstatus,))
+    # watching / trigger_retry: route through the Entry (Dec 10). Close
+    # triggers (line/price/market) run the checker here, as before;
+    # limit entries do not (the line limit runs it inside its Entry).
+    strategy = entry.entry_for(setup)
+    checker_out = None
+    if isinstance(strategy, entry.TriggerEntry):
+        checker_out = run_checker_cached(ctx, venue, sid)
+    return strategy.watch(ctx, setup, checker_out)
 
 
 # --- Report rendering (Format 1, §4) ----------------------------------------
@@ -2517,8 +2171,10 @@ def format_bar_window(open_utc, close_utc, timeframe):
     the checkers' format_report_window. The 3-letter day abbreviations
     are omitted (Nov 28) to keep the line short: the bar just
     closed, so the end is the close instant and the start is the
-    interval before it. Same-day bars show just the times ("1:30 PM -
-    2:00 PM"); multi-day bars show both times ("4:00 PM - 4:00 PM").
+    interval before it. Bars show just the times, same-day or
+    multi-day ("1:30 PM - 2:00 PM", "4:00 PM - 4:00 PM"): there is
+    no day distinction in the output (the same-day branch and the
+    multi-day branch were identical, so there is one return).
     1w is a special case (Nov 28): numeric dates, the time once
     (the close time), ':00' dropped, no spaces around the dash or
     before AM/PM. Same month: "11/22-29, 4PM". Different month:
@@ -2535,9 +2191,6 @@ def format_bar_window(open_utc, close_utc, timeframe):
         else:
             close_s = c.strftime("%m/%d")
         return "%s-%s, %s" % (open_s, close_s, _short_time(c))
-    if o.date() == c.date():
-        return "%s - %s" % (o.strftime("%-I:%M %p"),
-                            c.strftime("%-I:%M %p"))
     return "%s - %s" % (o.strftime("%-I:%M %p"),
                         c.strftime("%-I:%M %p"))
 
@@ -3022,14 +2675,13 @@ def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
                     ctx.live.append({
                         "ticker": ticker_for(_st),
                         "direction": (_st.get("direction") or "long").upper(),
-                        "venue": "IBKR" if venue == "ibkr" else "Bitunix",
+                        "venue": venue_label(venue),
                         "setup_id": _st.get("id") or os.path.basename(path)[:-5],
                         "entry": _st.get("entry_price"),
                         "tp": _st.get("target"),
-                        "sl": (_st.get("stop")
-                               if _st.get("stop") not in (None, "none") else None),
+                        "sl": stop_of(_st),
                         "unrealized": None, "unrealized_unit":
-                            "paper" if venue == "ibkr" else "USDT",
+                            realized_unit(venue),
                         "exit": exit_text(_st),
                         "now_price": None, "report_bar": None,
                         "unverified": True,
@@ -3087,8 +2739,24 @@ def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
             ctx.waiting.append({
                 "ticker": ticker_for(setup),
                 "direction": (setup.get("direction") or "long").upper(),
-                "venue": "IBKR" if venue == "ibkr" else "Bitunix",
+                "venue": venue_label(venue),
                 "setup_id": sid, "limit": setup.get("limit_price"),
+                "tp": setup.get("target"),
+                "exit": exit_text(setup),
+                "now_price": (ctx.checker_cache.get(path) or {}).get("now_price"),
+                "category": setup.get("category"),
+            })
+        # Waiting line-limit entries go in the WAIT state line too
+        # (Dec 9): rendered as a limit, with the stored line_limit_price
+        # (the current limit) as the @price. The existing limit format;
+        # no report-format change.
+        if new_status == "watching" and entry_type(setup) == "line_limit" \
+                and setup.get("order_id"):
+            ctx.waiting.append({
+                "ticker": ticker_for(setup),
+                "direction": (setup.get("direction") or "long").upper(),
+                "venue": venue_label(venue),
+                "setup_id": sid, "limit": setup.get("line_limit_price"),
                 "tp": setup.get("target"),
                 "exit": exit_text(setup),
                 "now_price": (ctx.checker_cache.get(path) or {}).get("now_price"),
@@ -3102,7 +2770,7 @@ def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
             ctx.waiting.append({
                 "ticker": ticker_for(setup),
                 "direction": (setup.get("direction") or "long").upper(),
-                "venue": "IBKR" if venue == "ibkr" else "Bitunix",
+                "venue": venue_label(venue),
                 "setup_id": sid, "limit": setup.get("trigger_price"),
                 "wait_kind": "price",
                 "trigger": trigger_text(setup),
@@ -3126,7 +2794,7 @@ def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
             ctx.waiting.append({
                 "ticker": ticker_for(setup),
                 "direction": (setup.get("direction") or "long").upper(),
-                "venue": "IBKR" if venue == "ibkr" else "Bitunix",
+                "venue": venue_label(venue),
                 "setup_id": sid, "wait_kind": "line",
                 "trigger": setup.get("trigger") or skip_trigger_text(setup),
                 "tp": setup.get("target"),
@@ -3144,15 +2812,14 @@ def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
             ctx.live.append({
                 "ticker": ticker_for(setup),
                 "direction": (setup.get("direction") or "long").upper(),
-                "venue": "IBKR" if venue == "ibkr" else "Bitunix",
+                "venue": venue_label(venue),
                 "setup_id": sid,
                 "entry": setup.get("entry_price"),
                 "tp": setup.get("target"),
-                "sl": (setup.get("stop")
-                       if setup.get("stop") not in (None, "none") else None),
+                "sl": stop_of(setup),
                 "exit": exit_text(setup),
                 "unrealized": 0.0,
-                "unrealized_unit": "paper" if venue == "ibkr" else "USDT",
+                "unrealized_unit": realized_unit(venue),
                 "now_price": (ctx.checker_cache.get(path) or {}).get("now_price"),
                 "unverified": False,
                 "leverage": setup.get("position_leverage"),
@@ -3227,7 +2894,7 @@ def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
 def trigger_text(setup):
     """The Trigger line for a waiting price-entry block (§4 Details):
     '{timeframe} close {above/below} {trigger_price}' (mirrors exit_text)."""
-    direction = (setup.get("direction") or "long").lower()
+    direction = direction_of(setup)
     word = "above" if direction == "long" else "below"
     return "%s close %s %s" % (setup.get("timeframe", "?"), word,
                                fmt_num(setup.get("trigger_price")))
@@ -3237,11 +2904,11 @@ def exit_text(setup):
     """The Exit line for a waiting block (§4 Details)."""
     ex = setup.get("exit") or {}
     if ex.get("price") is not None:
-        direction = (setup.get("direction") or "long").lower()
+        direction = direction_of(setup)
         word = "below" if direction == "long" else "above"
         return "%s close %s %s" % (ex.get("timeframe", "?"), word, ex["price"])
     if ex.get("line") is not None:
-        direction = (setup.get("direction") or "long").lower()
+        direction = direction_of(setup)
         word = "below" if direction == "long" else "above"
         return "%s close %s the line" % (ex.get("timeframe", "?"), word)
     return None
@@ -3256,9 +2923,11 @@ def skip_trigger_text(setup):
     if etype == "price":
         return trigger_text(setup)
     if etype == "line":
-        direction = (setup.get("direction") or "long").lower()
+        direction = direction_of(setup)
         word = "above" if direction == "long" else "below"
         return "%s close %s the line" % (setup.get("timeframe", "?"), word)
+    if etype == "line_limit":
+        return "%s limit on the line" % setup.get("timeframe", "?")
     return "Market entry"
 
 
@@ -3296,7 +2965,7 @@ def collect_error(ctx, setup, reason, current=None):
     ctx.error_items.append({
         "ticker": ticker_for(setup),
         "direction": (setup.get("direction") or "long").upper(),
-        "venue": "IBKR" if venue == "ibkr" else "Bitunix",
+        "venue": venue_label(venue),
         "setup_id": setup["id"],
         "trigger": skip_trigger_text(setup),
         "target": setup.get("target"),
@@ -3318,7 +2987,7 @@ def collect_skip(ctx, setup, reason, current=None):
     ctx.skipped.append({
         "ticker": ticker_for(setup),
         "direction": (setup.get("direction") or "long").upper(),
-        "venue": "IBKR" if venue == "ibkr" else "Bitunix",
+        "venue": venue_label(venue),
         "setup_id": setup["id"],
         "trigger": skip_trigger_text(setup),
         "target": setup.get("target"),
@@ -3374,6 +3043,10 @@ def main():
         return 2
     print(json.dumps(handoff, indent=2))
     return 0
+
+
+# Bind the Entry strategies to this module's shared helpers (Dec 10).
+entry.bind(sys.modules[__name__])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,1043 @@
+{
+ "bitunix-anchor:limit_price_perp": {
+  "code": 0,
+  "out": {
+   "reason": "limit entry, no line, no anchors, nothing to verify",
+   "setup": "p4",
+   "status": "anchor_ok"
+  }
+ },
+ "bitunix-anchor:line_1h_exit_line": {
+  "code": 1,
+  "out": {
+   "anchors": [
+    {
+     "anchor": "anchor1",
+     "bar_open_utc": "2026-12-09T10:00:00Z",
+     "line": "entry",
+     "matched_field": null,
+     "price": 89000.0,
+     "reason": "anchor bar not in spot history"
+    },
+    {
+     "anchor": "anchor2",
+     "bar_open_utc": "2026-12-09T10:00:00Z",
+     "line": "entry",
+     "matched_field": null,
+     "price": 89000.0,
+     "reason": "anchor bar not in spot history"
+    },
+    {
+     "anchor": "anchor1",
+     "bar_open_utc": "2026-12-09T09:00:00Z",
+     "line": "exit",
+     "matched_field": null,
+     "price": 88000.0,
+     "reason": "anchor bar not in spot history"
+    },
+    {
+     "anchor": "anchor2",
+     "bar_open_utc": "2026-12-09T09:00:00Z",
+     "line": "exit",
+     "matched_field": null,
+     "price": 88000.0,
+     "reason": "anchor bar not in spot history"
+    }
+   ],
+   "chart_feed": "BITUNIX:BTCUSDT",
+   "reason": "entry and exit line: one or more anchors do not match an exact OHLC value on their bar to the cent",
+   "setup": "p1",
+   "status": "anchor_refused"
+  }
+ },
+ "bitunix-anchor:line_limit_4h": {
+  "code": 1,
+  "out": {
+   "anchors": [
+    {
+     "anchor": "anchor1",
+     "bar_open_utc": "2026-12-08T08:00:00Z",
+     "line": "entry",
+     "matched_field": null,
+     "price": 88500.0,
+     "reason": "anchor bar not in spot history"
+    },
+    {
+     "anchor": "anchor2",
+     "bar_open_utc": "2026-12-08T08:00:00Z",
+     "line": "entry",
+     "matched_field": null,
+     "price": 88500.0,
+     "reason": "anchor bar not in spot history"
+    }
+   ],
+   "chart_feed": "BITUNIX:BTCUSDT",
+   "reason": "entry line: one or more anchors do not match an exact OHLC value on their bar to the cent",
+   "setup": "p3",
+   "status": "anchor_refused"
+  }
+ },
+ "bitunix:decoupled_line_1h_on_4h": {
+  "code": 0,
+  "out": {
+   "bar": {
+    "complete": true,
+    "expected_bars": 1,
+    "grid": "crypto / UTC",
+    "label": "8 AM PT bar",
+    "open_utc": "2026-12-09T15:00:00Z",
+    "source_bars": 1,
+    "timeframe": "1h",
+    "window_local": "Wed 7:00 AM - 8:00 AM PT"
+   },
+   "bars": [
+    {
+     "close": 90100,
+     "open_utc": "2026-12-09T15:00:00Z"
+    },
+    {
+     "close": 89950,
+     "open_utc": "2026-12-09T14:00:00Z"
+    },
+    {
+     "close": 89800,
+     "open_utc": "2026-12-09T13:00:00Z"
+    }
+   ],
+   "close": 89800,
+   "closed_bar_utc": "2026-12-09 13:00",
+   "forming_bar_line": 90307.9,
+   "gap": -523.7,
+   "line": 90323.7,
+   "now_price": 90123.5,
+   "price_source": "bitunix_spot",
+   "report_bar": {
+    "timeframe": "1h",
+    "window": "5:00 AM - 6:00 AM"
+   },
+   "setup": "p5",
+   "status": "trigger",
+   "target": 80000,
+   "timeframe": "1h",
+   "watermark": {
+    "trigger": {
+     "newest_open_utc": "2026-12-09T15:00:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "1h"
+    }
+   }
+  }
+ },
+ "bitunix:error_bad_source": {
+  "code": 1,
+  "out": {
+   "reason": "bar_source 'mark' not supported (spot, perp)",
+   "setup": "p10",
+   "status": "error"
+  }
+ },
+ "bitunix:error_bad_tf": {
+  "code": 1,
+  "out": {
+   "reason": "trigger timeframe 2h not supported (30m, 1h, 4h, 1d, 1w)",
+   "setup": "p9",
+   "status": "error"
+  }
+ },
+ "bitunix:limit_price_perp": {
+  "code": 0,
+  "out": {
+   "bar": {
+    "complete": true,
+    "expected_bars": 1,
+    "grid": "crypto / UTC",
+    "label": "8 AM PT bar",
+    "open_utc": "2026-12-09T15:00:00Z",
+    "source_bars": 1,
+    "timeframe": "1h",
+    "window_local": "Wed 7:00 AM - 8:00 AM PT"
+   },
+   "bars": [
+    {
+     "close": 90100,
+     "open_utc": "2026-12-09T15:00:00Z"
+    },
+    {
+     "close": 89950,
+     "open_utc": "2026-12-09T14:00:00Z"
+    },
+    {
+     "close": 89800,
+     "open_utc": "2026-12-09T13:00:00Z"
+    }
+   ],
+   "close": 90100,
+   "closed_bar_utc": "2026-12-09 15:00",
+   "note": "limit-price entry; no trigger to evaluate",
+   "now_price": 90123.5,
+   "price_source": "bitunix_perp",
+   "report_bar": {
+    "timeframe": "4h",
+    "window": "4:00 AM - 8:00 AM"
+   },
+   "setup": "p4",
+   "status": "no_trigger",
+   "timeframe": "1h",
+   "watermark": {
+    "trigger": {
+     "newest_open_utc": "2026-12-09T15:00:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "1h"
+    }
+   }
+  }
+ },
+ "bitunix:line_1h_exit_line": {
+  "code": 0,
+  "out": {
+   "bar": {
+    "complete": true,
+    "expected_bars": 1,
+    "grid": "crypto / UTC",
+    "label": "8 AM PT bar",
+    "open_utc": "2026-12-09T15:00:00Z",
+    "source_bars": 1,
+    "timeframe": "1h",
+    "window_local": "Wed 7:00 AM - 8:00 AM PT"
+   },
+   "bars": [
+    {
+     "close": 90100,
+     "open_utc": "2026-12-09T15:00:00Z"
+    },
+    {
+     "close": 89950,
+     "open_utc": "2026-12-09T14:00:00Z"
+    },
+    {
+     "close": 89800,
+     "open_utc": "2026-12-09T13:00:00Z"
+    }
+   ],
+   "close": 90100,
+   "closed_bar_utc": "2026-12-09 15:00",
+   "exit_bar_utc": "2026-12-09 15:00",
+   "exit_close": 90100,
+   "exit_hit": false,
+   "exit_line": 88105.7,
+   "exit_timeframe": "1h",
+   "forming_bar_line": 89267.4,
+   "gap": 877.2,
+   "line": 89222.8,
+   "missed_bars": [
+    {
+     "close": 89950,
+     "open_utc": "2026-12-09T14:00:00Z"
+    },
+    {
+     "close": 90100,
+     "open_utc": "2026-12-09T15:00:00Z"
+    }
+   ],
+   "now_price": 90123.5,
+   "price_source": "bitunix_spot",
+   "report_bar": {
+    "timeframe": "4h",
+    "window": "4:00 AM - 8:00 AM"
+   },
+   "setup": "p1",
+   "status": "trigger",
+   "target": 95000,
+   "timeframe": "1h",
+   "watermark": {
+    "exit": {
+     "newest_open_utc": "2026-12-09T15:00:00Z",
+     "status": "new",
+     "stored": "2026-12-09T13:00:00Z",
+     "timeframe": "1h"
+    },
+    "trigger": {
+     "newest_open_utc": "2026-12-09T15:00:00Z",
+     "status": "new",
+     "stored": "2026-12-09T13:00:00Z",
+     "timeframe": "1h"
+    }
+   }
+  }
+ },
+ "bitunix:line_limit_4h": {
+  "code": 0,
+  "out": {
+   "bar": {
+    "complete": true,
+    "expected_bars": 1,
+    "grid": "crypto / UTC",
+    "label": "8 AM PT bar",
+    "open_utc": "2026-12-09T12:00:00Z",
+    "source_bars": 1,
+    "timeframe": "4h",
+    "window_local": "Wed 4:00 AM - 8:00 AM PT"
+   },
+   "bars": [
+    {
+     "close": 90000,
+     "open_utc": "2026-12-09T12:00:00Z"
+    },
+    {
+     "close": 89500,
+     "open_utc": "2026-12-09T08:00:00Z"
+    },
+    {
+     "close": 89000,
+     "open_utc": "2026-12-09T04:00:00Z"
+    }
+   ],
+   "close": 90000,
+   "closed_bar_utc": "2026-12-09 12:00",
+   "exit_bar_utc": "2026-12-09 12:00",
+   "exit_close": 90000,
+   "exit_hit": false,
+   "exit_price": 87000.0,
+   "exit_timeframe": "4h",
+   "line_limit_price": 87794.8245,
+   "missed_bars": [
+    {
+     "close": 90000,
+     "open_utc": "2026-12-09T12:00:00Z"
+    }
+   ],
+   "note": "line-limit entry; no trigger to evaluate",
+   "now_price": 90123.5,
+   "price_source": "bitunix_spot",
+   "report_bar": {
+    "timeframe": "4h",
+    "window": "4:00 AM - 8:00 AM"
+   },
+   "setup": "p3",
+   "status": "no_trigger",
+   "timeframe": "4h",
+   "watermark": {
+    "exit": {
+     "newest_open_utc": "2026-12-09T12:00:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "4h"
+    },
+    "trigger": {
+     "newest_open_utc": "2026-12-09T12:00:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "4h"
+    }
+   }
+  }
+ },
+ "bitunix:market_no_line": {
+  "code": 0,
+  "out": {
+   "bar": {
+    "complete": true,
+    "expected_bars": 1,
+    "grid": "crypto / UTC",
+    "label": "8 AM PT bar",
+    "open_utc": "2026-12-09T15:00:00Z",
+    "source_bars": 1,
+    "timeframe": "1h",
+    "window_local": "Wed 7:00 AM - 8:00 AM PT"
+   },
+   "bars": [
+    {
+     "close": 90100,
+     "open_utc": "2026-12-09T15:00:00Z"
+    },
+    {
+     "close": 89950,
+     "open_utc": "2026-12-09T14:00:00Z"
+    },
+    {
+     "close": 89800,
+     "open_utc": "2026-12-09T13:00:00Z"
+    }
+   ],
+   "close": 90100,
+   "closed_bar_utc": "2026-12-09 15:00",
+   "note": "no line; market-entry setup",
+   "now_price": 90123.5,
+   "price_source": "bitunix_spot",
+   "report_bar": {
+    "timeframe": "4h",
+    "window": "4:00 AM - 8:00 AM"
+   },
+   "setup": "p8",
+   "status": "no_trigger",
+   "timeframe": "1h",
+   "watermark": {
+    "trigger": {
+     "newest_open_utc": "2026-12-09T15:00:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "1h"
+    }
+   }
+  }
+ },
+ "bitunix:price_1d_short": {
+  "code": 0,
+  "out": {
+   "bar": {
+    "complete": true,
+    "expected_bars": 1,
+    "grid": "crypto / UTC",
+    "label": "4 PM PT bar",
+    "open_utc": "2026-12-08T00:00:00Z",
+    "source_bars": 1,
+    "timeframe": "1d",
+    "window_local": "Mon 4:00 PM - 4:00 PM PT"
+   },
+   "bars": [
+    {
+     "close": 90000,
+     "open_utc": "2026-12-08T00:00:00Z"
+    },
+    {
+     "close": 88000,
+     "open_utc": "2026-12-07T00:00:00Z"
+    },
+    {
+     "close": 87000,
+     "open_utc": "2026-12-06T00:00:00Z"
+    }
+   ],
+   "close": 90000,
+   "closed_bar_utc": "2026-12-08 00:00",
+   "exit_bar_utc": "2026-12-08 00:00",
+   "exit_close": 90000,
+   "exit_hit": false,
+   "exit_price": 93000.0,
+   "exit_timeframe": "1d",
+   "gap": -1000,
+   "missed_bars": [
+    {
+     "close": 90000,
+     "open_utc": "2026-12-08T00:00:00Z"
+    }
+   ],
+   "now_price": 90123.5,
+   "price_source": "bitunix_spot",
+   "report_bar": {
+    "timeframe": "1d",
+    "window": "4:00 PM - 4:00 PM"
+   },
+   "setup": "p6",
+   "status": "trigger",
+   "target": 80000,
+   "timeframe": "1d",
+   "trigger_price": 91000,
+   "watermark": {
+    "exit": {
+     "newest_open_utc": "2026-12-08T00:00:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "1d"
+    },
+    "trigger": {
+     "newest_open_utc": "2026-12-08T00:00:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "1d"
+    }
+   }
+  }
+ },
+ "bitunix:price_1w": {
+  "code": 0,
+  "out": {
+   "bar": {
+    "complete": true,
+    "expected_bars": 1,
+    "grid": "crypto / UTC",
+    "label": "4 PM PT bar",
+    "open_utc": "2026-11-30T00:00:00Z",
+    "source_bars": 1,
+    "timeframe": "1w",
+    "window_local": "Sun 4:00 PM - 4:00 PM PT"
+   },
+   "bars": [
+    {
+     "close": 90000,
+     "open_utc": "2026-11-30T00:00:00Z"
+    },
+    {
+     "close": 85000,
+     "open_utc": "2026-11-23T00:00:00Z"
+    },
+    {
+     "close": 80000,
+     "open_utc": "2026-11-16T00:00:00Z"
+    }
+   ],
+   "close": 90000,
+   "closed_bar_utc": "2026-11-30 00:00",
+   "gap": 5000,
+   "now_price": 90123.5,
+   "price_source": "bitunix_spot",
+   "report_bar": {
+    "timeframe": "1w",
+    "window": "11/29-12/06, 4PM"
+   },
+   "setup": "p7",
+   "status": "trigger",
+   "target": 95000,
+   "timeframe": "1w",
+   "trigger_price": 85000,
+   "watermark": {
+    "trigger": {
+     "newest_open_utc": "2026-11-30T00:00:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "1w"
+    }
+   }
+  }
+ },
+ "bitunix:price_30m_exit_price_4h": {
+  "code": 0,
+  "out": {
+   "bar": {
+    "complete": true,
+    "expected_bars": 1,
+    "grid": "crypto / UTC",
+    "label": "8 AM PT bar",
+    "open_utc": "2026-12-09T15:30:00Z",
+    "source_bars": 1,
+    "timeframe": "30m",
+    "window_local": "Wed 7:30 AM - 8:00 AM PT"
+   },
+   "bars": [
+    {
+     "close": 90100,
+     "open_utc": "2026-12-09T15:30:00Z"
+    },
+    {
+     "close": 90050,
+     "open_utc": "2026-12-09T15:00:00Z"
+    },
+    {
+     "close": 89900,
+     "open_utc": "2026-12-09T14:30:00Z"
+    }
+   ],
+   "close": 90100,
+   "closed_bar_utc": "2026-12-09 15:30",
+   "exit_bar_utc": "2026-12-09 12:00",
+   "exit_close": 90000,
+   "exit_hit": false,
+   "exit_price": 89200.0,
+   "exit_timeframe": "4h",
+   "gap": 100,
+   "missed_bars": [
+    {
+     "close": 89500,
+     "open_utc": "2026-12-09T08:00:00Z"
+    },
+    {
+     "close": 90000,
+     "open_utc": "2026-12-09T12:00:00Z"
+    }
+   ],
+   "now_price": 90123.5,
+   "price_source": "bitunix_spot",
+   "report_bar": {
+    "timeframe": "4h",
+    "window": "4:00 AM - 8:00 AM"
+   },
+   "setup": "p2",
+   "status": "trigger",
+   "target": 95000,
+   "timeframe": "30m",
+   "trigger_price": 90000,
+   "watermark": {
+    "exit": {
+     "newest_open_utc": "2026-12-09T12:00:00Z",
+     "status": "new",
+     "stored": "2026-12-09T04:00:00Z",
+     "timeframe": "4h"
+    },
+    "trigger": {
+     "newest_open_utc": "2026-12-09T15:30:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "30m"
+    }
+   }
+  }
+ },
+ "ibkr:decoupled_line_1h_on_4h": {
+  "code": 0,
+  "out": {
+   "bar": {
+    "complete": true,
+    "expected_bars": 1,
+    "grid": "cme_futures / 18:00 ET anchor",
+    "label": "10 AM PT bar",
+    "open_utc": "2026-12-09T17:00:00Z",
+    "source_bars": 1,
+    "timeframe": "1h",
+    "window_local": "Wed 9:00 AM - 10:00 AM PT"
+   },
+   "bars": [
+    {
+     "close": 6850.0,
+     "open_utc": "2026-12-09T15:00:00Z"
+    },
+    {
+     "close": 6851.25,
+     "open_utc": "2026-12-09T16:00:00Z"
+    },
+    {
+     "close": 6852.5,
+     "open_utc": "2026-12-09T17:00:00Z"
+    }
+   ],
+   "close": 6852.5,
+   "closed_bar_utc": "2026-12-09 17:00",
+   "conid": 730283085,
+   "data_source": "ibkr_gateway",
+   "forming_bar_line": 6886.3,
+   "gap": -34.1,
+   "line": 6886.6,
+   "market_close_trigger": false,
+   "multiplier": 5.0,
+   "now_price": 6860.5,
+   "report_bar": {
+    "timeframe": "1h",
+    "window": "9:00 AM - 10:00 AM"
+   },
+   "setup": "i6",
+   "status": "trigger",
+   "target": 6500,
+   "timeframe": "1h",
+   "watermark": {
+    "trigger": {
+     "newest_open_utc": "2026-12-09T17:00:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "1h"
+    }
+   }
+  }
+ },
+ "ibkr:error_unknown_tf": {
+  "code": 1,
+  "out": {
+   "reason": "trigger timeframe 1w not supported yet (30m, 1h, 4h, 1d)",
+   "setup": "i8",
+   "status": "error"
+  }
+ },
+ "ibkr:exit_line_4h": {
+  "code": 0,
+  "out": {
+   "bar": {
+    "complete": true,
+    "expected_bars": 1,
+    "grid": "cme_futures / 18:00 ET anchor",
+    "label": "10 AM PT bar",
+    "open_utc": "2026-12-09T17:00:00Z",
+    "source_bars": 1,
+    "timeframe": "1h",
+    "window_local": "Wed 9:00 AM - 10:00 AM PT"
+   },
+   "bars": [
+    {
+     "close": 6850.0,
+     "open_utc": "2026-12-09T15:00:00Z"
+    },
+    {
+     "close": 6851.25,
+     "open_utc": "2026-12-09T16:00:00Z"
+    },
+    {
+     "close": 6852.5,
+     "open_utc": "2026-12-09T17:00:00Z"
+    }
+   ],
+   "close": 6852.5,
+   "closed_bar_utc": "2026-12-09 17:00",
+   "conid": 730283085,
+   "data_source": "ibkr_gateway",
+   "exit_bar": {
+    "complete": true,
+    "expected_bars": 4,
+    "grid": "cme_futures / 18:00 ET anchor",
+    "label": "7 AM PT bar",
+    "open_utc": "2026-12-09T11:00:00Z",
+    "source_bars": 4,
+    "timeframe": "4h",
+    "window_local": "Wed 3:00 AM - 7:00 AM PT"
+   },
+   "exit_bar_et": "2026-12-09 06:00 EST",
+   "exit_bar_utc": "2026-12-09 11:00",
+   "exit_close": 6848.75,
+   "exit_hit": false,
+   "exit_line": 6825.5,
+   "exit_timeframe": "4h",
+   "gap": -47.5,
+   "market_close_trigger": false,
+   "missed_bars": [
+    {
+     "close": 6848.75,
+     "open_utc": "2026-12-09T11:00:00Z"
+    }
+   ],
+   "multiplier": 5.0,
+   "now_price": 6860.5,
+   "report_bar": {
+    "timeframe": "4h",
+    "window": "3:00 AM - 7:00 AM"
+   },
+   "setup": "i7",
+   "status": "no_trigger",
+   "target": 7000,
+   "timeframe": "1h",
+   "trigger_price": 6900,
+   "watermark": {
+    "exit": {
+     "newest_open_utc": "2026-12-09T11:00:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "4h"
+    },
+    "trigger": {
+     "newest_open_utc": "2026-12-09T17:00:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "1h"
+    }
+   }
+  }
+ },
+ "ibkr:line_1h": {
+  "code": 0,
+  "out": {
+   "bar": {
+    "complete": true,
+    "expected_bars": 1,
+    "grid": "cme_futures / 18:00 ET anchor",
+    "label": "10 AM PT bar",
+    "open_utc": "2026-12-09T17:00:00Z",
+    "source_bars": 1,
+    "timeframe": "1h",
+    "window_local": "Wed 9:00 AM - 10:00 AM PT"
+   },
+   "bars": [
+    {
+     "close": 6850.0,
+     "open_utc": "2026-12-09T15:00:00Z"
+    },
+    {
+     "close": 6851.25,
+     "open_utc": "2026-12-09T16:00:00Z"
+    },
+    {
+     "close": 6852.5,
+     "open_utc": "2026-12-09T17:00:00Z"
+    }
+   ],
+   "close": 6852.5,
+   "closed_bar_utc": "2026-12-09 17:00",
+   "conid": 730283085,
+   "data_source": "ibkr_gateway",
+   "forming_bar_line": 6858.5,
+   "gap": -5.3,
+   "line": 6857.8,
+   "market_close_trigger": false,
+   "multiplier": 5.0,
+   "now_price": 6860.5,
+   "report_bar": {
+    "timeframe": "1h",
+    "window": "9:00 AM - 10:00 AM"
+   },
+   "setup": "i1",
+   "status": "no_trigger",
+   "target": 7000,
+   "timeframe": "1h",
+   "watermark": {
+    "trigger": {
+     "newest_open_utc": "2026-12-09T17:00:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "1h"
+    }
+   }
+  }
+ },
+ "ibkr:market_no_entry": {
+  "code": 0,
+  "out": {
+   "conid": 730283085,
+   "data_source": "ibkr_gateway",
+   "multiplier": 5.0,
+   "note": "no line; market-entry setup",
+   "now_price": 6860.5,
+   "report_bar": {
+    "timeframe": "1h",
+    "window": "9:00 AM - 10:00 AM"
+   },
+   "setup": "i5",
+   "status": "no_trigger",
+   "timeframe": "1h"
+  }
+ },
+ "ibkr:price_1d": {
+  "code": 0,
+  "out": {
+   "bar": {
+    "complete": true,
+    "expected_bars": 1,
+    "grid": "cme_futures / 18:00 ET anchor",
+    "label": "2 PM PT bar",
+    "open_utc": "2026-12-06T23:00:00Z",
+    "source_bars": 1,
+    "timeframe": "1d",
+    "window_local": "Sun 3:00 PM - 2:00 PM PT"
+   },
+   "bars": [
+    {
+     "close": 6750,
+     "open_utc": "2026-12-04T23:00:00Z"
+    },
+    {
+     "close": 6760,
+     "open_utc": "2026-12-05T23:00:00Z"
+    },
+    {
+     "close": 6790,
+     "open_utc": "2026-12-06T23:00:00Z"
+    }
+   ],
+   "close": 6790,
+   "closed_bar_utc": "2026-12-06 23:00",
+   "conid": 730283085,
+   "data_source": "ibkr_gateway",
+   "evaluated_on_settlement": false,
+   "exit_bar": {
+    "complete": true,
+    "expected_bars": 1,
+    "grid": "cme_futures / 18:00 ET anchor",
+    "label": "10 AM PT bar",
+    "open_utc": "2026-12-09T17:00:00Z",
+    "source_bars": 1,
+    "timeframe": "1h",
+    "window_local": "Wed 9:00 AM - 10:00 AM PT"
+   },
+   "exit_bar_utc": "2026-12-09 17:00",
+   "exit_close": 6852.5,
+   "exit_hit": false,
+   "exit_price": 6700.0,
+   "exit_timeframe": "1h",
+   "gap": 10,
+   "market_close_trigger": true,
+   "missed_bars": [
+    {
+     "close": 6852.5,
+     "open_utc": "2026-12-09T17:00:00Z"
+    }
+   ],
+   "multiplier": 5.0,
+   "now_price": 6860.5,
+   "report_bar": {
+    "timeframe": "1h",
+    "window": "9:00 AM - 10:00 AM"
+   },
+   "setup": "i3",
+   "status": "trigger",
+   "target": 7000,
+   "timeframe": "1d",
+   "trigger_price": 6780,
+   "watermark": {
+    "exit": {
+     "newest_open_utc": "2026-12-09T17:00:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "1h"
+    },
+    "trigger": {
+     "newest_open_utc": "2026-12-06T23:00:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "1d"
+    }
+   }
+  }
+ },
+ "ibkr:price_30m_exit_1h": {
+  "code": 0,
+  "out": {
+   "bar": {
+    "complete": true,
+    "expected_bars": 1,
+    "grid": "cme_futures / 30m clock grid",
+    "label": "8 AM PT bar",
+    "open_utc": "2026-12-09T16:00:00Z",
+    "source_bars": 1,
+    "timeframe": "30m",
+    "window_local": "Wed 8:00 AM - 8:30 AM PT"
+   },
+   "bars": [
+    {
+     "close": 6851,
+     "open_utc": "2026-12-09T15:00:00Z"
+    },
+    {
+     "close": 6855.25,
+     "open_utc": "2026-12-09T15:30:00Z"
+    },
+    {
+     "close": 6857,
+     "open_utc": "2026-12-09T16:00:00Z"
+    }
+   ],
+   "close": 6857,
+   "closed_bar_utc": "2026-12-09 16:00",
+   "conid": 730283085,
+   "data_source": "ibkr_gateway",
+   "exit_bar": {
+    "complete": true,
+    "expected_bars": 1,
+    "grid": "cme_futures / 18:00 ET anchor",
+    "label": "10 AM PT bar",
+    "open_utc": "2026-12-09T17:00:00Z",
+    "source_bars": 1,
+    "timeframe": "1h",
+    "window_local": "Wed 9:00 AM - 10:00 AM PT"
+   },
+   "exit_bar_utc": "2026-12-09 17:00",
+   "exit_close": 6852.5,
+   "exit_hit": false,
+   "exit_price": 6845.0,
+   "exit_timeframe": "1h",
+   "gap": 7,
+   "market_close_trigger": false,
+   "missed_bars": [
+    {
+     "close": 6851.25,
+     "open_utc": "2026-12-09T16:00:00Z"
+    },
+    {
+     "close": 6852.5,
+     "open_utc": "2026-12-09T17:00:00Z"
+    }
+   ],
+   "multiplier": 5.0,
+   "now_price": 6860.5,
+   "report_bar": {
+    "timeframe": "1h",
+    "window": "9:00 AM - 10:00 AM"
+   },
+   "setup": "i4",
+   "status": "trigger",
+   "target": 7000,
+   "timeframe": "30m",
+   "trigger_price": 6850,
+   "watermark": {
+    "exit": {
+     "newest_open_utc": "2026-12-09T17:00:00Z",
+     "status": "new",
+     "stored": "2026-12-09T15:00:00Z",
+     "timeframe": "1h"
+    },
+    "trigger": {
+     "newest_open_utc": "2026-12-09T16:00:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "30m"
+    }
+   }
+  }
+ },
+ "ibkr:price_4h": {
+  "code": 0,
+  "out": {
+   "bar": {
+    "complete": true,
+    "expected_bars": 4,
+    "grid": "cme_futures / 18:00 ET anchor",
+    "label": "7 AM PT bar",
+    "open_utc": "2026-12-09T11:00:00Z",
+    "source_bars": 4,
+    "timeframe": "4h",
+    "window_local": "Wed 3:00 AM - 7:00 AM PT"
+   },
+   "bars": [
+    {
+     "close": 6843.75,
+     "open_utc": "2026-12-09T07:00:00Z"
+    },
+    {
+     "close": 6848.75,
+     "open_utc": "2026-12-09T11:00:00Z"
+    },
+    {
+     "close": 6852.5,
+     "open_utc": "2026-12-09T15:00:00Z"
+    }
+   ],
+   "close": 6848.75,
+   "closed_bar_utc": "2026-12-09 11:00",
+   "conid": 730283085,
+   "data_source": "ibkr_gateway",
+   "exit_bar": {
+    "complete": true,
+    "expected_bars": 4,
+    "grid": "cme_futures / 18:00 ET anchor",
+    "label": "7 AM PT bar",
+    "open_utc": "2026-12-09T11:00:00Z",
+    "source_bars": 4,
+    "timeframe": "4h",
+    "window_local": "Wed 3:00 AM - 7:00 AM PT"
+   },
+   "exit_bar_et": "2026-12-09 06:00 EST",
+   "exit_bar_utc": "2026-12-09 11:00",
+   "exit_close": 6848.75,
+   "exit_hit": false,
+   "exit_price": 6800.0,
+   "exit_timeframe": "4h",
+   "gap": 18.75,
+   "market_close_trigger": false,
+   "missed_bars": [
+    {
+     "close": 6848.75,
+     "open_utc": "2026-12-09T11:00:00Z"
+    }
+   ],
+   "multiplier": 5.0,
+   "now_price": 6860.5,
+   "report_bar": {
+    "timeframe": "4h",
+    "window": "3:00 AM - 7:00 AM"
+   },
+   "setup": "i2",
+   "status": "trigger",
+   "target": 7000,
+   "timeframe": "4h",
+   "trigger_price": 6830,
+   "watermark": {
+    "exit": {
+     "newest_open_utc": "2026-12-09T11:00:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "4h"
+    },
+    "trigger": {
+     "newest_open_utc": "2026-12-09T11:00:00Z",
+     "status": "new",
+     "stored": null,
+     "timeframe": "4h"
+    }
+   }
+  }
+ }
+}

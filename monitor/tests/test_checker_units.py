@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Direct unit tests for the checker units (Dec 9, item 4).
+
+main() is now a thin wrapper over validate / evaluate_entry /
+evaluate_exit / report_bar. These tests call the units directly with
+fake bars (no subprocess, no network), proving they are testable in
+isolation. The subprocess-level tests (test_line_limit.py and friends)
+still prove the end-to-end output is unchanged.
+
+All exchange calls are mocked/faked; no real orders, no live state.
+
+Run from the trading goal dir:
+    python3 tests/test_checker_units.py
+"""
+import datetime as dt
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness import load_checker
+
+BITUNIX = load_checker("bitunix")
+
+
+def utc(y, m, d, hh, mm=0):
+    return dt.datetime(y, m, d, hh, mm, tzinfo=dt.timezone.utc)
+
+
+def bars_for(closes, start=18):
+    """Fake 1h bars, newest first, opens start, start-1, ... UTC Dec 9."""
+    return [{"open_utc": utc(2026, 12, 9, start - i),
+             "open": c, "high": c + 10.0, "low": c - 10.0,
+             "close": c} for i, c in enumerate(closes)]
+
+
+def flat_line(price=47000.0):
+    return {"kind": "ray", "scale": "log",
+            "anchor1": {"price": price, "time_utc": "2026-12-09 00:00"},
+            "anchor2": {"price": price, "time_utc": "2026-12-09 04:00"},
+            "log_slope_per_bar": 0.0}
+
+
+def base_setup(**overrides):
+    setup = {"id": "t-unit", "symbol": "BTCUSDT", "target": 50000,
+             "direction": "long", "timeframe": "1h",
+             "created": "2026-12-09T10:00:00-08:00"}
+    setup.update(overrides)
+    return setup
+
+
+class TestClassifyClose(unittest.TestCase):
+    def test_long_trigger_and_no_trigger(self):
+        self.assertEqual(BITUNIX.classify_close("long", 48000, 47000, 50000),
+                         "trigger")
+        self.assertEqual(BITUNIX.classify_close("long", 46000, 47000, 50000),
+                         "no_trigger")
+        # Exactly at the level is not a trigger (needs a close beyond).
+        self.assertEqual(BITUNIX.classify_close("long", 47000, 47000, 50000),
+                         "no_trigger")
+
+    def test_long_past_target(self):
+        self.assertEqual(BITUNIX.classify_close("long", 51000, 47000, 50000),
+                         "past_target")
+        # At the target is past-target (at or beyond).
+        self.assertEqual(BITUNIX.classify_close("long", 50000, 47000, 50000),
+                         "past_target")
+        # No target means no past-target, however far the close ran.
+        self.assertEqual(BITUNIX.classify_close("long", 51000, 47000, None),
+                         "trigger")
+
+    def test_short_trigger_and_past_target(self):
+        self.assertEqual(BITUNIX.classify_close("short", 46000, 47000, 44000),
+                         "trigger")
+        self.assertEqual(BITUNIX.classify_close("short", 48000, 47000, 44000),
+                         "no_trigger")
+        self.assertEqual(BITUNIX.classify_close("short", 43000, 47000, 44000),
+                         "past_target")
+        self.assertEqual(BITUNIX.classify_close("short", 44000, 47000, 44000),
+                         "past_target")
+
+
+class TestFirstTriggeringCandidate(unittest.TestCase):
+    def test_first_triggering_bar_wins(self):
+        cands = [(utc(2026, 12, 9, 16), 48000.0),
+                 (utc(2026, 12, 9, 18), 46000.0)]
+        status, o, c, level = BITUNIX.first_triggering_candidate(
+            cands, "long", 50000, lambda _open: 47000.0)
+        self.assertEqual(status, "trigger")
+        self.assertEqual(o, utc(2026, 12, 9, 16))
+        self.assertEqual(c, 48000.0)
+        self.assertEqual(level, 47000.0)
+
+    def test_nothing_triggering_falls_back_to_newest(self):
+        cands = [(utc(2026, 12, 9, 16), 46000.0),
+                 (utc(2026, 12, 9, 18), 46500.0)]
+        status, o, c, level = BITUNIX.first_triggering_candidate(
+            cands, "long", 50000, lambda _open: 47000.0)
+        self.assertEqual(status, "no_trigger")
+        self.assertEqual(o, utc(2026, 12, 9, 18))
+        self.assertEqual(c, 46500.0)
+
+    def test_past_target_on_first_candidate_wins(self):
+        cands = [(utc(2026, 12, 9, 16), 51000.0),
+                 (utc(2026, 12, 9, 18), 48000.0)]
+        status, o, c, _level = BITUNIX.first_triggering_candidate(
+            cands, "long", 50000, lambda _open: 47000.0)
+        self.assertEqual(status, "past_target")
+        self.assertEqual(o, utc(2026, 12, 9, 16))
+
+
+class TestValidate(unittest.TestCase):
+    def test_valid_setup_derives_config(self):
+        cfg = BITUNIX.validate(base_setup(line=flat_line()))
+        self.assertEqual(cfg.symbol, "BTCUSDT")
+        self.assertEqual(cfg.timeframe, "1h")
+        self.assertEqual(cfg.tf_secs, 3600)
+        self.assertEqual(cfg.line_tf, "1h")
+        self.assertEqual(cfg.bar_source, "spot")
+        self.assertEqual(cfg.price_source, "bitunix_spot")
+
+    def test_bad_category_refused(self):
+        with self.assertRaises(BITUNIX.CheckerError) as cm:
+            BITUNIX.validate(base_setup(category="bogus"))
+        self.assertIn("thesis or reps", str(cm.exception.reason))
+
+    def test_multiple_entry_types_refused(self):
+        with self.assertRaises(BITUNIX.CheckerError) as cm:
+            BITUNIX.validate(base_setup(line=flat_line(),
+                                        limit_price=47000.0))
+        self.assertEqual(cm.exception.reason,
+                         "setup has both line and limit_price; never both")
+
+    def test_1d_rule_refused(self):
+        with self.assertRaises(BITUNIX.CheckerError) as cm:
+            BITUNIX.validate(base_setup(timeframe="1d",
+                                        line=flat_line(),
+                                        line_timeframe="1h"))
+        self.assertIn("4h or higher", str(cm.exception.reason))
+
+    def test_unsupported_timeframe_refused(self):
+        with self.assertRaises(BITUNIX.CheckerError) as cm:
+            BITUNIX.validate(base_setup(timeframe="2h"))
+        self.assertIn("not supported", str(cm.exception.reason))
+
+    def test_bad_bar_source_refused(self):
+        with self.assertRaises(BITUNIX.CheckerError) as cm:
+            BITUNIX.validate(base_setup(bar_source="yahoo"))
+        self.assertIn("not supported", str(cm.exception.reason))
+
+    def test_perp_source_accepted(self):
+        cfg = BITUNIX.validate(base_setup(bar_source="perp"))
+        self.assertEqual(cfg.bar_source, "perp")
+        self.assertEqual(cfg.price_source, "bitunix_perp")
+
+
+class TestEvaluateEntry(unittest.TestCase):
+    def test_price_entry_trigger(self):
+        cfg = BITUNIX.validate(base_setup(trigger_price=47500.0))
+        out, ctx = BITUNIX.evaluate_entry(
+            cfg, bars_for([48000.0, 47000.0, 46500.0]), 48050.0,
+            utc(2026, 12, 9, 18, 1))
+        self.assertEqual(out["status"], "trigger")
+        self.assertEqual(out["trigger_price"], 47500.0)
+        self.assertEqual(out["gap"], 500.0)
+        self.assertEqual(out["closed_bar_utc"], "2026-12-09 18:00")
+        self.assertEqual(ctx["trigger_close_dt"], utc(2026, 12, 9, 19))
+
+    def test_price_entry_no_trigger(self):
+        cfg = BITUNIX.validate(base_setup(trigger_price=47500.0))
+        out, _ctx = BITUNIX.evaluate_entry(
+            cfg, bars_for([47000.0, 47000.0, 47000.0]), 47050.0,
+            utc(2026, 12, 9, 18, 1))
+        self.assertEqual(out["status"], "no_trigger")
+
+    def test_line_trigger_coupled_flat_line(self):
+        cfg = BITUNIX.validate(base_setup(line=flat_line()))
+        out, _ctx = BITUNIX.evaluate_entry(
+            cfg, bars_for([48000.0, 47000.0, 47000.0]), 48050.0,
+            utc(2026, 12, 9, 18, 1))
+        self.assertEqual(out["status"], "trigger")
+        self.assertEqual(out["line"], 47000.0)
+        self.assertEqual(out["gap"], 1000.0)
+        self.assertEqual(out["forming_bar_line"], 47000.0)
+
+    def test_creation_bar_triggers_first(self):
+        # Created 17:30 UTC: the creation bar is the 16:00 bar (closes
+        # 17:00). It triggers (48000 above 47500); the newest bar
+        # (47000) does not. The output refers to the creation bar.
+        cfg = BITUNIX.validate(base_setup(
+            trigger_price=47500.0,
+            created="2026-12-09T17:30:00+00:00"))
+        out, _ctx = BITUNIX.evaluate_entry(
+            cfg, bars_for([47000.0, 47000.0, 48000.0]), 47050.0,
+            utc(2026, 12, 9, 18, 1))
+        self.assertEqual(out["status"], "trigger")
+        self.assertEqual(out["closed_bar_utc"], "2026-12-09 16:00")
+        self.assertEqual(out["close"], 48000.0)
+
+    def test_market_entry_no_trigger(self):
+        cfg = BITUNIX.validate(base_setup())
+        out, _ctx = BITUNIX.evaluate_entry(
+            cfg, bars_for([48000.0, 48000.0, 48000.0]), 48050.0,
+            utc(2026, 12, 9, 18, 1))
+        self.assertEqual(out["status"], "no_trigger")
+        self.assertEqual(out["note"], "no line; market-entry setup")
+
+    def test_line_limit_reports_current_bar_price(self):
+        cfg = BITUNIX.validate(base_setup(
+            timeframe="4h", line_timeframe="4h",
+            line_limit=flat_line()))
+        out, _ctx = BITUNIX.evaluate_entry(
+            cfg, bars_for([48000.0, 48000.0, 48000.0]), 48050.0,
+            utc(2026, 12, 9, 18, 1))
+        self.assertEqual(out["status"], "no_trigger")
+        self.assertEqual(out["line_limit_price"], 47000.0)
+        self.assertIn("line-limit", out["note"])
+
+    def test_base_output_shared_keys(self):
+        cfg = BITUNIX.validate(base_setup(trigger_price=47500.0))
+        out, _ctx = BITUNIX.evaluate_entry(
+            cfg, bars_for([48000.0, 47000.0, 46500.0]), 48050.0,
+            utc(2026, 12, 9, 18, 1))
+        for key in ("status", "setup", "price_source", "timeframe",
+                    "closed_bar_utc", "close", "now_price", "bar", "bars",
+                    "watermark"):
+            self.assertIn(key, out)
+
+
+class TestEvaluateExit(unittest.TestCase):
+    def test_no_exit(self):
+        cfg = BITUNIX.validate(base_setup(trigger_price=47500.0))
+        fields, close_dt = BITUNIX.evaluate_exit(
+            cfg, bars_for([48000.0, 47000.0, 46500.0]),
+            utc(2026, 12, 9, 18), 48000.0)
+        self.assertEqual(fields, {})
+        self.assertIsNone(close_dt)
+
+    def test_exit_both_price_and_line_refused(self):
+        cfg = BITUNIX.validate(base_setup(
+            trigger_price=47500.0,
+            exit={"price": 46000, "line": flat_line(),
+                  "timeframe": "1h"}))
+        with self.assertRaises(BITUNIX.CheckerError) as cm:
+            BITUNIX.evaluate_exit(
+                cfg, bars_for([48000.0, 47000.0, 46500.0]),
+                utc(2026, 12, 9, 18), 48000.0)
+        self.assertIn("never both", str(cm.exception.reason))
+
+    def test_price_exit_hits_first_missed_bar(self):
+        # Watermark at the 16:00 bar: missed bars are 17:00 (45500)
+        # and 18:00 (47000), oldest first. Long exit 46000 fires on
+        # the 17:00 bar, not the newest.
+        cfg = BITUNIX.validate(base_setup(
+            trigger_price=47500.0,
+            exit={"price": 46000, "timeframe": "1h"},
+            watermarks={"1h": "2026-12-09T16:00:00Z"}))
+        fields, close_dt = BITUNIX.evaluate_exit(
+            cfg, bars_for([47000.0, 45500.0, 48000.0]),
+            utc(2026, 12, 9, 18), 47000.0)
+        self.assertTrue(fields["exit_hit"])
+        self.assertEqual(fields["exit_bar_utc"], "2026-12-09 17:00")
+        self.assertEqual(fields["exit_close"], 45500.0)
+        self.assertEqual(len(fields["missed_bars"]), 2)
+        self.assertEqual(close_dt, utc(2026, 12, 9, 18))
+
+    def test_price_exit_no_hit(self):
+        cfg = BITUNIX.validate(base_setup(
+            trigger_price=47500.0,
+            exit={"price": 46000, "timeframe": "1h"},
+            watermarks={"1h": "2026-12-09T16:00:00Z"}))
+        fields, _close_dt = BITUNIX.evaluate_exit(
+            cfg, bars_for([47000.0, 47000.0, 48000.0]),
+            utc(2026, 12, 9, 18), 47000.0)
+        self.assertFalse(fields["exit_hit"])
+        self.assertEqual(fields["exit_price"], 46000.0)
+
+    def test_line_exit_hit(self):
+        cfg = BITUNIX.validate(base_setup(
+            trigger_price=47500.0,
+            exit={"line": flat_line(), "timeframe": "1h"},
+            watermarks={"1h": "2026-12-09T16:00:00Z"}))
+        fields, _close_dt = BITUNIX.evaluate_exit(
+            cfg, bars_for([47000.0, 46000.0, 48000.0]),
+            utc(2026, 12, 9, 18), 47000.0)
+        self.assertTrue(fields["exit_hit"])
+        self.assertEqual(fields["exit_line"], 47000.0)
+
+
+class TestReportBar(unittest.TestCase):
+    def test_none_returns_none(self):
+        self.assertIsNone(BITUNIX.report_bar(None))
+
+    def test_1h_close(self):
+        # 19:00 UTC is 11:00 AM PT (PST); the 1h bar is 10-11 AM PT.
+        rb = BITUNIX.report_bar(utc(2026, 12, 9, 19))
+        self.assertEqual(rb["timeframe"], "1h")
+        self.assertIn("10:00 AM - 11:00 AM", rb["window"])
+
+    def test_1w_close_monday_midnight(self):
+        rb = BITUNIX.report_bar(utc(2026, 12, 7, 0))
+        self.assertEqual(rb["timeframe"], "1w")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

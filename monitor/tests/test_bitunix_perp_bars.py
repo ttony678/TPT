@@ -25,7 +25,6 @@ Run from the trading goal dir:
 """
 import contextlib
 import datetime as dt
-import importlib.util
 import io
 import json
 import os
@@ -33,19 +32,10 @@ import sys
 import tempfile
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-BITUNIX_CHECKER = os.path.join(
-    os.path.expanduser("~"), "workspace", "bitunix", "check_setup.py")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness import load_checker, run_checker
 
-
-def load_module(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-BITUNIX = load_module("bitunix_checker_perp", BITUNIX_CHECKER)
+BITUNIX = load_checker("bitunix")
 
 # Real fapi 1d bars for XAGUSDT, live Dec 2 (newest first).
 FAPI_1D = {
@@ -86,59 +76,17 @@ def _fapi_bars(close="44.31"):
 def run_main(setup, patches=None):
     """Run the checker's main() on `setup` (a dict) with `patches`
     applied (module attribute name -> replacement). Returns
-    (exit_code, parsed_json). Exit 0 is a normal run (main returns);
-    exit 1 is err() (SystemExit)."""
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump(setup, f)
-        path = f.name
-    saved_argv = sys.argv
-    saved = {}
-    try:
-        for name, fn in (patches or {}).items():
-            saved[name] = getattr(BITUNIX, name)
-            setattr(BITUNIX, name, fn)
-        sys.argv = ["check_setup.py", path]
-        buf = io.StringIO()
-        code = 0
-        with contextlib.redirect_stdout(buf):
-            try:
-                BITUNIX.main()
-            except SystemExit as e:
-                code = e.code
-        return code, json.loads(buf.getvalue())
-    finally:
-        for name, fn in saved.items():
-            setattr(BITUNIX, name, fn)
-        sys.argv = saved_argv
-        os.unlink(path)
+    (exit_code, parsed_json). Exit 0 is a normal run; a test that
+    expects an error exit calls the harness run_checker directly
+    with expect_exit=1."""
+    return run_checker(BITUNIX, setup, patches, return_code=True)
 
 
 def run_anchor_check(setup, patches=None):
     """Run the checker's --anchor-check on `setup` (a dict). Returns
     (exit_code, parsed_json). Exit 0 is anchor_ok, 1 is anchor_refused."""
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump(setup, f)
-        path = f.name
-    saved_argv = sys.argv
-    saved = {}
-    try:
-        for name, fn in (patches or {}).items():
-            saved[name] = getattr(BITUNIX, name)
-            setattr(BITUNIX, name, fn)
-        sys.argv = ["check_setup.py", "--anchor-check", path]
-        buf = io.StringIO()
-        code = None
-        with contextlib.redirect_stdout(buf):
-            try:
-                BITUNIX.main()
-            except SystemExit as e:
-                code = e.code
-        return code, json.loads(buf.getvalue())
-    finally:
-        for name, fn in saved.items():
-            setattr(BITUNIX, name, fn)
-        sys.argv = saved_argv
-        os.unlink(path)
+    return run_checker(BITUNIX, setup, patches, anchor_check=True,
+                       return_code=True)
 
 
 def _raise_spot(*args, **kwargs):
@@ -374,11 +322,12 @@ class TestMainPerp(unittest.TestCase):
         self.assertEqual(out["price_source"], "bitunix_spot")
 
     def test_invalid_bar_source_errors_loudly(self):
-        code, out = run_main(
-            xag_setup(bar_source="yahoo"),
+        code, out = run_checker(
+            BITUNIX, xag_setup(bar_source="yahoo"),
             {"perp_bars": _raise_perp, "spot_bars": _raise_spot,
              "perp_last_price": _raise_perp,
-             "spot_last_price": _raise_spot})
+             "spot_last_price": _raise_spot},
+            expect_exit=1, return_code=True)
         self.assertEqual(code, 1)
         self.assertEqual(out["status"], "error")
         self.assertIn("bar_source", out["reason"])

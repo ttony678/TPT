@@ -1,108 +1,13 @@
-#!/usr/bin/env python3
-"""Unit tests for the no-target trigger bug in both checkers (Nov 26, 2026).
-
-A price or line trigger with no target (no TP) crashed the checker: the
-past-target check compared the close to target=None, raising TypeError and
-stopping the setup with NEEDS AGENT. Fixed in the Bitunix checker (commit
-f31be1d) and the IBKR checker (this build) by guarding every past-target
-comparison with `target is not None`. No target means no past-target.
-
-The tests run the checker's real main() in-process with the fetch layer
-monkey-patched to return canned bars, so they need no live API, no gateway,
-no signer, and they place no orders. Each case asserts the reported
-`status`, not just "no crash".
-
-Cases (each run against both checkers where the code paths allow):
-  Price entry, no target:
-    1. long, close above trigger -> trigger
-    2. short, close below trigger -> trigger
-    3. long, close below trigger -> no_trigger
-    4. short, close above trigger -> no_trigger
-    5. long, close far above trigger -> trigger, never past_target
-  Line trigger, no target (flat line, slope 0, so the line value is the
-  anchor2 price at every bar):
-    6. long, close above the line -> trigger
-    7. short, close below the line -> trigger
-    8. long, close below the line -> no_trigger
-    9. short, close above the line -> no_trigger
-   10. long, close far above the line -> trigger, never past_target
-  Regression (with a target, past-target still works):
-   11. price long, close above trigger AND at/beyond target -> past_target
-   12. price short, close below trigger AND at/below target -> past_target
-   13. line long, close above line AND at target -> past_target
-   14. line short, close below line AND at/below target -> past_target
-
-IBKR-only (the IBKR checker has two price-entry code paths, both live):
-   15. price, no target, creation-bar path: the creation bar (older)
-       closes above the trigger while the newest bar closes below it ->
-       trigger (the creation bar wins).
-   16. price, with target, creation-bar path: the creation bar closes
-       above the trigger AND at/beyond the target -> past_target.
-   17. price, no target, creation-bar path falls through: the creation
-       bar does not trigger, the newest bar does -> trigger.
-
-Run: python3 tests/test_checkers_no_target.py
-  (from ~/workspace/monitor)
-or:  python3 -m unittest tests.test_checkers_no_target -v
-  (from the same directory)
-"""
-import contextlib
 import datetime as dt
-import importlib.util
-import io
-import json
 import os
 import sys
-import tempfile
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-MONITOR_DIR = os.path.dirname(HERE)
-BITUNIX_CHECKER = os.path.join(
-    os.path.expanduser("~"), "workspace", "bitunix", "check_setup.py")
-IBKR_CHECKER = os.path.join(
-    os.path.expanduser("~"), "workspace", "ibkr", "check_setup.py")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness import load_checker, run_checker
 
-
-def load_module(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-BITUNIX = load_module("bitunix_checker", BITUNIX_CHECKER)
-IBKR = load_module("ibkr_checker", IBKR_CHECKER)
-
-
-def run_checker(mod, setup, patches):
-    """Run a checker's main() on `setup` (a dict) with `patches` applied
-    (a dict of module attribute name -> replacement). Returns the parsed
-    JSON output dict. Raises AssertionError if main() exits with an error
-    (err() calls sys.exit(1) after printing an error JSON)."""
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump(setup, f)
-        path = f.name
-    saved_argv = sys.argv
-    saved = {}
-    try:
-        for name, fn in patches.items():
-            saved[name] = getattr(mod, name)
-            setattr(mod, name, fn)
-        sys.argv = ["check_setup.py", path]
-        buf = io.StringIO()
-        try:
-            with contextlib.redirect_stdout(buf):
-                mod.main()
-        except SystemExit as e:
-            raise AssertionError(
-                "checker exited (%s); output: %s" % (e.code, buf.getvalue()))
-        return json.loads(buf.getvalue())
-    finally:
-        for name, fn in saved.items():
-            setattr(mod, name, fn)
-        sys.argv = saved_argv
-        os.unlink(path)
+BITUNIX = load_checker("bitunix")
+IBKR = load_checker("ibkr")
 
 
 # ---------------------------------------------------------------- Bitunix

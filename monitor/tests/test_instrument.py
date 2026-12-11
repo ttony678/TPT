@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""Instrument abstraction unit tests (Dec 10, 2026).
+
+Pins lib/instrument.py: the bar grid (crypto UTC vs CME ET session),
+the day close (UTC midnight vs settlement), the session (24/7 vs CME
+Globex hours), the instrument_for factory (crypto spot/perp, CME MES,
+and its three refusals), supported timeframes, labels/units, the
+shared Line ray math, and the CME settlement/session-close offsets the
+IBKR checker routes through. Also the monitor's use of the instrument:
+checker selection, venue label and units, venue validation, and the
+supported-timeframe lookup.
+
+All fetches are faked (an injected feed); no network.
+"""
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import unittest.mock as mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness import MONITOR_DIR, _CHECKER_PATHS, load_checker, load_monitor, make_ctx
+
+sys.path.insert(0, os.path.join(MONITOR_DIR, "..", "lib"))
+import instrument  # noqa: E402
+
+BITUNIX = load_checker("bitunix")
+IBKR = load_checker("ibkr")
+monitor = load_monitor()
+
+UTC = dt.timezone.utc
+ET = instrument.ET
+
+
+def utc(*a):
+    return dt.datetime(*a, tzinfo=UTC)
+
+
+def et(*a):
+    return dt.datetime(*a, tzinfo=ET)
+
+
+class TestFactory(unittest.TestCase):
+    def test_crypto_spot_default(self):
+        inst = instrument.instrument_for(
+            {"venue": "bitunix", "symbol": "BTCUSDT"})
+        self.assertIsInstance(inst, instrument.CryptoInstrument)
+        self.assertEqual((inst.venue, inst.symbol, inst.bar_source),
+                         ("bitunix", "BTCUSDT", "spot"))
+
+    def test_crypto_perp(self):
+        inst = instrument.instrument_for(
+            {"venue": "bitunix", "symbol": "XAGUSDT", "bar_source": "perp"})
+        self.assertIsInstance(inst, instrument.CryptoInstrument)
+        self.assertEqual(inst.bar_source, "perp")
+        self.assertEqual(inst.chart_feed(), "BITUNIX:XAGUSDT.P")
+
+    def test_cme_mes(self):
+        inst = instrument.instrument_for({"venue": "ibkr", "symbol": "MES"})
+        self.assertIsInstance(inst, instrument.CMEInstrument)
+        self.assertEqual((inst.venue, inst.symbol, inst.bar_source),
+                         ("ibkr", "MES", None))
+
+    def test_unknown_venue_error(self):
+        with self.assertRaises(instrument.InstrumentError) as cm:
+            instrument.instrument_for({"venue": "kraken", "symbol": "BTC"})
+        self.assertIn("unrecognized venue", str(cm.exception))
+
+    def test_missing_venue_error(self):
+        with self.assertRaises(instrument.InstrumentError):
+            instrument.instrument_for({"symbol": "BTCUSDT"})
+
+    def test_non_cme_ibkr_symbol_error(self):
+        for sym in ("AAPL", "SPY", "MCL"):
+            with self.subTest(symbol=sym):
+                with self.assertRaises(instrument.InstrumentError) as cm:
+                    instrument.instrument_for({"venue": "ibkr", "symbol": sym})
+                self.assertIn("not a supported CME future", str(cm.exception))
+
+    def test_unsupported_bar_source_error(self):
+        with self.assertRaises(instrument.InstrumentError) as cm:
+            instrument.instrument_for(
+                {"venue": "bitunix", "symbol": "BTCUSDT", "bar_source": "mark"})
+        self.assertEqual(str(cm.exception),
+                         "bar_source 'mark' not supported (spot, perp)")
+
+    def test_bar_source_on_ibkr_error(self):
+        with self.assertRaises(instrument.InstrumentError):
+            instrument.instrument_for(
+                {"venue": "ibkr", "symbol": "MES", "bar_source": "spot"})
+
+    def test_instrument_error_is_value_error(self):
+        # The checkers' bar_source refusal catches ValueError.
+        self.assertTrue(issubclass(instrument.InstrumentError, ValueError))
+
+
+class TestCryptoGrid(unittest.TestCase):
+    def setUp(self):
+        self.i = instrument.CryptoInstrument("BTCUSDT")
+
+    def test_epoch_aligned_opens(self):
+        t = utc(2026, 12, 9, 18, 47)
+        self.assertEqual(self.i.current_bar_open(t, "30m"), utc(2026, 12, 9, 18, 30))
+        self.assertEqual(self.i.current_bar_open(t, "1h"), utc(2026, 12, 9, 18, 0))
+        self.assertEqual(self.i.current_bar_open(t, "4h"), utc(2026, 12, 9, 16, 0))
+        self.assertEqual(self.i.current_bar_open(t, "1d"), utc(2026, 12, 9, 0, 0))
+
+    def test_1w_opens_monday_utc(self):
+        # Wed Dec 9 2026 -> Monday Dec 7 00:00 UTC.
+        self.assertEqual(self.i.current_bar_open(utc(2026, 12, 9, 18, 1), "1w"),
+                         utc(2026, 12, 7))
+        self.assertEqual(self.i.current_bar_open(utc(2026, 12, 7), "1w"),
+                         utc(2026, 12, 7))
+
+    def test_stable_within_bar_steps_on_new_bar(self):
+        opens = {self.i.current_bar_open(utc(2026, 12, 9, 16) + dt.timedelta(minutes=m), "4h")
+                 for m in range(0, 240, 7)}
+        self.assertEqual(opens, {utc(2026, 12, 9, 16)})
+        self.assertEqual(self.i.current_bar_open(utc(2026, 12, 9, 20), "4h"),
+                         utc(2026, 12, 9, 20))
+
+    def test_bar_close(self):
+        o = utc(2026, 12, 9, 16)
+        self.assertEqual(self.i.bar_close(o, "30m"), utc(2026, 12, 9, 16, 30))
+        self.assertEqual(self.i.bar_close(o, "4h"), utc(2026, 12, 9, 20))
+        self.assertEqual(self.i.bar_close(utc(2026, 12, 7), "1w"), utc(2026, 12, 14))
+
+    def test_day_close_utc_midnight(self):
+        self.assertEqual(self.i.day_close(dt.date(2026, 12, 9)), utc(2026, 12, 10))
+
+    def test_always_in_session(self):
+        for t in (utc(2026, 12, 12, 3), utc(2026, 12, 13, 22), utc(2026, 12, 9, 22)):
+            self.assertTrue(self.i.is_in_session(t))
+
+    def test_report_bar_hierarchy(self):
+        self.assertEqual(self.i.report_bar_for_close(utc(2026, 12, 7))[0], "1w")
+        self.assertEqual(self.i.report_bar_for_close(utc(2026, 12, 9))[0], "1d")
+        self.assertEqual(self.i.report_bar_for_close(utc(2026, 12, 9, 8))[0], "4h")
+        self.assertEqual(self.i.report_bar_for_close(utc(2026, 12, 9, 9))[0], "1h")
+        self.assertEqual(self.i.report_bar_for_close(utc(2026, 12, 9, 9, 30))[0], "30m")
+
+    def test_grid_label(self):
+        self.assertEqual(self.i.grid_label("4h"), "crypto / UTC")
+
+
+class TestCMEGrid(unittest.TestCase):
+    def setUp(self):
+        self.i = instrument.CMEInstrument("MES")
+
+    def test_4h_buckets_session_anchored(self):
+        # Buckets start 18, 22, 2, 6, 10, 14 ET.
+        cases = [(et(2026, 12, 9, 18, 5), et(2026, 12, 9, 18)),
+                 (et(2026, 12, 9, 23, 59), et(2026, 12, 9, 22)),
+                 (et(2026, 12, 10, 1, 0), et(2026, 12, 9, 22)),
+                 (et(2026, 12, 10, 2, 0), et(2026, 12, 10, 2)),
+                 (et(2026, 12, 10, 9, 59), et(2026, 12, 10, 6)),
+                 (et(2026, 12, 10, 13, 0), et(2026, 12, 10, 10)),
+                 (et(2026, 12, 10, 16, 30), et(2026, 12, 10, 14))]
+        for instant, start in cases:
+            with self.subTest(instant=instant):
+                self.assertEqual(self.i.current_bar_open(instant, "4h"),
+                                 start.astimezone(UTC))
+
+    def test_4h_not_epoch_aligned(self):
+        # 18:00 ET = 23:00 UTC: a UTC-epoch 4h grid would say 20:00 UTC.
+        t = et(2026, 12, 9, 19)
+        self.assertNotEqual(self.i.current_bar_open(t, "4h"),
+                            instrument.CryptoInstrument("X").current_bar_open(t, "4h"))
+
+    def test_1d_opens_at_6pm_et(self):
+        self.assertEqual(self.i.current_bar_open(et(2026, 12, 9, 13), "1d"),
+                         et(2026, 12, 8, 18).astimezone(UTC))
+        self.assertEqual(self.i.current_bar_open(et(2026, 12, 9, 18, 1), "1d"),
+                         et(2026, 12, 9, 18).astimezone(UTC))
+
+    def test_14h_bucket_closes_at_halt(self):
+        o = et(2026, 12, 9, 14).astimezone(UTC)
+        self.assertEqual(self.i.bar_close(o, "4h"), et(2026, 12, 9, 17).astimezone(UTC))
+        o = et(2026, 12, 9, 10).astimezone(UTC)
+        self.assertEqual(self.i.bar_close(o, "4h"), et(2026, 12, 9, 14).astimezone(UTC))
+
+    def test_1d_bar_close_is_session_end(self):
+        o = et(2026, 12, 8, 18).astimezone(UTC)
+        self.assertEqual(self.i.bar_close(o, "1d"), et(2026, 12, 9, 17).astimezone(UTC))
+        self.assertEqual(self.i.session_close_after_open(o), self.i.bar_close(o, "1d"))
+
+    def test_day_close_is_settlement(self):
+        self.assertEqual(self.i.day_close(dt.date(2026, 12, 9)),
+                         et(2026, 12, 9, 16).astimezone(UTC))
+        self.assertEqual(self.i.settlement_hour_et(), 16)
+
+    def test_settlement_after_open_matches_old_offset(self):
+        # The IBKR checker used open + 22h (settlement) and open + 23h
+        # (session end); the instrument must reproduce both exactly.
+        o = utc(2026, 12, 8, 23)
+        self.assertEqual(self.i.settlement_after_open(o), o + dt.timedelta(hours=22))
+        self.assertEqual(self.i.session_close_after_open(o), o + dt.timedelta(hours=23))
+        self.assertEqual(self.i.settlement_after_open(o),
+                         self.i.day_close(dt.date(2026, 12, 9)))
+
+    def test_1w_not_built(self):
+        with self.assertRaises(instrument.InstrumentError):
+            self.i.current_bar_open(utc(2026, 12, 9), "1w")
+
+    def test_session_hours(self):
+        self.assertTrue(self.i.is_in_session(et(2026, 12, 9, 13)))       # Wed
+        self.assertFalse(self.i.is_in_session(et(2026, 12, 9, 17, 30)))  # halt
+        self.assertTrue(self.i.is_in_session(et(2026, 12, 9, 18)))
+        self.assertFalse(self.i.is_in_session(et(2026, 12, 11, 17, 1)))  # Fri close
+        self.assertFalse(self.i.is_in_session(et(2026, 12, 12, 12)))     # Sat
+        self.assertFalse(self.i.is_in_session(et(2026, 12, 13, 17)))     # Sun pre-open
+        self.assertTrue(self.i.is_in_session(et(2026, 12, 13, 18)))      # Sun open
+
+    def test_report_bar_hierarchy(self):
+        self.assertEqual(self.i.report_bar_for_close(et(2026, 12, 11, 17).astimezone(UTC))[0], "1w")
+        self.assertEqual(self.i.report_bar_for_close(et(2026, 12, 9, 17).astimezone(UTC))[0], "1d")
+        self.assertEqual(self.i.report_bar_for_close(et(2026, 12, 9, 14).astimezone(UTC))[0], "4h")
+        self.assertEqual(self.i.report_bar_for_close(et(2026, 12, 9, 15).astimezone(UTC))[0], "1h")
+
+    def test_grid_labels(self):
+        self.assertEqual(self.i.grid_label("1h"), "cme_futures / 18:00 ET anchor")
+        self.assertEqual(self.i.grid_label("30m"), "cme_futures / 30m clock grid")
+
+
+class TestPropertiesAndData(unittest.TestCase):
+    def test_supported_timeframes(self):
+        crypto = instrument.CryptoInstrument.supported_timeframes()
+        self.assertEqual(crypto, {"30m", "1h", "4h", "1d", "1w"})
+        cme = instrument.CMEInstrument.supported_timeframes()
+        self.assertEqual(cme, {"30m", "1h"})
+        for tf in ("4h", "1d", "1w"):
+            self.assertNotIn(tf, cme)
+
+    def test_units_and_labels(self):
+        c = instrument.CryptoInstrument("BTCUSDT")
+        m = instrument.CMEInstrument("MES")
+        self.assertEqual((c.realized_unit(), c.venue_label()), ("USDT", "Bitunix"))
+        self.assertEqual((m.realized_unit(), m.venue_label()), ("paper", "IBKR"))
+        self.assertEqual(m.tick_size(), 0.25)
+
+    def test_checker_paths(self):
+        self.assertEqual(os.path.realpath(instrument.CryptoInstrument.checker_path()),
+                         os.path.realpath(_CHECKER_PATHS["bitunix"]))
+        self.assertEqual(os.path.realpath(instrument.CMEInstrument.checker_path()),
+                         os.path.realpath(_CHECKER_PATHS["ibkr"]))
+
+    def test_crypto_fetch_routes_by_bar_source(self):
+        calls = []
+
+        class Feed:
+            @staticmethod
+            def spot_bars(sym, tf, limit=10, end_time_s=None):
+                calls.append(("spot", sym, tf, limit, end_time_s))
+                return ["s"]
+
+            @staticmethod
+            def perp_bars(sym, tf, limit=10, end_time_s=None):
+                calls.append(("perp", sym, tf, limit, end_time_s))
+                return ["p"]
+
+            spot_last_price = staticmethod(lambda sym: 1.0)
+            perp_last_price = staticmethod(lambda sym: 2.0)
+
+        spot = instrument.CryptoInstrument("BTCUSDT", "spot", feed=Feed)
+        perp = instrument.CryptoInstrument("XAGUSDT", "perp", feed=Feed)
+        self.assertEqual(spot.fetch_bars("1h", limit=3, end_time_s=9), ["s"])
+        self.assertEqual(perp.fetch_bars("4h"), ["p"])
+        self.assertEqual((spot.last_price(), perp.last_price()), (1.0, 2.0))
+        self.assertEqual(calls, [("spot", "BTCUSDT", "1h", 3, 9),
+                                 ("perp", "XAGUSDT", "4h", 10, None)])
+        self.assertEqual(spot.resolve_symbol(), "BTCUSDT")
+        self.assertEqual(spot.chart_feed(), "BITUNIX:BTCUSDT")
+
+    def test_cme_resolve_and_fetch(self):
+        class Feed:
+            resolve_front_month = staticmethod(lambda sym: (123, 5.0))
+            fetch_1h_bars = staticmethod(lambda conid, **k: ([conid], 7.5))
+            fetch_30m_bars = staticmethod(lambda conid, **k: ([], None))
+            fetch_1d_bars = staticmethod(lambda conid, **k: ([], None, None))
+
+        m = instrument.CMEInstrument("MES", feed=Feed)
+        self.assertEqual(m.resolve_symbol(), (123, 5.0))
+        self.assertEqual(m.fetch_bars("1h"), ([123], 7.5))
+        self.assertEqual(m.last_price(), 7.5)
+        with self.assertRaises(instrument.InstrumentError):
+            m.fetch_bars("4h")
+
+    def test_resolve_front_month_logic(self):
+        def get(path):
+            if path.startswith("/iserver/secdef/search"):
+                return [{"symbol": "MES", "conid": 1, "sections": [
+                    {"secType": "FUT", "exchange": "CME", "months": "DEC26;MAR27"}]}]
+            if "month=DEC26" in path:
+                return [{"conid": 10, "maturityDate": "20261218", "multiplier": "5"}]
+            return [{"conid": 11, "maturityDate": "20270319", "multiplier": "5"}]
+        self.assertEqual(instrument.resolve_front_month("MES", get=get, today="20261210"),
+                         (10, 5.0))
+        self.assertEqual(instrument.resolve_front_month("MES", get=get, today="20261219"),
+                         (11, 5.0))
+
+
+class TestSharedLine(unittest.TestCase):
+    def test_bitunix_line_is_the_shared_line(self):
+        self.assertIs(BITUNIX.Line, instrument.Line)
+
+    def test_value_at_and_value_at_bars_agree(self):
+        cfg = {"anchor2": {"price": 100.0, "time_utc": "2026-12-09 00:00"},
+               "log_slope_per_bar": 0.01}
+        ray = instrument.Line.from_cfg(cfg)
+        self.assertEqual(ray.value_at(3600, utc(2026, 12, 9, 5)), ray.value_at_bars(5.0))
+        self.assertEqual(BITUNIX.line_value_at_instant(cfg, 3600, utc(2026, 12, 9, 5)),
+                         ray.value_at_bars(5.0))
+
+    def test_ibkr_line_value_at_uses_bar_index(self):
+        # Bars skip the halt hour: counting printed bars, not hours.
+        cfg = {"anchor2": {"price": 100.0, "time_utc": "2026-12-09 20:00"},
+               "log_slope_per_bar": 0.01}
+        opens = [utc(2026, 12, 9, 20), utc(2026, 12, 9, 21), utc(2026, 12, 9, 23),
+                 utc(2026, 12, 10, 0)]
+        bars = [{"open_ts": int(o.timestamp())} for o in opens]
+        ray = instrument.Line.from_cfg(cfg)
+        # At 23:00 UTC: 2 printed bars after the anchor (21, 23), f=0.
+        self.assertEqual(IBKR.line_value_at(cfg, bars, "1h", utc(2026, 12, 9, 23)),
+                         ray.value_at_bars(2))
+
+
+class TestCheckerGridPins(unittest.TestCase):
+    """The checkers answer the grid through their instrument."""
+
+    def test_bitunix_checker_grid(self):
+        self.assertEqual(BITUNIX.current_bar_open(utc(2026, 12, 9, 18, 1), "4h"),
+                         utc(2026, 12, 9, 16))
+        self.assertEqual(BITUNIX.resolve_report_bar_btc(utc(2026, 12, 10)),
+                         ("1d", utc(2026, 12, 9), utc(2026, 12, 10)))
+        self.assertEqual(BITUNIX._GRID.grid_label(), "crypto / UTC")
+
+    def test_ibkr_checker_grid(self):
+        self.assertIs(IBKR.four_h_bucket_start, instrument.four_h_bucket_start)
+        close = et(2026, 12, 9, 17).astimezone(UTC)
+        self.assertEqual(IBKR.resolve_report_bar_mes(close),
+                         ("1d", et(2026, 12, 8, 18).astimezone(UTC), close))
+        self.assertEqual(IBKR.bar_identity_30m({"open_ts": 0})["grid"],
+                         "cme_futures / 30m clock grid")
+        self.assertEqual(IBKR.bar_identity_1h({"open_ts": 0})["grid"],
+                         "cme_futures / 18:00 ET anchor")
+
+    def test_ibkr_checker_routes_fetches_through_patched_gateway(self):
+        # The checker's fetch functions delegate to the instrument with
+        # the checker's own (patchable) gateway_get and clock.
+        now_ms = int(utc(2026, 12, 9, 18).timestamp() * 1000)
+        rows = [{"t": now_ms - 7200000, "o": 1, "h": 2, "l": 0.5, "c": 1.5},
+                {"t": now_ms - 3600000, "o": 1.5, "h": 2, "l": 1, "c": 1.75},
+                {"t": now_ms, "o": 1.75, "h": 2, "l": 1, "c": 1.8}]
+        with mock.patch.object(IBKR, "gateway_get", lambda p: {"data": rows}), \
+                mock.patch.object(IBKR, "_now_utc", lambda: utc(2026, 12, 9, 18, 30)):
+            bars, now_price = IBKR.fetch_1h_bars(1)
+        self.assertEqual(len(bars), 2)
+        self.assertEqual(now_price, 1.8)
+
+
+class TestMonitorUsesInstrument(unittest.TestCase):
+    def test_checker_selection(self):
+        self.assertEqual(monitor.checker_for("ibkr"), monitor.IBKR_CHECKER)
+        self.assertEqual(monitor.checker_for("bitunix"), monitor.BITUNIX_CHECKER)
+        self.assertEqual(monitor.IBKR_CHECKER, instrument.CMEInstrument.checker_path())
+        self.assertEqual(monitor.BITUNIX_CHECKER,
+                         instrument.CryptoInstrument.checker_path())
+        self.assertEqual(os.path.realpath(monitor.IBKR_CHECKER),
+                         os.path.realpath(_CHECKER_PATHS["ibkr"]))
+
+    def test_run_checker_invokes_instrument_checker(self):
+        seen = []
+
+        def fake_run(cmd, **kw):
+            seen.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, '{"status": "no_trigger"}', "")
+
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"id": "m1"}, f)
+            path = f.name
+        try:
+            with mock.patch.object(monitor, "_CHECKER_MOCK", None), \
+                    mock.patch.object(monitor.subprocess, "run", fake_run):
+                for venue in ("ibkr", "bitunix"):
+                    out = monitor.run_checker(venue, path)
+                    self.assertEqual(out["status"], "no_trigger")
+                monitor.run_checker("bitunix", path, anchor_check=True)
+        finally:
+            os.unlink(path)
+        self.assertEqual(seen[0][1], instrument.CMEInstrument.checker_path())
+        self.assertEqual(seen[1][1], instrument.CryptoInstrument.checker_path())
+        self.assertEqual(seen[2][1:3], [instrument.CryptoInstrument.checker_path(),
+                                        "--anchor-check"])
+
+    def test_venue_label_and_units(self):
+        self.assertEqual(monitor.venue_label("ibkr"), "IBKR")
+        self.assertEqual(monitor.venue_label("bitunix"), "Bitunix")
+        self.assertEqual(monitor.realized_unit("ibkr"), "paper")
+        self.assertEqual(monitor.realized_unit("bitunix"), "USDT")
+
+    def test_supported_timeframes(self):
+        self.assertIn("4h", monitor.supported_timeframes("bitunix"))
+        self.assertIn("1w", monitor.supported_timeframes("bitunix"))
+        self.assertEqual(monitor.supported_timeframes("ibkr"), {"30m", "1h"})
+
+    def test_unknown_venue_refused_with_existing_wording(self):
+        ctx = make_ctx()
+        with self.assertRaises(monitor.SetupError) as cm:
+            monitor.process_setup(ctx, {"id": "x", "venue": "kraken",
+                                        "status": "watching"}, "/tmp/x.json")
+        self.assertEqual(str(cm.exception), "unrecognized venue: 'kraken'")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -17,9 +17,10 @@ import os
 import sys
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness import load_monitor
 
-import monitor
+monitor = load_monitor()
 
 
 def live_entry(**overrides):

@@ -18,28 +18,20 @@ Run from the trading goal dir:
     python3 tests/test_bar_line_just_closed.py
 """
 import datetime as dt
-import importlib.util
 import os
+import sys
 import unittest
-from types import SimpleNamespace
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-MONITOR_DIR = os.path.dirname(HERE)
-MONITOR = os.path.join(MONITOR_DIR, "monitor.py")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness import load_monitor, make_ctx
 
-
-def load_module(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-MON = load_module("monitor", MONITOR)
+monitor = load_monitor()
 
 
 def fake_ctx(now_utc, checker_cache=None):
-    return SimpleNamespace(now=now_utc, checker_cache=checker_cache or {})
+    # A real RunContext (a superset of the old SimpleNamespace fake);
+    # run_bar_line only reads now and checker_cache.
+    return make_ctx(now_utc, checker_cache=checker_cache or {})
 
 
 def utc(y, m, d, hh, mm):
@@ -74,34 +66,34 @@ class BarLineJustClosedTests(unittest.TestCase):
         # The 22:01 case: close instant 22:00 PT. The 1h bar (9-10 PM)
         # just closed; the 4h bar did not (last 4h close was 8 PM).
         ctx = fake_ctx(utc(2026, 11, 28, 6, 1), STALE_4H_CACHE)
-        self.assertEqual(MON.run_bar_line(ctx),
+        self.assertEqual(monitor.run_bar_line(ctx),
                          "Crypto Bar: 1h, 9:00 PM - 10:00 PM PT")
 
     def test_2231_pt_is_30m(self):
         # Close instant 22:30 PT. Only the 30m bar closed at :30.
         ctx = fake_ctx(utc(2026, 11, 28, 6, 31), STALE_4H_CACHE)
-        self.assertEqual(MON.run_bar_line(ctx),
+        self.assertEqual(monitor.run_bar_line(ctx),
                          "Crypto Bar: 30m, 10:00 PM - 10:30 PM PT")
 
     def test_0001_pt_is_4h(self):
         # Close instant 00:00 PT (08:00 UTC). The 4h bar closed at
         # midnight, outranking the 1h bar that also closed then.
         ctx = fake_ctx(utc(2026, 11, 28, 8, 1), STALE_4H_CACHE)
-        self.assertEqual(MON.run_bar_line(ctx),
+        self.assertEqual(monitor.run_bar_line(ctx),
                          "Crypto Bar: 4h, 8:00 PM - 12:00 AM PT")
 
     def test_1601_pt_is_1d(self):
         # Close instant 16:00 PT (00:00 UTC). The 1d bar closed at 4 PM
         # PT, outranking 4h/1h/30m.
         ctx = fake_ctx(utc(2026, 11, 28, 0, 1), STALE_4H_CACHE)
-        self.assertEqual(MON.run_bar_line(ctx),
+        self.assertEqual(monitor.run_bar_line(ctx),
                          "Crypto Bar: 1d, 4:00 PM - 4:00 PM PT")
 
     def test_1w_monday_midnight_utc(self):
         # Close instant 16:00 PT Sunday (00:00 UTC Monday). The 1w bar
         # closed, outranking 1d/4h/1h/30m. Numeric dates, time once.
         ctx = fake_ctx(utc(2026, 11, 30, 0, 1), STALE_4H_CACHE)
-        self.assertEqual(MON.run_bar_line(ctx),
+        self.assertEqual(monitor.run_bar_line(ctx),
                          "Crypto Bar: 1w, 11/22-29, 4PM PT")
 
     def test_cme_4h_beats_crypto_1h(self):
@@ -110,7 +102,7 @@ class BarLineJustClosedTests(unittest.TestCase):
         # is a CME 4h close, bucket 10:00-14:00 ET). 4h wins. Both
         # venues are in the run, so both grids count.
         ctx = fake_ctx(utc(2026, 11, 27, 19, 1), BOTH_VENUES_CACHE)
-        self.assertEqual(MON.run_bar_line(ctx),
+        self.assertEqual(monitor.run_bar_line(ctx),
                          "Crypto Bar: 4h, 7:00 AM - 11:00 AM PT")
 
     def test_cme_1w_friday_1700_et(self):
@@ -120,7 +112,7 @@ class BarLineJustClosedTests(unittest.TestCase):
         # The CME 1w opens 3 PM PT and closes 2 PM PT; the time shown
         # is the close time.
         ctx = fake_ctx(utc(2026, 11, 27, 22, 1), BOTH_VENUES_CACHE)
-        self.assertEqual(MON.run_bar_line(ctx),
+        self.assertEqual(monitor.run_bar_line(ctx),
                          "Crypto Bar: 1w, 11/23-27, 2PM PT")
 
     def test_cme_1d_beats_crypto_1h(self):
@@ -128,7 +120,7 @@ class BarLineJustClosedTests(unittest.TestCase):
         # Crypto says 1h, CME says 1d (17:00 ET settlement; Thursday,
         # so not the weekly close). 1d wins. Both venues in the run.
         ctx = fake_ctx(utc(2026, 11, 26, 22, 1), BOTH_VENUES_CACHE)
-        self.assertEqual(MON.run_bar_line(ctx),
+        self.assertEqual(monitor.run_bar_line(ctx),
                          "Crypto Bar: 1d, 3:00 PM - 2:00 PM PT")
 
     def test_stale_report_bar_never_wins(self):
@@ -136,7 +128,7 @@ class BarLineJustClosedTests(unittest.TestCase):
         # other setup, the Bar line comes from the grid, not the setup.
         # At 22:01 PT the grid says 1h, so the stale 4h must not appear.
         ctx = fake_ctx(utc(2026, 11, 28, 6, 1), STALE_4H_CACHE)
-        line = MON.run_bar_line(ctx)
+        line = monitor.run_bar_line(ctx)
         self.assertNotIn("4h", line)
         self.assertIn("1h", line)
 
@@ -144,35 +136,35 @@ class BarLineJustClosedTests(unittest.TestCase):
         # If the grid resolution fails (both resolvers raise), fall back
         # to picking among the checkers' report_bars rather than
         # emitting a wrong Bar line.
-        saved_btc = MON._resolve_bar_btc
-        saved_mes = MON._resolve_bar_mes
+        saved_btc = monitor._resolve_bar_btc
+        saved_mes = monitor._resolve_bar_mes
         try:
-            MON._resolve_bar_btc = lambda c: (_ for _ in ()).throw(
+            monitor._resolve_bar_btc = lambda c: (_ for _ in ()).throw(
                 RuntimeError("no grid"))
-            MON._resolve_bar_mes = lambda c: (_ for _ in ()).throw(
+            monitor._resolve_bar_mes = lambda c: (_ for _ in ()).throw(
                 RuntimeError("no grid"))
             ctx = fake_ctx(utc(2026, 11, 28, 6, 1), STALE_4H_CACHE)
-            self.assertEqual(MON.run_bar_line(ctx),
+            self.assertEqual(monitor.run_bar_line(ctx),
                              "Crypto Bar: 4h, 4:00 PM - 8:00 PM PT")
         finally:
-            MON._resolve_bar_btc = saved_btc
-            MON._resolve_bar_mes = saved_mes
+            monitor._resolve_bar_btc = saved_btc
+            monitor._resolve_bar_mes = saved_mes
 
     def test_no_bar_no_line(self):
         # No grid bar (impossible in practice) and no report_bar:
         # no Bar line at all.
-        saved_btc = MON._resolve_bar_btc
-        saved_mes = MON._resolve_bar_mes
+        saved_btc = monitor._resolve_bar_btc
+        saved_mes = monitor._resolve_bar_mes
         try:
-            MON._resolve_bar_btc = lambda c: (_ for _ in ()).throw(
+            monitor._resolve_bar_btc = lambda c: (_ for _ in ()).throw(
                 RuntimeError("no grid"))
-            MON._resolve_bar_mes = lambda c: (_ for _ in ()).throw(
+            monitor._resolve_bar_mes = lambda c: (_ for _ in ()).throw(
                 RuntimeError("no grid"))
             ctx = fake_ctx(utc(2026, 11, 28, 6, 1), {})
-            self.assertIsNone(MON.run_bar_line(ctx))
+            self.assertIsNone(monitor.run_bar_line(ctx))
         finally:
-            MON._resolve_bar_btc = saved_btc
-            MON._resolve_bar_mes = saved_mes
+            monitor._resolve_bar_btc = saved_btc
+            monitor._resolve_bar_mes = saved_mes
 
 
 class BarLineVenueScopeTests(unittest.TestCase):
@@ -189,21 +181,21 @@ class BarLineVenueScopeTests(unittest.TestCase):
         # is not consulted. IBKR paused means no IBKR setups, so the
         # CME grid never contributes.
         ctx = fake_ctx(utc(2026, 11, 28, 7, 1), STALE_4H_CACHE)
-        self.assertEqual(MON.run_bar_line(ctx),
+        self.assertEqual(monitor.run_bar_line(ctx),
                          "Crypto Bar: 1h, 10:00 PM - 11:00 PM PT")
 
     def test_2301_pt_ibkr_only_is_cme_4h(self):
         # Same close instant, but only an IBKR setup is in the run:
         # only the CME grid counts, and its 4h bar (7-11 PM PT) wins.
         ctx = fake_ctx(utc(2026, 11, 28, 7, 1), IBKR_ONLY_CACHE)
-        self.assertEqual(MON.run_bar_line(ctx),
+        self.assertEqual(monitor.run_bar_line(ctx),
                          "Crypto Bar: 4h, 7:00 PM - 11:00 PM PT")
 
     def test_2301_pt_both_venues_cme_4h_wins(self):
         # Both venues in the run: both grids count, and the most
         # significant timeframe wins. CME 4h outranks crypto 1h.
         ctx = fake_ctx(utc(2026, 11, 28, 7, 1), BOTH_VENUES_CACHE)
-        self.assertEqual(MON.run_bar_line(ctx),
+        self.assertEqual(monitor.run_bar_line(ctx),
                          "Crypto Bar: 4h, 7:00 PM - 11:00 PM PT")
 
     def test_0001_pt_both_venues_crypto_4h_wins(self):
@@ -211,7 +203,7 @@ class BarLineVenueScopeTests(unittest.TestCase):
         # (08:00 UTC). Crypto says 4h (8 PM-midnight), CME says 1h
         # (03:00 ET). 4h wins.
         ctx = fake_ctx(utc(2026, 11, 28, 8, 1), BOTH_VENUES_CACHE)
-        self.assertEqual(MON.run_bar_line(ctx),
+        self.assertEqual(monitor.run_bar_line(ctx),
                          "Crypto Bar: 4h, 8:00 PM - 12:00 AM PT")
 
     def test_unrecognized_path_falls_back_to_report_bars(self):
@@ -221,7 +213,7 @@ class BarLineVenueScopeTests(unittest.TestCase):
             "/fake/unknown/ltc.json": {"report_bar": {"timeframe": "4h",
                                           "window": "4:00 PM - 8:00 PM"}},
         })
-        self.assertEqual(MON.run_bar_line(ctx),
+        self.assertEqual(monitor.run_bar_line(ctx),
                          "Crypto Bar: 4h, 4:00 PM - 8:00 PM PT")
 
 
@@ -231,40 +223,40 @@ class ParseWindowEndTests(unittest.TestCase):
     time at or before the run time, or the explicit date for 1w."""
 
     def _now_pt(self, y, m, d, hh, mm):
-        return dt.datetime(y, m, d, hh, mm, tzinfo=MON.PT)
+        return dt.datetime(y, m, d, hh, mm, tzinfo=monitor.PT)
 
     def test_same_day(self):
         now_pt = self._now_pt(2026, 11, 27, 22, 1)
-        end = MON.parse_window_end("9:00 PM - 10:00 PM", now_pt)
+        end = monitor.parse_window_end("9:00 PM - 10:00 PM", now_pt)
         self.assertEqual(end, self._now_pt(2026, 11, 27, 22, 0))
 
     def test_multi_day_end_today(self):
         # 1d bar, run after the 4 PM close: end is today 4 PM.
         now_pt = self._now_pt(2026, 11, 27, 16, 1)
-        end = MON.parse_window_end("4:00 PM - 4:00 PM", now_pt)
+        end = monitor.parse_window_end("4:00 PM - 4:00 PM", now_pt)
         self.assertEqual(end, self._now_pt(2026, 11, 27, 16, 0))
 
     def test_multi_day_end_yesterday(self):
         # Run before the 4 PM close: the most recent 4 PM is yesterday.
         now_pt = self._now_pt(2026, 11, 27, 15, 0)
-        end = MON.parse_window_end("4:00 PM - 4:00 PM", now_pt)
+        end = monitor.parse_window_end("4:00 PM - 4:00 PM", now_pt)
         self.assertEqual(end, self._now_pt(2026, 11, 26, 16, 0))
 
     def test_1w_explicit_date(self):
         now_pt = self._now_pt(2026, 11, 30, 0, 1)
-        end = MON.parse_window_end("11/22-29, 4PM", now_pt)
+        end = monitor.parse_window_end("11/22-29, 4PM", now_pt)
         self.assertEqual(end, self._now_pt(2026, 11, 29, 16, 0))
 
     def test_1w_spanning_months(self):
         # A week from Nov 29 to Dec 6: the close side carries its month.
         now_pt = self._now_pt(2026, 12, 7, 0, 1)
-        end = MON.parse_window_end("11/29-12/6, 4PM", now_pt)
+        end = monitor.parse_window_end("11/29-12/6, 4PM", now_pt)
         self.assertEqual(end, self._now_pt(2026, 12, 6, 16, 0))
 
     def test_1w_time_with_minutes(self):
         # Defensive: a 1w close with non-zero minutes keeps them.
         now_pt = self._now_pt(2026, 11, 30, 0, 1)
-        end = MON.parse_window_end("11/22-29, 4:30PM", now_pt)
+        end = monitor.parse_window_end("11/22-29, 4:30PM", now_pt)
         self.assertEqual(end, self._now_pt(2026, 11, 29, 16, 30))
 
 

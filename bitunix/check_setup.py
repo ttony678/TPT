@@ -91,6 +91,17 @@ intraday touch, a wick can fill it), so the checker reports
 `no_trigger` and still evaluates the exit. `line` and `limit_price`
 are never both present; both present is an error.
 
+Line-limit entry (Dec 9, corrected): a setup with `line_limit` (a line
+config, same shape as `line`) is a line-limit entry. There is no
+close-based trigger to evaluate; the entry is a limit order sitting
+exactly on the line's value at the current (forming) bar, so the
+checker reports `no_trigger` and `line_limit_price` (the ray value at
+the current bar's open, rounded to 4 decimals), and still evaluates
+the exit. The monitor places the limit at that price and moves it
+when a new bar opens (at most once per line-timeframe bar). `line`,
+`limit_price`, `trigger_price`, and `line_limit` are never more than
+one present; more than one is an error.
+
 Usage: check_setup.py <setup.json>
        check_setup.py --anchor-check <setup.json>
 Prints one JSON object: trigger / past_target / no_trigger, with the
@@ -100,36 +111,43 @@ Public market data only; no credentials needed.
 import datetime as dt
 import json
 import math
+import os
 import sys
 import urllib.request
 from zoneinfo import ZoneInfo
 
+
+def _instrument_lib_dir():
+    """The shared lib/ dir holding instrument.py, derived from this
+    file's own location (never a hard-coded absolute path). Live
+    layout: <workspace>/bitunix/bin ->
+    <workspace>/monitor/lib.
+    Clean (TPT) layout: <root>/bitunix -> <root>/lib."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    workspace = os.path.dirname(os.path.dirname(os.path.dirname(here)))
+    for cand in (os.path.join(workspace, "goals",
+                              "monitor",
+                              "lib"),
+                 os.path.join(os.path.dirname(here), "lib")):
+        if os.path.exists(os.path.join(cand, "instrument.py")):
+            return cand
+    raise ImportError("instrument.py not found relative to %s" % here)
+
+
+sys.path.insert(0, _instrument_lib_dir())
+import instrument  # noqa: E402  (shared Instrument abstraction, Dec 10)
+
 PT = ZoneInfo("America/Los_Angeles")
 
-SPOT_HOST = "https://openapi.bitunix.com"
-
+# Spot/fapi hosts and interval maps live on the instrument (Dec 10);
+# these names are the same objects, kept for callers and tests.
+SPOT_HOST = instrument.SPOT_HOST
 # Timeframe (lowercased) -> (spot interval param, seconds per bar).
-INTERVALS = {
-    "30m": ("30", 1800),
-    "1h": ("60", 3600),
-    "4h": ("240", 14400),
-    "1d": ("D", 86400),
-    "1w": ("W", 604800),
-}
-
-FAPI_HOST = "https://fapi.bitunix.com"
-
-# Timeframe (lowercased) -> fapi kline interval param. Verified live
-# Dec 2: the fapi endpoint takes string intervals ("30m"/"1h"/"4h"/
-# "1d"/"1w"); the spot numeric minutes (30/60/240/D/W) return empty
-# data there.
-PERP_INTERVALS = {
-    "30m": "30m",
-    "1h": "1h",
-    "4h": "4h",
-    "1d": "1d",
-    "1w": "1w",
-}
+INTERVALS = instrument.INTERVALS
+FAPI_HOST = instrument.FAPI_HOST
+# Timeframe (lowercased) -> fapi kline interval param (strings; the
+# spot numeric minutes 30/60/240/D/W return empty data on the fapi host).
+PERP_INTERVALS = instrument.PERP_INTERVALS
 
 # chart_feed override for an exec symbol (the bar source for the class).
 # The feed for a Bitunix spot symbol is always BITUNIX:{symbol}, so the
@@ -154,9 +172,8 @@ def chart_feed_for_symbol(symbol, bar_source="spot"):
     Perp (Dec 2): the feed is the TradingView perpetual symbol,
     BITUNIX:{symbol}.P (e.g. BITUNIX:XAGUSDT.P), the chart the user watches.
     """
-    if bar_source == "perp":
-        return "BITUNIX:%s.P" % symbol
-    return CHART_FEED_FOR_SYMBOL.get(symbol, "BITUNIX:%s" % symbol)
+    return instrument_for_source(symbol, bar_source).chart_feed(
+        CHART_FEED_FOR_SYMBOL)
 
 
 def get(url):
@@ -170,35 +187,15 @@ def spot_bars(symbol, timeframe, limit=10, end_time_s=None):
 
     Returns a list of dicts with open_utc (datetime), open, high, low,
     close (floats), newest first. The spot endpoint returns closed
-    bars only.
+    bars only. The request/parse lives on the instrument module (Dec
+    10); this checker's `get` is passed in, so it stays patchable.
     """
-    interval, _secs = INTERVALS[timeframe]
-    url = ("%s/api/spot/v1/market/kline/history?symbol=%s&interval=%s&limit=%d"
-           % (SPOT_HOST, symbol, interval, limit))
-    if end_time_s is not None:
-        url += "&endTime=%d" % end_time_s
-    d = get(url)
-    if d.get("code") != "0":
-        raise RuntimeError("spot kline error: %s" % json.dumps(d)[:300])
-    rows = d.get("data") or []
-    bars = []
-    for b in rows:
-        t = dt.datetime.fromisoformat(b["ts"].replace("Z", "+00:00"))
-        bars.append({
-            "open_utc": t,
-            "open": float(b["open"]),
-            "high": float(b["high"]),
-            "low": float(b["low"]),
-            "close": float(b["close"]),
-        })
-    return bars
+    return instrument.spot_bars(symbol, timeframe, limit=limit,
+                                end_time_s=end_time_s, get=_get)
 
 
 def spot_last_price(symbol):
-    d = get("%s/api/spot/v1/market/last_price?symbol=%s" % (SPOT_HOST, symbol))
-    if d.get("code") != "0":
-        raise RuntimeError("spot last_price error: %s" % json.dumps(d)[:300])
-    return float(d["data"])
+    return instrument.spot_last_price(symbol, get=_get)
 
 
 def perp_bars(symbol, timeframe, limit=10, end_time_s=None):
@@ -208,29 +205,11 @@ def perp_bars(symbol, timeframe, limit=10, end_time_s=None):
     floats), newest first. The fapi endpoint returns closed bars only,
     newest-first; `time` is the bar-open ms epoch and prices are strings.
     end_time_s is an exclusive upper bound in SECONDS (converted to ms
-    for the endpoint), mirroring spot_bars' endTime.
+    for the endpoint), mirroring spot_bars' endTime. Owned by the
+    instrument module (Dec 10).
     """
-    interval = PERP_INTERVALS[timeframe]
-    url = ("%s/api/v1/futures/market/kline?symbol=%s&interval=%s&limit=%d"
-           % (FAPI_HOST, symbol, interval, limit))
-    if end_time_s is not None:
-        url += "&endTime=%d" % (end_time_s * 1000)
-    d = get(url)
-    if d.get("code") != 0:
-        raise RuntimeError("perp kline error: %s" % json.dumps(d)[:300])
-    rows = d.get("data") or []
-    bars = []
-    for b in rows:
-        t = dt.datetime.fromtimestamp(int(b["time"]) / 1000,
-                                      tz=dt.timezone.utc)
-        bars.append({
-            "open_utc": t,
-            "open": float(b["open"]),
-            "high": float(b["high"]),
-            "low": float(b["low"]),
-            "close": float(b["close"]),
-        })
-    return bars
+    return instrument.perp_bars(symbol, timeframe, limit=limit,
+                                end_time_s=end_time_s, get=_get)
 
 
 def perp_last_price(symbol):
@@ -238,53 +217,120 @@ def perp_last_price(symbol):
 
     The endpoint returns ALL symbols (the symbol param is ignored), so
     filter locally; `lastPrice` is a string."""
-    d = get("%s/api/v1/futures/market/tickers" % FAPI_HOST)
-    if d.get("code") != 0:
-        raise RuntimeError("perp tickers error: %s" % json.dumps(d)[:300])
-    for row in d.get("data") or []:
-        if row.get("symbol") == symbol:
-            return float(row["lastPrice"])
-    raise RuntimeError("perp tickers: no row for %s" % symbol)
+    return instrument.perp_last_price(symbol, get=_get)
+
+
+def _get(url):
+    """Late-bound `get` (resolved at call time, so a test that patches
+    this module's `get` is honored by the instrument's fetches)."""
+    return get(url)
+
+
+class _CheckerFeed:
+    """The instrument's data feed: this module's own fetch functions,
+    looked up at call time (so tests patching spot_bars / perp_bars /
+    spot_last_price / perp_last_price on this module still apply)."""
+    @staticmethod
+    def spot_bars(*a, **k):
+        return spot_bars(*a, **k)
+
+    @staticmethod
+    def perp_bars(*a, **k):
+        return perp_bars(*a, **k)
+
+    @staticmethod
+    def spot_last_price(symbol):
+        return spot_last_price(symbol)
+
+    @staticmethod
+    def perp_last_price(symbol):
+        return perp_last_price(symbol)
+
+
+_FEED = _CheckerFeed
+
+# The UTC grid (bar opens/closes, report-bar hierarchy, grid label) is
+# symbol-independent: one CryptoInstrument answers it for every setup.
+_GRID = instrument.CryptoInstrument("", "spot", feed=_FEED)
+
+
+def instrument_for_source(symbol, bar_source):
+    """The CryptoInstrument for a symbol and declared bar source (an
+    undeclared/None source is spot, as before)."""
+    src = "perp" if bar_source == "perp" else "spot"
+    return instrument.CryptoInstrument(symbol, src, feed=_FEED)
 
 
 def bar_source_for(setup):
     """The setup's declared bar source: "spot" (default) or "perp".
 
-    Anything else errors loudly. The source is never inferred from the
-    symbol or the chart feed."""
-    src = setup.get("bar_source") or "spot"
-    if src not in ("spot", "perp"):
-        raise ValueError("bar_source %r not supported (spot, perp)" % src)
-    return src
+    Anything else errors loudly (a ValueError, via the instrument). The
+    source is never inferred from the symbol or the chart feed."""
+    return instrument.bar_source_for(setup)
 
 
 def fetch_bars(symbol, timeframe, bar_source, limit=10, end_time_s=None):
     """Bars for the setup's declared bar source, in the spot_bars shape
     (open_utc datetime, OHLC floats), newest first. Never falls back
-    from one source to the other."""
-    if bar_source == "perp":
-        return perp_bars(symbol, timeframe, limit=limit,
-                         end_time_s=end_time_s)
-    return spot_bars(symbol, timeframe, limit=limit, end_time_s=end_time_s)
+    from one source to the other. Routed through the instrument."""
+    return instrument_for_source(symbol, bar_source).fetch_bars(
+        timeframe, limit=limit, end_time_s=end_time_s)
 
 
 def last_price_for_source(symbol, bar_source):
-    """Last price from the setup's declared bar source."""
-    if bar_source == "perp":
-        return perp_last_price(symbol)
-    return spot_last_price(symbol)
+    """Last price from the setup's declared bar source (instrument)."""
+    return instrument_for_source(symbol, bar_source).last_price()
+
+
+def _utcnow():
+    """Current UTC time. A named function (not dt.datetime.now inline)
+    so tests can patch it to control 'now'."""
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def current_bar_open(instant, timeframe):
+    """The open of the bar containing `instant`, on the UTC grid for
+    `timeframe` (the same grid the exchange's bars use).
+
+    30m/1h/4h/1d bars open on epoch-aligned boundaries (1d at midnight
+    UTC); 1w bars open Monday 00:00 UTC. The result is stable while a
+    bar is forming and steps only when a new bar opens, so a
+    line-limit's reported price changes at most once per line-timeframe
+    bar.
+    """
+    return _GRID.current_bar_open(instant, timeframe)
+
+
+# The parsed trend line lives on the instrument module (Dec 10), the one
+# ray-math path shared with the IBKR checker. Same class, same math.
+Line = instrument.Line
+
+
+def line_value_at_instant(line_cfg, line_tf_secs, instant):
+    """The ray value at an instant (an aware datetime).
+
+    The slope is per bar of the LINE timeframe, so the instant indexes
+    the ray in line bars: value = anchor2_price * exp(slope * N) where
+    N is the (fractional) number of line bars from anchor2 to the
+    instant. A line-limit entry evaluates it at the current bar's
+    open; the trigger evaluates it at a bar close (there the instant
+    is the bar close). Crypto trades 24/7, so timestamp math is exact
+    here (no non-trading hours to skip). Delegates to Line (parsed
+    once per call); the trigger, forming-bar, and exit evaluations all
+    use this same function."""
+    return Line.from_cfg(line_cfg).value_at(line_tf_secs, instant)
 
 
 def pt_window(open_utc, interval_secs):
     """(window_local, label) for a bar, in the user's PT clock.
 
-    window_local e.g. "Tue 10:00 - 11:00 PM PT"; label is the close
+    window_local e.g. "Tue 10:00 AM - 11:00 PM PT"; label is the close
     time, e.g. "11 PM PT bar". Times are computed at render, never
     pasted, so DST shifts are handled by zoneinfo.
     """
     start_pt = open_utc.astimezone(PT)
     end_pt = (open_utc + dt.timedelta(seconds=interval_secs)).astimezone(PT)
-    start_s = start_pt.strftime("%a %-I:%M %p").replace("AM", "AM").replace("PM", "PM")
+    start_s = start_pt.strftime("%a %-I:%M %p")
     end_s = end_pt.strftime("%-I:%M %p")
     window = "%s - %s PT" % (start_s, end_s)
     label = end_pt.strftime("%-I %p PT bar")
@@ -301,7 +347,7 @@ def bar_identity(bar, timeframe, interval_secs):
         "open_utc": bar["open_utc"].strftime("%Y-%m-%dT%H:%M:%SZ"),
         "window_local": window,
         "label": label,
-        "grid": "crypto / UTC",
+        "grid": _GRID.grid_label(timeframe),
         "source_bars": 1,
         "expected_bars": 1,
         "complete": True,
@@ -321,9 +367,11 @@ def format_report_window(open_utc, close_utc, timeframe):
 
     The 3-letter day abbreviations are omitted (Nov 28) to keep
     the line short: the bar just closed, so the end is the close
-    instant and the start is the interval before it. Same-day bars
-    show just the times ("1:30 PM - 2:00 PM"); multi-day bars show
-    both times ("4:00 PM - 4:00 PM"). 1w is a special case (Nov 28): numeric dates, the time once (the close time), ':00' dropped,
+    instant and the start is the interval before it. Bars show just
+    the times, same-day or multi-day ("1:30 PM - 2:00 PM",
+    "4:00 PM - 4:00 PM"): there is no day distinction in the output
+    (the same-day branch and the multi-day branch were identical, so
+    there is one return). 1w is a special case (Nov 28): numeric dates, the time once (the close time), ':00' dropped,
     no spaces around the dash or before AM/PM. Same month:
     "11/22-29, 4PM". Different month: "11/29-12/6, 4PM". No " PT"
     suffix here; the monitor appends it."""
@@ -336,9 +384,6 @@ def format_report_window(open_utc, close_utc, timeframe):
         else:
             close_s = c.strftime("%m/%d")
         return "%s-%s, %s" % (open_s, close_s, _short_time(c))
-    if o.date() == c.date():
-        return "%s - %s" % (o.strftime("%-I:%M %p"),
-                            c.strftime("%-I:%M %p"))
     return "%s - %s" % (o.strftime("%-I:%M %p"),
                         c.strftime("%-I:%M %p"))
 
@@ -349,16 +394,8 @@ def resolve_report_bar_btc(close_utc):
 
     Hierarchy 1w > 1d > 4h > 1h > 30m. 1w closes Monday 00:00 UTC,
     1d closes 00:00 UTC, 4h closes 00:00/04:00/08:00/12:00/16:00/20:00
-    UTC, 1h on the hour, 30m otherwise."""
-    if close_utc.weekday() == 0 and close_utc.hour == 0 and close_utc.minute == 0:
-        return "1w", close_utc - dt.timedelta(days=7), close_utc
-    if close_utc.hour == 0 and close_utc.minute == 0:
-        return "1d", close_utc - dt.timedelta(days=1), close_utc
-    if close_utc.hour in (0, 4, 8, 12, 16, 20) and close_utc.minute == 0:
-        return "4h", close_utc - dt.timedelta(hours=4), close_utc
-    if close_utc.minute == 0:
-        return "1h", close_utc - dt.timedelta(hours=1), close_utc
-    return "30m", close_utc - dt.timedelta(minutes=30), close_utc
+    UTC, 1h on the hour, 30m otherwise. Owned by the instrument."""
+    return _GRID.report_bar_for_close(close_utc)
 
 
 def watermark_status(setup, timeframe, newest_open_utc):
@@ -487,6 +524,45 @@ def err(reason, **extra):
     sys.exit(1)
 
 
+# Entry-type fields, in the order the error message names them (skill §1
+# dispatch). The field order is part of the message: the legacy line +
+# limit_price pair keeps its own message, and any other multiple lists
+# the present fields in this order. The monitor has the same list
+# (monitor.py ENTRY_TYPE_FIELDS); a truth-table test pins both to the
+# same behavior, so a fifth entry type must be added in both places.
+ENTRY_TYPE_FIELDS = ("line", "limit_price", "trigger_price", "line_limit")
+
+
+def present_entry_types(setup):
+    """The entry types present in the setup: which of the entry-type
+    fields are set. Detection only — it does NOT validate. It is
+    separate from validate_single_entry_type on purpose (see below)."""
+    return [n for n in ENTRY_TYPE_FIELDS if setup.get(n) is not None]
+
+
+def validate_single_entry_type(setup):
+    """Single-stage schema rule (skill §1 dispatch): at most one entry
+    type may be present in a setup. Returns the error string, or None
+    when the setup has zero or one entry types.
+
+    Detection (present_entry_types, which entry types are present) and
+    this validation (at most one) are separate on purpose. The
+    single-entry rule is a property of the CURRENT single-stage schema,
+    not a permanent invariant: a future pipeline of sequential
+    conditions in one setup (e.g. a close over a trend, then a line
+    limit on the same line) can replace or extend this validation with
+    a stages rule without rewriting the detection. The line +
+    limit_price pair keeps its existing message."""
+    present = present_entry_types(setup)
+    if len(present) > 1:
+        if set(present) == {"line", "limit_price"}:
+            return "setup has both line and limit_price; never both"
+        return ("setup has multiple entry types; only one of line, "
+                "limit_price, trigger_price, line_limit (%s)"
+                % ", ".join(present))
+    return None
+
+
 def extract_anchors(line_cfg):
     """Anchor dict from a line config: anchor1/anchor2 keys, or an
     `anchors` dict/list. Returns {name: anchor}."""
@@ -534,26 +610,20 @@ def anchor_check(setup):
         print(json.dumps(out))
         return 1
     line = setup.get("line")
+    line_limit = setup.get("line_limit")
     exit_cfg = setup.get("exit") or {}
     exit_line = exit_cfg.get("line")
-    # Entry-type dispatch: at most one of line, limit_price,
-    # trigger_price. More than one is an error naming the fields.
-    # The line + limit_price pair keeps its existing message.
-    _present = [n for n, v in (("line", line),
-                               ("limit_price", setup.get("limit_price")),
-                               ("trigger_price", setup.get("trigger_price")))
-                if v is not None]
-    if len(_present) > 1:
-        if set(_present) == {"line", "limit_price"}:
-            reason = "setup has both line and limit_price; never both"
-        else:
-            reason = ("setup has multiple entry types; only one of line, "
-                      "limit_price, trigger_price (%s)" % ", ".join(_present))
+    # Entry-type dispatch (shared, see present_entry_types /
+    # validate_single_entry_type above): at most one entry type. More
+    # than one is an error naming the fields. The line + limit_price
+    # pair keeps its existing message.
+    err_reason = validate_single_entry_type(setup)
+    if err_reason is not None:
         out = {"status": "anchor_refused", "setup": setup_id,
-               "reason": reason}
+               "reason": err_reason}
         print(json.dumps(out))
         return 1
-    if line is None and exit_line is None:
+    if line is None and line_limit is None and exit_line is None:
         if setup.get("limit_price") is not None:
             reason = "limit entry, no line, no anchors, nothing to verify"
         elif setup.get("trigger_price") is not None:
@@ -586,14 +656,19 @@ def anchor_check(setup):
     line_tf = (setup.get("line_timeframe") or trigger_tf).lower()
     exit_tf = (exit_cfg.get("timeframe") or trigger_tf).lower()
     # 1d line rule (Nov 25): a 1d trigger needs a line on 4h or
-    # higher. A 1d close breaking a 1h or 30m line is noise.
+    # higher. A 1d close breaking a 1h or 30m line is noise. It applies
+    # only to a line trigger (`line`); a line-limit entry has no close
+    # trigger, so the rule does not apply to `line_limit`.
     if trigger_tf == "1d" and line is not None and line_tf in ("30m", "1h"):
         out = {"status": "anchor_refused", "setup": setup_id,
                "reason": "1d trigger requires a line on 4h or higher, not %s" % line_tf}
         print(json.dumps(out))
         return 1
+    # The entry line to verify: a line trigger's `line`, or a
+    # line-limit entry's `line_limit` (same shape, same anchors).
+    entry_line = line if line is not None else line_limit
     timeframes = set()
-    if line is not None:
+    if entry_line is not None:
         timeframes.add(line_tf)
     if exit_line is not None:
         timeframes.add(exit_tf)
@@ -651,8 +726,8 @@ def anchor_check(setup):
     all_results = []
     refused = False
     failed_lines = []
-    if line is not None:
-        r, f, e = check_line(line, line_tf, "entry")
+    if entry_line is not None:
+        r, f, e = check_line(entry_line, line_tf, "entry")
         if e:
             out = {"status": "anchor_refused", "setup": setup_id, "reason": e}
             print(json.dumps(out))
@@ -680,6 +755,407 @@ def anchor_check(setup):
     return 0 if not refused else 1
 
 
+class CheckerError(Exception):
+    """A checker failure. Raised by validate / evaluate_entry /
+    evaluate_exit instead of calling err() (which prints and exits),
+    so the units are testable without a subprocess. main() turns it
+    into the error JSON ({"status": "error", "reason": ...}) and
+    exits 1, exactly as before."""
+    def __init__(self, reason, setup_id=None):
+        super().__init__(reason)
+        self.reason = reason
+        self.setup_id = setup_id
+
+
+class Config:
+    """A validated setup: the fields evaluation needs, derived once by
+    validate(setup). Attributes: setup (raw dict), setup_id, symbol,
+    target, direction, timeframe, tf_secs, line_tf, line_tf_secs, line,
+    line_limit, limit_price, trigger_price, exit_cfg, exit_tf,
+    bar_source, price_source."""
+    pass
+
+
+def validate(setup):
+    """Validate a setup dict and derive the values evaluation needs.
+    Returns a Config. Raises CheckerError on any refusal (bad
+    category/review/images, bad bar source, multiple entry types,
+    unsupported timeframe, 1d line rule). A missing `symbol` or
+    `target` key raises KeyError, as before (main read them directly,
+    before any validation)."""
+    cfg = Config()
+    cfg.setup = setup
+    cfg.setup_id = setup.get("id")
+    cfg.symbol = setup["symbol"]
+    cfg.target = setup["target"]
+
+    bad = validate_category_review(setup)
+    if bad is not None:
+        raise CheckerError(bad, cfg.setup_id)
+    bad = validate_images(setup)
+    if bad is not None:
+        raise CheckerError(bad, cfg.setup_id)
+    try:
+        cfg.bar_source = bar_source_for(setup)
+    except ValueError as e:
+        raise CheckerError(str(e), cfg.setup_id)
+    cfg.price_source = "bitunix_" + cfg.bar_source
+    cfg.instrument = instrument.CryptoInstrument(
+        cfg.symbol, cfg.bar_source, feed=_FEED)
+
+    err_reason = validate_single_entry_type(setup)
+    if err_reason is not None:
+        raise CheckerError(err_reason, cfg.setup_id)
+
+    cfg.line = setup.get("line")
+    cfg.line_limit = setup.get("line_limit")
+    cfg.limit_price = setup.get("limit_price")
+    cfg.trigger_price = setup.get("trigger_price")
+    cfg.direction = (setup.get("direction") or "long").lower()
+
+    cfg.timeframe = (setup.get("timeframe") or "1h").lower()
+    if cfg.timeframe not in INTERVALS:
+        raise CheckerError(
+            "trigger timeframe %s not supported (30m, 1h, 4h, 1d, 1w)"
+            % cfg.timeframe, cfg.setup_id)
+    _interval, cfg.tf_secs = INTERVALS[cfg.timeframe]
+    # The entry line lives on the LINE timeframe (decoupled, Nov 25);
+    # when line_timeframe is absent it defaults to the trigger
+    # timeframe (the coupled behavior, unchanged).
+    cfg.line_tf = (setup.get("line_timeframe") or cfg.timeframe).lower()
+    if (cfg.line is not None or cfg.line_limit is not None) \
+            and cfg.line_tf not in INTERVALS:
+        raise CheckerError(
+            "line timeframe %s not supported (30m, 1h, 4h, 1d, 1w)"
+            % cfg.line_tf, cfg.setup_id)
+    _line_interval, cfg.line_tf_secs = INTERVALS[cfg.line_tf]
+    # 1d line rule (Nov 25): a 1d trigger needs a line on 4h or
+    # higher. A 1d close breaking a 1h or 30m line is noise; refuse
+    # at setup creation, do not evaluate. Line triggers only; a
+    # line-limit entry has no close trigger, so the rule does not
+    # apply to it.
+    if cfg.timeframe == "1d" and cfg.line is not None \
+            and cfg.line_tf in ("30m", "1h"):
+        raise CheckerError(
+            "1d trigger requires a line on 4h or higher, not %s"
+            % cfg.line_tf, cfg.setup_id)
+
+    cfg.exit_cfg = setup.get("exit") or {}
+    cfg.exit_tf = (cfg.exit_cfg.get("timeframe") or cfg.timeframe).lower()
+    if (cfg.exit_cfg.get("price") is not None
+            or cfg.exit_cfg.get("line") is not None) \
+            and cfg.exit_tf not in INTERVALS:
+        raise CheckerError(
+            "exit timeframe %s not supported (30m, 1h, 4h, 1d, 1w)"
+            % cfg.exit_tf, cfg.setup_id)
+    return cfg
+
+
+def base_output(config, status, eval_open, eval_close, now_price, bars):
+    """The ~10 keys every entry output dict carries: status, setup,
+    price_source, timeframe, closed_bar_utc, close, now_price, bar,
+    bars (the newest 3), and the trigger watermark. The entry branches
+    add only their own keys (line_limit_price; trigger_price/gap/
+    target; line/gap/forming_bar_line). `eval_open`/`eval_close` are
+    the evaluated bar (the creation bar when it triggered, else the
+    newest bar); the bar identity and watermark always use the newest
+    bar."""
+    last = bars[0]
+    last_closed_start = last["open_utc"]
+    return {
+        "status": status,
+        "setup": config.setup_id,
+        "price_source": config.price_source,
+        "timeframe": config.timeframe,
+        "closed_bar_utc": eval_open.strftime("%Y-%m-%d %H:%M"),
+        "close": eval_close,
+        "now_price": now_price,
+        "bar": bar_identity(last, config.timeframe, config.tf_secs),
+        "bars": [{"open_utc": b["open_utc"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "close": b["close"]} for b in bars[:3]],
+        "watermark": {
+            "trigger": watermark_status(config.setup, config.timeframe,
+                                        last_closed_start),
+        },
+    }
+
+
+def classify_close(direction, close, level, target):
+    """trigger / past_target / no_trigger for one close vs a level.
+    Long: a close above the level triggers; at or beyond the target
+    it is past-target. Short: a close below the level triggers; at or
+    below the target it is past-target. The level is a price (price
+    entry) or the line value at that bar (line entry); the rule is
+    the same either way, so the price and line trigger loops share
+    it (via first_triggering_candidate)."""
+    if direction == "short":
+        if close < level:
+            if target is not None and close <= target:
+                return "past_target"
+            return "trigger"
+        return "no_trigger"
+    if close > level:
+        if target is not None and close >= target:
+            return "past_target"
+        return "trigger"
+    return "no_trigger"
+
+
+def first_triggering_candidate(candidates, direction, target, level_for):
+    """Walk the candidate bars in order (creation-time bar first, then
+    the newest); the first that triggers (or is past-target) wins.
+    level_for(open) is the level at that bar's open (a fixed price, or
+    the line value there). Returns (status, eval_open, eval_close,
+    level). When nothing triggers, the newest bar wins (the previous
+    behavior: the output refers to the newest bar)."""
+    for cand_open, cand_close in candidates:
+        level = level_for(cand_open)
+        status = classify_close(direction, cand_close, level, target)
+        if status != "no_trigger":
+            return status, cand_open, cand_close, level
+    eval_open, eval_close = candidates[-1]
+    return "no_trigger", eval_open, eval_close, level_for(eval_open)
+
+
+def evaluate_entry(config, bars, now_price, now):
+    """Evaluate the entry on the trigger bars (newest first). Returns
+    (out, entry_ctx): `out` is the entry part of the checker output
+    (status, close, line/gap or trigger_price/gap or line_limit_price,
+    plus the shared keys from base_output); `entry_ctx` carries what
+    evaluate_exit and the report bar need (trigger_close_dt, the newest
+    bar's open and close). `now` is the current time (for the
+    line-limit current bar and the decoupled forming line); it is a
+    parameter, not a hidden clock read, so tests can control it.
+
+    Entry types stay distinct (a limit snipes a price, a close trigger
+    gets in quickly on a close); this unit evaluates the CURRENT
+    single entry type only, so a future pipeline can extend it into
+    sequential stages without rewriting the trigger math."""
+    last = bars[0]
+    last_closed_start, close = last["open_utc"], last["close"]
+    # Close instant for the report Bar line (the trigger bar's close;
+    # the exit bar's close overrides it when there is an exit).
+    trigger_close_dt = _GRID.bar_close(last_closed_start, config.timeframe)
+    # Candidate bars (option a, Nov 26): the creation-time bar first
+    # (when this is the first run and it differs from the newest bar),
+    # then the newest bar. The trigger is evaluated on each in order;
+    # the first one that triggers (or is past-target) wins.
+    _cb = creation_bar(config.setup, bars, config.tf_secs)
+    candidates = []
+    if _cb is not None and _cb[0] != last_closed_start:
+        candidates.append(_cb)
+    candidates.append((last_closed_start, close))
+    entry_ctx = {"trigger_close_dt": trigger_close_dt,
+                 "last_closed_start": last_closed_start, "close": close}
+
+    if config.line_limit is not None:
+        # Line-limit entry (Dec 9, corrected): no close-based trigger
+        # to evaluate; the entry is a limit order sitting exactly on
+        # the line's value at the CURRENT BAR (the forming bar's open),
+        # not at the instant "now". The value is stable while a bar is
+        # forming and steps only when a new bar opens, so the monitor
+        # adjusts the limit at most once per line-timeframe bar (4h =
+        # every 8 polls). Rounded to 4 decimals: this is an order
+        # price, not a display value.
+        bar_open = current_bar_open(now, config.line_tf)
+        ll_price = round(
+            line_value_at_instant(config.line_limit, config.line_tf_secs,
+                                  bar_open), 4)
+        out = base_output(config, "no_trigger", last_closed_start, close,
+                          now_price, bars)
+        out["note"] = "line-limit entry; no trigger to evaluate"
+        out["line_limit_price"] = ll_price
+        return out, entry_ctx
+
+    if config.line is None and config.trigger_price is None:
+        # A market-entry setup has no line, and a limit-entry setup has
+        # no line either: there is no trigger to evaluate, but the exit
+        # (if any) is still evaluated, so report no_trigger instead of
+        # erroring. This mirrors the IBKR checker.
+        note = ("limit-price entry; no trigger to evaluate"
+                if config.limit_price is not None
+                else "no line; market-entry setup")
+        out = base_output(config, "no_trigger", last_closed_start, close,
+                          now_price, bars)
+        out["note"] = note
+        return out, entry_ctx
+
+    if config.trigger_price is not None:
+        # Close-based price entry (Nov 25): enter long on a bar close
+        # above trigger_price, short on a close below it. Evaluates the
+        # candidate bars in order (creation-time bar first when present,
+        # then the newest bar). Past-target applies, same as a line
+        # trigger. Crypto is 24/7, so the market-close rule never
+        # applies.
+        status, eval_open, eval_close, _level = first_triggering_candidate(
+            candidates, config.direction, config.target,
+            lambda _open: config.trigger_price)
+        gap = eval_close - config.trigger_price
+        # The evaluated bar is the trigger bar for the report Bar line
+        # (and for the output's close/closed_bar_utc, which the monitor
+        # uses as the placement-guard price). The local `close` /
+        # `last_closed_start` stay on the newest bar: the exit
+        # evaluation and the trigger watermark both use the newest bar,
+        # so a creation-bar trigger does not shift them.
+        entry_ctx["trigger_close_dt"] = _GRID.bar_close(
+            eval_open, config.timeframe)
+        out = base_output(config, status, eval_open, eval_close,
+                          now_price, bars)
+        out["trigger_price"] = config.trigger_price
+        out["gap"] = gap
+        out["target"] = config.target
+        return out, entry_ctx
+
+    # Line trigger: the ray value at a bar's close (the trigger level
+    # for a close-based line trigger). Coupled: the bar's open indexes
+    # the line. Decoupled: the bar's close instant indexes it. Both go
+    # through line_value_at_instant (item 3).
+    def line_value_at(bar_open):
+        if config.line_tf == config.timeframe:
+            return line_value_at_instant(config.line, config.tf_secs,
+                                         bar_open)
+        bar_close = bar_open + dt.timedelta(seconds=config.tf_secs)
+        return line_value_at_instant(config.line, config.line_tf_secs,
+                                     bar_close)
+
+    # Line value at the forming bar's open (last closed open + one
+    # interval) / the ray value right now. Unchanged; the forming bar
+    # is always the newest one, not the evaluated candidate.
+    if config.line_tf == config.timeframe:
+        forming_start = last_closed_start + dt.timedelta(
+            seconds=config.tf_secs)
+        forming_line = line_value_at_instant(config.line, config.tf_secs,
+                                             forming_start)
+    else:
+        forming_line = line_value_at_instant(config.line,
+                                             config.line_tf_secs, now)
+
+    # Evaluate the candidate bars in order (creation-time bar first
+    # when present, then the newest bar). The first one that triggers
+    # (or is past-target) wins; otherwise the output refers to the
+    # newest bar.
+    status, eval_open, eval_close, line_value = first_triggering_candidate(
+        candidates, config.direction, config.target, line_value_at)
+    gap = eval_close - line_value
+    entry_ctx["trigger_close_dt"] = _GRID.bar_close(
+        eval_open, config.timeframe)
+    out = base_output(config, status, eval_open, eval_close,
+                      now_price, bars)
+    out["line"] = round(line_value, 1)
+    out["gap"] = round(gap, 1)
+    out["target"] = config.target
+    out["forming_bar_line"] = round(forming_line, 1)
+    return out, entry_ctx
+
+
+def evaluate_exit(config, bars, last_closed_start, close):
+    """Evaluate the exit (price level or line, on the exit timeframe).
+    Returns (exit_fields, exit_close_dt): `exit_fields` is the exit
+    part of the checker output (exit_timeframe, exit_bar_utc,
+    exit_close, exit_price/exit_line, exit_hit, missed_bars, plus a
+    "watermark" dict with only the exit entry, which main() merges
+    into the trigger watermark); `exit_close_dt` is the exit bar's
+    close instant for the report Bar line, or None when there is no
+    exit. Raises CheckerError when the exit has both a price and a
+    line, or when the exit bars cannot be fetched. A setup with no
+    exit returns ({}, None). The exit timeframe's seconds are computed
+    once here (exit_secs) and used for the exit bar's close, a hit
+    bar's close, and the line exit's per-bar slope."""
+    exit_cfg = config.exit_cfg
+    if exit_cfg.get("price") is not None and exit_cfg.get("line") is not None:
+        raise CheckerError("exit has both price and line; never both",
+                           config.setup_id)
+    if exit_cfg.get("price") is None and exit_cfg.get("line") is None:
+        return {}, None
+    exit_secs = INTERVALS[config.exit_tf][1]
+    fields = {"exit_timeframe": config.exit_tf}
+    if config.exit_tf == config.timeframe:
+        exit_close = close
+        exit_bar = last_closed_start
+        exit_bars = bars
+    else:
+        try:
+            e_bars = fetch_bars(config.symbol, config.exit_tf,
+                                config.bar_source, limit=10)
+        except Exception as e:
+            raise CheckerError(
+                "bitunix %s unreachable (exit): %s" % (config.bar_source, e),
+                config.setup_id)
+        if not e_bars:
+            raise CheckerError(
+                "no closed %s bars returned (exit)" % config.bar_source,
+                config.setup_id)
+        exit_bar, exit_close = e_bars[0]["open_utc"], e_bars[0]["close"]
+        exit_bars = e_bars
+    fields["exit_bar_utc"] = exit_bar.strftime("%Y-%m-%d %H:%M")
+    fields["exit_close"] = exit_close
+    # Exit bar's close instant for the report Bar line.
+    exit_close_dt = _GRID.bar_close(exit_bar, config.exit_tf)
+    # Watermark for the exit timeframe, plus missed bars to walk.
+    wm = watermark_status(config.setup, config.exit_tf, exit_bar)
+    fields["watermark"] = {"exit": wm}
+    stored = wm["stored"]
+    if stored:
+        stored_dt = dt.datetime.fromisoformat(stored.replace("Z", "+00:00"))
+        missed = [{"open_utc": b["open_utc"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   "close": b["close"]}
+                  for b in reversed(exit_bars) if b["open_utc"] > stored_dt]
+        fields["missed_bars"] = missed
+    else:
+        missed = [{"open_utc": exit_bar.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   "close": exit_close}]
+        fields["missed_bars"] = missed
+    if exit_cfg.get("price") is not None:
+        exit_price = float(exit_cfg["price"])
+        fields["exit_price"] = exit_price
+        # Walk the missed bars in order (Nov 25 fix): the exit fires
+        # on the FIRST missed bar whose close is beyond the level, not
+        # only on the last closed bar. Before this fix the price exit
+        # checked only the last bar.
+        def price_hit(b):
+            return (b["close"] > exit_price if config.direction == "short"
+                    else b["close"] < exit_price)
+        hit = next((b for b in missed if price_hit(b)), None)
+        fields["exit_hit"] = hit is not None
+        if hit is not None:
+            # The first hit bar is the exit bar; report it (and its
+            # close instant, for the report Bar line).
+            hit_dt = dt.datetime.fromisoformat(
+                hit["open_utc"].replace("Z", "+00:00"))
+            fields["exit_bar_utc"] = hit_dt.strftime("%Y-%m-%d %H:%M")
+            fields["exit_close"] = hit["close"]
+            exit_close_dt = _GRID.bar_close(hit_dt, config.exit_tf)
+    else:
+        # Line exit: same line math as the trigger, per bar of the EXIT
+        # timeframe (via line_value_at_instant, item 3). Walk the missed
+        # bars in order; long hits on a close below the line, short on
+        # a close above it.
+        exit_line_cfg = exit_cfg["line"]
+
+        def line_hit(b):
+            open_dt = dt.datetime.fromisoformat(
+                b["open_utc"].replace("Z", "+00:00"))
+            lv = line_value_at_instant(exit_line_cfg, exit_secs, open_dt)
+            return b["close"] > lv if config.direction == "short" else b["close"] < lv
+
+        fields["exit_hit"] = any(line_hit(b) for b in missed)
+        fields["exit_line"] = round(
+            line_value_at_instant(exit_line_cfg, exit_secs, exit_bar), 1)
+    return fields, exit_close_dt
+
+
+def report_bar(report_dt):
+    """The report_bar for the monitor's Bar line: the most significant
+    timeframe whose bar closed at report_dt (the exit bar when there
+    is one, else the trigger bar). Returns the {"timeframe", "window"}
+    dict, or None when there is no bar to report."""
+    if report_dt is None:
+        return None
+    r_tf, r_open, r_close = resolve_report_bar_btc(report_dt)
+    return {"timeframe": r_tf,
+            "window": format_report_window(r_open, r_close, r_tf)}
+
+
 def main():
     args = sys.argv[1:]
     if args and args[0] == "--anchor-check":
@@ -692,366 +1168,50 @@ def main():
         err("usage: check_setup.py <setup.json> [--anchor-check <setup.json>]")
     with open(args[0], "r", encoding="utf-8") as f:
         setup = json.load(f)
-    symbol = setup["symbol"]
-    target = setup["target"]
-
-    bad = validate_category_review(setup)
-    if bad is not None:
-        err(bad, setup=setup.get("id"))
-
-    bad = validate_images(setup)
-    if bad is not None:
-        err(bad, setup=setup.get("id"))
-
-    # Bar source (Dec 2): "spot" (default, unchanged) or "perp" for a
-    # setup that declares it with the user's approval. Never inferred.
+    # Thin wrapper: validate, fetch, evaluate entry, evaluate exit,
+    # report bar. The units above do the work and raise CheckerError
+    # on any refusal; main turns that into the error JSON and exits 1,
+    # exactly as the old inline code did.
     try:
-        bar_source = bar_source_for(setup)
-    except ValueError as e:
-        err(str(e), setup=setup.get("id"))
-    price_source = "bitunix_" + bar_source
-
-    # --- Entry-type dispatch: at most one of line, limit_price,
-    # trigger_price. More than one is an error naming the fields.
-    # The line + limit_price pair keeps its existing message.
-    line = setup.get("line")
-    limit_price = setup.get("limit_price")
-    trigger_price = setup.get("trigger_price")
-    _present = [n for n, v in (("line", line),
-                               ("limit_price", limit_price),
-                               ("trigger_price", trigger_price))
-                if v is not None]
-    if len(_present) > 1:
-        if set(_present) == {"line", "limit_price"}:
-            err("setup has both line and limit_price; never both",
-                setup=setup.get("id"))
-        err("setup has multiple entry types; only one of line, "
-            "limit_price, trigger_price (%s)" % ", ".join(_present),
-            setup=setup.get("id"))
-
-    timeframe = (setup.get("timeframe") or "1h").lower()
-    if timeframe not in INTERVALS:
-        err("trigger timeframe %s not supported (30m, 1h, 4h, 1d, 1w)" % timeframe,
-            setup=setup.get("id"))
-    _interval, tf_secs = INTERVALS[timeframe]
-    # The entry line lives on the LINE timeframe (decoupled, Nov 25);
-    # when line_timeframe is absent it defaults to the trigger
-    # timeframe (the coupled behavior, unchanged).
-    line_tf = (setup.get("line_timeframe") or timeframe).lower()
-    if line is not None and line_tf not in INTERVALS:
-        err("line timeframe %s not supported (30m, 1h, 4h, 1d, 1w)" % line_tf,
-            setup=setup.get("id"))
-    _line_interval, line_tf_secs = INTERVALS[line_tf]
-    # 1d line rule (Nov 25): a 1d trigger needs a line on 4h or
-    # higher. A 1d close breaking a 1h or 30m line is noise; refuse
-    # at setup creation, do not evaluate.
-    if timeframe == "1d" and line is not None and line_tf in ("30m", "1h"):
-        err("1d trigger requires a line on 4h or higher, not %s" % line_tf,
-            setup=setup.get("id"))
-
-    exit_cfg = setup.get("exit") or {}
-    exit_tf = (exit_cfg.get("timeframe") or timeframe).lower()
-    if (exit_cfg.get("price") is not None or exit_cfg.get("line") is not None) \
-            and exit_tf not in INTERVALS:
-        err("exit timeframe %s not supported (30m, 1h, 4h, 1d, 1w)" % exit_tf,
-            setup=setup.get("id"))
-
-    # --- Trigger evaluation (line, on the trigger timeframe) ---
-    # A market-entry setup has no line, and a limit-entry setup has
-    # no line either: there is no trigger to evaluate, but the exit
-    # (if any) is still evaluated below, so the checker fetches the
-    # bars and reports no_trigger instead of erroring. This mirrors
-    # the IBKR checker.
-    try:
-        bars = fetch_bars(symbol, timeframe, bar_source, limit=10)
-    except Exception as e:
-        err("bitunix %s unreachable: %s" % (bar_source, e), setup=setup.get("id"))
-    if not bars:
-        err("no closed %s bars returned" % bar_source, setup=setup.get("id"))
-    last = bars[0]  # newest first = last closed bar
-    last_closed_start, close = last["open_utc"], last["close"]
-    # Close instant for the report Bar line (the trigger bar's close;
-    # the exit bar's close overrides it below when there is an exit).
-    trigger_close_dt = last_closed_start + dt.timedelta(seconds=tf_secs)
-    exit_close_dt = None
-    # Candidate bars for the trigger evaluation (option a, Nov 26): the
-    # creation-time bar first (when this is the first run and it differs
-    # from the newest bar), then the newest bar. The trigger is evaluated
-    # on each in order; the first one that triggers (or is past-target)
-    # wins. When there is no creation bar, this is just the newest bar
-    # (the previous behavior, unchanged).
-    _cb = creation_bar(setup, bars, tf_secs)
-    candidates = []
-    if _cb is not None and _cb[0] != last_closed_start:
-        candidates.append(_cb)
-    candidates.append((last_closed_start, close))
-
-    try:
-        now_price = last_price_for_source(symbol, bar_source)
-    except Exception as e:
-        err("bitunix %s last_price unreachable: %s" % (bar_source, e),
-            setup=setup.get("id"))
-
-    direction = (setup.get("direction") or "long").lower()
-    if line is None and trigger_price is None:
-        note = ("limit-price entry; no trigger to evaluate"
-                if limit_price is not None
-                else "no line; market-entry setup")
-        out = {
-            "status": "no_trigger",
-            "note": note,
-            "setup": setup.get("id"),
-            "price_source": price_source,
-            "timeframe": timeframe,
-            "closed_bar_utc": last_closed_start.strftime("%Y-%m-%d %H:%M"),
-            "close": close,
-            "now_price": now_price,
-            "bar": bar_identity(last, timeframe, tf_secs),
-            "bars": [{"open_utc": b["open_utc"].strftime("%Y-%m-%dT%H:%M:%SZ"),
-                      "close": b["close"]} for b in bars[:3]],
-            "watermark": {
-                "trigger": watermark_status(setup, timeframe, last_closed_start),
-            },
-        }
-    elif trigger_price is not None:
-        # Close-based price entry (Nov 25): enter long on a bar
-        # close above trigger_price, short on a close below it.
-        # Evaluates the candidate bars in order (creation-time bar first
-        # when present, then the newest bar). Past-target applies, same
-        # as a line trigger. Crypto is 24/7, so the market-close rule
-        # never applies.
-        status = "no_trigger"
-        eval_open, eval_close = last_closed_start, close
-        for cand_open, cand_close in candidates:
-            gap = cand_close - trigger_price
-            if direction == "short":
-                if target is not None and cand_close < trigger_price and cand_close <= target:
-                    status = "past_target"
-                elif cand_close < trigger_price:
-                    status = "trigger"
-                else:
-                    status = "no_trigger"
-            else:
-                if target is not None and cand_close > trigger_price and cand_close >= target:
-                    status = "past_target"
-                elif cand_close > trigger_price:
-                    status = "trigger"
-                else:
-                    status = "no_trigger"
-            if status != "no_trigger":
-                eval_open, eval_close = cand_open, cand_close
-                break
-        else:
-            # No candidate triggered; the output refers to the newest bar.
-            eval_open, eval_close = last_closed_start, close
-        gap = eval_close - trigger_price
-        # The evaluated bar is the trigger bar for the report Bar line
-        # (and for the output's close/closed_bar_utc, which the monitor
-        # uses as the placement-guard price). The local `close` /
-        # `last_closed_start` stay on the newest bar: the exit evaluation
-        # below and the trigger watermark both use the newest bar, so a
-        # creation-bar trigger does not shift them.
-        trigger_close_dt = eval_open + dt.timedelta(seconds=tf_secs)
-        out = {
-            "status": status,
-            "setup": setup.get("id"),
-            "price_source": price_source,
-            "timeframe": timeframe,
-            "closed_bar_utc": eval_open.strftime("%Y-%m-%d %H:%M"),
-            "close": eval_close,
-            "trigger_price": trigger_price,
-            "gap": gap,
-            "target": target,
-            "now_price": now_price,
-            "bar": bar_identity(last, timeframe, tf_secs),
-            "bars": [{"open_utc": b["open_utc"].strftime("%Y-%m-%dT%H:%M:%SZ"),
-                      "close": b["close"]} for b in bars[:3]],
-            "watermark": {
-                "trigger": watermark_status(setup, timeframe, last_closed_start),
-            },
-        }
-    else:
-        a2 = line["anchor2"]
-        a2_time = dt.datetime.strptime(a2["time_utc"], "%Y-%m-%d %H:%M")
-        a2_time = a2_time.replace(tzinfo=dt.timezone.utc)
-        slope = line["log_slope_per_bar"]
-
-        def line_value_at(bar_open):
-            """The ray value at a bar's close (the trigger level for a
-            close-based line trigger). Coupled: the bar's open indexes
-            the line. Decoupled: the bar's close instant indexes it."""
-            if line_tf == timeframe:
-                bars_n = (bar_open - a2_time).total_seconds() / tf_secs
-                return float(a2["price"]) * math.exp(slope * bars_n)
-            bar_close = bar_open + dt.timedelta(seconds=tf_secs)
-            bars_n = (bar_close - a2_time).total_seconds() / line_tf_secs
-            return float(a2["price"]) * math.exp(slope * bars_n)
-
-        # Line value at the forming bar's open (last closed open + one
-        # interval) / the ray value right now. Unchanged; the forming
-        # bar is always the newest one, not the evaluated candidate.
-        if line_tf == timeframe:
-            forming_start = last_closed_start + dt.timedelta(seconds=tf_secs)
-            forming_bars = (forming_start - a2_time).total_seconds() / tf_secs
-            forming_line = float(a2["price"]) * math.exp(slope * forming_bars)
-        else:
-            now_dt = dt.datetime.now(dt.timezone.utc)
-            forming_bars = (now_dt - a2_time).total_seconds() / line_tf_secs
-            forming_line = float(a2["price"]) * math.exp(slope * forming_bars)
-
-        # Evaluate the candidate bars in order (creation-time bar first
-        # when present, then the newest bar). The first one that triggers
-        # (or is past-target) wins; otherwise the output refers to the
-        # newest bar. The local `close` / `last_closed_start` stay on
-        # the newest bar (exit evaluation and trigger watermark below).
-        status = "no_trigger"
-        eval_open, eval_close = last_closed_start, close
-        line_value = line_value_at(last_closed_start)
-        for cand_open, cand_close in candidates:
-            cand_line = line_value_at(cand_open)
-            if direction == "short":
-                if target is not None and cand_close < cand_line and cand_close <= target:
-                    status = "past_target"
-                elif cand_close < cand_line:
-                    status = "trigger"
-                else:
-                    status = "no_trigger"
-            else:
-                if target is not None and cand_close > cand_line and cand_close >= target:
-                    status = "past_target"
-                elif cand_close > cand_line:
-                    status = "trigger"
-                else:
-                    status = "no_trigger"
-            if status != "no_trigger":
-                eval_open, eval_close = cand_open, cand_close
-                line_value = cand_line
-                break
-        gap = eval_close - line_value
-        trigger_close_dt = eval_open + dt.timedelta(seconds=tf_secs)
-
-        out = {
-            "status": status,
-            "setup": setup.get("id"),
-            "price_source": price_source,
-            "timeframe": timeframe,
-            "closed_bar_utc": eval_open.strftime("%Y-%m-%d %H:%M"),
-            "close": eval_close,
-            "line": round(line_value, 1),
-            "gap": round(gap, 1),
-            "target": target,
-            "now_price": now_price,
-            "forming_bar_line": round(forming_line, 1),
-            "bar": bar_identity(last, timeframe, tf_secs),
-            "bars": [{"open_utc": b["open_utc"].strftime("%Y-%m-%dT%H:%M:%SZ"),
-                      "close": b["close"]} for b in bars[:3]],
-            "watermark": {
-                "trigger": watermark_status(setup, timeframe, last_closed_start),
-            },
-        }
-
-    # --- Exit evaluation (price level or line, on the exit timeframe) ---
-    # `exit` has EITHER a `price` (existing) OR a `line` (new). Never both.
-    if exit_cfg.get("price") is not None and exit_cfg.get("line") is not None:
-        err("exit has both price and line; never both", setup=setup.get("id"))
-    if exit_cfg.get("price") is not None or exit_cfg.get("line") is not None:
-        out["exit_timeframe"] = exit_tf
-        if exit_tf == timeframe:
-            exit_close = close
-            exit_bar = last_closed_start
-            exit_bars = bars
-        else:
-            _e_interval, e_secs = INTERVALS[exit_tf]
-            try:
-                e_bars = fetch_bars(symbol, exit_tf, bar_source, limit=10)
-            except Exception as e:
-                err("bitunix %s unreachable (exit): %s" % (bar_source, e),
-                    setup=setup.get("id"))
-            if not e_bars:
-                err("no closed %s bars returned (exit)" % bar_source,
-                    setup=setup.get("id"))
-            exit_bar, exit_close = e_bars[0]["open_utc"], e_bars[0]["close"]
-            exit_bars = e_bars
-        out["exit_bar_utc"] = exit_bar.strftime("%Y-%m-%d %H:%M")
-        out["exit_close"] = exit_close
-        # Exit bar's close instant for the report Bar line.
-        _exit_secs = tf_secs if exit_tf == timeframe else INTERVALS[exit_tf][1]
-        exit_close_dt = exit_bar + dt.timedelta(seconds=_exit_secs)
-        # Watermark for the exit timeframe, plus missed bars to walk.
-        wm = watermark_status(setup, exit_tf, exit_bar)
-        out["watermark"]["exit"] = wm
-        stored = wm["stored"]
-        if stored:
-            stored_dt = dt.datetime.fromisoformat(stored.replace("Z", "+00:00"))
-            missed = [{"open_utc": b["open_utc"].strftime("%Y-%m-%dT%H:%M:%SZ"),
-                       "close": b["close"]}
-                      for b in reversed(exit_bars) if b["open_utc"] > stored_dt]
-            out["missed_bars"] = missed
-        else:
-            missed = [{"open_utc": exit_bar.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                       "close": exit_close}]
-            out["missed_bars"] = missed
-        if exit_cfg.get("price") is not None:
-            exit_price = float(exit_cfg["price"])
-            out["exit_price"] = exit_price
-            # Walk the missed bars in order (Nov 25 fix): the exit
-            # fires on the FIRST missed bar whose close is beyond
-            # the level, not only on the last closed bar. Before
-            # this fix the price exit checked only the last bar.
-            def price_hit(b):
-                return (b["close"] > exit_price if direction == "short"
-                        else b["close"] < exit_price)
-            hit = next((b for b in missed if price_hit(b)), None)
-            out["exit_hit"] = hit is not None
-            if hit is not None:
-                # The first hit bar is the exit bar; report it (and
-                # its close instant, for the report Bar line).
-                hit_dt = dt.datetime.fromisoformat(
-                    hit["open_utc"].replace("Z", "+00:00"))
-                out["exit_bar_utc"] = hit_dt.strftime("%Y-%m-%d %H:%M")
-                out["exit_close"] = hit["close"]
-                _hit_secs = (tf_secs if exit_tf == timeframe
-                             else INTERVALS[exit_tf][1])
-                exit_close_dt = hit_dt + dt.timedelta(seconds=_hit_secs)
-        else:
-            # Line exit: same line math as the trigger, per bar of the
-            # EXIT timeframe. Walk the missed bars in order; long hits
-            # on a close below the line, short on a close above it.
-            exit_line_cfg = exit_cfg["line"]
-            a2 = exit_line_cfg["anchor2"]
-            a2_time = dt.datetime.strptime(a2["time_utc"], "%Y-%m-%d %H:%M")
-            a2_time = a2_time.replace(tzinfo=dt.timezone.utc)
-            slope = exit_line_cfg["log_slope_per_bar"]
-            _e_interval, e_secs = INTERVALS[exit_tf]
-
-            def exit_line_at(open_dt):
-                bars_n = (open_dt - a2_time).total_seconds() / e_secs
-                return float(a2["price"]) * math.exp(slope * bars_n)
-
-            def line_hit(b):
-                open_dt = dt.datetime.fromisoformat(
-                    b["open_utc"].replace("Z", "+00:00"))
-                lv = exit_line_at(open_dt)
-                return b["close"] > lv if direction == "short" else b["close"] < lv
-
-            out["exit_hit"] = any(line_hit(b) for b in missed)
-            out["exit_line"] = round(exit_line_at(exit_bar), 1)
-
-    # Report Bar line: the most significant timeframe whose bar closed
-    # at the bar this block is about (the exit bar when there is one,
-    # else the trigger bar). The monitor renders it as
-    # "Bar: {timeframe}, {window} PT". The exit evaluation above is
-    # untouched; only this label changes.
-    report_dt = exit_close_dt if exit_close_dt is not None else trigger_close_dt
-    if report_dt is not None:
-        r_tf, r_open, r_close = resolve_report_bar_btc(report_dt)
-        out["report_bar"] = {
-            "timeframe": r_tf,
-            "window": format_report_window(r_open, r_close, r_tf),
-        }
-
-    print(json.dumps(out))
-
+        config = validate(setup)
+        try:
+            bars = fetch_bars(config.symbol, config.timeframe,
+                              config.bar_source, limit=10)
+        except Exception as e:
+            raise CheckerError(
+                "bitunix %s unreachable: %s" % (config.bar_source, e),
+                config.setup_id)
+        if not bars:
+            raise CheckerError(
+                "no closed %s bars returned" % config.bar_source,
+                config.setup_id)
+        try:
+            now_price = last_price_for_source(config.symbol,
+                                              config.bar_source)
+        except Exception as e:
+            raise CheckerError(
+                "bitunix %s last_price unreachable: %s"
+                % (config.bar_source, e), config.setup_id)
+        out, entry_ctx = evaluate_entry(config, bars, now_price, _utcnow())
+        exit_fields, exit_close_dt = evaluate_exit(
+            config, bars, entry_ctx["last_closed_start"],
+            entry_ctx["close"])
+        # Merge the exit watermark into the trigger watermark
+        # base_output already set; the other exit fields join the out
+        # dict as-is.
+        out["watermark"].update(exit_fields.pop("watermark", {}))
+        out.update(exit_fields)
+        # Report Bar line: the most significant timeframe whose bar
+        # closed at the bar this block is about (the exit bar when
+        # there is one, else the trigger bar).
+        report_dt = (exit_close_dt if exit_close_dt is not None
+                     else entry_ctx["trigger_close_dt"])
+        rb = report_bar(report_dt)
+        if rb is not None:
+            out["report_bar"] = rb
+        print(json.dumps(out))
+    except CheckerError as e:
+        err(e.reason, setup=e.setup_id)
 
 if __name__ == "__main__":
     main()
