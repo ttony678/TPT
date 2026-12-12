@@ -127,7 +127,18 @@ def manage(ctx, setup):
     ('in_trade', 'closed_exit', 'closed_tp', or 'closed_other')."""
     venue = setup["venue"]
     sid = setup["id"]
-    checker_out = checker_runner.run_checker_cached(ctx, sid)
+    # Batch E item 17: position existence / close reconciliation
+    # runs independent of checker success (mirroring Batch C
+    # item 7). A TP that filled while the feed errors reconciles
+    # this run; only exit EVALUATION needs the checker, and a
+    # still-open position with a checker error flags NEEDS AGENT
+    # after reconciliation has had its chance.
+    checker_out = {}
+    checker_error = None
+    try:
+        checker_out = checker_runner.run_checker_cached(ctx, sid)
+    except Exception as e:  # checker failure; reconciliation proceeds
+        checker_error = e
     brk = ctx.broker_for(setup)
     # 1. Is the position still open?
     if venue == "ibkr":
@@ -163,7 +174,9 @@ def manage(ctx, setup):
                 setup.pop("entry_price_unverified", None)
                 ctx.log("%s: corrected entry_price to the fill %s"
                         % (sid, setup["entry_price"]))
-        # Open: collect for the report and evaluate the exit.
+        # Open: exit evaluation needs the checker.
+        if checker_error is not None:
+            raise SetupError("checker error: %s" % checker_error)
         return evaluate_exit_ibkr(ctx, setup, checker_out, pnl)
     # Bitunix: position gone = closed. Check the position first.
     positions = brk.positions(setup["symbol"])
@@ -199,6 +212,8 @@ def manage(ctx, setup):
         setup.pop("entry_price_unverified", None)
         ctx.log("%s: corrected entry_price to the fill %s"
                 % (sid, setup["entry_price"]))
+    if checker_error is not None:
+        raise SetupError("checker error: %s" % checker_error)
     return evaluate_exit_bitunix(ctx, setup, checker_out, mine)
 
 
@@ -394,6 +409,90 @@ def close(ctx, setup, new_status, close_price, checker_out,
     # The main-chat one-liner is kept.
     ctx.main_notes.append("%s closed (%s)" % (sid, new_status))
     return new_status
+
+
+def manage_partial(ctx, setup):
+    """Exit-manage a partial position while the remainder rests
+    (Batch E item 16). The setup is still watching; filled_qty
+    of it is a live position with TP/SL attached. On an exit
+    hit: cancel the resting remainder first (so it cannot fill
+    during the close and change the quantity), then cancel the
+    TP/SL and close the filled quantity. No hit: advance the
+    exit watermark and stay watching. Attribution failure or a
+    checker error flags NEEDS AGENT and leaves the remainder
+    resting; the TP/SL still protects the partial. IBKR partial
+    bracket semantics are unproven live (paused/paper), so an
+    IBKR partial with an exit flags NEEDS AGENT instead of
+    guessing at leg handling."""
+    sid = setup["id"]
+    if setup["venue"] != "bitunix":
+        reason = ("Partial position exists (filled %s of %s) with "
+                  "an exit configured; IBKR partial exit handling "
+                  "is unproven, not exit-managing (NEEDS AGENT)"
+                  % (setup.get("filled_qty"), setup.get("size")))
+        report.collect_error(ctx, setup, reason)
+        ctx.error(sid, "partial position exit", reason)
+        return "watching"
+    try:
+        checker_out = checker_runner.run_checker_cached(ctx, sid)
+    except Exception as e:
+        reason = ("Partial position exists (filled %s of %s); "
+                  "checker error, exit not evaluated: %s "
+                  "(NEEDS AGENT)"
+                  % (setup.get("filled_qty"), setup.get("size"), e))
+        report.collect_error(ctx, setup, reason)
+        ctx.error(sid, "partial position exit", reason)
+        return "watching"
+    if checker_out.get("exit_evaluation_incomplete"):
+        raise SetupError(str(checker_out["exit_evaluation_incomplete"]))
+    brk = ctx.broker_for(setup)
+    positions = brk.positions(setup["symbol"])
+    mine = store.find_by_position_id(positions,
+                                     setup.get("position_id"))
+    if mine is None:
+        matches = [p for p in positions
+                   if brk.position_matches(
+                       setup, p, qty=setup.get("filled_qty"))]
+        if len(matches) == 1:
+            mine = matches[0]
+            if mine.get("positionId") is not None:
+                setup["position_id"] = str(mine["positionId"])
+    if mine is None:
+        reason = ("Partial position (filled %s of %s) cannot be "
+                  "attributed; exit not evaluated (NEEDS AGENT)"
+                  % (setup.get("filled_qty"), setup.get("size")))
+        report.collect_error(ctx, setup, reason)
+        ctx.error(sid, "partial position exit", reason)
+        return "watching"
+    if not exit_rules.evaluate_exit(ctx, setup, checker_out,
+                                    mine).hit:
+        store.set_exit_watermark(setup, checker_out)
+        return "watching"
+    # Exit fired on the partial: remainder off first, then the
+    # TP/SL, then close the filled quantity.
+    oid = setup.get("order_id")
+    if oid:
+        # The order itself, not old_order_state: that reads a
+        # partial position's existence as "filled". A resting
+        # remainder (NEW_ / PART_FILLED) cancels; a filled or
+        # gone order has nothing to cancel.
+        detail = brk.order_detail(oid)
+        if (detail.get("status") or "") in ("NEW_", "PART_FILLED"):
+            brk.cancel_order(ctx, setup, oid,
+                             "exit hit on partial position; "
+                             "cancelling remainder")
+    brk.cancel_tpsl(ctx, setup)
+    qty = mine.get("qty") or setup.get("filled_qty")
+    close_oid = brk.close_market(ctx, setup,
+                                 mine.get("positionId"), qty)
+    if ctx.dry_run:
+        close_price = checker_out.get("exit_close") \
+            or checker_out.get("close")
+        return close(ctx, setup, "closed_exit", close_price,
+                     checker_out)
+    close_price, realized = brk.read_close_fill(ctx, setup, close_oid)
+    return close(ctx, setup, "closed_exit", close_price, checker_out,
+                 realized=realized)
 
 
 def expire(ctx, setup):

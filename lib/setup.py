@@ -609,11 +609,47 @@ def set_exit_watermark(setup, checker_out):
 
 def advance_watermark(setup, checker_out):
     """Advance the trigger watermark to the newest closed bar the checker
-    evaluated (§4 Watermark)."""
+    evaluated (§4 Watermark; Batch E item 15: every evaluated bar
+    advances it, so a blocked trigger re-evaluates the newest bar
+    next run instead of re-firing a stale creation bar)."""
     wm = checker_out.get("watermark") or {}
     trig = wm.get("trigger") or {}
     newest = trig.get("newest_open_utc")
     tf = (setup.get("timeframe") or "1h").lower()
     if newest:
         setup.setdefault("watermarks", {})[tf] = newest
+
+
+def exit_timeframe(setup):
+    """The exit timeframe key watermarks are stored under."""
+    return ((setup.get("exit") or {}).get("timeframe")
+            or setup.get("timeframe") or "30m").lower()
+
+
+def exit_watermark(setup):
+    """The stored exit watermark stamp, or None when unseeded."""
+    wm = setup.get("watermarks")
+    if not isinstance(wm, dict):
+        return None
+    return wm.get(exit_timeframe(setup))
+
+
+def set_exit_watermark_stamp(setup, stamp):
+    """Seed the exit watermark to an explicit bar-open stamp (ISO
+    with Z), never moving it backward. Returns the stored value.
+    Batch E item 16: fill seeding computes the stamp from the fill
+    bound (venue fill time, else last unfilled check) so exit bars
+    closing after the fill are walked and pre-entry bars are not,
+    including when the checker errored and gave no watermark."""
+    tf = exit_timeframe(setup)
+    watermarks = setup.setdefault("watermarks", {})
+    stored = watermarks.get(tf)
+    if stored:
+        try:
+            if parse_iso(stored) >= parse_iso(stamp):
+                return stored
+        except (ValueError, TypeError):
+            pass
+    watermarks[tf] = stamp
+    return stamp
 

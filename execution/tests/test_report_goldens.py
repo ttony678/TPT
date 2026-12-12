@@ -458,6 +458,8 @@ class TestEndToEndGoldens(unittest.TestCase):
             "q-fail-first": co("trigger", 96000.0),
             "r-fail-third": co("trigger", 96000.0),
             "s-ll-move": co("no_trigger", 60500.0, line_limit_price=61000.5),
+            # Batch E item 14: the move re-pairs before replacing.
+            "s-ll-move:anchor-check": {"status": "anchor_ok"},
             "t-ll-same": co("no_trigger", 60500.0, line_limit_price=61000.5),
         }
         fb = FakeBroker("bitunix", place_error="exchange said no")

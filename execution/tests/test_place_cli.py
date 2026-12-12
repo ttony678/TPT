@@ -188,7 +188,9 @@ class SubprocessTests(CliCase):
         self.assertIn("IBKR is paused", out["reason"])
 
     def test_past_target_not_placed_file_untouched(self):
-        s = ter.limit_setup(target=50000)
+        # Batch E item 13: the creation guard measures the limit
+        # price; a limit beyond the target never places.
+        s = ter.limit_setup(target=50000, limit_price=50100.0)
         path = self.write(s)
         before = self.read(path)
         code, out = self.cli(path, limit_checker(s, now_price=50100.0))

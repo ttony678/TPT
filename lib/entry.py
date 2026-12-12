@@ -71,6 +71,12 @@ class TriggerEntry(Entry):
                 # The trigger event passed: reset the retry count so the
                 # next trigger starts fresh.
                 setup["entry_attempts"] = 0
+            # Batch E item 15: the bar was evaluated, so the
+            # trigger watermark advances. The creation bar is a
+            # first-run candidate only; without this it stayed
+            # live indefinitely and could fire days later.
+            if store.entry_type(setup) in ("line", "price"):
+                store.advance_watermark(setup, checker_out)
             return "watching"
         if cstatus == "past_target":
             report.collect_skip(ctx, setup, "TP exceeded",
@@ -94,6 +100,17 @@ class TriggerEntry(Entry):
         sid = setup["id"]
         result = placement.place(ctx, setup, checker_out)
         if not result.placed:
+            # Batch E item 15: a guard refusal (pairing, cap,
+            # lockout, market-close) evaluated this bar; advance
+            # the trigger watermark so the next run re-evaluates
+            # the NEWEST bar instead of re-firing a stale
+            # creation bar once the guard clears. The refusal
+            # still consumes no entry attempt. A genuine
+            # placement failure (trigger_retry) does NOT advance:
+            # retrying the same trigger event is deliberate, and
+            # the 3-attempt cap bounds it.
+            if result.status == "watching":
+                store.advance_watermark(setup, checker_out)
             return result.status
         seeded = store.set_exit_watermark(setup, checker_out)
         store.advance_watermark(setup, checker_out)
@@ -241,7 +258,8 @@ class LineLimitEntry(Entry):
         """The line-limit replacement (the bar-roll move): cancel +
         re-place at the checker's new line value, through Placement."""
         return placement.move_limit(
-            ctx, setup, checker_out["line_limit_price"]).status
+            ctx, setup, checker_out["line_limit_price"],
+            checker_out=checker_out).status
 
     def detect_fill(self, ctx, setup, checker_out):
         return placement.check_order_fill(ctx, setup, setup["order_id"],

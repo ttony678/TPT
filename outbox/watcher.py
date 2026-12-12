@@ -120,9 +120,15 @@ def process_transition(conn, setup, old_status, new_status, run_time,
 
 
 def run(handoff_path, outbox_db, setups_dir, channels, dry_run=False):
-    """Process one handoff file. Returns (inserted, skipped) counts."""
+    """Process one handoff file. Returns (inserted, skipped) counts.
+    Batch E item 12: a dry-run handoff is never published, even if
+    pointed at directly: simulated transitions inserted here would
+    dedup-suppress the real entry/exit messages."""
     with open(handoff_path) as f:
         handoff = json.load(f)
+    if handoff.get("dry_run"):
+        print("SKIP: dry-run handoff; nothing published")
+        return 0, len(handoff.get("setups_changed") or [])
     run_time = handoff.get("run_time")
     changed = handoff.get("setups_changed") or []
     conn = db.connect(outbox_db)

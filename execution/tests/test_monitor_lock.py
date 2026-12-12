@@ -109,7 +109,8 @@ class LockTest(unittest.TestCase):
             "btc-long-line:anchor-check": {"status": "anchor_ok"},
         }
         os.makedirs(self.out_dir, exist_ok=True)
-        lock_path = os.path.join(self.out_dir, "monitor.lock")
+        # Dry runs take their own lock (Batch E item 12).
+        lock_path = os.path.join(self.out_dir, "monitor-dry.lock")
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
@@ -126,7 +127,10 @@ class LockTest(unittest.TestCase):
         self.assertNotIn("dry_run_actions", handoff)
         self.assertFalse(os.path.exists(
             os.path.join(self.out_dir, "last-run.json")))
-        self.assertEqual(sorted(os.listdir(self.out_dir)), ["monitor.lock"])
+        self.assertFalse(os.path.exists(
+            os.path.join(self.out_dir, "last-run-dry.json")))
+        self.assertEqual(sorted(os.listdir(self.out_dir)),
+                         ["monitor-dry.lock"])
         # The setup file is untouched: no order id was written.
         with open(os.path.join(self.bitunix_dir, "btc-long-line.json"),
                   encoding="utf-8") as f:
@@ -149,6 +153,8 @@ class LockTest(unittest.TestCase):
         self.assertNotIn("skipped", first)
         self.assertNotIn("skipped", second)
         self.assertTrue(os.path.exists(
+            os.path.join(self.out_dir, "last-run-dry.json")))
+        self.assertFalse(os.path.exists(
             os.path.join(self.out_dir, "last-run.json")))
 
     def test_lock_released_after_exception(self):

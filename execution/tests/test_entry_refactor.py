@@ -167,6 +167,11 @@ class EntryParityTest(unittest.TestCase):
             now_price = 50100.0
             mock[setup["id"]]["now_price"] = now_price
             mock[setup["id"]]["close"] = now_price
+            if kind == "line_limit":
+                # Batch E item 13: the limit guard measures the
+                # limit price, so past-target means the line
+                # value itself is beyond the target.
+                mock[setup["id"]]["line_limit_price"] = now_price
         anchor = ("anchor_refused" if scenario == "pairing"
                   else "anchor_ok")
         mock[setup["id"] + ":anchor-check"] = {"status": anchor}
@@ -236,12 +241,12 @@ class EntryParityTest(unittest.TestCase):
                 self.assert_no_placement(actions)
 
     def test_past_target_parity(self):
-        # Line and line-limit flows close as past target (the
-        # first-placement placement guard measures the current price).
-        # The plain-limit replacement does NOT: its TP guard measures
-        # the FIXED limit price (47000, still valid), not the current
-        # price (50100), so the retry places and the setup stays
-        # watching (Dec 10, polymorphic replacement).
+        # Line flow closes past target on current price; the
+        # line-limit closes because its limit price is beyond the
+        # target (Batch E item 13: every limit guard measures the
+        # limit price). The plain-limit replacement does NOT: its
+        # fixed limit price (47000) is still valid though current
+        # is 50100, so the retry places and stays watching.
         for kind in ("line", "line_limit"):
             with self.subTest(kind=kind):
                 _, report, changed, actions, sid = self.run_one(
