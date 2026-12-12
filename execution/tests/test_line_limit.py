@@ -1052,17 +1052,21 @@ class LineLimitReplaceTest(unittest.TestCase):
 
     def test_replace_failure_third_gives_trigger_failed(self):
         # Third failure: SKIP only, trigger_failed, same as the
-        # initial-placement path.
+        # initial-placement path. Batch D: the failure is a
+        # definitive venue rejection (error code present); an
+        # ambiguous one would keep the intent and stay watching.
         setup = ll_setup_file(order_id="ord-1", line_limit_price=47000.0,
                               entry_attempts=2)
-        ctx, signer, status = self.run_replace(setup, 47100.0,
-                                               place_error="boom")
+        ctx, signer, status = self.run_replace(
+            setup, 47100.0,
+            place_error='bitunix error: {"code": 20003, "msg": "boom"}')
         self.assertEqual(status, "trigger_failed")
         self.assertEqual(setup["entry_attempts"], 3)
-        self.assertEqual(setup["last_entry_error"], "boom")
+        self.assertNotIn("placement_intent", setup)
+        self.assertIn("boom", setup["last_entry_error"])
         self.assertEqual(len(ctx.error_items), 0)
         self.assertEqual(len(ctx.skipped), 1)
-        self.assertIn("Entry failed: boom", ctx.skipped[0]["reason"])
+        self.assertIn("Entry failed:", ctx.skipped[0]["reason"])
 
 
 if __name__ == "__main__":

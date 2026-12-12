@@ -661,6 +661,8 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         setup["id"] = sid
         old_status = setup.get("status")
         had_pending_op = setup.get("pending_op") is not None
+        had_placement_intent = \
+            setup.get("placement_intent") is not None
         try:
             new_status = process_setup(ctx, setup, path, blind=blind)
         except (SetupError, instrument.InstrumentError) as e:
@@ -728,7 +730,9 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         elif new_status != old_status or setup.get("watermarks") is not None \
                 or setup.get("filled_qty") is not None \
                 or setup.get("checker_error_streak") is not None \
-                or had_pending_op:
+                or had_pending_op \
+                or had_placement_intent \
+                or setup.get("placement_intent") is not None:
             # A partial fill is tracked on the setup (filled_qty,
             # Item 3) even when the status does not change, so the
             # file must be saved for it to persist. Same for the
@@ -736,7 +740,10 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
             # (and its reset to 0) must survive to the next run.
             # A repaired/cleared pending_op (and the target/stop it
             # confirmed) must persist even when the status is
-            # unchanged and no watermark moved.
+            # unchanged and no watermark moved. Same for a
+            # placement intent created or cleared this run
+            # (Batch D): the write-ahead record and its clearing
+            # must reach the file.
             # Persist watermark/status changes (not in dry-run).
             if not dry_run:
                 store.save_setup(path, setup, dry_run)

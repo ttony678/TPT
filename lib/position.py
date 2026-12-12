@@ -421,6 +421,22 @@ def expire(ctx, setup):
     has not approved)."""
     sid = setup["id"]
     etype = store.entry_type(setup)
+    # Batch D: a leftover placement intent with no recorded order
+    # may be a live replacement (crash in cancel+place); expiry
+    # must not archive under it. Reconcile by clientId first:
+    # adopted, the normal expiry logic below runs on the adopted
+    # order (cancel it, or in_trade when filled); not found, the
+    # expiry proceeds; query failure raises NEEDS AGENT and
+    # nothing expires. An adopted market/trigger order fill-checks
+    # directly (it is a position, not a resting limit to cancel).
+    if placement.placement_intent(setup) is not None \
+            and not ctx.dry_run:
+        adopted = placement.reconcile_placement_intent(ctx, setup)
+        if adopted is not None and etype not in ("limit",
+                                                 "line_limit"):
+            return placement.check_order_fill(
+                ctx, setup, adopted, "limit",
+                lambda: checker_runner.run_checker_cached(ctx, sid))
     if etype in ("limit", "line_limit") and setup.get("order_id"):
         brk = ctx.broker_for(setup)
         # Resolves the IBKR account id (as before, even in dry-run);

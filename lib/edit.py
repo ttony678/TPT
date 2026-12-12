@@ -76,6 +76,9 @@ MONITOR_OWNED_FIELDS = {
     "entry_price", "entry_price_unverified",
     "close_price", "realized_pnl", "closed_at", "close_reason",
     "pending_op",
+    # Batch D placement intent: write-ahead clientId record,
+    # reconciled by placement paths only.
+    "placement_intent", "placement_seq",
 }
 
 IDENTITY_FIELDS = {
@@ -686,6 +689,37 @@ def _repair_entry_move(ctx, setup, op):
             raise SetupError(
                 "pending replace_entry with no stored entry price; "
                 "cannot re-place (NEEDS AGENT)")
+    # Batch D: reconcile a leftover placement intent before the
+    # fill check on the recorded order id. The crash window this
+    # closes: replacement placed, order_id never persisted, file
+    # holds the old cancelled id; concluding cancelled here would
+    # archive the setup under a live replacement. An adopted
+    # replacement satisfies the pending move; an adopted entry
+    # order becomes the recorded order and repair proceeds.
+    intent = placement.placement_intent(setup)
+    if intent is not None:
+        intent_kind = intent.get("kind")
+        adopted = placement.reconcile_placement_intent(ctx, setup)
+        if adopted is not None \
+                and intent_kind in ("move_limit", "replace_limit"):
+            fill_status = placement.check_order_fill(
+                ctx, setup, adopted, label,
+                lambda: checker_runner.run_checker_cached(ctx, sid))
+            if fill_status == "watching":
+                setup.pop("pending_op", None)
+                ctx.log("%s: pending entry move done; replacement "
+                        "order %s adopted by clientId" % (sid, adopted))
+                return "watching"
+            if fill_status == "in_trade" \
+                    and setup.get("venue") == "bitunix":
+                desired = tpsl_levels(setup)
+                try:
+                    reconcile_tpsl(ctx, setup, desired[0], desired[1])
+                except (SetupError, RuntimeError, OSError):
+                    setup["status"] = "in_trade"
+                    raise
+            setup.pop("pending_op", None)
+            return fill_status
     oid = setup.get("order_id")
     if oid:
         fill_status = placement.check_order_fill(
