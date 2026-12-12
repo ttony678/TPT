@@ -26,8 +26,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))  # execution/
 
-from _harness import (FakeBroker, load_checker, load_lib,  # noqa: E402
-                      load_monitor, make_ctx, run_checker)
+from _harness import (FakeBroker, ctx_for, health_checker_out,  # noqa: E402
+                      load_checker, load_lib, load_monitor,
+                      make_ctx, run_checker)
 import test_entry_refactor as ter  # noqa: E402
 from test_edit_cli import StatefulBroker, position, tp_row  # noqa: E402
 
@@ -41,14 +42,6 @@ import edit_setup  # noqa: E402
 
 BITUNIX = load_checker("bitunix")
 NOW = ter.utc(2026, 12, 11, 22, 0)
-
-
-def ctx_for(setup, broker, path="x.json", dry_run=False):
-    ctx = make_ctx(now=NOW, dry_run=dry_run)
-    ctx.brokers[setup["venue"]] = broker
-    ctx.setup_paths = {setup["id"]: path}
-    ctx.checker_cache = {}
-    return ctx
 
 
 def pending_tpsl_setup(**kw):
@@ -68,7 +61,7 @@ class Item7RepairDoesNotBlockProtectionTests(unittest.TestCase):
         broker.positions_list = [position()]
         # Two TP rows for one position: unalignable intent.
         broker.tpsl_rows = [tp_row(110.0), tp_row(120.0, rid="tp-2")]
-        ctx = ctx_for(s, broker)
+        ctx = ctx_for(s, broker, NOW)
         out = ter.checker_out("no_trigger", 89.0)
         out["exit_hit"] = True
         out["exit_close"] = 89.0
@@ -89,7 +82,7 @@ class Item7RepairDoesNotBlockProtectionTests(unittest.TestCase):
         broker.tpsl_rows = []
         broker.history = [{"positionId": "pos-1", "closePrice": 110.0,
                            "realizedPNL": 0.2}]
-        ctx = ctx_for(s, broker)
+        ctx = ctx_for(s, broker, NOW)
         out = ter.checker_out("no_trigger", 110.0)
         out["exit_hit"] = False
         ctx.checker_cache["x.json"] = out
@@ -110,7 +103,7 @@ class Item7RepairDoesNotBlockProtectionTests(unittest.TestCase):
         broker.positions_list = [position()]
         # TP/SL convergence is unalignable (two TP rows).
         broker.tpsl_rows = [tp_row(110.0), tp_row(120.0, rid="tp-2")]
-        ctx = ctx_for(s, broker)
+        ctx = ctx_for(s, broker, NOW)
         out = ter.checker_out("no_trigger", 97.0)
         out["exit_hit"] = False
         ctx.checker_cache["x.json"] = out
@@ -228,26 +221,6 @@ class Item8EditWatermarkTests(unittest.TestCase):
         self.assertEqual(
             run_bitunix(edited, bars, now_price=96.0)["status"],
             "trigger")
-
-
-def health_checker_out(timeframe, closed_bar_utc, now_price=100.0,
-                       **kw):
-    out = {
-        "status": "no_trigger",
-        "now_price": now_price,
-        "close": now_price,
-        "timeframe": timeframe,
-        "closed_bar_utc": closed_bar_utc,
-        "watermark": {
-            "trigger": {"stored": None,
-                        "newest_open_utc": "2026-12-11T02:00:00Z"},
-            "exit": {"stored": None,
-                     "newest_open_utc": "2026-12-11T02:00:00Z"}},
-        "report_bar": {"timeframe": timeframe,
-                       "window": "6:00 PM - 7:00 PM"},
-    }
-    out.update(kw)
-    return out
 
 
 class Item10BlindLifecycleTests(unittest.TestCase):
@@ -440,7 +413,7 @@ class Item9CapCountsRestingTests(unittest.TestCase):
         broker = FakeBroker(
             order_details={"ord-1": {"status": "FILLED"}},
             positions=[position(qty="0.02")])
-        ctx = ctx_for(s, broker)
+        ctx = ctx_for(s, broker, NOW)
         ctx.in_trade_count["bitunix"] = 10
         ctx.cap_counted_setup_ids = {("bitunix", s["id"])}
         out = ter.checker_out("no_trigger", 47000.0)
@@ -455,7 +428,7 @@ class Item9CapCountsRestingTests(unittest.TestCase):
                             max_wait="2 days")
         broker = FakeBroker(
             order_details={"ord-1": {"status": "NEW_"}})
-        ctx = ctx_for(s, broker)
+        ctx = ctx_for(s, broker, NOW)
         ctx.in_trade_count["bitunix"] = 10
         ctx.cap_counted_setup_ids = {("bitunix", s["id"])}
         status = monitor.process_setup(ctx, s, "x.json")

@@ -87,9 +87,7 @@ import datetime as dt
 import json
 import math
 import os
-import subprocess
 import sys
-import urllib.parse
 from zoneinfo import ZoneInfo
 
 
@@ -111,9 +109,14 @@ def _instrument_lib_dir():
 sys.path.insert(0, _instrument_lib_dir())
 import instrument  # noqa: E402  (shared Instrument abstraction, Dec 10)
 import level as level_lib  # noqa: E402  (shared Level abstraction)
+from checker_common import (  # noqa: E402,F401  (shared checker helpers)
+    CATEGORIES, IMAGE_ROLES, PT, REVIEW_DIRECTIONS, REVIEW_EXITS,
+    _reject_json_constant, _short_time, checked_direction, err,
+    extract_anchors, format_report_window, load_setup_file, pt_window,
+    trigger_already_evaluated, validate_category_review,
+    validate_images, watermark_status)
 
 ET = ZoneInfo("America/New_York")
-PT = ZoneInfo("America/Los_Angeles")
 
 GATEWAY = "https://localhost:5000/v1/portal"
 
@@ -422,54 +425,6 @@ def aggregate_4h(bars_1h):
     return [buckets[s] for s in sorted(buckets)]
 
 
-def pt_window(open_utc, interval_secs):
-    """(window_local, label) for a bar, in the user's PT clock."""
-    start_pt = open_utc.astimezone(PT)
-    end_pt = (open_utc + dt.timedelta(seconds=interval_secs)).astimezone(PT)
-    start_s = start_pt.strftime("%a %-I:%M %p")
-    end_s = end_pt.strftime("%-I:%M %p")
-    window = "%s - %s PT" % (start_s, end_s)
-    label = end_pt.strftime("%-I %p PT bar")
-    return window, label
-
-
-def _short_time(t):
-    """Clock time with ':00' dropped and no space before AM/PM
-    ('4PM', '10:30PM'). Used by the 1w window (Nov 28)."""
-    if t.minute == 0:
-        return t.strftime("%-I%p")
-    return t.strftime("%-I:%M%p")
-
-
-def format_report_window(open_utc, close_utc, timeframe):
-    """PT window string for the monitor report's Crypto Bar line.
-
-    The 3-letter day abbreviations are omitted (Nov 28) to keep
-    the line short: the bar just closed, so the end is the close
-    instant and the start is the interval before it. Same-day bars
-    show just the times ("1:30 PM - 2:00 PM"); multi-day bars show
-    both times ("3:00 PM - 2:00 PM"). 1w is a special case (Nov 28): numeric dates, the time once (the close time), ':00' dropped,
-    no spaces around the dash or before AM/PM. Same month:
-    "11/23-27, 2PM". Different month: "11/30-12/4, 2PM". (For a CME 1w
-    the open time differs from the close time, 3 PM vs 2 PM PT, and the
-    open time is dropped; the close time is the one that matters.) No
-    " PT" suffix here; the monitor appends it."""
-    o = open_utc.astimezone(PT)
-    c = close_utc.astimezone(PT)
-    if timeframe == "1w":
-        open_s = o.strftime("%m/%d")
-        if o.month == c.month and o.year == c.year:
-            close_s = c.strftime("%d")
-        else:
-            close_s = c.strftime("%m/%d")
-        return "%s-%s, %s" % (open_s, close_s, _short_time(c))
-    if o.date() == c.date():
-        return "%s - %s" % (o.strftime("%-I:%M %p"),
-                            c.strftime("%-I:%M %p"))
-    return "%s - %s" % (o.strftime("%-I:%M %p"),
-                        c.strftime("%-I:%M %p"))
-
-
 def resolve_report_bar_mes(close_utc):
     """Most significant timeframe whose bar closes at close_utc (MES,
     ET session grid). Returns (timeframe, open_utc, close_utc).
@@ -555,27 +510,6 @@ def bar_identity_1d(bar):
     }
 
 
-def watermark_status(setup, timeframe, newest_open_utc):
-    """Compare the newest closed bar's open to the stored watermark."""
-    stored = (setup.get("watermarks") or {}).get(timeframe)
-    newest = newest_open_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-    return {
-        "timeframe": timeframe,
-        "newest_open_utc": newest,
-        "stored": stored,
-        "status": "same" if stored == newest else "new",
-    }
-
-
-def trigger_already_evaluated(setup, timeframe, newest_open_utc):
-    """True when the stored trigger watermark already sits on the
-    newest closed bar (entry placed, or an edit seeded it past
-    that bar, Batch C item 8): the trigger must not fire or
-    past-target on it again. Mirrors the Bitunix checker."""
-    return watermark_status(
-        setup, timeframe, newest_open_utc)["status"] == "same"
-
-
 def creation_bar_ibkr(setup, bars, bar_secs):
     """The bar most recent when the setup was created (option a, Nov 26).
 
@@ -604,123 +538,6 @@ def creation_bar_ibkr(setup, bars, bar_secs):
         if b_open + dt.timedelta(seconds=bar_secs) <= created_dt:
             return (b_open, b["close"])
     return None
-
-
-CATEGORIES = ("thesis", "reps")
-REVIEW_DIRECTIONS = ("right", "wrong")
-REVIEW_EXITS = ("too_tight", "right", "too_wide")
-IMAGE_ROLES = ("creation", "entry", "close", "review")
-
-
-def validate_category_review(setup):
-    """Validate the category/review fields (Dec 3): `category` is
-    "thesis" or "reps" when present; `review` (closed setups only) is
-    an object with direction right|wrong, exit too_tight|right|
-    too_wide, and an optional string note. Missing fields are fine:
-    old files are uncategorized and unreviewed, no error. Returns the
-    error string, or None when valid."""
-    cat = setup.get("category")
-    if cat is not None and cat not in CATEGORIES:
-        return "category must be thesis or reps, not %r" % (cat,)
-    review = setup.get("review")
-    if review is None:
-        return None
-    if not isinstance(review, dict):
-        return "review must be an object, not %r" % (review,)
-    direction = review.get("direction")
-    if direction not in REVIEW_DIRECTIONS:
-        return "review.direction must be right or wrong, not %r" % (direction,)
-    exit_tag = review.get("exit")
-    if exit_tag not in REVIEW_EXITS:
-        return "review.exit must be too_tight, right, or too_wide, not %r" % (exit_tag,)
-    note = review.get("note")
-    if note is not None and not isinstance(note, str):
-        return "review.note must be a string, not %r" % (note,)
-    return None
-
-
-def validate_images(setup):
-    """Validate the images field (Dec 3): a list of entries, each an
-    object with `file` (the filename only, no directory part) and
-    `role` one of creation|entry|close|review, plus an optional string
-    `label` (the user's words for what the image shows, never invented)
-    and an optional string `added_at` (full ISO-8601 timestamp).
-    Missing field is fine: old files carry no images, no error. No
-    file-exists check here: a missing file must not spam the monitor
-    every 30 minutes. Returns the error string, or None when valid."""
-    images = setup.get("images")
-    if images is None:
-        return None
-    if not isinstance(images, list):
-        return "images must be a list, not %r" % (images,)
-    for entry in images:
-        if not isinstance(entry, dict):
-            return "images entries must be objects, not %r" % (entry,)
-        name = entry.get("file")
-        if not isinstance(name, str) or not name:
-            return "images[].file must be a non-empty string, not %r" % (name,)
-        if "/" in name or "\\" in name or name in (".", ".."):
-            return "images[].file must be a filename only, not %r" % (name,)
-        role = entry.get("role")
-        if role not in IMAGE_ROLES:
-            return ("images[].role must be creation, entry, close, or "
-                    "review, not %r" % (role,))
-        label = entry.get("label")
-        if label is not None and not isinstance(label, str):
-            return "images[].label must be a string, not %r" % (label,)
-        added_at = entry.get("added_at")
-        if added_at is not None and not isinstance(added_at, str):
-            return "images[].added_at must be a string, not %r" % (added_at,)
-    return None
-
-
-def err(reason, **extra):
-    out = {"status": "error", "reason": reason}
-    out.update(extra)
-    print(json.dumps(out))
-    sys.exit(1)
-
-
-def _reject_json_constant(name):
-    raise ValueError("invalid JSON constant %s in setup file" % name)
-
-
-def load_setup_file(path):
-    """Load a setup file, rejecting NaN/Infinity literals at parse
-    (audit item 6). Raises ValueError on bad JSON or a non-object."""
-    with open(path, "r", encoding="utf-8") as f:
-        setup = json.load(f, parse_constant=_reject_json_constant)
-    if not isinstance(setup, dict):
-        raise ValueError("setup file is not a JSON object")
-    return setup
-
-
-def checked_direction(setup):
-    """The setup direction, lowercase; anything not long/short is an
-    error, never a default side (audit item 6). Returns None when
-    invalid, for callers that report via err()."""
-    direction = setup.get("direction")
-    if isinstance(direction, str) \
-            and direction.lower() in ("long", "short"):
-        return direction.lower()
-    return None
-
-
-def extract_anchors(line_cfg):
-    """Anchor dict from a line config: anchor1/anchor2 keys, or an
-    `anchors` dict/list. Returns {name: anchor}."""
-    anchors = {}
-    for key in ("anchor1", "anchor2"):
-        if key in line_cfg:
-            anchors[key] = line_cfg[key]
-    if line_cfg.get("anchors"):
-        extra = line_cfg["anchors"]
-        if isinstance(extra, dict):
-            anchors.update(extra)
-        else:
-            for i, a in enumerate(extra):
-                anchors["anchor%d" % (i + 1)] = a
-    return anchors
 
 
 def anchor_check(setup):

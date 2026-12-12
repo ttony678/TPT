@@ -16,7 +16,6 @@ No em dashes anywhere in user-facing text.
 
 import json
 import os
-import re
 from datetime import datetime, timezone
 
 # Test-trade threshold (USD margin). The five real trades compute to

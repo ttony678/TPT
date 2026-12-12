@@ -17,7 +17,8 @@ import unittest
 import unittest.mock as mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _harness import FakeBroker, load_lib, load_monitor  # noqa: E402
+from _harness import (FakeBroker, health_checker_out,  # noqa: E402
+                      load_lib, load_monitor)
 
 monitor = load_monitor()
 health = load_lib("health")
@@ -35,32 +36,13 @@ class FakeVenueClient:
                 "selectedAccount": "DUA190049"}
 
 
-def checker_out(timeframe, closed_bar_utc, now_price=100.0, **kw):
-    out = {
-        "status": "no_trigger",
-        "now_price": now_price,
-        "close": now_price,
-        "timeframe": timeframe,
-        "closed_bar_utc": closed_bar_utc,
-        "watermark": {
-            "trigger": {"stored": None,
-                        "newest_open_utc": "2026-12-11T02:00:00Z"},
-            "exit": {"stored": None,
-                     "newest_open_utc": "2026-12-11T02:00:00Z"}},
-        "report_bar": {"timeframe": timeframe,
-                       "window": "6:00 PM - 7:00 PM"},
-    }
-    out.update(kw)
-    return out
-
-
 # At NOW (03:01 UTC): a 30m bar opened 02:30 closed 03:00 (fresh);
 # opened 01:30 closed 02:00 (stale). A 1h bar opened 02:00 closed
 # 03:00 (fresh); opened 00:00 closed 01:00 (stale).
-FRESH_30M = checker_out("30m", "2026-12-11 02:30")
-STALE_30M = checker_out("30m", "2026-12-11 01:30")
-FRESH_1H = checker_out("1h", "2026-12-11 02:00")
-STALE_1H = checker_out("1h", "2026-12-11 00:00")
+FRESH_30M = health_checker_out("30m", "2026-12-11 02:30")
+STALE_30M = health_checker_out("30m", "2026-12-11 01:30")
+FRESH_1H = health_checker_out("1h", "2026-12-11 02:00")
+STALE_1H = health_checker_out("1h", "2026-12-11 00:00")
 
 
 def write_setup(directory, sid, timeframe, **kw):
@@ -193,14 +175,14 @@ class PartialBlindMonitorRunTests(unittest.TestCase):
                         exit={"price": 0.7, "timeframe": "1h"},
                         watermarks={})
             checker_mock = {
-                "a-stale-wait": checker_out("30m", "2026-12-11 01:30",
+                "a-stale-wait": health_checker_out("30m", "2026-12-11 01:30",
                                             now_price=90000.0),
-                "b-fresh-wait": checker_out("1h", "2026-12-11 02:00",
+                "b-fresh-wait": health_checker_out("1h", "2026-12-11 02:00",
                                             now_price=3000.0),
-                "c-stale-live": checker_out("30m", "2026-12-11 01:30",
+                "c-stale-live": health_checker_out("30m", "2026-12-11 01:30",
                                             now_price=110.0,
                                             exit_hit=False),
-                "d-fresh-live": checker_out("1h", "2026-12-11 02:00",
+                "d-fresh-live": health_checker_out("1h", "2026-12-11 02:00",
                                             now_price=0.82,
                                             exit_hit=False),
             }

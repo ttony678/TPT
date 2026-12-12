@@ -18,7 +18,6 @@ channel or group as admin. The chat ID is the target channel or group.
 """
 
 import json
-import os
 import urllib.error
 import urllib.request
 

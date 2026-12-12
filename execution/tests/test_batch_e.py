@@ -31,8 +31,8 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))  # execution/
 sys.path.insert(0, ROOT)  # outbox/journal packages
 
-from _harness import (FakeBroker, load_checker, load_lib,  # noqa: E402
-                      load_monitor, make_ctx, run_checker)
+from _harness import (FakeBroker, ctx_for, load_checker,  # noqa: E402
+                      load_lib, load_monitor, run_checker)
 import test_entry_refactor as ter  # noqa: E402
 
 monitor = load_monitor()
@@ -44,14 +44,6 @@ store = load_lib("setup")
 BITUNIX = load_checker("bitunix")
 IBKR = load_checker("ibkr")
 NOW = ter.utc(2026, 12, 11, 22, 0)
-
-
-def ctx_for(setup, broker, path="x.json", dry_run=False, **kw):
-    ctx = make_ctx(now=NOW, dry_run=dry_run, **kw)
-    ctx.brokers[setup["venue"]] = broker
-    ctx.setup_paths = {setup["id"]: path}
-    ctx.checker_cache = {}
-    return ctx
 
 
 def write_setup(tmp, setup):
@@ -161,7 +153,7 @@ class Item13LimitGuardTests(unittest.TestCase):
             with self.subTest(flow=flow):
                 s = ter.limit_setup(limit_price=50100.0)
                 fb = FakeBroker()
-                ctx = ctx_for(s, fb)
+                ctx = ctx_for(s, fb, NOW)
                 out = ter.checker_out("no_trigger", 48000.0)
                 if flow == "creation":
                     res = placement.place(ctx, s, out, price=50100.0)
@@ -177,7 +169,7 @@ class Item13LimitGuardTests(unittest.TestCase):
             with self.subTest(flow=flow):
                 s = ter.limit_setup(limit_price=47000.0)
                 fb = FakeBroker()
-                ctx = ctx_for(s, fb)
+                ctx = ctx_for(s, fb, NOW)
                 out = ter.checker_out("no_trigger", 50100.0)
                 if flow == "creation":
                     res = placement.place(ctx, s, out, price=47000.0)
@@ -189,7 +181,7 @@ class Item13LimitGuardTests(unittest.TestCase):
     def test_line_limit_first_placement_guards_on_line_price(self):
         s = ter.ll_setup()
         fb = FakeBroker()
-        ctx = ctx_for(s, fb)
+        ctx = ctx_for(s, fb, NOW)
         ctx.checker_mock = {s["id"] + ":anchor-check":
                             {"status": "anchor_ok"}}
         with tempfile.TemporaryDirectory() as tmp:
@@ -211,7 +203,7 @@ class Item13LimitGuardTests(unittest.TestCase):
         fb = FakeBroker()
         with tempfile.TemporaryDirectory() as tmp:
             path = write_setup(tmp, s)
-            ctx = ctx_for(s, fb, path=path)
+            ctx = ctx_for(s, fb, NOW, path=path)
             cached = ter.checker_out("trigger", 48000.0)
             ctx.checker_cache[path] = cached
 
@@ -232,7 +224,7 @@ class Item14PairingTests(unittest.TestCase):
     def refused_ctx(self, setup, broker):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        ctx = ctx_for(setup, broker, path=write_setup(tmp.name, setup))
+        ctx = ctx_for(setup, broker, NOW, path=write_setup(tmp.name, setup))
         ctx.checker_mock = {setup["id"] + ":anchor-check":
                             {"status": "anchor_refused"}}
         return ctx
@@ -326,7 +318,7 @@ class Item15TriggerWatermarkTests(unittest.TestCase):
     def trigger_ctx(self, setup, broker):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        ctx = ctx_for(setup, broker, path=write_setup(tmp.name, setup))
+        ctx = ctx_for(setup, broker, NOW, path=write_setup(tmp.name, setup))
         ctx.checker_mock = {setup["id"] + ":anchor-check":
                             {"status": "anchor_ok"}}
         return ctx
@@ -381,7 +373,7 @@ class Item16FillSeedingTests(unittest.TestCase):
         fb = FakeBroker(
             positions=[position()],
             order_details={"ord-1": {"status": "FILLED"}})
-        ctx = ctx_for(s, fb)
+        ctx = ctx_for(s, fb, NOW)
         res = placement.place(ctx, s,
                               ter.checker_out("no_trigger", 47100.0),
                               price=47000.0)
@@ -395,7 +387,7 @@ class Item16FillSeedingTests(unittest.TestCase):
         fb = FakeBroker(
             positions=[position()],
             order_details={"ord-1": {"status": "FILLED"}})
-        ctx = ctx_for(s, fb)
+        ctx = ctx_for(s, fb, NOW)
         ctx.checker_mock = {s["id"] + ":anchor-check":
                             {"status": "anchor_ok"}}
         res = placement.move_limit(
@@ -417,7 +409,7 @@ class Item16FillSeedingTests(unittest.TestCase):
         fb = FakeBroker(
             positions=[position()],
             order_details={"ord-1": {"status": "FILLED"}})
-        ctx = ctx_for(s, fb)
+        ctx = ctx_for(s, fb, NOW)
         out = ter.checker_out("no_trigger", 47100.0)
         out["watermark"]["exit"]["newest_open_utc"] = \
             "2026-12-11T03:00:00Z"
@@ -435,7 +427,7 @@ class Item16FillSeedingTests(unittest.TestCase):
         fb = FakeBroker(
             positions=[position()],
             order_details={"ord-1": {"status": "FILLED"}})
-        ctx = ctx_for(s, fb)
+        ctx = ctx_for(s, fb, NOW)
 
         def boom():
             raise store.SetupError("checker failed: feed down")
@@ -460,7 +452,7 @@ class Item16FillSeedingTests(unittest.TestCase):
     def test_partial_recorded_and_exit_managed(self):
         s, fb = self.partial_setup()
         with tempfile.TemporaryDirectory() as tmp:
-            ctx = ctx_for(s, fb, path=write_setup(tmp, s))
+            ctx = ctx_for(s, fb, NOW, path=write_setup(tmp, s))
             status = placement.check_order_fill(
                 ctx, s, "ord-1", "limit",
                 ter.checker_out("no_trigger", 47100.0))
@@ -483,7 +475,7 @@ class Item16FillSeedingTests(unittest.TestCase):
     def test_partial_no_exit_hit_stays_watching(self):
         s, fb = self.partial_setup()
         with tempfile.TemporaryDirectory() as tmp:
-            ctx = ctx_for(s, fb, path=write_setup(tmp, s))
+            ctx = ctx_for(s, fb, NOW, path=write_setup(tmp, s))
             placement.check_order_fill(
                 ctx, s, "ord-1", "limit",
                 ter.checker_out("no_trigger", 47100.0))
@@ -499,7 +491,7 @@ class Item17CheckerErrorReconciliationTests(unittest.TestCase):
     def in_trade_ctx(self, setup, broker):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        ctx = ctx_for(setup, broker, path=write_setup(tmp.name, setup))
+        ctx = ctx_for(setup, broker, NOW, path=write_setup(tmp.name, setup))
         ctx.checker_mock = {setup["id"]: {"status": "error",
                                           "reason": "feed down"}}
         return ctx
