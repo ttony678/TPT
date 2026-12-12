@@ -30,12 +30,28 @@ exactly as the monitor would persist it. A guard that ends the setup
 run handles it as it always has. Nothing else is written: no run log,
 no handoff.
 
+Run lock: placement takes the monitor's run lock
+(data/state/monitor.lock, lib/runlock.py) before it reads the setup,
+and holds it across the whole read-place-writeback sequence, so it can
+never interleave with a monitor run. A monitor run normally takes
+seconds, so placement waits for the lock up to a bounded timeout
+(LOCK_TIMEOUT_SECONDS) instead of failing instantly. If the timeout
+expires, or the lockfile cannot be created, nothing is placed and the
+setup file is untouched: the JSON result says so, and the monitor's
+next run retries the setup under the plain-limit replacement guards,
+as it does for any limit setup with no order_id. Placement never runs
+unlocked. Dry-run takes the lock too, matching the monitor.
+
 Usage:
   place.py SETUP_PATH [--dry-run] [--now ISO] [--mock-checker FILE]
            [--mock-venue FILE] [--ignore-ibkr-file PATH]
-           [--bitunix-defaults-file PATH]
+           [--bitunix-defaults-file PATH] [--lock-dir DIR]
+           [--lock-timeout SECONDS]
   --dry-run: place nothing and do not modify the setup file; the
              actions it WOULD take are listed in dry_run_actions.
+  --lock-dir / --lock-timeout: run-lock location and wait bound
+             (testing only; defaults are data/state and
+             LOCK_TIMEOUT_SECONDS).
   The other flags are the monitor's testing flags (see bin/monitor.py).
 
 Prints one JSON object: setup_id, result (placed | not_placed | refused |
@@ -58,9 +74,18 @@ import checker as checker_runner  # noqa: E402  (lib/checker.py)
 import health  # noqa: E402  (lib/health.py)
 import instrument  # noqa: E402  (lib/instrument.py)
 import placement  # noqa: E402  (lib/placement.py)
+import runlock  # noqa: E402  (lib/runlock.py, the run lock)
 import setup as store  # noqa: E402  (lib/setup.py; `setup` is the setup dict)
 
 CREATION_ENTRY_TYPES = ("limit", "line_limit")
+
+# How long creation placement waits for the monitor run lock before
+# declining to place. A monitor run normally takes seconds; 120s also
+# covers a slow run (one checker subprocess alone may take up to its
+# 120s timeout). Past the bound something is hung, and deferring to
+# the monitor's retry path is safer than waiting longer with the user
+# in chat. Tests pass a short bound via lock_timeout/--lock-timeout.
+LOCK_TIMEOUT_SECONDS = 120.0
 
 
 def _count_in_trade(setup_path):
@@ -83,10 +108,21 @@ def _count_in_trade(setup_path):
 
 def place_setup(path, now=None, dry_run=False, checker_mock=None,
                 venue_mock=None, ignore_ibkr_file=None,
-                bitunix_defaults_file=None, brokers=None):
+                bitunix_defaults_file=None, brokers=None,
+                lock_dir=None, lock_timeout=None):
     """Place one setup's limit order at creation. Returns (exit_code,
     result_dict). `brokers` (testing only) seeds ctx.brokers with fake
-    Brokers, like the monitor's run-context injection."""
+    Brokers, like the monitor's run-context injection. `lock_dir` /
+    `lock_timeout` (testing only) override the run lock's location
+    (default data/state) and wait bound (default
+    LOCK_TIMEOUT_SECONDS).
+
+    The monitor run lock is acquired before the setup file is read and
+    held across the whole read-place-writeback sequence; it is
+    released on every exit path. On lock timeout or an uncreatable
+    lockfile, nothing is placed, the setup file is untouched, and the
+    result says placement was deferred to the monitor's retry path.
+    Placement never runs unlocked, dry-run included."""
     now = now or dt.datetime.now(dt.timezone.utc)
     out = {"setup_id": None, "path": path, "dry_run": dry_run,
            "result": None, "status": None, "order_id": None, "price": None,
@@ -103,6 +139,39 @@ def place_setup(path, now=None, dry_run=False, checker_mock=None,
             out["log"] = list(ctx.log_lines)
         return code, out
 
+    timeout = LOCK_TIMEOUT_SECONDS if lock_timeout is None else lock_timeout
+    lock_dir = lock_dir or monitor.DEFAULT_HIDDEN
+    try:
+        os.makedirs(lock_dir, exist_ok=True)
+        lock_fd = runlock.acquire(lock_dir, timeout=timeout)
+    except (runlock.LockError, OSError) as e:
+        # Fail closed, exactly as the monitor does: no lock, no order.
+        out["setup_id"] = os.path.basename(path)[:-5]
+        return finish(2, "error",
+                      "cannot acquire monitor lock in %s: %s; "
+                      "not placing without the monitor lock"
+                      % (lock_dir, e))
+    if lock_fd is None:
+        out["setup_id"] = os.path.basename(path)[:-5]
+        return finish(1, "not_placed",
+                      "monitor lock still held after waiting %gs; "
+                      "placement deferred to the monitor's next run, "
+                      "which retries a limit setup with no order_id"
+                      % timeout)
+    try:
+        return _place_setup_locked(
+            path, now, dry_run, checker_mock, venue_mock,
+            ignore_ibkr_file, bitunix_defaults_file, brokers, out, finish)
+    finally:
+        runlock.release(lock_fd)
+
+
+def _place_setup_locked(path, now, dry_run, checker_mock, venue_mock,
+                        ignore_ibkr_file, bitunix_defaults_file, brokers,
+                        out, finish):
+    """The placement itself. Runs only with the run lock held (see
+    place_setup); reads the setup, runs the guards, places, and
+    writes back exactly as the monitor would persist it."""
     try:
         setup = store.load_setup(path)
     except (OSError, ValueError, store.SetupError) as e:
@@ -196,6 +265,13 @@ def main(argv=None):
     ap.add_argument("--bitunix-defaults-file", default=None,
                     help="path of the Bitunix leverage defaults file "
                          "(testing only)")
+    ap.add_argument("--lock-dir", default=None,
+                    help="directory holding the monitor run lock "
+                         "(testing only; default data/state)")
+    ap.add_argument("--lock-timeout", type=float, default=None,
+                    help="seconds to wait for the monitor run lock "
+                         "(testing only; default %g)"
+                         % LOCK_TIMEOUT_SECONDS)
     args = ap.parse_args(argv)
     now = store.parse_iso(args.now) if args.now else None
     checker_mock = (monitor.load_mock(args.mock_checker)
@@ -205,7 +281,8 @@ def main(argv=None):
         args.setup_path, now=now, dry_run=args.dry_run,
         checker_mock=checker_mock, venue_mock=venue_mock,
         ignore_ibkr_file=args.ignore_ibkr_file,
-        bitunix_defaults_file=args.bitunix_defaults_file)
+        bitunix_defaults_file=args.bitunix_defaults_file,
+        lock_dir=args.lock_dir, lock_timeout=args.lock_timeout)
     print(json.dumps(out, indent=2))
     return code
 

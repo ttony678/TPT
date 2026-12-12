@@ -59,6 +59,7 @@ class CliCase(unittest.TestCase):
         self.dir = os.path.join(self.tmp.name, "bitunix", "setups")
         os.makedirs(self.dir)
         self.no_flag = os.path.join(self.tmp.name, "no-ignore-ibkr")
+        self.lock_dir = os.path.join(self.tmp.name, "state")
         self.defaults = os.path.join(self.tmp.name, "defaults.json")
         with open(self.defaults, "w") as f:
             json.dump({"leverage": 5, "margin_mode": "CROSS"}, f)
@@ -85,12 +86,16 @@ class CliCase(unittest.TestCase):
             json.dump(venue if venue is not None else venue_mock(), f)
         return cpath, vpath
 
-    def cli(self, path, checker, venue=None, dry_run=False, flag=None):
+    def cli(self, path, checker, venue=None, dry_run=False, flag=None,
+            lock_timeout=None):
         cpath, vpath = self.mocks(checker, venue)
         cmd = [sys.executable, PLACE, path, "--now", NOW,
                "--mock-checker", cpath, "--mock-venue", vpath,
                "--ignore-ibkr-file", flag or self.no_flag,
-               "--bitunix-defaults-file", self.defaults]
+               "--bitunix-defaults-file", self.defaults,
+               "--lock-dir", self.lock_dir]
+        if lock_timeout is not None:
+            cmd += ["--lock-timeout", str(lock_timeout)]
         if dry_run:
             cmd.append("--dry-run")
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
@@ -208,6 +213,7 @@ class InProcessTests(CliCase):
             path, now=ter.utc(2026, 12, 9, 13, 0),
             checker_mock=limit_checker(s), venue_mock=dict(CATCH_ALL),
             ignore_ibkr_file=self.no_flag, bitunix_defaults_file=self.defaults,
+            lock_dir=self.lock_dir,
             brokers={"bitunix": FakeBroker(place_error="exchange down")})
         self.assertEqual((code, out["result"], out["status"]),
                          (1, "not_placed", "watching"))
@@ -226,6 +232,7 @@ class InProcessTests(CliCase):
             path, now=ter.utc(2026, 12, 9, 13, 0),
             checker_mock=limit_checker(s), venue_mock=dict(CATCH_ALL),
             ignore_ibkr_file=self.no_flag, bitunix_defaults_file=self.defaults,
+            lock_dir=self.lock_dir,
             brokers={"bitunix": bitunix_broker(signer)})
         self.assertEqual(code, 0)
         self.assertEqual(signer.posts("change_margin_mode")[0][3]["marginMode"],
@@ -249,7 +256,7 @@ class InProcessTests(CliCase):
             path, now=ter.utc(2026, 12, 9, 13, 0),
             checker_mock=limit_checker(s), venue_mock=dict(CATCH_ALL),
             ignore_ibkr_file=self.no_flag,
-            bitunix_defaults_file=self.defaults,
+            bitunix_defaults_file=self.defaults, lock_dir=self.lock_dir,
             brokers={"bitunix": fb})
         self.assertEqual((code, out["result"], out["status"]),
                          (1, "not_placed", "watching"))
@@ -273,7 +280,7 @@ class InProcessTests(CliCase):
             checker_mock=limit_checker(s, line_limit_price=47123.5),
             venue_mock=dict(CATCH_ALL),
             ignore_ibkr_file=self.no_flag,
-            bitunix_defaults_file=self.defaults,
+            bitunix_defaults_file=self.defaults, lock_dir=self.lock_dir,
             brokers={"bitunix": fb})
         self.assertEqual((code, out["result"], out["status"]),
                          (1, "not_placed", "watching"))
@@ -294,6 +301,7 @@ class InProcessTests(CliCase):
             path, now=ter.utc(2026, 12, 9, 13, 0),
             checker_mock=limit_checker(s), venue_mock=dict(CATCH_ALL),
             ignore_ibkr_file=self.no_flag, bitunix_defaults_file=self.defaults,
+            lock_dir=self.lock_dir,
             brokers={"bitunix": fb})
         self.assertEqual((code, out["result"]), (1, "not_placed"))
         self.assertEqual(out["reason"], "At cap (10/10)")
