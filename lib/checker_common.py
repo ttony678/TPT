@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Shared checker helpers for the Bitunix and IBKR checkers.
+
+Both checkers run as standalone subprocesses and insert lib/ into
+sys.path (derived from their own __file__) before importing this
+module, exactly as they already do for instrument.py and level.py.
+Only venue-neutral logic lives here: PT window formatting, watermark
+comparison, category/review/image validation, setup-file loading,
+direction checking, entry-type dispatch, and anchor extraction.
+Venue-specific bar fetching, grids, anchor checking, and main() stay
+in each checker.
+
+Entry-type dispatch deliberately remains a second copy of the rule in
+lib/setup.py: the checker subprocess and the monitor must not share
+that implementation, and the truth-table test pins the two to
+identical behavior. Standard library only.
+"""
+import datetime as dt
+import json
+import sys
+from zoneinfo import ZoneInfo
+
+PT = ZoneInfo("America/Los_Angeles")
+
+
+def pt_window(open_utc, interval_secs):
+    """(window_local, label) for a bar, in the user's PT clock.
+
+    window_local e.g. "Tue 10:00 AM - 11:00 PM PT"; label is the close
+    time, e.g. "11 PM PT bar". Times are computed at render, never
+    pasted, so DST shifts are handled by zoneinfo.
+    """
+    start_pt = open_utc.astimezone(PT)
+    end_pt = (open_utc + dt.timedelta(seconds=interval_secs)).astimezone(PT)
+    start_s = start_pt.strftime("%a %-I:%M %p")
+    end_s = end_pt.strftime("%-I:%M %p")
+    window = "%s - %s PT" % (start_s, end_s)
+    label = end_pt.strftime("%-I %p PT bar")
+    return window, label
+
+
+def _short_time(t):
+    """Clock time with ':00' dropped and no space before AM/PM
+    ('4PM', '10:30PM'). Used by the 1w window (Nov 28)."""
+    if t.minute == 0:
+        return t.strftime("%-I%p")
+    return t.strftime("%-I:%M%p")
+
+
+def format_report_window(open_utc, close_utc, timeframe):
+    """PT window string for the monitor report's Crypto Bar line.
+
+    The 3-letter day abbreviations are omitted (Nov 28) to keep
+    the line short: the bar just closed, so the end is the close
+    instant and the start is the interval before it. Bars show just
+    the times, same-day or multi-day ("1:30 PM - 2:00 PM",
+    "4:00 PM - 4:00 PM"): there is no day distinction in the output
+    (the same-day branch and the multi-day branch were identical, so
+    there is one return). 1w is a special case (Nov 28): numeric dates, the time once (the close time), ':00' dropped,
+    no spaces around the dash or before AM/PM. Same month:
+    "11/22-29, 4PM". Different month: "11/29-12/6, 4PM". No " PT"
+    suffix here; the monitor appends it. (For a CME 1w the open
+    time differs from the close time and is dropped; the close
+    time is the one that matters.)"""
+    o = open_utc.astimezone(PT)
+    c = close_utc.astimezone(PT)
+    if timeframe == "1w":
+        open_s = o.strftime("%m/%d")
+        if o.month == c.month and o.year == c.year:
+            close_s = c.strftime("%d")
+        else:
+            close_s = c.strftime("%m/%d")
+        return "%s-%s, %s" % (open_s, close_s, _short_time(c))
+    return "%s - %s" % (o.strftime("%-I:%M %p"),
+                        c.strftime("%-I:%M %p"))
+
+
+def watermark_status(setup, timeframe, newest_open_utc):
+    """Compare the newest closed bar's open to the stored watermark.
+
+    Returns {"timeframe", "newest_open_utc", "stored", "status"} where
+    status is "new" (evaluate, write back) or "same" (already
+    evaluated, silent). No stored watermark means "new".
+    """
+    stored = (setup.get("watermarks") or {}).get(timeframe)
+    newest = newest_open_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "timeframe": timeframe,
+        "newest_open_utc": newest,
+        "stored": stored,
+        "status": "same" if stored == newest else "new",
+    }
+
+
+def trigger_already_evaluated(setup, timeframe, newest_open_utc):
+    """True when the stored trigger watermark already sits on the
+    newest closed bar (entry placed, or an edit seeded it past
+    that bar, Batch C item 8): the trigger must not fire or
+    past-target on it again."""
+    return watermark_status(
+        setup, timeframe, newest_open_utc)["status"] == "same"
+
+
+CATEGORIES = ("thesis", "reps")
+REVIEW_DIRECTIONS = ("right", "wrong")
+REVIEW_EXITS = ("too_tight", "right", "too_wide")
+IMAGE_ROLES = ("creation", "entry", "close", "review")
+
+
+def validate_category_review(setup):
+    """Validate the category/review fields (Dec 3): `category` is
+    "thesis" or "reps" when present; `review` (closed setups only) is
+    an object with direction right|wrong, exit too_tight|right|
+    too_wide, and an optional string note. Missing fields are fine:
+    old files are uncategorized and unreviewed, no error. Returns the
+    error string, or None when valid."""
+    cat = setup.get("category")
+    if cat is not None and cat not in CATEGORIES:
+        return "category must be thesis or reps, not %r" % (cat,)
+    review = setup.get("review")
+    if review is None:
+        return None
+    if not isinstance(review, dict):
+        return "review must be an object, not %r" % (review,)
+    direction = review.get("direction")
+    if direction not in REVIEW_DIRECTIONS:
+        return "review.direction must be right or wrong, not %r" % (direction,)
+    exit_tag = review.get("exit")
+    if exit_tag not in REVIEW_EXITS:
+        return "review.exit must be too_tight, right, or too_wide, not %r" % (exit_tag,)
+    note = review.get("note")
+    if note is not None and not isinstance(note, str):
+        return "review.note must be a string, not %r" % (note,)
+    return None
+
+
+def validate_images(setup):
+    """Validate the images field (Dec 3): a list of entries, each an
+    object with `file` (the filename only, no directory part) and
+    `role` one of creation|entry|close|review, plus an optional string
+    `label` (the user's words for what the image shows, never invented)
+    and an optional string `added_at` (full ISO-8601 timestamp).
+    Missing field is fine: old files carry no images, no error. No
+    file-exists check here: a missing file must not spam the monitor
+    every 30 minutes. Returns the error string, or None when valid."""
+    images = setup.get("images")
+    if images is None:
+        return None
+    if not isinstance(images, list):
+        return "images must be a list, not %r" % (images,)
+    for entry in images:
+        if not isinstance(entry, dict):
+            return "images entries must be objects, not %r" % (entry,)
+        name = entry.get("file")
+        if not isinstance(name, str) or not name:
+            return "images[].file must be a non-empty string, not %r" % (name,)
+        if "/" in name or "\\" in name or name in (".", ".."):
+            return "images[].file must be a filename only, not %r" % (name,)
+        role = entry.get("role")
+        if role not in IMAGE_ROLES:
+            return ("images[].role must be creation, entry, close, or "
+                    "review, not %r" % (role,))
+        label = entry.get("label")
+        if label is not None and not isinstance(label, str):
+            return "images[].label must be a string, not %r" % (label,)
+        added_at = entry.get("added_at")
+        if added_at is not None and not isinstance(added_at, str):
+            return "images[].added_at must be a string, not %r" % (added_at,)
+    return None
+
+
+def err(reason, **extra):
+    out = {"status": "error", "reason": reason}
+    out.update(extra)
+    print(json.dumps(out))
+    sys.exit(1)
+
+
+def _reject_json_constant(name):
+    raise ValueError("invalid JSON constant %s in setup file" % name)
+
+
+def load_setup_file(path):
+    """Load a setup file, rejecting NaN/Infinity literals at parse
+    (audit item 6). Raises ValueError on bad JSON or a non-object."""
+    with open(path, "r", encoding="utf-8") as f:
+        setup = json.load(f, parse_constant=_reject_json_constant)
+    if not isinstance(setup, dict):
+        raise ValueError("setup file is not a JSON object")
+    return setup
+
+
+def checked_direction(setup):
+    """The setup direction, lowercase; anything not long/short is an
+    error, never a default side (audit item 6). Returns None when
+    invalid, for callers that report via err()."""
+    direction = setup.get("direction")
+    if isinstance(direction, str) \
+            and direction.lower() in ("long", "short"):
+        return direction.lower()
+    return None
+
+
+# Entry-type fields, in the order the error message names them (skill
+# dispatch). The field order is part of the message: the legacy line +
+# limit_price pair keeps its own message, and any other multiple lists
+# the present fields in this order. lib/setup.py has the same list on
+# purpose (see the module docstring); a truth-table test pins both to
+# the same behavior, so a fifth entry type must be added in both places.
+ENTRY_TYPE_FIELDS = ("line", "limit_price", "trigger_price", "line_limit")
+
+
+def present_entry_types(setup):
+    """The entry types present in the setup: which of the entry-type
+    fields are set. Detection only — it does NOT validate. It is
+    separate from validate_single_entry_type on purpose (see below)."""
+    return [n for n in ENTRY_TYPE_FIELDS if setup.get(n) is not None]
+
+
+def validate_single_entry_type(setup):
+    """Single-stage schema rule (skill §1 dispatch): at most one entry
+    type may be present in a setup. Returns the error string, or None
+    when the setup has zero or one entry types.
+
+    Detection (present_entry_types, which entry types are present) and
+    this validation (at most one) are separate on purpose. The
+    single-entry rule is a property of the CURRENT single-stage schema,
+    not a permanent invariant: a future pipeline of sequential
+    conditions in one setup (e.g. a close over a trend, then a line
+    limit on the same line) can replace or extend this validation with
+    a stages rule without rewriting the detection. The line +
+    limit_price pair keeps its existing message."""
+    present = present_entry_types(setup)
+    if len(present) > 1:
+        if set(present) == {"line", "limit_price"}:
+            return "setup has both line and limit_price; never both"
+        return ("setup has multiple entry types; only one of line, "
+                "limit_price, trigger_price, line_limit (%s)"
+                % ", ".join(present))
+    return None
+
+
+def extract_anchors(line_cfg):
+    """Anchor dict from a line config: anchor1/anchor2 keys, or an
+    `anchors` dict/list. Returns {name: anchor}."""
+    anchors = {}
+    for key in ("anchor1", "anchor2"):
+        if key in line_cfg:
+            anchors[key] = line_cfg[key]
+    if line_cfg.get("anchors"):
+        extra = line_cfg["anchors"]
+        if isinstance(extra, dict):
+            anchors.update(extra)
+        else:
+            for i, a in enumerate(extra):
+                anchors["anchor%d" % (i + 1)] = a
+    return anchors

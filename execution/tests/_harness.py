@@ -22,6 +22,11 @@ hand patching leaked state when a test errored before restoring.
   monitor.RunContext with bitunix_defaults={}, setup_paths={},
   ibkr_paused=False, and both venues ok (real health.VenueStatus
   objects).
+- ctx_for(setup, broker, now, path="x.json", dry_run=False):
+  make_ctx with the broker installed for the setup venue, its
+  path registered, and an empty checker cache.
+- health_checker_out(timeframe, closed_bar_utc, ...): a canned
+  checker output for health/blindness tests.
 - load_lib(name): a lib/ module (the monitor split's components:
   setup, checker, health, placement, exit, position, report, ...).
 - RecordingSigner: one fake bitunix_signer. Records every call;
@@ -139,6 +144,36 @@ def make_ctx(now=None, dry_run=True, **overrides):
     for key, value in overrides.items():
         setattr(ctx, key, value)
     return ctx
+
+
+def ctx_for(setup, broker, now, path="x.json", dry_run=False, **kw):
+    """make_ctx at `now` with `broker` installed for the setup's venue,
+    the setup path registered, and an empty checker cache."""
+    ctx = make_ctx(now=now, dry_run=dry_run, **kw)
+    ctx.brokers[setup["venue"]] = broker
+    ctx.setup_paths = {setup["id"]: path}
+    ctx.checker_cache = {}
+    return ctx
+
+
+def health_checker_out(timeframe, closed_bar_utc, now_price=100.0, **kw):
+    """A canned checker output for health/blindness tests."""
+    out = {
+        "status": "no_trigger",
+        "now_price": now_price,
+        "close": now_price,
+        "timeframe": timeframe,
+        "closed_bar_utc": closed_bar_utc,
+        "watermark": {
+            "trigger": {"stored": None,
+                        "newest_open_utc": "2026-12-11T02:00:00Z"},
+            "exit": {"stored": None,
+                     "newest_open_utc": "2026-12-11T02:00:00Z"}},
+        "report_bar": {"timeframe": timeframe,
+                       "window": "6:00 PM - 7:00 PM"},
+    }
+    out.update(kw)
+    return out
 
 
 class RecordingSigner:

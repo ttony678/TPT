@@ -11,7 +11,6 @@ No em dashes anywhere in user-facing text.
 """
 
 import html
-import os
 
 from journal import lib
 from journal.store import count_digest_holdings

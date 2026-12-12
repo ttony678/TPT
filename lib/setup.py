@@ -118,11 +118,6 @@ def fmt_pt_time(d):
     return d.strftime("%-I:%M %p")
 
 
-def fmt_pt_datetime(d):
-    """Format an aware datetime as 'Wed 3:00 PM - 4:00 PM PT' style date."""
-    return d.astimezone(PT).strftime("%a %-I:%M %p PT")
-
-
 def parse_max_wait(value, timeframe):
     """Parse a max_wait string ('2 days', '2 weeks', '2 months') or fall back
     to the timeframe default (§1 table). Returns a timedelta."""

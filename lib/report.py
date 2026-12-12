@@ -18,15 +18,14 @@ pre-split output.
 import datetime as dt
 import os
 import re
-from zoneinfo import ZoneInfo
 
 import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
-from instrument import venue_label, realized_unit  # label wrappers
+from instrument import (CMEInstrument, CryptoInstrument,
+                        realized_unit, venue_label)
 from setup import PT
 
 HEARTBEAT_HOUR_PT = 20               # §4 Daily heartbeat: the 20:01 PT run
 HEARTBEAT_MINUTE_PT = 1
-ET = ZoneInfo("America/New_York")  # CME session grid (IBKR checker)
 
 
 # --- Text helpers ----------------------------------------------------------
@@ -254,24 +253,6 @@ def parse_window_end(window, now_pt):
     return cand
 
 
-FOUR_H_HOURS_ET = (18, 22, 2, 6, 10, 14)
-
-
-def _four_h_bucket_start_et(bar_start_et):
-    """Start of the CME 4h bucket containing this 1h bar (ET-aware).
-    Mirrors the IBKR checker's four_h_bucket_start. Buckets start at
-    18:00, 22:00, 02:00, 06:00, 10:00, 14:00 ET. A bar at 01:00 ET
-    belongs to the 22:00 bucket of the previous day."""
-    h = bar_start_et.hour
-    starts = sorted(FOUR_H_HOURS_ET)
-    day = bar_start_et.date()
-    for s in reversed(starts):
-        if h >= s:
-            return dt.datetime.combine(day, dt.time(s, 0), tzinfo=ET)
-    # Before 02:00 ET, the bucket started at 22:00 the previous day.
-    return dt.datetime.combine(day - dt.timedelta(days=1), dt.time(22, 0), tzinfo=ET)
-
-
 def _short_time(t):
     """Clock time with ':00' dropped and no space before AM/PM
     ('4PM', '10:30PM'). Used by the 1w window (Nov 28)."""
@@ -295,7 +276,10 @@ def format_bar_window(open_utc, close_utc, timeframe):
     "11/29-12/6, 4PM". (For a CME 1w the open time differs from the
     close time, 3 PM vs 2 PM PT, and the open time is dropped; the
     close time is the one that matters.) No " PT" suffix here;
-    run_bar_line appends it."""
+    run_bar_line appends it. Not delegated to checker_common:
+    this module's PT is lib/setup.py's fixed PST while the
+    checkers use ZoneInfo America/Los_Angeles, so merging the
+    two would shift windows during PDT."""
     o = open_utc.astimezone(PT)
     c = close_utc.astimezone(PT)
     if timeframe == "1w":
@@ -309,48 +293,14 @@ def format_bar_window(open_utc, close_utc, timeframe):
                         c.strftime("%-I:%M %p"))
 
 
-def _resolve_bar_btc(close_utc):
-    """Most significant timeframe whose bar closes at close_utc (crypto,
-    UTC grid, no halts). Mirrors the Bitunix checker's
-    resolve_report_bar_btc. Returns (timeframe, open_utc, close_utc).
-    Hierarchy 1w > 1d > 4h > 1h > 30m. 1w closes Monday 00:00 UTC,
-    1d closes 00:00 UTC, 4h closes 00:00/04:00/08:00/12:00/16:00/20:00
-    UTC, 1h on the hour, 30m otherwise."""
-    if close_utc.weekday() == 0 and close_utc.hour == 0 and close_utc.minute == 0:
-        return "1w", close_utc - dt.timedelta(days=7), close_utc
-    if close_utc.hour == 0 and close_utc.minute == 0:
-        return "1d", close_utc - dt.timedelta(days=1), close_utc
-    if close_utc.hour in (0, 4, 8, 12, 16, 20) and close_utc.minute == 0:
-        return "4h", close_utc - dt.timedelta(hours=4), close_utc
-    if close_utc.minute == 0:
-        return "1h", close_utc - dt.timedelta(hours=1), close_utc
-    return "30m", close_utc - dt.timedelta(minutes=30), close_utc
-
-
-def _resolve_bar_mes(close_utc):
-    """Most significant timeframe whose bar closes at close_utc (MES,
-    ET session grid). Mirrors the IBKR checker's resolve_report_bar_mes.
-    Returns (timeframe, open_utc, close_utc). Hierarchy 1w > 1d > 4h >
-    1h > 30m. 1w closes Friday 17:00 ET, 1d closes 17:00 ET, 4h closes
-    22:00/02:00/06:00/10:00/14:00/17:00 ET, 1h on the hour, 30m
-    otherwise. The 1d bar opens the previous day 18:00 ET; the 1w bar
-    opens Monday 18:00 ET; the 4h window is the bucket ending at the
-    close (the 14:00 ET bucket holds 3 bars, 14:00-17:00 ET)."""
-    close_et = close_utc.astimezone(ET)
-    if close_et.weekday() == 4 and close_et.hour == 17 and close_et.minute == 0:
-        open_et = (close_et - dt.timedelta(days=4)).replace(
-            hour=18, minute=0, second=0, microsecond=0)
-        return "1w", open_et.astimezone(dt.timezone.utc), close_utc
-    if close_et.hour == 17 and close_et.minute == 0:
-        open_et = (close_et - dt.timedelta(days=1)).replace(
-            hour=18, minute=0, second=0, microsecond=0)
-        return "1d", open_et.astimezone(dt.timezone.utc), close_utc
-    if close_et.hour in (22, 2, 6, 10, 14, 17) and close_et.minute == 0:
-        start_et = _four_h_bucket_start_et(close_et - dt.timedelta(minutes=1))
-        return "4h", start_et.astimezone(dt.timezone.utc), close_utc
-    if close_et.minute == 0:
-        return "1h", close_utc - dt.timedelta(hours=1), close_utc
-    return "30m", close_utc - dt.timedelta(minutes=30), close_utc
+# Bar grids are owned by the instrument (lib/instrument.py); the
+# report delegates instead of re-implementing the crypto UTC grid
+# and the CME ET session grid. The resolver names stay module
+# attributes so tests can patch them to force the fallback path.
+_CRYPTO_GRID = CryptoInstrument("", "spot")
+_CME_GRID = CMEInstrument("MES")
+_resolve_bar_btc = _CRYPTO_GRID.report_bar_for_close
+_resolve_bar_mes = _CME_GRID.report_bar_for_close
 
 
 def _venue_for_path(path):
