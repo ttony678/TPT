@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""Tests for the duplicate-setup guard (Item 6, Dec 11, 2026).
+"""Tests for the same-direction lockout guard (Item 6, widened
+Dec 11, 2026).
 
-Attribution by order id is not feasible: Bitunix get_order_detail
-carries no positionId (official docs), and same-direction orders on
-one symbol merge into a single position (Bitunix official). So the
-fix is a narrow creation-time guard: a setup may not place while
-another watching / trigger_retry / in_trade setup already claims its
-(venue, symbol, direction, size) slot. The second setup stays
-watching and can place once the claimant resolves. The guard lives in
-lib/placement.py (find_duplicate_setup), called from run_entry_guards
-and replace_limit; move_limit needs none (a move opens no position).
+Same-direction adds (averaging down / adding on) are explicitly not
+supported yet, until a tranche design lands. Attribution by order id
+is not feasible: Bitunix get_order_detail carries no positionId
+(official docs), and same-direction orders on one symbol merge into
+a single position (Bitunix official, hedge mode), so two setup
+files would claim one exchange position. The guard therefore
+refuses a second setup while another watching / trigger_retry /
+in_trade setup already claims its (venue, symbol, direction) slot,
+regardless of size. The second setup stays watching and can place
+once the claimant resolves. Opposite direction is a separate
+hedge-mode position and stays allowed. The guard lives in
+lib/placement.py (find_duplicate_setup), called from
+run_entry_guards and replace_limit; move_limit needs none (a move
+opens no position), and the guard never refuses a setup against
+itself.
 
 Run from the trading goal dir:
     python3 tests/test_duplicate_setup.py
@@ -112,9 +119,12 @@ class FindDuplicateTest(unittest.TestCase):
         sib = xrp_short("xrp-short-z")  # same created, higher id
         self.assertIsNone(self.dup(sib))
 
-    def test_different_size_no_claim(self):
+    def test_different_size_claims_lockout(self):
+        # The lockout ignores size: a different-size second
+        # same-direction setup is refused exactly like an identical
+        # one (adds are not supported yet).
         sib = xrp_short("xrp-short-b", size=32, order_id="ord-b")
-        self.assertIsNone(self.dup(sib))
+        self.assertEqual(self.dup(sib), "xrp-short-b")
 
     def test_different_direction_no_claim(self):
         sib = xrp_short("xrp-short-b", direction="long", order_id="ord-b")
@@ -135,12 +145,28 @@ class FindDuplicateTest(unittest.TestCase):
     def test_same_run_claim(self):
         # A placement earlier in this run claims the slot even before
         # its file is saved (belt-and-braces with the disk check).
+        # The claim tuple carries qty (32, different from own 64);
+        # the lockout check ignores it.
         self.ctx.setup_paths = {}
         self.ctx.placed_claims = {
-            ("bitunix", "XRPUSDT", "short", 64, "xrp-short-b")}
+            ("bitunix", "XRPUSDT", "short", 32, "xrp-short-b")}
         self.assertEqual(
             placement.find_duplicate_setup(self.ctx, self.own),
             "xrp-short-b")
+
+    def test_never_claims_against_itself(self):
+        # Own file only, plus own same-run claim: no claimant. A
+        # second file carrying the setup's own id (even with an
+        # order id) is itself, never a claimant against itself.
+        self.ctx.placed_claims = {
+            ("bitunix", "XRPUSDT", "short", 64, "xrp-short-a")}
+        self.assertIsNone(placement.find_duplicate_setup(self.ctx,
+                                                         self.own))
+        copy_path = os.path.join(self.tmp.name, "xrp-short-a-copy.json")
+        with open(copy_path, "w", encoding="utf-8") as f:
+            json.dump(xrp_short("xrp-short-a", order_id="ord-a"), f)
+        self.assertIsNone(placement.find_duplicate_setup(self.ctx,
+                                                         self.own))
 
     def test_unreadable_sibling_skipped(self):
         with open(os.path.join(self.tmp.name, "xrp-short-bad.json"),
@@ -158,24 +184,30 @@ class FindDuplicateTest(unittest.TestCase):
         self.assertIsNone(placement.find_duplicate_setup(self.ctx,
                                                          self.own))
 
-    def test_unparseable_size_never_matches(self):
+    def test_size_ignored_even_unparseable(self):
+        # Size plays no part in the lockout, so an unparseable or
+        # missing size on either side still locks out (fail closed
+        # on adds, never a guess in the other direction).
         sib = xrp_short("xrp-short-b", size="abc", order_id="ord-b")
-        self.assertIsNone(self.dup(sib))
+        self.assertEqual(self.dup(sib), "xrp-short-b")
         own = xrp_short("xrp-short-a", size=None)
         sib = xrp_short("xrp-short-b", order_id="ord-b")
         write_setup(self.tmp.name, sib)
-        self.assertIsNone(placement.find_duplicate_setup(self.ctx, own))
+        self.assertEqual(placement.find_duplicate_setup(self.ctx, own),
+                         "xrp-short-b")
 
 
 class PlaceRefusesDuplicateTest(unittest.TestCase):
-    """placement.place refuses the second of two identical setups in
-    the same run, via the in-memory claim (the first setup's file has
-    not been re-saved yet)."""
+    """placement.place refuses the second same-direction setup in
+    the same run, via the in-memory claim (the first setup's file
+    has not been re-saved yet), even at a different size. The
+    opposite direction on the same symbol places normally."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="dup-place-")
         self.a = xrp_short("xrp-short-a")
-        self.b = xrp_short("xrp-short-b",
+        # Different size (32 vs 64): the lockout ignores size.
+        self.b = xrp_short("xrp-short-b", size=32,
                            created="2026-12-10T20:00:00-08:00")
         self.pa = write_setup(self.tmp.name, self.a)
         self.pb = write_setup(self.tmp.name, self.b)
@@ -198,12 +230,33 @@ class PlaceRefusesDuplicateTest(unittest.TestCase):
         self.assertFalse(res_b.placed)
         self.assertEqual(res_b.status, "watching")
         self.assertNotIn("order_id", self.b)
-        self.assertEqual(self.ctx.skipped[0]["reason"],
-                         "Duplicate setup xrp-short-a")
+        self.assertEqual(
+            self.ctx.skipped[0]["reason"],
+            "Same-direction setup xrp-short-a live; "
+            "adds not supported yet")
+        self.assertIn("xrp-short-b same-direction setup xrp-short-a "
+                      "live; adds not supported yet; not placing",
+                      self.ctx.main_notes)
         self.assertEqual([c for c in self.fb.calls
                           if c[0] == "place_limit"], [("place_limit",
                                                        "xrp-short-a",
                                                        0.7832, None)])
+
+
+    def test_opposite_direction_places(self):
+        # Hedge mode: a long on the same symbol is a separate
+        # position from the live short, so it places normally.
+        out = ter.checker_out("no_trigger", 0.79)
+        res_a = placement.place(self.ctx, self.a, out, price=0.7832)
+        self.assertTrue(res_a.placed)
+        c = xrp_short("xrp-long-c", direction="long", size=32,
+                      target=0.80,
+                      created="2026-12-10T20:00:00-08:00")
+        self.ctx.setup_paths["xrp-long-c"] = write_setup(self.tmp.name, c)
+        res_c = placement.place(self.ctx, c, out, price=0.7832)
+        self.assertTrue(res_c.placed)
+        self.assertEqual(c["order_id"], "ord-a")
+        self.assertEqual(self.ctx.skipped, [])
 
 
 class DuplicateMonitorTest(unittest.TestCase):
@@ -272,9 +325,11 @@ class DuplicateMonitorTest(unittest.TestCase):
         saved_b = self.read_setup("xrp-short-b")
         self.assertNotIn("order_id", saved_b)
         self.assertEqual(saved_b["status"], "watching")
-        self.assertIn("Duplicate setup xrp-short-a", handoff["report"])
-        self.assertIn("xrp-short-b duplicate setup xrp-short-a; "
-                      "not placing", handoff["main_notes"])
+        self.assertIn("Same-direction setup xrp-short-a live; "
+                      "adds not supported yet", handoff["report"])
+        self.assertIn("xrp-short-b same-direction setup xrp-short-a "
+                      "live; adds not supported yet; not placing",
+                      handoff["main_notes"])
         # Run 2: the first fills (position attributed by side + qty,
         # unambiguous now that only one setup placed); the second is
         # still refused while the first is in trade.

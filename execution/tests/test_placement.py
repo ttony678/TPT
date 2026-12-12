@@ -35,7 +35,7 @@ def ctx_with(fb=None, dry_run=False, checker_mock=None, setup=None):
     """A run context with `fb` injected and the anchor check passing
     (the pairing check runs the checker mock's ':anchor-check' entry).
     The setup file lives in a fresh temp dir per call (Item 6): the
-    duplicate guard scans the setup's own directory, so two tests
+    same-direction lockout scans the setup's own directory, so two tests
     must never share one."""
     ctx = make_ctx(now=NOW, dry_run=dry_run)
     if fb is not None:
@@ -304,7 +304,7 @@ class CapCountingTests(unittest.TestCase):
 
         nxt = ter.limit_setup(id="eth-long-limit", symbol="ETHUSDT",
                               limit_price=3000.0, target=4000.0, size=1.0)
-        # Register the second setup file for the duplicate guard.
+        # Register the second setup file for the lockout guard.
         path = os.path.join(ctx._tmpdir.name, nxt["id"] + ".json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump(nxt, f)
@@ -512,6 +512,27 @@ class MoveLimitReplacementTests(unittest.TestCase):
         self.assertNotIn("place_limit", fb.names())
 
 
+    def test_move_never_refused_against_itself(self):
+        # The same-direction lockout never refuses a setup against
+        # itself: the live XRP long's line-limit move keeps working
+        # with its own file on disk and its own same-run claim
+        # recorded. (move_limit runs no lockout check at all; this
+        # pins that the widened lockout did not change that.)
+        s = ter.ll_setup(id="xrp-long-ll", direction="long",
+                         symbol="XRPUSDT", size=32, size_unit="XRP",
+                         target=0.7940, order_id="xrp-1",
+                         line_limit_price=0.7721)
+        fb = FakeBroker(place_result="xrp-2")
+        ctx = ctx_with(fb, setup=s)
+        ctx.placed_claims = {
+            ("bitunix", "XRPUSDT", "long", 32, "xrp-long-ll")}
+        res = placement.move_limit(ctx, s, 0.7726)
+        self.assertEqual((res.placed, res.status), (True, "watching"))
+        self.assertEqual((s["order_id"], s["line_limit_price"]),
+                         ("xrp-2", 0.7726))
+        self.assertEqual(ctx.skipped, [])
+
+
 class PartialFillMoveTests(unittest.TestCase):
     """Partial fill + line-limit move (Item 3): a move must never
     increase total exposure beyond the setup size. The re-place is
@@ -692,6 +713,22 @@ class ReplaceLimitTests(unittest.TestCase):
         self.assertEqual(ctx.skipped[0]["reason"], "TP exceeded")
         self.assertEqual(ctx.skipped[0]["current"], 51000.0)
         self.assertNotIn("order_id", s)
+
+
+    def test_re_place_never_refused_against_itself(self):
+        # The same-direction lockout never refuses a setup against
+        # itself: re-placing its own plain limit proceeds with its
+        # own file on disk and its own same-run claim recorded.
+        s = ter.limit_setup()
+        fb = FakeBroker(place_result="o-2")
+        ctx = ctx_with(fb, setup=s)
+        ctx.placed_claims = {
+            ("bitunix", "BTCUSDT", "long", 0.02, "btc-long-limit")}
+        res = placement.replace_limit(
+            ctx, s, ter.checker_out("no_trigger", 47500.0))
+        self.assertEqual((res.placed, res.status), (True, "watching"))
+        self.assertEqual(s["order_id"], "o-2")
+        self.assertEqual(ctx.skipped, [])
 
 
 class FillTests(unittest.TestCase):

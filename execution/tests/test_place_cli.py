@@ -234,6 +234,56 @@ class InProcessTests(CliCase):
         self.assertLess(signer.index_of("POST", "change_leverage"),
                         signer.index_of("POST", "place_order"))
 
+    def test_creation_refuses_same_direction_add(self):
+        # Same-direction adds are not supported yet: a second
+        # plain-limit setup on the same symbol and direction is
+        # refused at creation, even at a different size, with the
+        # plain not-supported reason. Nothing is placed.
+        live = ter.limit_setup(id="btc-long-live", status="in_trade",
+                               position_id="pos-live", size=0.02)
+        self.write(live)
+        s = ter.limit_setup(id="btc-long-add", size=0.01)
+        path = self.write(s)
+        fb = FakeBroker()
+        code, out = place.place_setup(
+            path, now=ter.utc(2026, 12, 9, 13, 0),
+            checker_mock=limit_checker(s), venue_mock=dict(CATCH_ALL),
+            ignore_ibkr_file=self.no_flag,
+            bitunix_defaults_file=self.defaults,
+            brokers={"bitunix": fb})
+        self.assertEqual((code, out["result"], out["status"]),
+                         (1, "not_placed", "watching"))
+        self.assertEqual(
+            out["reason"],
+            "Same-direction setup btc-long-live live; "
+            "adds not supported yet")
+        self.assertNotIn("place_limit", fb.names())
+        self.assertNotIn("order_id", json.loads(self.read(path)))
+
+    def test_creation_refuses_same_direction_line_limit_add(self):
+        # The same lockout at creation for a line-limit add.
+        live = ter.limit_setup(id="btc-long-live", status="in_trade",
+                               position_id="pos-live", size=0.02)
+        self.write(live)
+        s = ter.ll_setup(id="btc-long-ll-add", size=0.01)
+        path = self.write(s)
+        fb = FakeBroker()
+        code, out = place.place_setup(
+            path, now=ter.utc(2026, 12, 9, 13, 0),
+            checker_mock=limit_checker(s, line_limit_price=47123.5),
+            venue_mock=dict(CATCH_ALL),
+            ignore_ibkr_file=self.no_flag,
+            bitunix_defaults_file=self.defaults,
+            brokers={"bitunix": fb})
+        self.assertEqual((code, out["result"], out["status"]),
+                         (1, "not_placed", "watching"))
+        self.assertEqual(
+            out["reason"],
+            "Same-direction setup btc-long-live live; "
+            "adds not supported yet")
+        self.assertNotIn("place_limit", fb.names())
+        self.assertNotIn("order_id", json.loads(self.read(path)))
+
     def test_cap_counts_in_trade_neighbours(self):
         for i in range(10):
             self.write(ter.line_setup(id="open-%d" % i, status="in_trade"))

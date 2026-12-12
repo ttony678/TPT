@@ -74,7 +74,7 @@
    "s-ll-move line-limit re-place failed (attempt 1 of 3)",
    "u-limit-expired expired"
   ],
-  "report": "**WAIT:** BTC short @61000.5\n**SKIP:** BTC long, BTC long\n**ERROR:** BTC long, BTC short\n\nCrypto Bar: 30m, 6:00 PM - 6:30 PM PT\n\n**BTC short — Bitunix (waiting)**\nLimit: 61000.5\nCurrent: 60500\nTP: 50000\n\n**BTC long — Bitunix**\nTrigger: 30m close above 95000\nTarget: 99000\nCurrent: 96000\nReason: Entry failed: exchange said no\n\n**BTC long — Bitunix**\nTrigger: Market entry\nTarget: 99000\nReason: Expired\n\n**BTC long — Bitunix (error)**\nTrigger: 30m close above 95000\nTarget: 99000\nCurrent: 96000\nReason: Entry failed (attempt 1 of 3): exchange said no, retrying next run\n\n**BTC short — Bitunix (error)**\nTrigger: 30m limit on the line\nTarget: 50000\nReason: Line-limit re-place failed (attempt 1 of 3): exchange said no, retrying next run",
+  "report": "**WAIT:** BTC short @61000.5\n**SKIP:** BCHUSDT long, LTCUSDT long\n**ERROR:** BTC long, BTC short\n\nCrypto Bar: 30m, 6:00 PM - 6:30 PM PT\n\n**BTC short — Bitunix (waiting)**\nLimit: 61000.5\nCurrent: 60500\nTP: 50000\n\n**BCHUSDT long — Bitunix**\nTrigger: 30m close above 95000\nTarget: 99000\nCurrent: 96000\nReason: Entry failed: exchange said no\n\n**LTCUSDT long — Bitunix**\nTrigger: Market entry\nTarget: 99000\nReason: Expired\n\n**BTC long — Bitunix (error)**\nTrigger: 30m close above 95000\nTarget: 99000\nCurrent: 96000\nReason: Entry failed (attempt 1 of 3): exchange said no, retrying next run\n\n**BTC short — Bitunix (error)**\nTrigger: 30m limit on the line\nTarget: 50000\nReason: Line-limit re-place failed (attempt 1 of 3): exchange said no, retrying next run",
   "run_time": "2026-12-10T18:31:00-08:00",
   "setups_changed": [
    {
@@ -235,14 +235,14 @@
    "Outcome: 1 closed, 2 in trade, 3 waiting, 1 errors"
   ],
   "main_notes": [
-   "b-line-trigger entered long BTCUSDT",
+   "b-line-trigger entered long BCHUSDT",
    "e-in-trade-exit closed (closed_exit)",
    "f-expired expired",
    "g-past-target past target; closed",
    "h-line-limit line-limit order placed @ 61000.5",
    "j-bad-pairing pairing refused; not arming"
   ],
-  "report": "IBKR paused · Bitunix ok\n\n**EXIT:** SOLUSDT short (L)\n**LIVE:** BTC long, BTC long\n**WAIT:** BTC long @88000.0, ETHUSDT long @95000.0, BTC short @61000.5\n**SKIP:** BTC long, LTCUSDT long\n**ERROR:** ADAUSDT short\n\nCrypto Bar: 1h, 5:00 PM - 6:00 PM PT\n\n**SOLUSDT short closed (L) — Bitunix**\nEntry: 91000\nClose: 92150\nRealized: -11.50 USDT\n\n**BTC long — Bitunix**\nEntry: 90500\nCurrent: 90500\nTP: 99000 (+8500.0)\nUnrealized: +0.00 (USDT)\n\n**BTC long — Bitunix, 5x**\nEntry: 90000\nCurrent: 90400\nTP: 99000 (+8600.0)\nExit: 30m close below the line\nUnrealized: +4.00 (USDT)\n\n**BTC long — Bitunix (waiting)**\nLimit: 88000\nCurrent: 89100\nTP: 99000\nExit: 1h close below 87000.0\n\n**ETHUSDT long — Bitunix (waiting)**\nTrigger: 30m close above 95000\nCurrent: 3100\nTP: 99000\n\n**BTC short — Bitunix (waiting)**\nLimit: 61000.5\nCurrent: 60000\nTP: 50000\n\n**BTC long — Bitunix**\nTrigger: 30m close above 80000\nTarget: 99000\nReason: Expired\n\n**LTCUSDT long — Bitunix**\nTrigger: 30m close above 97000\nTarget: 99000\nCurrent: 99500\nReason: TP exceeded\n\n**ADAUSDT short — Bitunix (error)**\nTrigger: 30m close below the line\nTarget: 50000\nCurrent: 60000\nReason: Pairing refused (chart_feed/anchor mismatch); not arming",
+  "report": "IBKR paused · Bitunix ok\n\n**EXIT:** SOLUSDT short (L)\n**LIVE:** BCHUSDT long, BTC long\n**WAIT:** BTC long @88000.0, ETHUSDT long @95000.0, BTC short @61000.5\n**SKIP:** BTC long, LTCUSDT long\n**ERROR:** ADAUSDT short\n\nCrypto Bar: 1h, 5:00 PM - 6:00 PM PT\n\n**SOLUSDT short closed (L) — Bitunix**\nEntry: 91000\nClose: 92150\nRealized: -11.50 USDT\n\n**BCHUSDT long — Bitunix**\nEntry: 90500\nCurrent: 90500\nTP: 99000 (+8500.0)\nUnrealized: +0.00 (USDT)\n\n**BTC long — Bitunix, 5x**\nEntry: 90000\nCurrent: 90400\nTP: 99000 (+8600.0)\nExit: 30m close below the line\nUnrealized: +4.00 (USDT)\n\n**BTC long — Bitunix (waiting)**\nLimit: 88000\nCurrent: 89100\nTP: 99000\nExit: 1h close below 87000.0\n\n**ETHUSDT long — Bitunix (waiting)**\nTrigger: 30m close above 95000\nCurrent: 3100\nTP: 99000\n\n**BTC short — Bitunix (waiting)**\nLimit: 61000.5\nCurrent: 60000\nTP: 50000\n\n**BTC long — Bitunix**\nTrigger: 30m close above 80000\nTarget: 99000\nReason: Expired\n\n**LTCUSDT long — Bitunix**\nTrigger: 30m close above 97000\nTarget: 99000\nCurrent: 99500\nReason: TP exceeded\n\n**ADAUSDT short — Bitunix (error)**\nTrigger: 30m close below the line\nTarget: 50000\nCurrent: 60000\nReason: Pairing refused (chart_feed/anchor mismatch); not arming",
   "run_time": "2026-12-10T18:01:00-08:00",
   "setups_changed": [
    {
