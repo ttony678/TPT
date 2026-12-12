@@ -28,6 +28,7 @@ monitor = load_monitor()
 import entry  # noqa: E402  (Dec 10 Entry abstraction; lib/ on sys.path via monitor)
 import exit as exit_rules  # noqa: E402  (lib/exit.py)
 import placement  # noqa: E402  (lib/placement.py)
+import position as position_mgr  # noqa: E402  (lib/position.py)
 import setup as store  # noqa: E402  (lib/setup.py)
 
 NOW = ter.utc(2026, 12, 9, 13, 0)
@@ -901,6 +902,311 @@ class BadSetupFileTest(unittest.TestCase):
             with open(os.path.join(bitunix_dir, good["id"] + ".json"),
                       "r", encoding="utf-8") as f:
                 self.assertEqual(json.load(f)["status"], "watching")
+
+
+class BatchAPartialAccumulationTests(unittest.TestCase):
+    """Batch A item 4: repeated partial fills accumulate. Size 10,
+    first order fills 4, the remainder order fills 2, the next move
+    re-places 4 (never 8): total exposure never exceeds the setup
+    size. Both directions."""
+
+    def _accumulate(self, direction, target, prices):
+        s = ter.ll_setup(id="xrp-%s-ll" % direction, direction=direction,
+                         symbol="XRPUSDT", size=10, size_unit="XRP",
+                         target=target, order_id="xrp-1",
+                         line_limit_price=prices[0])
+        fb = FakeBroker(place_result="xrp-2", order_details={
+            "xrp-1": {"status": "PART_FILLED", "qty": "10",
+                      "tradeQty": "4"}})
+        ctx = ctx_with(fb, setup=s)
+        res = placement.move_limit(ctx, s, prices[1])
+        self.assertEqual((res.placed, res.status), (True, "watching"))
+        self.assertIn(("place_limit", s["id"], prices[1], 6.0), fb.calls)
+        self.assertEqual(s["filled_qty"], 4.0)
+        self.assertEqual(s["filled_qty_base"], 4.0)
+        self.assertEqual(s["order_id"], "xrp-2")
+        # The remainder order partially fills 2 more; the next move
+        # re-places 10 - (4 + 2) = 4, not 10 - 2 = 8.
+        fb.place_result = "xrp-3"
+        fb.order_details["xrp-2"] = {"status": "PART_FILLED", "qty": "6",
+                                     "tradeQty": "2"}
+        res = placement.move_limit(ctx, s, prices[2])
+        self.assertEqual((res.placed, res.status), (True, "watching"))
+        self.assertIn(("place_limit", s["id"], prices[2], 4.0), fb.calls)
+        self.assertNotIn(("place_limit", s["id"], prices[2], 8.0),
+                         fb.calls)
+        self.assertEqual(s["filled_qty"], 6.0)
+        self.assertEqual(s["filled_qty_base"], 6.0)
+        self.assertEqual(s["order_id"], "xrp-3")
+
+    def test_partial_fills_accumulate_long(self):
+        self._accumulate("long", 0.9, (0.78, 0.79, 0.80))
+
+    def test_partial_fills_accumulate_short(self):
+        self._accumulate("short", 0.70, (0.78, 0.77, 0.76))
+
+    def test_remainder_resting_unfilled_moves_at_remainder(self):
+        # After a partial fill and a move, the remainder order rests
+        # unfilled (NEW_, tradeQty 0). The next move still sizes to
+        # the remainder, not the full setup size.
+        s = ter.ll_setup(id="xrp-long-ll", symbol="XRPUSDT", size=10,
+                         size_unit="XRP", target=0.9, order_id="xrp-2",
+                         line_limit_price=0.79, filled_qty=4.0,
+                         filled_qty_base=4.0)
+        fb = FakeBroker(place_result="xrp-3", order_details={
+            "xrp-2": {"status": "NEW_", "qty": "6", "tradeQty": "0"}})
+        ctx = ctx_with(fb, setup=s)
+        res = placement.move_limit(ctx, s, 0.80)
+        self.assertEqual((res.placed, res.status), (True, "watching"))
+        self.assertIn(("place_limit", "xrp-long-ll", 0.80, 6.0), fb.calls)
+        self.assertEqual(s["filled_qty"], 4.0)
+
+
+class BatchACancelledPartialTests(unittest.TestCase):
+    """Batch A item 5a: a cancelled partially-filled limit never
+    archives trigger_failed with a live partial position unmanaged.
+    Attributed, it transitions to in_trade; unattributed, it flags
+    NEEDS AGENT and stays watching."""
+
+    def test_cancelled_partial_transitions_in_trade(self):
+        s = ter.limit_setup(order_id="o-1", size=10)
+        fb = FakeBroker(
+            positions=[{"positionId": "pos-1", "avgOpenPrice": 47000.0,
+                        "qty": "4", "side": "BUY", "leverage": 5,
+                        "marginMode": "CROSS"}],
+            order_details={"o-1": {"status": "CANCELED", "qty": "10",
+                                   "tradeQty": "4"}})
+        ctx = ctx_with(fb, setup=s)
+        status = placement.check_order_fill(
+            ctx, s, "o-1", "limit",
+            lambda: ter.checker_out("no_trigger", 48000.0))
+        self.assertEqual(status, "in_trade")
+        self.assertEqual(s["filled_qty"], 4.0)
+        self.assertEqual(s["position_id"], "pos-1")
+        self.assertEqual(s["entry_price"], 47000.0)
+        self.assertEqual(s["watermarks"]["1d"],
+                         "2026-12-09T00:00:00Z")
+        self.assertEqual(ctx.in_trade_count["bitunix"], 1)
+        self.assertEqual(ctx.skipped, [])
+
+    def test_cancelled_partial_unattributed_flags_not_archives(self):
+        s = ter.limit_setup(order_id="o-1", size=10)
+        fb = FakeBroker(positions=[], order_details={
+            "o-1": {"status": "CANCELED", "qty": "10", "tradeQty": "4"}})
+        ctx = ctx_with(fb, setup=s)
+        status = placement.check_order_fill(
+            ctx, s, "o-1", "limit",
+            lambda: ter.checker_out("no_trigger", 48000.0))
+        self.assertEqual(status, "watching")
+        self.assertEqual(s["filled_qty"], 4.0)
+        self.assertEqual(len(ctx.errors), 1)
+        self.assertIn("NEEDS AGENT", ctx.errors[0]["detail"])
+        self.assertEqual(ctx.skipped, [])
+
+    def test_cancelled_no_fill_still_trigger_failed(self):
+        s = ter.limit_setup(order_id="o-1", size=10)
+        fb = FakeBroker(order_details={
+            "o-1": {"status": "CANCELED", "qty": "10", "tradeQty": "0"}})
+        ctx = ctx_with(fb, setup=s)
+        status = placement.check_order_fill(
+            ctx, s, "o-1", "limit",
+            lambda: ter.checker_out("no_trigger", 48000.0))
+        self.assertEqual(status, "trigger_failed")
+        self.assertNotIn("filled_qty", s)
+
+    def test_ibkr_cancelled_partial_transitions_in_trade(self):
+        s = ter.limit_setup(venue="ibkr", symbol="MES", size=2,
+                            limit_price=7180.0, target=7400.0,
+                            stop=7000.0, order_id="e-1")
+        fb = FakeBroker("ibkr", order_details={
+            "e-1": {"status": "Cancelled", "filled": "1",
+                    "average_price": "7180.5"}})
+        ctx = ctx_with(fb, setup=s)
+        status = placement.check_order_fill(
+            ctx, s, "e-1", "limit",
+            lambda: ter.checker_out("no_trigger", 7200.0))
+        self.assertEqual(status, "in_trade")
+        self.assertEqual(s["filled_qty"], 1.0)
+        self.assertEqual(s["entry_price"], 7180.5)
+
+
+class BatchACancelFailureTests(unittest.TestCase):
+    """Batch A item 5b: cancel-failure exhaustion never archives a
+    setup while its GTC order still rests or a partial position is
+    open; it stays watching, flagged NEEDS AGENT."""
+
+    def _failing_cancel_broker(self, **kw):
+        fb = FakeBroker(**kw)
+
+        def cancel_order(ctx, setup, order_id, reason):
+            fb.calls.append(("cancel_order", order_id, reason))
+            raise RuntimeError("cancel did not take")
+
+        fb.cancel_order = cancel_order
+        return fb
+
+    def test_move_cancel_failure_exhaustion_stays_watching(self):
+        s = ter.ll_setup(order_id="ll-1", line_limit_price=47000.0,
+                         entry_attempts=2)
+        fb = self._failing_cancel_broker(order_details={
+            "ll-1": {"status": "NEW_", "qty": "0.02", "tradeQty": "0"}})
+        ctx = ctx_with(fb, setup=s)
+        res = placement.move_limit(ctx, s, 47100.0)
+        self.assertEqual((res.placed, res.status), (False, "watching"))
+        self.assertEqual(s["entry_attempts"], 3)
+        self.assertEqual(s["order_id"], "ll-1")
+        self.assertNotIn("place_limit", fb.names())
+        self.assertEqual(len(ctx.errors), 1)
+        self.assertIn("NEEDS AGENT", ctx.errors[0]["detail"])
+        self.assertIn("still live", ctx.errors[0]["detail"])
+        self.assertEqual(ctx.skipped, [])
+
+    def test_past_target_cancel_failure_exhaustion_stays_watching(self):
+        s = ter.ll_setup(order_id="ll-1", line_limit_price=47000.0,
+                         entry_attempts=2)
+        fb = self._failing_cancel_broker(order_details={
+            "ll-1": {"status": "NEW_", "qty": "0.02", "tradeQty": "0"}})
+        ctx = ctx_with(fb, setup=s)
+        # New line value past the 50000 target: the close needs the
+        # resting order cancelled first, and the cancel keeps failing.
+        res = placement.move_limit(ctx, s, 50100.0)
+        self.assertEqual((res.placed, res.status), (False, "watching"))
+        self.assertEqual(s["order_id"], "ll-1")
+        self.assertEqual(len(ctx.errors), 1)
+        self.assertIn("NEEDS AGENT", ctx.errors[0]["detail"])
+        self.assertEqual(ctx.skipped, [])
+
+    def test_replace_failure_with_partial_exhaustion_stays_watching(self):
+        # Cancel succeeds, re-place fails for the third time, and a
+        # partial position is open: no archive, NEEDS AGENT, and the
+        # accumulated fill survives for the from-scratch retry.
+        s = ter.ll_setup(id="xrp-long-ll", symbol="XRPUSDT", size=10,
+                         size_unit="XRP", target=0.9, order_id="xrp-1",
+                         line_limit_price=0.78, entry_attempts=2)
+        fb = FakeBroker(place_error="boom", order_details={
+            "xrp-1": {"status": "PART_FILLED", "qty": "10",
+                      "tradeQty": "4"}})
+        ctx = ctx_with(fb, setup=s)
+        res = placement.move_limit(ctx, s, 0.79)
+        self.assertEqual((res.placed, res.status), (False, "watching"))
+        self.assertNotIn("order_id", s)
+        self.assertEqual(s["filled_qty"], 4.0)
+        self.assertEqual(s["filled_qty_base"], 4.0)
+        self.assertEqual(len(ctx.errors), 1)
+        self.assertIn("partial position", ctx.errors[0]["detail"])
+        self.assertEqual(ctx.skipped, [])
+        # The next run places from scratch at the remainder only.
+        fb.place_error = None
+        fb.place_result = "xrp-2"
+        out = ter.checker_out("no_trigger", 0.80, line_limit_price=0.79)
+        status = entry.LineLimitEntry().watch(ctx, s, out)
+        self.assertEqual(status, "watching")
+        self.assertIn(("place_limit", "xrp-long-ll", 0.79, 6.0), fb.calls)
+        self.assertEqual(s["order_id"], "xrp-2")
+
+
+class BatchAExpireFillTests(unittest.TestCase):
+    """Batch A item 3: expiry checks fill state first. A limit that
+    filled just before max_wait transitions to in_trade instead of
+    wedging on cancel verification; a cancelled partial does the
+    same for the filled part; a resting partial still flags."""
+
+    def _ctx(self, s, fb, checker_out=None):
+        ctx = ctx_with(fb, setup=s, checker_mock={
+            s["id"]: checker_out or ter.checker_out(
+                "no_trigger", 48000.0, line_limit_price=47000.0)})
+        return ctx
+
+    def test_expire_filled_order_transitions_in_trade(self):
+        s = ter.ll_setup(order_id="ll-1", line_limit_price=47000.0,
+                         created="2026-12-06T10:00:00-08:00")
+        fb = FakeBroker(
+            positions=[matching_position(s)],
+            order_details={"ll-1": {"status": "FILLED", "qty": "0.02",
+                                    "tradeQty": "0.02"}})
+        ctx = self._ctx(s, fb)
+        status = position_mgr.expire(ctx, s)
+        self.assertEqual(status, "in_trade")
+        self.assertEqual(s["position_id"], "pos-1")
+        self.assertEqual(s["entry_price"], 47010.0)
+        self.assertEqual(s["watermarks"]["1d"],
+                         "2026-12-09T00:00:00Z")
+        self.assertNotIn("cancel_order", fb.names())
+        self.assertEqual(ctx.skipped, [])
+        # The next run manages the position: exit evaluation runs
+        # and closes on a hit instead of the setup wedging.
+        s["status"] = "in_trade"
+        ctx.checker_cache.clear()
+        ctx.checker_mock[s["id"]] = {
+            "status": "no_trigger", "exit_hit": True,
+            "exit_close": 46000.0, "close": 46000.0,
+            "watermark": {"exit": {"stored": None,
+                                   "newest_open_utc":
+                                       "2026-12-09T00:00:00Z"}}}
+        fb.close_fill = (46000.0, -20.0)
+        self.assertEqual(position_mgr.manage(ctx, s), "closed_exit")
+        self.assertIn("cancel_tpsl", fb.names())
+        self.assertIn("close_market", fb.names())
+
+    def test_expire_filled_remainder_transitions_in_trade(self):
+        # The resting order was a remainder (6 of 10); it filled
+        # fully, so tradeQty (6) is below the setup size. Not a
+        # partial: in_trade with the accumulated total recorded.
+        s = ter.ll_setup(id="xrp-long-ll", symbol="XRPUSDT", size=10,
+                         size_unit="XRP", target=0.9, order_id="xrp-2",
+                         line_limit_price=0.79, filled_qty=4.0,
+                         filled_qty_base=4.0,
+                         created="2026-12-06T10:00:00-08:00")
+        fb = FakeBroker(
+            positions=[{"positionId": "pos-1", "avgOpenPrice": 0.785,
+                        "qty": "10", "side": "BUY", "leverage": 5,
+                        "marginMode": "CROSS"}],
+            order_details={"xrp-2": {"status": "FILLED", "qty": "6",
+                                     "tradeQty": "6"}})
+        ctx = self._ctx(s, fb, ter.checker_out(
+            "no_trigger", 0.80, line_limit_price=0.79))
+        status = position_mgr.expire(ctx, s)
+        self.assertEqual(status, "in_trade")
+        self.assertEqual(s["filled_qty"], 10.0)
+        self.assertEqual(s["position_id"], "pos-1")
+        self.assertNotIn("cancel_order", fb.names())
+
+    def test_expire_cancelled_partial_transitions_in_trade(self):
+        s = ter.limit_setup(order_id="o-1", size=10,
+                            created="2026-12-06T10:00:00-08:00")
+        fb = FakeBroker(
+            positions=[{"positionId": "pos-1", "avgOpenPrice": 47000.0,
+                        "qty": "4", "side": "BUY", "leverage": 5,
+                        "marginMode": "CROSS"}],
+            order_details={"o-1": {"status": "CANCELED", "qty": "10",
+                                   "tradeQty": "4"}})
+        ctx = self._ctx(s, fb)
+        status = position_mgr.expire(ctx, s)
+        self.assertEqual(status, "in_trade")
+        self.assertEqual(s["filled_qty"], 4.0)
+        self.assertEqual(s["position_id"], "pos-1")
+        self.assertEqual(ctx.skipped, [])
+
+    def test_expire_resting_partial_accumulates_and_flags(self):
+        # Prior partial 4 (base) plus this order's 2: the expiry
+        # flag reports the accumulated 6, cancels the remainder,
+        # and stays watching.
+        s = ter.ll_setup(id="xrp-long-ll", symbol="XRPUSDT", size=10,
+                         size_unit="XRP", target=0.9, order_id="xrp-2",
+                         line_limit_price=0.79, filled_qty=4.0,
+                         filled_qty_base=4.0,
+                         created="2026-12-06T10:00:00-08:00")
+        fb = FakeBroker(order_details={
+            "xrp-2": {"status": "PART_FILLED", "qty": "6",
+                      "tradeQty": "2"}})
+        ctx = self._ctx(s, fb, ter.checker_out(
+            "no_trigger", 0.80, line_limit_price=0.79))
+        status = position_mgr.expire(ctx, s)
+        self.assertEqual(status, "watching")
+        self.assertEqual(s["filled_qty"], 6.0)
+        self.assertIn("cancel_order", fb.names())
+        self.assertEqual(len(ctx.errors), 1)
+        self.assertIn("filled 6.0 of 10", ctx.errors[0]["detail"])
 
 
 if __name__ == "__main__":

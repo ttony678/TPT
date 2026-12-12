@@ -71,6 +71,7 @@ MONITOR_OWNED_FIELDS = {
     "order_id", "tp_order_id", "stop_order_id",
     "position_id", "position_leverage", "position_margin_mode",
     "position_margin_usd", "line_limit_price", "filled_qty",
+    "filled_qty_base",
     "entry_price", "entry_price_unverified",
     "close_price", "realized_pnl", "closed_at", "close_reason",
     "pending_op",
