@@ -1,0 +1,666 @@
+"""Setup edits (Dec 11, 2026): the one path agents use to mutate a
+live setup.
+
+Tony's agent-boundary principle: agents read freely and write their
+own artifacts, but mutations of shared runtime state or venue state
+go through a CLI that locks, validates, executes, and reports. This
+module is that CLI's core (execution/edit_setup.py is the thin
+wrapper, mirroring place.py); the monitor imports it for pending_op
+repair.
+
+Field classification: every setup field is editable (user-owned),
+monitor-owned (execution state the agent never writes), or identity
+(changing it is a new setup, not an edit). Unknown fields are
+refused. Refusals apply nothing (all-or-nothing per invocation).
+
+Write-ahead intent (pending_op): a multi-step venue operation first
+records its intent in the setup file itself (not SQLite: the trading
+core must not depend on the publishing outbox), then executes and
+verifies, then clears the record. A crash anywhere leaves the record
+for the monitor's next run to converge (repair_pending_op, called
+before normal processing):
+
+  tpsl          target/stop changed while in_trade (Bitunix): cancel
+                the resting TP/SL rows for the position, place the
+                new ones, verify by re-reading pending TPSL.
+  move_limit    limit_price changed while a plain limit rests: the
+                monitor moves the order (cancel + re-place under the
+                replacement guards) on its next run.
+  replace_entry target/stop changed while an entry order rests: the
+                resting order carries the old TP/SL attached, so the
+                monitor re-places it at the same price with the new
+                TP/SL; if it filled first, the position's TP/SL is
+                reconciled instead.
+
+Alignment: reconciliation for trading (the venue is queryable), the
+outbox for publishing, write-ahead intent for multi-step venue ops.
+Never report success on an unverified move.
+"""
+
+import copy
+import datetime as dt
+import math
+
+import checker as checker_runner  # lib/checker.py (aliased: `checker` is a path)
+import placement  # lib/placement.py (move_limit / replace_limit / fill)
+import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
+from setup import SetupError
+
+# --- Field classification ----------------------------------------------------
+#
+# Every field in the setup schema (skill.md §1, the example setups, and
+# the runtime fields the monitor writes back) is in exactly one class.
+
+EDITABLE_FIELDS = {
+    # The trade's terms the user owns.
+    "target", "stop", "exit",
+    "line", "line_limit", "trigger_price", "limit_price",
+    "category", "note", "trigger", "images", "max_wait",
+    # Pre-placement only (see PRE_PLACEMENT_ONLY_FIELDS).
+    "size", "size_unit", "leverage", "margin_mode",
+    # Closed setups only (see TERMINAL_EDITABLE_FIELDS).
+    "review",
+}
+
+MONITOR_OWNED_FIELDS = {
+    # Execution state: written by the monitor / placement / edit CLI
+    # itself, never by the agent.
+    "status", "watermarks",
+    "entry_attempts", "last_entry_attempt", "last_entry_error",
+    "checker_error_streak",
+    "order_id", "tp_order_id", "stop_order_id",
+    "position_id", "position_leverage", "position_margin_mode",
+    "position_margin_usd", "line_limit_price", "filled_qty",
+    "entry_price", "entry_price_unverified",
+    "close_price", "realized_pnl", "closed_at", "close_reason",
+    "pending_op",
+}
+
+IDENTITY_FIELDS = {
+    # Changing any of these is a new setup, not an edit. chart_feed /
+    # bar_source / anchor_check are the pairing identity: changing
+    # them invalidates the anchor verification the setup armed under.
+    "id", "symbol", "venue", "direction", "timeframe", "created",
+    "instrument_class", "chart_symbol", "chart_feed", "bar_source",
+    "anchor_check", "line_timeframe",
+}
+
+# Fields that may be removed outright with --unset (removing anything
+# else either switches the entry type or deletes a required field).
+UNSETTABLE_FIELDS = {
+    "target", "stop", "exit", "note", "trigger", "images",
+    "max_wait", "leverage", "margin_mode", "review",
+}
+
+# Editable only before an order exists: once an order rests (or a
+# position is open) these describe what was actually placed, and
+# editing the file would silently diverge from the venue.
+PRE_PLACEMENT_ONLY_FIELDS = {"size", "size_unit", "leverage", "margin_mode"}
+
+# On a terminal setup the record is history: only decoration fields
+# may change (the same fields the skill allows as direct writes on
+# completed setups; the CLI accepts them too).
+TERMINAL_EDITABLE_FIELDS = {"review", "images", "note"}
+
+# Nested edits (dotted paths) are allowed only under these roots;
+# everything else is replaced whole or not at all.
+NESTED_ROOTS = {"exit", "line", "line_limit", "review"}
+
+KNOWN_TIMEFRAMES = {"30m", "1h", "4h", "1d", "1w"}
+
+
+class EditRefused(Exception):
+    """The edit is refused: nothing was applied. The reason names the
+    field and why."""
+
+
+# --- Value validation --------------------------------------------------------
+
+def _is_number(value):
+    return (isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def _positive(value, field):
+    if not _is_number(value) or value <= 0:
+        raise EditRefused("%s must be a positive number, got %r"
+                          % (field, value))
+    return value
+
+
+def _validate_line(cfg, field):
+    """Shape-check a trend-line object (the pairing guard still
+    verifies anchors against bars at placement; the edit CLI never
+    fetches bars). The stored log_slope_per_bar is what the checker
+    evaluates, so a whole-line replacement must carry the slope
+    recomputed from its anchors."""
+    if not isinstance(cfg, dict):
+        raise EditRefused("%s must be an object, got %r" % (field, cfg))
+    if cfg.get("kind") is not None and cfg["kind"] not in (
+            "ray", "horizontal", "trendline"):
+        raise EditRefused("%s.kind must be ray|horizontal|trendline, got %r"
+                          % (field, cfg["kind"]))
+    if cfg.get("scale") is not None and cfg["scale"] != "log":
+        raise EditRefused("%s.scale is always log, got %r"
+                          % (field, cfg["scale"]))
+    for anchor in ("anchor1", "anchor2"):
+        a = cfg.get(anchor)
+        if not isinstance(a, dict):
+            raise EditRefused("%s.%s must be an object with price and "
+                              "time_utc" % (field, anchor))
+        _positive(a.get("price"), "%s.%s.price" % (field, anchor))
+        try:
+            dt.datetime.strptime(str(a.get("time_utc")), "%Y-%m-%d %H:%M")
+        except (ValueError, TypeError):
+            raise EditRefused(
+                "%s.%s.time_utc must be 'YYYY-MM-DD HH:MM', got %r"
+                % (field, anchor, a.get("time_utc")))
+    if not _is_number(cfg.get("log_slope_per_bar")):
+        raise EditRefused(
+            "%s.log_slope_per_bar must be a number (recomputed from the "
+            "anchors), got %r" % (field, cfg.get("log_slope_per_bar")))
+
+
+def _validate_exit(value):
+    if value is None:
+        return
+    if not isinstance(value, dict):
+        raise EditRefused("exit must be an object or null, got %r" % (value,))
+    has_price = value.get("price") is not None
+    has_line = value.get("line") is not None
+    if has_price == has_line:
+        raise EditRefused(
+            "exit must carry exactly one of price or line, never both "
+            "and never neither")
+    if has_price:
+        _positive(value["price"], "exit.price")
+    if has_line:
+        _validate_line(value["line"], "exit.line")
+    tf = value.get("timeframe")
+    if tf is not None and str(tf).lower() not in KNOWN_TIMEFRAMES:
+        raise EditRefused("exit.timeframe must be one of %s, got %r"
+                          % ("/".join(sorted(KNOWN_TIMEFRAMES)), tf))
+    unknown = set(value) - {"price", "line", "timeframe"}
+    if unknown:
+        raise EditRefused("exit has unknown field(s): %s"
+                          % ", ".join(sorted(unknown)))
+
+
+def _validate_images(value):
+    if value is None:
+        return
+    if not isinstance(value, list):
+        raise EditRefused("images must be a list, got %r" % (value,))
+    for entry in value:
+        if not isinstance(entry, dict):
+            raise EditRefused("each images entry must be an object, got %r"
+                              % (entry,))
+        name = entry.get("file")
+        if (not isinstance(name, str) or not name
+                or "/" in name or "\\" in name or name in (".", "..")):
+            raise EditRefused(
+                "images entry file must be a plain filename, got %r" % (name,))
+        if entry.get("role") is not None and entry["role"] not in (
+                "creation", "entry", "close", "review"):
+            raise EditRefused(
+                "images entry role must be creation|entry|close|review, "
+                "got %r" % (entry["role"],))
+
+
+def _validate_review(value):
+    if value is None:
+        return
+    if not isinstance(value, dict):
+        raise EditRefused("review must be an object or null, got %r"
+                          % (value,))
+    unknown = set(value) - {"direction", "exit", "note"}
+    if unknown:
+        raise EditRefused("review has unknown field(s): %s"
+                          % ", ".join(sorted(unknown)))
+    if value.get("direction") is not None and value["direction"] not in (
+            "right", "wrong"):
+        raise EditRefused("review.direction must be right|wrong, got %r"
+                          % (value["direction"],))
+    if value.get("exit") is not None and value["exit"] not in (
+            "too_tight", "right", "too_wide"):
+        raise EditRefused(
+            "review.exit must be too_tight|right|too_wide, got %r"
+            % (value["exit"],))
+
+
+def _validate_value(root, value, setup):
+    """Shape-check one edited root field's new value."""
+    if root == "target":
+        if value is not None:
+            _positive(value, "target")
+    elif root == "stop":
+        if value not in (None, "none"):
+            _positive(value, "stop")
+    elif root in ("limit_price", "trigger_price"):
+        _positive(value, root)
+    elif root in ("line", "line_limit"):
+        _validate_line(value, root)
+    elif root == "exit":
+        _validate_exit(value)
+    elif root == "category":
+        if value not in ("thesis", "reps"):
+            raise EditRefused("category must be thesis|reps, got %r"
+                              % (value,))
+    elif root in ("note", "trigger"):
+        if value is not None and not isinstance(value, str):
+            raise EditRefused("%s must be a string or null, got %r"
+                              % (root, value))
+    elif root == "images":
+        _validate_images(value)
+    elif root == "review":
+        _validate_review(value)
+    elif root == "max_wait":
+        if value is not None:
+            try:
+                store.parse_max_wait(value, setup.get("timeframe"))
+            except SetupError as e:
+                raise EditRefused(str(e))
+    elif root == "size":
+        _positive(value, "size")
+    elif root == "size_unit":
+        if not isinstance(value, str) or not value:
+            raise EditRefused("size_unit must be a non-empty string, got %r"
+                              % (value,))
+    elif root == "leverage":
+        if value is not None:
+            _positive(value, "leverage")
+    elif root == "margin_mode":
+        if value is not None and value not in ("CROSS", "ISOLATED"):
+            raise EditRefused("margin_mode must be CROSS|ISOLATED, got %r"
+                              % (value,))
+
+
+# --- Applying edits ----------------------------------------------------------
+
+def _get_path(setup, parts):
+    cur = setup
+    for part in parts:
+        if not isinstance(cur, dict) or part not in cur:
+            return None, False
+        cur = cur[part]
+    return cur, True
+
+
+def _set_path(setup, parts, value):
+    cur = setup
+    for part in parts[:-1]:
+        nxt = cur.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[part] = nxt
+        cur = nxt
+    cur[parts[-1]] = value
+
+
+def apply_edits(setup, sets, unsets):
+    """Validate and apply `sets` [(dotted_path, value)] and `unsets`
+    [dotted_path] to a copy of `setup`. Returns (new_setup, changes)
+    where changes is [{field, old, new}] (old/new None when the field
+    was absent / is removed). Raises EditRefused with nothing applied
+    on any refusal: classification, entry-type switching, state rules,
+    or shape. Venue execution (TP/SL move, limit move) is the
+    caller's job; this is the pure file-edit validation."""
+    paths = [p for p, _v in sets] + list(unsets)
+    if not paths:
+        raise EditRefused("no edits given (pass at least one --set or "
+                          "--unset)")
+    if len(set(paths)) != len(paths):
+        raise EditRefused("the same field is edited twice in one "
+                          "invocation; combine the edits")
+    status = setup.get("status")
+    terminal = status in store.TERMINAL_STATUSES
+    roots = []
+    for path in paths:
+        parts = path.split(".")
+        root = parts[0]
+        roots.append(root)
+        if root in MONITOR_OWNED_FIELDS:
+            raise EditRefused(
+                "%s is monitor-owned execution state; the agent never "
+                "writes it" % root)
+        if root in IDENTITY_FIELDS:
+            raise EditRefused(
+                "%s is setup identity; changing it is a new setup, not "
+                "an edit" % root)
+        if root not in EDITABLE_FIELDS:
+            raise EditRefused("%s is not a setup field the edit CLI "
+                              "knows; refusing to write it" % root)
+        if len(parts) > 1 and root not in NESTED_ROOTS:
+            raise EditRefused(
+                "%s is edited whole, not by dotted path (%s)" % (root, path))
+        if terminal and root not in TERMINAL_EDITABLE_FIELDS:
+            raise EditRefused(
+                "setup is %s (terminal); only %s may change on a closed "
+                "record" % (status, "/".join(sorted(TERMINAL_EDITABLE_FIELDS))))
+        if root == "review" and not terminal:
+            raise EditRefused(
+                "review is written on closed setups only; this setup is %s"
+                % status)
+        if root in store.ENTRY_TYPE_FIELDS:
+            # Entry-type switching is a new setup, not an edit: the
+            # field being edited must be the entry type the setup
+            # already has.
+            if setup.get(root) is None:
+                raise EditRefused(
+                    "setup has no %s; adding one switches the entry "
+                    "type, which is a new setup, not an edit" % root)
+            if status == "in_trade":
+                raise EditRefused(
+                    "%s cannot change while in_trade; the entry already "
+                    "happened" % root)
+        if root in PRE_PLACEMENT_ONLY_FIELDS and (
+                status == "in_trade" or setup.get("order_id")):
+            raise EditRefused(
+                "%s describes what was actually placed and cannot "
+                "change once an order rests or a position is open; "
+                "cancel/recreate the setup instead" % root)
+        if root == "limit_price" and status == "in_trade":
+            raise EditRefused(
+                "limit_price cannot change while in_trade; the entry "
+                "already filled")
+    for path in unsets:
+        root = path.split(".")[0]
+        if len(path.split(".")) > 1 or root not in UNSETTABLE_FIELDS:
+            raise EditRefused(
+                "%s cannot be unset (unsetting switches the entry type "
+                "or deletes a required field); set it to null where "
+                "that is meaningful, or recreate the setup" % path)
+    # IBKR target/stop: file-only while no order rests; refused once
+    # an order or position exists. IBKR is paused, paper, and its
+    # bracket/attach paths are unproven live, so there is no verified
+    # way to move the resting legs; refusing preserves alignment.
+    if setup.get("venue") == "ibkr" and (
+            status == "in_trade" or setup.get("order_id")):
+        for root in roots:
+            if root in ("target", "stop"):
+                raise EditRefused(
+                    "%s cannot change on an IBKR setup with a resting "
+                    "order or open position: IBKR is paused/paper and "
+                    "moving its bracket legs is unproven live; "
+                    "refusing preserves file/venue alignment" % root)
+
+    new_setup = copy.deepcopy(setup)
+    changes = []
+    for path, value in sets:
+        parts = path.split(".")
+        old, _present = _get_path(new_setup, parts)
+        _set_path(new_setup, parts, copy.deepcopy(value))
+        changes.append({"field": path, "old": copy.deepcopy(old),
+                        "new": copy.deepcopy(value)})
+    for path in unsets:
+        old, _present = _get_path(new_setup, [path])
+        new_setup.pop(path, None)
+        changes.append({"field": path, "old": copy.deepcopy(old),
+                        "new": None})
+    # Whole-setup validation of every edited root (nested edits are
+    # validated through their root's shape), plus the entry-type
+    # invariant: an edit never changes which entry type the setup is.
+    for root in sorted(set(roots)):
+        _validate_value(root, new_setup.get(root), new_setup)
+    try:
+        old_type = store.entry_type(setup)
+        new_type = store.entry_type(new_setup)
+    except SetupError as e:
+        raise EditRefused(str(e))
+    if old_type != new_type:
+        raise EditRefused(
+            "edit would switch the entry type %s -> %s; that is a new "
+            "setup, not an edit" % (old_type, new_type))
+    return new_setup, changes
+
+
+def tpsl_levels(setup_like):
+    """(target, stop) venue levels from a setup dict or a pending_op
+    from/to fragment: None means no TP / no stop rests."""
+    target = setup_like.get("target")
+    stop = store.stop_of(setup_like)
+    return (float(target) if target is not None else None,
+            float(stop) if stop is not None else None)
+
+
+# --- TP/SL reconciliation (Bitunix) ------------------------------------------
+
+def _levels_match(current, desired):
+    for cur, want in zip(current, desired):
+        if cur is None or want is None:
+            if cur is not want:
+                return False
+        elif not math.isclose(cur, want, rel_tol=1e-9, abs_tol=0.0):
+            return False
+    return True
+
+
+def _resting_tpsl(brk, setup):
+    """(rows, current_levels) for this setup's position. Rows are the
+    pending TP/SL orders bound to the setup's positionId; rows for
+    other positions (the opposite hedge leg) are never touched. A
+    row with no positionId cannot be attributed: it is reported via
+    the returned unattributed list so the caller can fail closed
+    instead of placing a duplicate."""
+    pid = setup.get("position_id")
+    if not pid:
+        raise SetupError(
+            "setup is in_trade with no position_id recorded; cannot "
+            "attribute resting TP/SL orders (NEEDS AGENT)")
+    mine, unattributed = [], []
+    for row in brk.pending_tpsl(setup["symbol"]):
+        if not isinstance(row, dict) or not row:
+            continue
+        row_pid = row.get("positionId")
+        if row_pid is None:
+            unattributed.append(row)
+        elif str(row_pid) == str(pid):
+            mine.append(row)
+    tps = [r["tpPrice"] for r in mine if r.get("tpPrice") is not None]
+    sls = [r["slPrice"] for r in mine if r.get("slPrice") is not None]
+    if len(tps) > 1 or len(sls) > 1:
+        raise SetupError(
+            "multiple resting TP/SL orders for position %s; ambiguous "
+            "state (NEEDS AGENT)" % pid)
+    try:
+        current = (float(tps[0]) if tps else None,
+                   float(sls[0]) if sls else None)
+    except (TypeError, ValueError) as e:
+        raise SetupError("resting TP/SL price unreadable: %s "
+                         "(NEEDS AGENT)" % e)
+    return mine, unattributed, current
+
+
+def reconcile_tpsl(ctx, setup, target, stop):
+    """Converge the resting TP/SL for the setup's Bitunix position to
+    (target, stop), verifying by re-reading pending TPSL. Returns
+    "aligned", "position_gone", or "would_align" (dry-run). Raises
+    SetupError when alignment cannot be confirmed; the caller leaves
+    pending_op in place so the next run retries. Cancel + place, per
+    the write-ahead design: the pending_op record covers the window
+    between the two."""
+    brk = ctx.broker_for(setup)
+    positions = brk.positions(setup["symbol"])
+    mine_pos = store.find_by_position_id(positions,
+                                         setup.get("position_id"))
+    if mine_pos is None:
+        return "position_gone"
+    rows, unattributed, current = _resting_tpsl(brk, setup)
+    desired = (target, stop)
+    if _levels_match(current, desired):
+        return "aligned"
+    if unattributed:
+        raise SetupError(
+            "pending TP/SL order(s) with no positionId cannot be "
+            "attributed; refusing to place a possible duplicate "
+            "(NEEDS AGENT)")
+    if ctx.dry_run:
+        ctx.would(setup["id"],
+                  "move TP/SL to target %s stop %s (cancel %d resting, "
+                  "place new, verify)" % (target, stop, len(rows)))
+        return "would_align"
+    for row in rows:
+        oid = row.get("id") or row.get("orderId")
+        if not oid:
+            raise SetupError(
+                "resting TP/SL row has no id; cannot cancel it "
+                "(NEEDS AGENT)")
+        brk.cancel_tpsl_order(ctx, setup, oid)
+    if target is not None or stop is not None:
+        qty = mine_pos.get("qty") or setup.get("size")
+        brk.place_tpsl(ctx, setup, target, stop, qty)
+    _rows, _unattributed, after = _resting_tpsl(brk, setup)
+    if not _levels_match(after, desired):
+        raise SetupError(
+            "TP/SL move did not verify: resting %s, wanted %s "
+            "(NEEDS AGENT)" % (after, desired))
+    return "aligned"
+
+
+# --- pending_op repair (monitor, before normal processing) -------------------
+
+def _apply_fragment(setup, fragment):
+    for field in ("target", "stop"):
+        if field in fragment:
+            setup[field] = copy.deepcopy(fragment[field])
+        else:
+            setup.pop(field, None)
+
+
+def _repair_tpsl(ctx, setup, op):
+    sid = setup["id"]
+    if setup.get("venue") != "bitunix":
+        raise SetupError(
+            "pending_op tpsl on a %s setup; only Bitunix TP/SL moves "
+            "are built (NEEDS AGENT)" % setup.get("venue"))
+    desired = tpsl_levels(op.get("to") or {})
+    result = reconcile_tpsl(ctx, setup, desired[0], desired[1])
+    if result == "would_align":
+        return None  # dry-run: leave pending_op, manage proceeds
+    if result != "position_gone":
+        _apply_fragment(setup, op.get("to") or {})
+    # Position gone: the intended levels are NOT applied. Close
+    # classification compares the fill against the file's target/stop,
+    # and the levels resting when the position closed are the honest
+    # comparison; the edit never took effect.
+    setup.pop("pending_op", None)
+    if result == "position_gone":
+        ctx.log("%s: pending TP/SL edit cleared; position is gone, "
+                "close reconciliation proceeds" % sid)
+        ctx.main_notes.append(
+            "%s pending TP/SL edit cleared (position gone)" % sid)
+    else:
+        ctx.log("%s: pending TP/SL edit confirmed on the venue "
+                "(target %s, stop %s)" % (sid, desired[0], desired[1]))
+        ctx.main_notes.append(
+            "%s TP/SL edit confirmed (target %s, stop %s)"
+            % (sid, desired[0], desired[1]))
+    return None
+
+
+def _repair_entry_move(ctx, setup, op):
+    """move_limit / replace_entry: the resting entry order must be
+    re-placed (new limit price, or same price with new TP/SL
+    attached). Returns a status override for process_setup, or None
+    to continue normal processing."""
+    sid = setup["id"]
+    status = setup.get("status")
+    if status in store.TERMINAL_STATUSES:
+        setup.pop("pending_op", None)
+        ctx.log("%s: pending entry move cleared; setup is %s"
+                % (sid, status))
+        return status
+    if status == "in_trade":
+        # Filled before the move: the position carries the old TP/SL.
+        # Converge it to the file's target/stop, then manage normally.
+        if setup.get("venue") == "bitunix":
+            desired = tpsl_levels(setup)
+            result = reconcile_tpsl(ctx, setup, desired[0], desired[1])
+            if result == "would_align":
+                return None
+        setup.pop("pending_op", None)
+        ctx.log("%s: pending entry move cleared; order filled first, "
+                "TP/SL reconciled to the file" % sid)
+        ctx.main_notes.append(
+            "%s filled before its limit move; TP/SL reconciled" % sid)
+        return None
+    if ctx.dry_run:
+        ctx.would(sid, "repair pending %s (re-place resting entry "
+                       "order)" % op.get("kind"))
+        return "watching"
+    if op.get("kind") == "move_limit":
+        price = op.get("to")
+        label, stored_field = "limit", None
+    else:  # replace_entry: same price, new TP/SL attached
+        price = (setup.get("limit_price")
+                 if setup.get("limit_price") is not None
+                 else setup.get("line_limit_price"))
+        label = ("limit" if setup.get("limit_price") is not None
+                 else "line-limit")
+        stored_field = ("line_limit_price"
+                        if setup.get("limit_price") is None else None)
+        if price is None:
+            raise SetupError(
+                "pending replace_entry with no stored entry price; "
+                "cannot re-place (NEEDS AGENT)")
+    oid = setup.get("order_id")
+    if oid:
+        fill_status = placement.check_order_fill(
+            ctx, setup, oid, label,
+            lambda: checker_runner.run_checker_cached(ctx, sid))
+        if fill_status != "watching":
+            # Filled or cancelled on the exchange: the move is moot.
+            # A fill still needs its TP/SL converged (handled by the
+            # in_trade branch next run via a fresh pending_op? No:
+            # converge now, the position exists).
+            if fill_status == "in_trade" \
+                    and setup.get("venue") == "bitunix":
+                desired = tpsl_levels(setup)
+                reconcile_tpsl(ctx, setup, desired[0], desired[1])
+            setup.pop("pending_op", None)
+            ctx.log("%s: pending entry move cleared; order %s"
+                    % (sid, fill_status))
+            return fill_status
+        result = placement.move_limit(
+            ctx, setup, price, label=label,
+            stored_price_field=stored_field)
+    else:
+        # The old order is already gone (a previous move cancelled it
+        # and the re-place failed): the plain-limit replacement path
+        # places at the file's limit_price under its guards.
+        result = placement.replace_limit(ctx, setup, None)
+    if result.status == "watching" and setup.get("order_id"):
+        setup.pop("pending_op", None)
+        ctx.log("%s: pending entry move done; order %s resting at %s"
+                % (sid, setup["order_id"], price))
+        return "watching"
+    if result.status in store.TERMINAL_STATUSES \
+            or result.status == "in_trade":
+        setup.pop("pending_op", None)
+        return result.status
+    # Retryable failure counted by Placement; pending_op stays so the
+    # next run retries the move (entry_attempts bounds it).
+    ctx.log("%s: pending entry move not done yet (%s); will retry "
+            "next run" % (sid, result.status))
+    return result.status
+
+
+def repair_pending_op(ctx, setup):
+    """Converge a setup's pending_op write-ahead record before normal
+    processing. Returns a status override when normal processing
+    should be skipped this run (entry move handled), else None.
+    Raises SetupError (NEEDS AGENT, pending_op left in place) when
+    alignment cannot be confirmed. Repair notes ride the existing
+    main_notes handoff channel and the run log; the report format
+    does not change."""
+    op = setup.get("pending_op")
+    if op is None:
+        return None
+    if not isinstance(op, dict) or op.get("kind") not in (
+            "tpsl", "move_limit", "replace_entry"):
+        raise SetupError("unrecognized pending_op %r (NEEDS AGENT)"
+                         % (op,))
+    if op["kind"] == "tpsl":
+        return _repair_tpsl(ctx, setup, op)
+    return _repair_entry_move(ctx, setup, op)
