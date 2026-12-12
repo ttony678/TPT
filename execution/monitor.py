@@ -71,13 +71,13 @@ process_setup). The work lives in lib/:
   position.py   Position: in-trade lifecycle, close, reconciliation, expiry
   exit.py       Exit: the exit conditions (TP, SL, line exit, price exit)
   report.py     Reporter: the Format 1 report, Bar line, heartbeat
+  runlock.py    Run lock: the flock serializing runs and place.py
   instrument.py / broker.py / venue.py: unchanged
 bin/place.py runs Placement at setup creation (W3).
 """
 
 import argparse
 import datetime as dt
-import fcntl
 import json
 import os
 import sys
@@ -95,6 +95,7 @@ import checker as checker_runner  # noqa: E402  (lib/checker.py; aliased: `check
 import health  # noqa: E402  (lib/health.py)
 import position as position_mgr  # noqa: E402  (lib/position.py; aliased: `position` is a payload)
 import report  # noqa: E402  (lib/report.py, the Reporter)
+import runlock  # noqa: E402  (lib/runlock.py, the run lock)
 from setup import PT, SetupError  # noqa: E402
 
 # --- Paths -----------------------------------------------------------------
@@ -117,8 +118,10 @@ IBKR_SETUPS = os.path.join(health.ROOT, "data", "setups", "ibkr")
 
 # Run lock (Item 2): the lockfile a run holds for its whole duration,
 # so two overlapping runs can never place the same setup's order twice.
-# An flock (not a pidfile): the OS releases it if the process crashes.
-LOCK_FILENAME = "monitor.lock"
+# Creation-time placement (execution/place.py) takes the same lock.
+# The mechanism lives in lib/runlock.py; an flock (not a pidfile), so
+# the OS releases it if the process crashes.
+LOCK_FILENAME = runlock.LOCK_FILENAME
 
 
 # --- Testing mocks (flags only; never used in a live run) -------------------
@@ -338,26 +341,17 @@ def _acquire_run_lock(hidden):
     <hidden>/monitor.lock. Returns the fd, or None when another run
     holds it. Raises SystemicError when the lockfile cannot be created
     (fail closed: never run unlocked, so a second run can never place
-    the same setup's order twice)."""
-    lock_path = os.path.join(hidden, LOCK_FILENAME)
+    the same setup's order twice). The mechanism is lib/runlock.py,
+    shared with creation-time placement; a monitor run never waits."""
     try:
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
-    except OSError as e:
-        raise SystemicError("cannot create run lock %s: %s" % (lock_path, e))
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(fd)
-        return None
-    return fd
+        return runlock.acquire(hidden, timeout=0.0)
+    except runlock.LockError as e:
+        raise SystemicError(str(e))
 
 
 def _release_run_lock(fd):
     """Release a run lock acquired by _acquire_run_lock."""
-    try:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+    runlock.release(fd)
 
 
 def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
