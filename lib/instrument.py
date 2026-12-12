@@ -55,7 +55,6 @@ ET = ZoneInfo("America/New_York")
 UTC = dt.timezone.utc
 
 LIB_DIR = os.path.dirname(os.path.abspath(__file__))
-MONITOR_DIR = os.path.dirname(LIB_DIR)
 
 
 class InstrumentError(ValueError):
@@ -69,19 +68,9 @@ class InstrumentError(ValueError):
 
 def _checker_path(venue):
     """Path of the venue's checker script, derived from this file's
-    location (never a hard-coded absolute path). Live (Muse) layout:
-    <workspace>/<goal-dir>/lib -> <workspace>/bitunix/
-    custom.<venue>/bin/check_setup.py. Clean (TPT) layout: <root>/lib
-    -> <root>/<venue>/check_setup.py. The first that exists wins; the
-    live layout path is returned when neither exists."""
-    workspace = os.path.dirname(os.path.dirname(MONITOR_DIR))
-    live = os.path.join(workspace, "bitunix",
-                        "custom.%s" % venue, "bin", "check_setup.py")
-    clean = os.path.join(os.path.dirname(LIB_DIR), venue, "check_setup.py")
-    for path in (live, clean):
-        if os.path.exists(path):
-            return path
-    return live
+    location (never a hard-coded absolute path). The repo root is the
+    parent of lib/; the checker is <root>/<venue>/check_setup.py."""
+    return os.path.join(os.path.dirname(LIB_DIR), venue, "check_setup.py")
 
 
 # --- Bitunix public market data (crypto) -----------------------------------
@@ -218,7 +207,7 @@ def gateway_get(path):
     Raises RuntimeError on SSH failure, non-JSON output, or a gateway
     error body (a 401 returns an empty body, reported as such)."""
     url = GATEWAY + path
-    cmd = ["ssh", "-F", "/home/hatch/.ssh/config",
+    cmd = ["ssh", "-F", os.path.expanduser("~/.ssh/config"),
            "-o", "ConnectTimeout=15", "hobby-vm",
            "curl -sk '%s'" % url]
     try:

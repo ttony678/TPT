@@ -14,6 +14,8 @@ There are three layers, and the boundary between them is the setup file.
 
 If the assistant vanished, the monitor would keep trading the existing setups exactly as written. What would stop is new setups, decorations, and error triage.
 
+The publishing and journal layer is a separate add-on on top of the trading core, not part of it. The outbox (watcher, worker, digest, sync) is schedule-based: it turns monitor output into published messages and mirrors data to the journal host. If the outbox vanished, the monitor would keep trading exactly as written. What would stop is the Discord messages, the 8pm digest, and the journal updates.
+
 ## Principles
 
 - **The setup file is the contract.** It is the pre-authorization for a trade. The monitor never asks the assistant whether to enter or exit; it reads the file and the candles.
@@ -24,11 +26,27 @@ If the assistant vanished, the monitor would keep trading the existing setups ex
 - **Runtime state is gitignored.** Setup files, run logs, the outbox database, and credentials live on the deployment VM, never in this repo. A friend's copy starts with zero setups and creates their own.
 - **Correctness first.** Speed and resilience are layered on top later.
 
+## Features
+
+**Trading core (required, works on its own):**
+- Five entry types: limit, line limit, line trigger, price trigger, and market. One per setup.
+- Deterministic monitor, every 30 minutes, evaluating triggers and exits on candle closes only, never on live prices.
+- Entry guards in order: idempotency, pairing, market-close trigger, placement guard, duplicate setup, position cap (10 per venue), account state (leverage and margin mode, 5x Cross default). Failed entries retry up to 3 times.
+- Exits: take-profit, stop-loss, close-based exit, and max wait. Closes reconcile from the exchange's own history (close price and realized P&L come from the fill, never from a live price).
+- Frozen report format, a 20:01 heartbeat, and silence when nothing is watching, in trade, or wrong.
+- Run lock (one run at a time), blind-window handling with watermarks, and fail-closed errors flagged NEEDS AGENT.
+- Two venues: Bitunix (live crypto, HEDGE mode) and IBKR (paper, currently paused).
+
+**Publishing and journal (optional add-on, schedule-based):**
+- Outbox: watcher (reads each monitor run, queues entry and exit messages), worker (sends them every 5 minutes), digest (8pm holdings and waiting summary, when positions are open or setups are waiting), sync (mirrors setups, images, and the outbox database to the journal host every 30 minutes).
+- Discord publishing (on) and Telegram publishing (off until credentials arrive). Published messages carry no venue, no size, and no P&L.
+- Read-only journal with four tabs: Trades, Trade detail, Message log, and Stats. It shows entry and exit prices, categories and reviews, and chart images. Test trades are hidden, not counted.
+
 ## Components
 
 ### Setup files (source of truth for trades)
 
-One JSON file per trade. Active setups live in the venue's `setups/` directory; finished ones move to `setups/completed/` and are never deleted.
+One JSON file per trade. Active setups live in `data/setups/<venue>/`; finished ones move to `data/setups/<venue>/completed/` and are never deleted.
 
 A setup carries: `id`, `symbol`, `venue`, `direction` (long/short), `timeframe`, the entry (one of `line`, `limit_price`, `trigger_price`), `target` (TP), `stop` (SL, optional), `exit` (close-based exit, optional), `max_wait` (from the timeframe: 1W 2 months, 1D 2 weeks, 4H/1H/30m 2 days), `category` (`thesis` or `reps`), `review` (on closed setups only: direction right/wrong, exit too_tight/right/too_wide, optional note), and `images` (chart screenshots, filename only, sitting next to the setup file).
 
@@ -38,15 +56,15 @@ Key rules: at most one entry type per setup; a setup with no TP is normal tradin
 
 `check_setup.py` per venue (Bitunix, IBKR). Given a setup file, a checker fetches bars from the exchange and answers: did the trigger fire, did the exit fire? It prints one JSON object. It makes no decisions and holds no state beyond the setup's watermarks.
 
-### Monitor (deterministic execution)
+### Execution (deterministic)
 
-`monitor.py`, run by a cron every 30 minutes at :01 and :31. It checks venue connectivity first, runs the checkers as subprocesses, walks the state machine (watching, in trade, closed, expired), places entries and closes through the venue pipes, reconciles closes from the exchange's own history (close price and realized P&L come from the fill, never from a live price), archives finished setups, and writes two artifacts: a human report and a machine handoff (`hidden_files/last-run.json`) plus a run log.
+`execution/monitor.py`, run by a cron every 30 minutes at :01 and :31. It checks venue connectivity first, runs the checkers as subprocesses, walks the state machine (watching, in trade, closed, expired), places entries and closes through the venue pipes, reconciles closes from the exchange's own history (close price and realized P&L come from the fill, never from a live price), archives finished setups, and writes two artifacts: a human report and a machine handoff (`data/state/last-run.json`) plus a run log.
 
 The monitor also emits a heartbeat at the 20:01 run ("alive, N watching, M in trade"). When nothing is watching, nothing is in trade, and nothing is wrong, it stays silent.
 
 ### Skill (the rulebook)
 
-`skill.md` is a document, not code. It states how the state machine works, what the report looks like, and how a setup gets created (the section 9 flow: one batched ask for the missing pieces, defaults do the work, a thesis-exit guard before writing a thesis setup). The code implements the skill; when the two disagree, the code is fixed to match the skill.
+`skill.md` is the instructions for the LLM assistant that creates setups: the setup schema, the creation flow, and the safety rules. It is written for the assistant, not for a human reader. The human-readable spec of how the whole system behaves lives in this README (How the monitor works, The report, Venues in depth, Safety invariants and kill switch). The code implements that spec; when the two disagree, the code is fixed to match this README.
 
 ### Venue access (the pipes to the exchanges)
 
@@ -59,20 +77,193 @@ The agent VM reaches the signer host over SSH. An hourly guard restores the SSH 
 
 ### Outbox (the publishing queue)
 
-A SQLite database on the agent VM, two tables: `messages` (one row per publishable event: entry, exit, 8pm holdings digest, with the structured fields, the log-card reason, and the exact published text) and `deliveries` (one row per message per channel: status, sent time, error). The journal reads a mirror of this database; it never writes to it.
+A SQLite database on the agent VM, two tables: `messages` (one row per publishable event: entry, exit, 8pm digest, with the structured fields, the log-card reason, and the exact published text) and `deliveries` (one row per message per channel: status, sent time, error). The journal reads a mirror of this database; it never writes to it.
 
 ### Watcher, digest, publishers, sync (the journal-side jobs)
 
 - **Watcher.** After each monitor run, reads `last-run.json` and inserts a row for each new entry or exit. Dedup by a UNIQUE constraint on (setup_id, kind) with INSERT OR IGNORE, so nothing is published twice and a re-run is safe. A --backfill mode inserts any missing rows from the setup files.
-- **Digest.** At 20:00, inserts a holdings row only when positions are actually open. This is not the 20:01 heartbeat; the heartbeat stays in the monitor chat.
+- **Digest.** At 20:00, inserts a holdings-and-waiting row when positions are open or setups are waiting. This is not the 20:01 heartbeat; the heartbeat stays in the monitor chat.
 - **Publishers.** Discord (per-channel webhook, one POST) and Telegram (a BotFather bot added to a channel or group as admin, one POST), behind one interface so a channel can be added or removed as a config change. Each reads the outbox, posts, and records delivery state. There is no Retry button anywhere; a failed delivery is retried from chat.
 - **Sync.** Copies the setup files, images, and an outbox mirror from the agent VM to the journal host. The journal shows a "synced at" time.
 
 ### Journal app (the read-only mirror)
 
-A web app on the journal host, public URL, no login. Four tabs: Trades (active and closed, with "Never entered" for setups that never filled), Trade detail (terms, images, review, entry and exit events), Message log (the outbox: log cards with reason and realized P&L, published text, per-channel delivery state; no schema is shown), Stats (win rate and P&L by thesis vs reps). Read-only in every sense: no edit controls, no retry buttons, no write endpoints.
+A web app on the journal host, public URL, no login. The public URL is a deployment setting (nginx + DNS on the journal host), not something in this repo, so a mirror serves its journal under its own domain. Four tabs: Trades (active and closed, with "Never entered" for setups that never filled), Trade detail (terms, images, review, entry and exit events), Message log (the outbox: log cards with reason and realized P&L, published text, per-channel delivery state; no schema is shown), Stats (win rate and P&L by thesis vs reps). Read-only in every sense: no edit controls, no retry buttons, no write endpoints.
 
 Decisions baked into the design: test trades (anything under $20 margin) are hidden, not counted; only the $20-margin trades are backfilled with categories and reviews; a scratch is |realized P&L| at or below $1, and that threshold is a setting, not a hardcoded number; entry and exit prices are shown, fees live elsewhere and are not in the journal's P&L; size and P&L do not go out in published messages, but they stay visible in the journal itself.
+
+## How the monitor works
+
+One job, `trading-monitor`, runs every 30 minutes at :01 and :31 PT, one minute past the bar close so the exchange has finalized the closed bar. The work is a deterministic script, `execution/monitor.py`. A cron agent runs it, reads the handoff file it writes, posts the report or heartbeat to the Trade Monitor chat, and handles only what the script flags. The agent never re-decides the script's decisions.
+
+A run lock (`data/state/monitor.lock`, held with `flock` for the whole run) guarantees one run at a time. A second run starting while the lock is held exits as skipped, writes nothing, and stays silent.
+
+**Run order: connectivity first.** Before checking any setup, the monitor confirms the venues are reachable: the Bitunix signer responds, IBKR `GET /iserver/accounts` returns the account, and each bar feed is fresh (the newest closed bar no more than one interval old). A venue that cannot be reached is skipped for that run; "cannot fetch" is never treated as a close, a trigger, or a no-trigger. An IBKR 401 means the session expired and the user re-auths from a desktop. When `data/state/ignore-ibkr` exists, IBKR is paused entirely: no connectivity check, no setup evaluation, no orders. Bitunix runs normally, and the user takes over anything active on IBKR while the flag is set.
+
+**A blind venue trades nothing, and blindness is loud.** A bar feed that is unreachable or stale (newest closed bar more than one interval old) makes its class blind. No trigger evaluation, no entry, no close-based exit while blind. The monitor reports the blind class on every run it stays blind, with how long it has been blind. A position already open in a blind class keeps its exchange-side TP and stop, which rest on the venue's servers; the close-based exit cannot fire while blind.
+
+**The loop.** Each run scans every setup file in `data/setups/bitunix/` and `data/setups/ibkr/`, alphabetical by id, skipping any setup whose venue was unreachable. Each setup is handled independently: an error on one setup never stops another.
+
+**Watermarks.** Per setup, per timeframe, the setup file stores the `open_utc` of the last bar evaluated. Each run, the checker fetches recent bars, drops any forming bar, and compares the newest closed bar's open to the stored watermark. Same open means already evaluated, silent for that timeframe. Different means evaluate, then write the new open back. Entry triggers evaluate the newest bar only. Exits walk all missed bars in order, so a level that broke on an earlier missed bar and recovered by the last bar still fires. On the first run for a setup, the trigger is evaluated on the bar most recent when the setup was created, before the newest bar, so a setup created after its trigger bar closed still fires (the placement guard still applies). The exit watermark is seeded at entry to the open of the last closed bar on the exit timeframe, so a bar that closed before the position existed can never trigger the exit; after each run where the exit is evaluated and does not fire, the watermark advances to the newest closed bar on the exit timeframe, so a changed exit level applies only to bars closing after the change. Bars that closed while blind are still in the walk when the feed comes back, bounded by the checker's 10-bar fetch.
+
+**State machine.** A setup is `watching` (waiting for its trigger or fill), `trigger_retry` (a failed entry being retried), or `in_trade` (position open). Terminal statuses are `closed_past_target`, `closed_exit`, `closed_tp`, `closed_other`, `trigger_failed`, `expired`, and `discarded`; the monitor skips them. When a setup reaches any terminal status, after reporting the outcome the monitor moves its file to `setups/completed/` under the same venue. The monitor only scans the top level of the setups dirs, never `completed/`, and it never deletes a setup file.
+
+**Entry flow.** When the checker reports a trigger, the monitor runs the guards in order before placing anything:
+
+1. **Idempotency.** If this setup's order or position already exists, treat the entry as placed and set `in_trade`. No second order.
+2. **Pairing.** The setup's `chart_feed` must match the class's bar source, and each anchor price must match an exact OHLC value on its own bar, to the cent, including the exit line when the exit is a line. A mismatch refuses to arm: no placement, a report of the refusal, and the setup stays `watching`. A pairing refusal does not consume a retry attempt.
+3. **Market-close trigger (IBKR only).** If the triggering bar's close coincides with the market close (MES 17:00 ET, stocks 16:00 ET), do not place. The market is closed at the trigger, so the monitor reports that manual entry is required and leaves the setup in `watching`. The trigger event is consumed, so this notifies once. Bitunix is 24/7 and has no market close. A futures 1d trigger evaluated on the settlement close is the exception, but it is gated off in the checker (`SETTLEMENT_EXCEPTION_ACTIVE = False`) pending a live test, so 1d futures triggers stay manual-entry for now.
+4. **Placement guard.** Re-read the current price immediately before placing. If it has already reached the target, treat the setup as past-target, notify, and close it.
+5. **Duplicate setup.** A setup may not place while another setup already claims its (venue, symbol, direction, size) slot: same venue, symbol, direction, and size, in `watching`, `trigger_retry`, or `in_trade`, that already placed or was created first. Two identical fills cannot be told apart on Bitunix (same-direction orders on one symbol merge into a single position, and the order detail carries no position id), so the second setup is refused and stays `watching`, rendering SKIP with reason `Duplicate setup <id>`. It can place once the claimant resolves. Different sizes or directions on the same symbol place normally.
+6. **Position cap.** Ten open positions per venue. At the cap, do not place; report the skip and leave the setup `watching`. A cap skip does not consume a retry attempt.
+7. **Account state.** Read leverage and margin mode and set only what differs (see Venues in depth). The effective values are the setup's declared ones when present, otherwise the global Bitunix default of 5x Cross. If a set fails because a position is open on the symbol, proceed with the account's current values and note the mismatch rather than failing the entry.
+
+Then the monitor places the entry (market order with TP attached) and records the order id. On failure it increments `entry_attempts` and sets `trigger_retry`. **Retry is capped at 3 attempts per trigger event**; after the third consecutive failure the setup becomes `trigger_failed`.
+
+**Limit entries.** A limit order is placed at creation by `execution/place.py`, not by the monitor run. The monitor watches for the fill by querying the order status each run: filled means the position is open, so it records the fill price, seeds the exit watermark, and sets `in_trade`; still open means waiting; cancelled or rejected on the exchange means `trigger_failed` with no auto-retry. A limit setup with no `order_id` yet (creation-time placement failed) is retried by the monitor under the plain-limit replacement guards (TP guard on the fixed limit price, adapted idempotency, duplicate check, cap, account state), up to 3 attempts.
+
+**Line-limit entries.** The checker reports the line's value at the current (forming) bar (`line_limit_price`, the ray value at the bar's open). The monitor moves the limit there when a new bar opens, by cancel plus re-place (there is no modify endpoint), and only when the value changes, so polls inside a bar never move it. The move runs the line-limit replacement guards: the TP guard measures the new limit price, not the current price; the old order's state is verified first (a filled order means `in_trade`, a gone order means place from scratch); there is no cap check, since a move opens no new position. If the new price is past the target, the setup closes past-target and the old order is cancelled with it. If the re-place fails after a successful cancel, the order id and stored price are cleared so the next run retries from scratch. Bitunix only.
+
+**Exit evaluation and close reconciliation.** A setup's exit is a price level or a line, never both. It fires when a missed bar's close goes beyond the level (below for long, above for short) or beyond the line value at that bar. On a hit the monitor cancels any pending orders for the symbol, then closes at market and reads the fill from the close order, never from a live price. For IBKR, the in-trade check reads the account ledger: a non-zero `unrealizedpnl` confirms the position is open, with a breakeven guard (a position exactly at its fill also reads 0.0, so flat is only concluded when an exit order filled or the orders are gone), and closes are verified via the ledger, not the positions snapshot. For Bitunix, the check reads the live position by `position_id`; when it is gone, the close is reconciled from the exchange's history positions by `positionId`, using the history `closePrice` and net `realizedPNL`, and the fill is classified TP vs SL against the levels with a 0.5% tolerance. If the history read fails or the position is not in history, the monitor flags NEEDS AGENT, leaves the setup `in_trade`, and retries next run. It never guesses a close from the spot price.
+
+**Max wait.** Measured from `created`; defaults are 1W two months, 1D two weeks, 4H/1H/30m two days, and an explicit `max_wait` in the setup file always wins. When it elapses without a trigger or fill, the setup expires; for a limit entry the live limit order is cancelled on the exchange first, so no live order is left behind.
+
+**Error handling.** On any checker error, unexpected API response, or state the script does not know how to handle, the script stops that setup: it leaves the file unchanged, records the error with a NEEDS AGENT marker in the log and the handoff, and continues with the other setups. A systemic error stops the whole run. The script never guesses, never places or cancels an order on ambiguous state, and never treats an error as a signal. The agent investigates what the script flags; that is the judgment part.
+
+**Handoff, log, dry-run.** Each run writes `data/state/last-run.json` (run time, report, heartbeat, errors, log path, setups changed, dry-run actions, venue status) and a run log at `data/state/run-<YYYY-MM-DD-HHMM>.log`. `monitor.py --dry-run` does everything except place, cancel, or modify any order and modify any setup file; instead it logs each action it WOULD take. Dry-run is how the system is verified without live orders. Two runs with the same setup files, bar data, and API responses produce identical outputs.
+
+**Heartbeat and silence.** Once a day, at the 20:01 PT run, the monitor emits a one-line heartbeat to the Trade Monitor chat even if that run would otherwise be silent: `Heartbeat: alive, N watching, M in trade`. Silence is a claim, not an absence: a quiet run asserts every dependency was reachable, every bar was fresh and complete, every setup was evaluated, and nothing changed. When nothing is watching, nothing is in trade, and nothing is wrong, the monitor stays silent. Any dependency unreachable or stale, any status change, any expiry, any order placed, filled, failed, or refused, any pairing refusal, and any open position always report. A truncated bar on a market holiday is expected (note it, do not trade it).
+
+## The report
+
+The report format is frozen. It never changes without the user's word, and any proposed change comes as at least three options to pick from. No unilateral format change, ever. Implementation lives in `lib/report.py`; the output is pinned byte-identical by `execution/tests/test_report_goldens.py`.
+
+**Shape.** Health line (only when a venue is not ok), then the labeled state lines in the order `EXIT:`, `LIVE:`, `WAIT:`, `SKIP:`, `ERROR:`, each omitted when empty, then one Crypto Bar line for the whole run, then one block per setup, exits first, then live, then waiting, then skipped, then in error, in the same order as the state lines. A blank line separates each section, a full empty line separates blocks, and an empty section is omitted entirely with no blank line left behind. No setup IDs and no order IDs anywhere in the report. There is no Events section: expiry and terminal failures render in SKIP, retryable failures render in ERROR.
+
+```
+**EXIT:** BTC long (W)
+**LIVE:** MES long
+**WAIT:** BTC long @59500
+
+**BTC long closed (W) — Bitunix**
+Crypto Bar: 1h, 3:00 PM - 4:00 PM PT, spot→perp basis +22.40
+Entry: 59045.2, Close: 59408.1
+Realized: +0.1215 USDT
+
+**MES long — IBKR**
+Crypto Bar: 1h, 3:00 PM - 4:00 PM PT
+Entry: 7191.872
+TP: 7225 (+33.1)
+Unrealized: +137.61 (paper)
+
+**BTC long — Bitunix (waiting)**
+Limit: 59500
+TP: 60600
+```
+
+A venue-down variant (health line shown, because IBKR is not ok):
+
+```
+IBKR expired since 4:21 PM · Bitunix ok
+LIVE: MES LONG (unverified)
+
+**MES long — IBKR**
+Crypto Bar: 1h, 3:00 PM - 4:00 PM PT
+Entry: 7191.872
+TP: 7225 (+33.1)
+Unrealized: +137.61 (paper)
+Unverified this run
+```
+
+**Health line.** If both venues are ok, the health line is omitted entirely, no placeholder, no "all ok" line. If at least one venue is not ok, it appears first, showing the status of both venues: `IBKR <status> · Bitunix <status>`. Statuses are `ok`, `offline since <time>` (cannot be reached; the time is when the monitor first observed it unreachable), `expired since <time>` (reachable but the session dropped, HTTP 401), `stale <duration>` (API reachable but the bar feed is stale), or `paused` (the ignore-ibkr flag is set; IBKR is skipped intentionally, not a failure). Any other HTTP error, such as a 500, reads as `offline`; only the 401 gets its own word. A venue that is both unreachable and stale reads as `offline`. Known limitation: the Bitunix signer does not surface the HTTP status, so a Bitunix 401 reads as `offline`; the IBKR session expiry is the case that matters. Positions on a down venue are marked `(unverified)` in their state line and carry an `Unverified this run` line in their block.
+
+**State lines.** `**EXIT:**` lists each position that closed this run as `Ticker direction (W)` or `(L)`, direction first, then win or loss. `**LIVE:**` lists each in-progress position as `Ticker long` or `Ticker short`. `**WAIT:**` lists each waiting setup: a limit entry with a live limit order as `Ticker direction @LIMIT`, a price entry waiting for a trigger close as `Ticker direction @TRIGGER`, and a line entry waiting for a trigger close as `Ticker direction — {trigger}` (no @price, there is no single price for a line). `**SKIP:**` lists each setup that met its trigger this run but was not entered because a guard failed. `**ERROR:**` lists each setup with a retryable failure or attention item. Direction is lowercase in the state lines. If none of the state lines has anything, the monitor stays silent, except that the health-line rule still applies: a run with no positions but a down venue still produces a report.
+
+**Blocks.** A closed block is `**Ticker direction closed (W/L) — Venue**` with Entry, Close on its own line below Entry, and Realized. A live block is `**Ticker direction — Venue, {leverage}x**` with Entry, Current (right under Entry, omitted when no live price), TP and SL (plain level in waiting blocks; with a signed-distance parenthetical only in live blocks, and only when there is a current price to measure from), Exit (omitted when the setup has no exit), and Unrealized (USDT for Bitunix, paper dollars for IBKR). The header leverage is the position's actual leverage on the exchange, from the live position payload, never the setup's declared leverage and never a guessed value; when it is not known the header is the plain form. A waiting block is `**Ticker direction — Venue (waiting)**` with a Limit line (limit entries) or a Trigger line (price and line entries), a Current line right under it, a TP line (plain level, no signed distance), and an Exit line. A skip block is `**Ticker direction — Venue**` with Trigger, Target if any, Current if any, and Reason. An error block is `**Ticker direction — Venue (error)**` in the same shape as a skip block, rendered after the skip blocks. No block carries a Bar line; the Bar is a run-level section. A setup that enters this run renders as a LIVE block on the entry run, not just from the next run.
+
+**SKIP reasons.** Past-target (the placement guard finds the price already past the target, or the checker reports `past_target`; reason `TP exceeded`); position-cap hit (reason `At cap (N/10)`); duplicate setup (reason `Duplicate setup <id>`); entry failure after retries are exhausted (reason `Entry failed: <short reason>`); expiry (reason `Expired`); a limit order cancelled or rejected on the exchange (reason `Limit order <status> on the exchange; no auto-retry`). SKIP is a report-time category only: a past-target setup is still terminal `closed_past_target`; a cap-skipped or duplicate-skipped setup stays `watching` and renders SKIP on each run it is skipped until a slot frees. There are no main-chat notes for skips.
+
+**ERROR items.** A retryable entry failure (`Entry failed (attempt 2 of 3): gateway 403, retrying next run`), a limit placement failure that will retry, a pairing refusal, and a market-close trigger. An ERROR item is a state line plus a block after the skip blocks, in the same shape as a skip block. It is a report-time category only: the setup status is unchanged (a retryable failure stays `trigger_retry`; a pairing refusal or market-close stays `watching`). An ERROR item is never also in WAIT. A down or blind venue shows only in the health line; the detail stays in the run log.
+
+**Crypto Bar.** One line for the whole run, `Crypto Bar: {timeframe}, {window} PT`, the candle that just closed at this run. It is computed from the run time and the bar grids, not from any setup's timeframe: the run's close instant is the minute just before the run (:00 for a :01 run, :30 for a :31 run), and the most significant timeframe whose bar closed at that instant wins (hierarchy 1w > 1d > 4h > 1h > 30m), across the bar grids for the venues that have setups evaluated in this run. A paused venue's grid never wins. Crypto uses the UTC grid (1d closes 00:00 UTC, 1w closes Monday 00:00 UTC, 4h closes 00:00/04:00/08:00/12:00/16:00/20:00 UTC); MES uses the ET session grid anchored to the 18:00 ET session start (1d closes 17:00 ET, 1w closes Friday 17:00 ET, 4h closes 18:00/22:00/02:00/06:00/10:00/14:00 ET). A 1h close reads `Crypto Bar: 1h, 1:00 PM - 2:00 PM PT`; a 1w close is the special case `Crypto Bar: 1w, 11/22-29, 4PM PT` (numeric dates, the time once, `:00` dropped; a week spanning months reads `11/29-12/6, 4PM PT`). If no bar closed at the close instant on any consulted grid, the monitor falls back to picking among the checkers' `report_bar`s rather than emitting a wrong Bar line. The label says Crypto Bar even when a CME bar wins. The Crypto Bar line alone never makes a report: a bar closing with no trigger is deliberately silent.
+
+**Delivery.** All monitor output goes to the Trade Monitor chat only: the full report, the heartbeat, and every entry, close, skip, and failure notification. The main chat gets nothing from the monitor. The daily heartbeat at the 20:01 PT run is a separate one-line message alongside the report when the run already has one.
+
+## Venues in depth
+
+### Bitunix (crypto futures, real money)
+
+**Sizing.** Margin in USDT plus a quantity in base coin. The UI's Cost field is the margin. $5 margin at 5x is about $25 notional, quantity 0.0004 BTC. The venue minimum for `BTCUSDT` is 0.0001 BTC; a $5 *notional* order would be below minimum.
+
+**Leverage and margin mode are account-level.** Always set from the setup file, never hardcoded, never assumed from the UI. A setup that does not declare its own `leverage` or `margin_mode` inherits the global Bitunix default from `data/state/bitunix-defaults.json` (5x Cross). The monitor reads that file once at startup and never creates, deletes, or writes it. If the file is missing or unparseable, there is no default and only what the setup declares is set. Setup-level always wins, per field. Read first, set only what differs, then verify. `change_margin_mode` fails when a position or order is open on the symbol, and the account is usually already in the required state. If a set fails because a position is open, the monitor proceeds with the account's current values and notes the mismatch rather than failing the entry. The default never changes a live position's leverage: a symbol with an open position keeps its leverage until it closes.
+
+```
+POST /api/v1/futures/account/change_margin_mode
+     {"marginMode":"CROSS","symbol":"BTCUSDT","marginCoin":"USDT"}
+POST /api/v1/futures/account/change_leverage
+     {"symbol":"BTCUSDT","leverage":5,"marginCoin":"USDT"}
+GET  /api/v1/futures/account/get_leverage_margin_mode?symbol=BTCUSDT&marginCoin=USDT
+```
+
+**Entry is market, not limit.** A limit at the triggering close would fill on the way down anyway and could miss the move if price runs away. A market order carries no `price` field and no `effect` field.
+
+**Limit entry.** A LIMIT order at the setup's `limit_price`, placed at creation, tif GTC so it survives to `max_wait` (48h by default). The TP attaches via the `tpPrice` fields on the same call, only when the setup has a target; a stop attaches the same way (`slPrice`/`slStopType`/`slOrderType`). Margin is reserved when the order is placed, not when it fills. A limit fills on an intraday touch, including a wick; that is the pullback strategy, different from the close-based trigger by design.
+
+**Line-limit entry.** The entry order is a LIMIT order like a plain limit, except the price is the line's value at the current (forming) bar, supplied by the checker as `line_limit_price` (the ray value at the bar's open, rounded to 4 decimals), not a fixed `limit_price`. It is placed at that price on creation and moved when a new bar opens (cancel plus re-place; there is no modify endpoint), under the line-limit replacement guards. Fill detection and max-wait expiry are the same as a plain limit entry. Bitunix only.
+
+**Fill detection.** The monitor checks the limit order's status each run with `GET /api/v1/futures/trade/get_order_detail?orderId=<id>`. `NEW_` (pending; note the trailing underscore, the docs say `NEW` but the API returns `NEW_`) or `PART_FILLED` means still waiting. `FILLED` means the position is open: the fill price comes from the position's `avgOpenPrice` in `get_pending_positions`, matched by side plus quantity, never the first position. `CANCELED` means the order was cancelled or rejected on the exchange: report it, mark the setup `trigger_failed`, do not retry automatically. Quirk: `get_order_detail` does not return the TP fields for a pending limit order (`tpPrice` reads null) even when the TP is attached. Verify the TP attachment via `get_pending_orders` instead.
+
+**Cancelling a limit order.** On max-wait expiry, cancel with `POST /api/v1/futures/trade/cancel_orders` and verify by re-reading the order detail: the status must read `CANCELED`. A successful cancel response does not guarantee the cancel took (the docs say so explicitly). Never leave a live limit order on the exchange for an expired setup.
+
+**Take-profit and stop-loss.** The TP attaches to the entry order (`tpPrice`, `tpStopType: MARK_PRICE`, `tpOrderType: MARKET`) and is bound to the position, not a separate pending order. Closing the position removes the TP; there is nothing separate to cancel. A stop can ride on the entry order the same way, or attach after the position is open via `POST /api/v1/futures/tpsl/place_order` with the `positionId`, which is how a stop is set a fixed distance from the actual fill. Adding or changing an exit after the fact modifies the existing TP/SL order (`POST /api/v1/futures/tpsl/modify_order` with the `orderId` and the full set of fields for both exits, re-asserting the side being kept), and the change is always verified by re-reading `GET /api/v1/futures/tpsl/get_pending_orders`. There are no OCA groups on Bitunix: the TP and the stop are both bound to the same position, so when one fires and closes the position the other is removed with it. That is the Bitunix equivalent of OCA. Do not apply IBKR-style OCA to Bitunix, and do not expect Bitunix-style position-bound exits on IBKR.
+
+**Exit close.** The exit is close-based and executed by the watch, not an exchange stop. On a close beyond the exit level, cancel any pending orders for the symbol, then close at market. The `side` in a CLOSE order is the position's side (a long closes with side BUY plus `tradeSide: CLOSE`; a short closes with side SELL). `positionId` is required. Position mode is HEDGE, so every order carries `tradeSide` (`OPEN` / `CLOSE`). Note: Bitunix order history records the execution side, so a closed long shows `side: SELL` in history even though the submitted close was `side: BUY` plus `tradeSide: CLOSE`. Do not "correct" the submission based on the history readout.
+
+**Bar source is spot, not futures.** Crypto triggers and exits evaluate on spot prices, the price charted on TradingView, because the lines are drawn on spot. The venue (Bitunix futures) is used only for execution and position/P&L, never for the trigger decision. A futures-spot basis once flipped a trigger: the 08:00 UTC Nov 25 bar closed above the line on futures while spot closed below it, so the monitor entered a long the chart never confirmed. Spot source is Bitunix spot itself; Yahoo Finance was retired Nov 25 (it runs about $85 below Bitunix spot with varying drift, so no offset can reconcile it). There is no fallback feed. **Perp exception:** a setup may declare `"bar_source": "perp"` when the symbol has no Bitunix spot (XAGUSDT). A perp setup evaluates trigger and exit on the Bitunix futures klines from the fapi host, the chart the user watches (TradingView `XAGUSDT.P`). Spot is the rule; perp only for a setup that declares it, with the user's approval. Never infer the source from the symbol or the chart feed, and never silently fall back from one source to the other.
+
+**Checker.** `bitunix/check_setup.py <setup.json>` prints one JSON object: `trigger` / `past_target` / `no_trigger`, last closed bar, close, line value, gap, target, current price, forming-bar line, plus `exit_price` / `exit_hit` when the setup has an exit, plus `report_bar` for the monitor's Bar line, plus `line_limit_price` for a line-limit setup. A market-entry or limit-entry setup reports `no_trigger` with a note and still evaluates the exit. The checker is interval-aware (30m, 1h, 4h, 1d, 1w) and errors loudly on an unsupported timeframe. The Bitunix checker computes the line value from timestamp hours, which is correct here because crypto trades 24/7 with no gaps. The price exit walks all missed bars in order, like the line exit.
+
+**Signing.** Bitunix signs every private request with a per-request SHA256 signature that Muse cannot reproduce on egress. A signing helper runs on hobby-vm, where the secret lives and never leaves: `sudo -u apps /opt/bitunix/bitunix.py METHOD PATH [--params k=v...] [--data '{...}'] [--public]`. Credentials live at `/opt/bitunix/credentials.json` (0600, apps:apps); the key is trade-only, withdrawals off. The IP list is left empty because the Muse VM egress IP rotates; hobby-vm's static IP is `<your-static-ip>` and can optionally be whitelisted. Revocation is deleting the API key on Bitunix, or deleting the credentials file. **No demo/paper mode has been found on Bitunix. Every order there is real money.**
+
+### IBKR (index futures, paper)
+
+**Sizing is point-based:** target in points, size in contracts. Defaults: 1 /MES contract, 48h max wait. **Paper first. No live IBKR order until the paper flow is proven.** No stop-loss by default unless the user asks for one on that trade.
+
+**Gateway.** Client Portal Gateway on hobby-vm: `/opt/ibkr-gateway`, systemd `ibkr-gateway.service` (user apps, `Restart=always`, 256m heap), listening `0.0.0.0:5000`. Operate via hobby-vm `localhost:5000` directly. The Tailscale Serve URL (`https://<your-tailnet-host>:8443`) returns empty replies from the Muse VM even though the gateway is fine. Unauthenticated endpoints return 401 with an empty body, not JSON. **SSH config is ephemeral on the Muse VM.** The agent runs as root, so `ssh hobby-vm` reads `/root/.ssh/config`, which VM replacements wipe. The persistent copy is `~/.ssh/config`. Before any SSH to hobby-vm in a monitor run, check `/root/.ssh/config` exists; if it is missing, restore it with `cp ~/.ssh/config /root/.ssh/config` and retry. A guard cron (`ssh-config-guard`, hourly) also restores it if it goes missing. Do not change the SSH proxy or the host config. The market data snapshot can go stale while the gateway stays authenticated: price fields come back empty and the `_updated` timestamp freezes. The gateway, orders, and ledger still work; only the live price feed drops. A working TP order lives on IBKR's servers, so it still fires even when the snapshot is blank.
+
+**Order flow.** `GET /iserver/accounts` first, required before any order operation (confirms `isPaper: true` and the selected account). Resolve the contract via secdef search and info (front month, so the checker does not break on roll; MES Dec 18 '26, multiplier 5). Orders go to `POST /iserver/account/{accountId}/orders` with the `{"orders": [...]}` wrapper, which is required (a bare array is rejected 400). A response with `id` / `message` / `messageId` is a reply challenge: read the message, then `POST /iserver/reply/{replyId} {"confirmed":true}`. Check status with `GET /iserver/account/order/status/{orderId}`. **Verify closes via the ledger** (`GET /portfolio/{accountId}/ledger`), not the positions snapshot, which serves a stale snapshot on this build. A non-zero `unrealizedpnl` in the ledger confirms a position is open; a flat account shows 0.0.
+
+**Bracket (entry time).** IBKR entries use a bracket when the exits are known at entry: the entry plus the TP and the stop as one payload, a single POST with all three orders in the `orders` array. Each child order carries `parentId` set to the entry's `cOID` (a client-assigned order ID chosen for the entry). IBKR links the children into an OCA group automatically (they come back with a shared `ocaGroupId`), so when one exit fills the other is cancelled. A setup with no stop still uses a bracket (entry plus TP only); a setup with no TP still uses a bracket (entry plus stop only). **Limit entry:** the bracket is the same shape with the entry order type changed from MKT to LMT and the tif changed from DAY to GTC (a DAY order dies at the close and the setup can wait up to `max_wait`). Record the entry order ID in `order_id` and the TP order ID in `tp_order_id`.
+
+**OCA group (attaching a stop after entry).** When the stop was not known at entry, attach it post-entry and link it to the TP via OCA using `isSingleGroup`: cancel the existing exit order(s), then re-place the TP and the stop together in one POST, with `isSingleGroup: true` on each order. Do not use `ocaGroup`/`ocaType` fields; they are ignored on this build, and submitting them together with those fields fails with a gateway error. The orders come back with a shared `oca_group_id`, confirming they are linked. This is the mechanism that makes "attach a stop as needed, always OCA" work. The bracket is for when the exits are known at entry; `isSingleGroup` is for when a stop is added after entry.
+
+**Take-profit and stop-loss fallbacks.** If a trade was entered without a bracket, the TP is a separate limit order (closing side, GTC) placed after the entry fills, verified `Submitted` via order status. It is not tied to the position: if the position closes another way first, cancel the TP order, or it will open the opposite position when it fills. A stop is a separate STP order (side opposite the position, stop price in the `price` field; `auxPrice` alone is rejected), confirmed through the reply challenge, showing status `PreSubmitted` rather than `Submitted`. Prefer the `isSingleGroup` OCA group over a bare standalone TP or stop whenever both exits are present. A bare standalone stop is not linked to the TP via OCO: if one fills, cancel the other manually.
+
+**Session.** The session timeout is about 5-6 minutes of inactivity, not midnight; the 20-30 minutes seen is detection lag. The gateway process staying alive does not preserve the session; it is server-side at IBKR. A keep-alive (`ibkr-tickle.service` on hobby-vm) runs `/opt/ibkr-gateway/tickle.py`, which POSTs `/v1/api/tickle` every 60s; on soft expiry it tries one re-auth, then re-checks; on a dead connection it logs that manual browser re-login is needed. Tickle prevents expiry only; it does not revive an expired session. Re-auth is required after midnight, daily, from a desktop browser (iOS Safari fails repeatedly). One session per username; logging into TWS, web, or mobile with the same username kills the gateway session. IBKR maintenance windows can make Client Portal flaky.
+
+**Checker (market data).** `ibkr/check_setup.py <setup.json>` prints trigger / past_target / no_trigger plus exit_price / exit_hit, direction-aware. Same log-scale line math as the Bitunix checker. The IBKR checker counts actual bars from the gateway history, not timestamp hours: the line value at a bar uses the number of bars with open in (anchor2, target], the anchor bar excluded, the target bar included. The history fetch must cover the anchor and escalates its period only when the anchor is outside the fetched window; if even the longest period does not reach the anchor, it errors loudly rather than counting from a truncated history. The gateway has no native 4h interval, so 4h bars are aggregated from 1h bars on the ET session grid (buckets starting 18:00, 22:00, 02:00, 06:00, 10:00, 14:00 ET, computed in America/New_York so daylight savings is handled). The 1d close is the settlement (MES 4:00 PM ET), not the 5:00 PM ET session close. The 1d line rule is enforced in code: a 1d trigger with a line below 4h is refused. The checker emits a `market_close_trigger` flag when a trigger fires on the session-end bar. Data source is the Client Portal Gateway market data (`GET /iserver/marketdata/history` with `outsideRth=true`, conid resolved dynamically via secdef). Yahoo Finance was retired; there is no fallback feed. The gateway history includes the forming bar; the checker filters it out and evaluates only closed bars.
+
+## Safety invariants and kill switch
+
+1. **The setup file is the authorization.** The user defined the trigger, size, price rule, target and exit; the watch executes exactly that, conditional on the trigger. Do not invent trades he did not define, and do not widen a setup's terms.
+2. **Never place a second order for a setup without the user's word.** Retries are not second orders, they are re-attempts after a *failed* placement, gated by the idempotency check. If an order or position already exists, do not place.
+3. **On any placement failure, check pending orders before doing anything else.**
+4. **Report every placed order** (orderId, price, qty, TP) to the Trade Monitor chat. Report every failure with the error, and **stop rather than guessing.**
+5. **IBKR paper until proven.**
+6. **Max 10 concurrent positions per venue** (Bitunix 10, IBKR 10). Enforced in the entry flow (see How the monitor works).
+7. **No daily loss limit and no automatic kill switch.** The kill switch is manual only, see below.
+8. **Blind class + no stop = uncapped downside (accepted Nov 25).** If a position is open with no exchange-side stop and its class goes blind, the close-based exit cannot fire and there is no loss limit on that position. The user accepted this risk while the strategy is being built out; revisit with the kill switch.
+9. **Blindness is loud.** A class whose bar feed is unreachable or stale trades nothing and is reported on every run it stays blind, with the duration. Never silently skip a blind class.
+
+**Kill switch.** Manual only, triggered by the user's words in chat. It closes positions at market, as fast as the venue allows. There is no loss-based trigger for it.
+
+| the user says | Meaning |
+|---|---|
+| `close all` | Close every open position on **both** venues |
+| `close ibkr` | Close every open position on **IBKR** only |
+| `close bitunix` | Close every open position on **Bitunix** only |
+
+After a kill-switch close, the monitor reconciles each closed setup from history on its next run: the position is gone, so it reports the close price and realized P&L and sets `closed_other`. Implementation status: the close-all execution path is not yet built. The semantics above are the spec the build follows.
 
 ## What is deterministic, what is the assistant
 
@@ -85,18 +276,19 @@ The roles the assistant plays, kept separate: the Trade Assistant chat writes se
 ## Repo layout
 
 - `README.md` — this map.
-- `skill.md` — the trading rulebook (the single source of truth).
-- `monitor/` — the deterministic monitor and its tests.
-  - `monitor/monitor.py` — the monitor loop.
-  - `monitor/tests/` — the unit tests.
-  - `monitor/crons/` — the schedule definitions (monitor every 30 min, decorate reminder, ssh-config guard).
-  - `monitor/hidden_files/` — runtime state (gitignored): run logs, the ignore-ibkr flag, the Bitunix defaults.
+- `skill.md` — instructions for the LLM assistant that creates setups (setup schema, creation flow, safety rules). The human-readable spec lives in this README.
+- `execution/` — the deterministic execution engine and its tests.
+  - `execution/monitor.py` — the monitor loop.
+  - `execution/tests/` — the unit tests.
+  - `execution/crons/` — the schedule definitions (monitor every 30 min, decorate reminder, ssh-config guard).
+  - `data/` — runtime state (gitignored except the example setups): local data, never checked in.
+    - `data/setups/bitunix/` and `data/setups/ibkr/` — setup files (active and `completed/`), plus committed `examples/` subdirs showing one setup per entry type.
+    - `data/state/` — run logs, `last-run.json`, the ignore-ibkr flag, the Bitunix defaults, the outbox database.
+    - `data/journal/` — local mirror of the journal host's data dir (assembled by the sync job).
 - `bitunix/` — the Bitunix venue: checker and signer.
   - `bitunix/check_setup.py`, `bitunix/bitunix.py`
-  - `bitunix/setups/` — setup files (gitignored, runtime state).
 - `ibkr/` — the IBKR venue: checker and gateway tickle.
   - `ibkr/check_setup.py`, `ibkr/tickle.py`
-  - `ibkr/setups/` — setup files (gitignored).
 - `docs/` — reference, journal design, and build history.
   - `docs/trading-skill-reference.md`
   - `docs/trading-journal-design-round1.md`, `docs/journal-mockup-b.html`
@@ -110,7 +302,7 @@ The roles the assistant plays, kept separate: the Trade Assistant chat writes se
 - `outbox/` — watcher, digest, publishers, sync.
   - `outbox/db.py` — the outbox SQLite schema (messages + deliveries).
   - `outbox/watcher.py` — reads the monitor handoff, inserts entry/exit rows (plus --backfill).
-  - `outbox/digest.py` — the 20:00 holdings digest, only when positions are open.
+  - `outbox/digest.py` — the 20:00 holdings and waiting digest, when positions are open or setups are waiting (holdings section, then a Waiting section with a full block per waiting setup).
   - `outbox/worker.py` — sends pending deliveries via the publishers.
   - `outbox/publishers.py` — Discord and Telegram behind one interface, off without credentials.
   - `outbox/sync.py` — copies setups, images, the Bitunix defaults, and the outbox mirror to the journal host.
@@ -118,18 +310,19 @@ The roles the assistant plays, kept separate: the Trade Assistant chat writes se
   - `outbox/crons/` — the schedule definitions for the agent VM.
   - `outbox/tests/` — tests for the outbox jobs.
 
-Current state (Dec 6, 2026): the trading core is copied here from the author's local git repo, at repo paths (skill.md, monitor/, bitunix/, ibkr/, docs/) mapped from the live workspace layout, so it runs as-is for anyone who clones this repo into ~/workspace. The journal is built (Direction B, "Review desk"; `journal/` is a read-only stdlib-only web app, `outbox/` holds the watcher, digest, worker, publishers, and sync; 128 tests pass). The outbox jobs run on the agent VM; the journal host and public hostname are still to be settled before the first deploy, and the Discord/Telegram publishers stay off until credentials arrive.
+Current state (Dec 11, 2026): this repo is the source of truth and the live system runs from it. The monitor and outbox jobs run from the clone's code and data (`data/setups/`, `data/state/`), and the trading skill is symlinked from the workspace to `skill.md`. The journal is live at trades.nomsops.com (the author's instance; a mirror uses its own domain, configured on its own journal host) (Direction B, "Review desk"; `journal/` is a read-only stdlib-only web app, `outbox/` holds the watcher, digest, worker, publishers, and sync). Discord publishing is on; Telegram stays off until credentials arrive. 627 tests pass (monitor 486, journal 89, outbox 52).
 
 ## Mirroring this system (for a friend's assistant)
 
 A friend who wants their own copy needs these, and nothing else:
 
-1. **Their own VM, outside their LLM assistant.** A persistent machine that runs crons, holds the state (setup files, run logs, outbox), and survives while the assistant is not in a conversation. The assistant does not run the monitor; the VM does.
-2. **A Bitunix account and API credentials.** Real money, no paper mode, HEDGE position mode. The credentials live on the signer host (which can be the same VM), never in the repo, never in chat. IBKR is out of scope for a mirror; ignore it.
+1. **Their own VM, outside their LLM assistant. This is required, not optional.** A persistent machine that runs crons, holds the state (setup files, run logs, outbox), and signs the trades: the Bitunix signer lives on this VM, holds the API keys, and signs every private request, so without it no Bitunix trade can be placed. It survives while the assistant is not in a conversation. The assistant does not run the monitor; the VM does.
+2. **A Bitunix account and API credentials.** Real money, no paper mode, HEDGE position mode. The credentials live on the VM's signer, never in the repo, never in chat. IBKR is out of scope for a mirror; ignore it.
 3. **This repo.** It holds the journal, the outbox jobs, and (once published) the trading core and the skill. The skill is the rulebook the friend's assistant follows; the monitor and checkers are the deterministic code it runs.
 4. **Their LLM assistant of choice.** Grok, Muse, Claude, or another. It plays the same roles described above: setup writer, glue, triage. It does not need to be the same assistant as anyone else's; the setup file is the shared contract, and any assistant that can write the JSON and run the scripts can operate the system.
 5. **A scheduler.** Cron or the equivalent, running the monitor every 30 minutes and the digest at 20:00. The monitor is a script; the scheduler is what makes it a system.
 6. **Publishing channels, if they want them.** A Discord webhook URL and/or a Telegram bot token plus chat ID, stored as secrets on their VM. Optional; the journal and the monitor work without them.
+7. **The journal, if they want it.** Deploy the journal app on the VM, or another host, and configure their own domain (nginx + DNS on the journal host). Optional; the trading system works without it.
 
 What a mirror does not need: access to the user's VM, the user's exchange accounts, the user's setup files, or the user's journal host. Each copy is fully separate. No one's assistant can touch another person's money or setups, because the credentials and the state live on that person's own VM.
 

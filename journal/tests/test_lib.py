@@ -69,10 +69,10 @@ def main():
             hidden.append(s["id"])
         else:
             shown.append(s["id"])
-    check("five shown", sorted(shown), sorted([
+    check("six shown", sorted(shown), sorted([
         "btc-short-1d-20261130", "btc-short-20261128",
         "ltc-long-entry4557-20261127", "xag-short-20261202",
-        "xrp-short-1d-20261130"]))
+        "xrp-short-1d-20261130", "xrp-short-30m-20261210"]))
     check("twenty hidden", len(hidden), 20)
     check("xrp-long is a test", "xrp-long-tp098-20261126" in hidden, True)
     check("xrp-long margin ~5", round(margins["xrp-long-tp098-20261126"], 2), 4.95)
@@ -111,6 +111,92 @@ def main():
           digest_now.index("Current: 45.2") > digest_now.index("Entry: 44.57"), True)
     check("digest body no current without price",
           "Current:" not in "\n".join(lib.build_digest_body([xag])), True)
+
+    # Waiting section in the digest (Dec 11): a full block per waiting
+    # setup, mirroring the holdings format.
+    check("is_waiting watching", lib.is_waiting_setup({"status": "watching"}), True)
+    check("is_waiting trigger_retry",
+          lib.is_waiting_setup({"status": "trigger_retry"}), True)
+    check("is_waiting in_trade", lib.is_waiting_setup({"status": "in_trade"}), False)
+    check("is_waiting closed", lib.is_waiting_setup({"status": "closed_tp"}), False)
+    w_limit = {"id": "w-limit", "symbol": "BTCUSDT", "direction": "long",
+               "timeframe": "4h", "status": "watching",
+               "limit_price": 40000, "target": 45000,
+               "exit": {"price": 38000, "timeframe": "1d"}}
+    w_line_limit = {"id": "w-line-limit", "symbol": "XRPUSDT",
+                    "direction": "short", "timeframe": "30m",
+                    "status": "watching",
+                    "line_limit": {"anchor1": {"price": 0.8},
+                                   "anchor2": {"price": 0.795}},
+                    "line_limit_price": 0.7832, "target": 0.767}
+    w_price = {"id": "w-price", "symbol": "ETHUSDT", "direction": "long",
+               "timeframe": "4h", "status": "watching",
+               "trigger_price": 3850, "target": 4100,
+               "exit": {"price": 3600, "timeframe": "1d"}}
+    w_price_short = {"id": "w-price-short", "symbol": "SOLUSDT",
+                     "direction": "short", "timeframe": "1h",
+                     "status": "trigger_retry", "trigger_price": 142.3,
+                     "target": 130}
+    w_line = {"id": "w-line", "symbol": "BTCUSDT", "direction": "long",
+              "timeframe": "4h", "status": "watching",
+              "line": {"anchor1": {"price": 40000},
+                       "anchor2": {"price": 42000}},
+              "trigger": "4h close above the line", "target": 45000,
+              "exit": {"price": 38000, "timeframe": "1d"}}
+    w_market = {"id": "w-market", "symbol": "BTCUSDT", "direction": "long",
+                "timeframe": "4h", "status": "watching",
+                "target": 45000, "exit": {"price": 42000, "timeframe": "1d"}}
+    w_line_limit_unplaced = dict(w_line_limit)
+    w_line_limit_unplaced["line_limit_price"] = None
+    check("waiting line limit line",
+          lib.waiting_entry_line(w_line_limit), "Line limit: 0.7832")
+    check("waiting limit line",
+          lib.waiting_entry_line(w_limit), "Limit: 40000")
+    check("waiting price trigger long",
+          lib.waiting_entry_line(w_price), "Trigger: close above 3850")
+    check("waiting price trigger short",
+          lib.waiting_entry_line(w_price_short), "Trigger: close below 142.3")
+    check("waiting line trigger line",
+          lib.waiting_entry_line(w_line), "Trigger: 4h close above the line")
+    check("waiting market no line", lib.waiting_entry_line(w_market), None)
+    check("waiting unplaced line limit no line",
+          lib.waiting_entry_line(w_line_limit_unplaced), None)
+    waiting = [w_limit, w_line_limit, w_price, w_line, w_market]
+    check("waiting-only body exact", lib.build_digest_body([], waiting), [
+        "Waiting", "",
+        "BTC long", "Limit: 40000", "Target: 45000",
+        "Exit: 1d close below 38000", "",
+        "XRP short", "Line limit: 0.7832", "Target: 0.767", "",
+        "ETH long", "Trigger: close above 3850", "Target: 4100",
+        "Exit: 1d close below 3600", "",
+        "BTC long", "Trigger: 4h close above the line", "Target: 45000",
+        "Exit: 1d close below 38000", "",
+        "BTC long", "Target: 45000", "Exit: 1d close below 42000"])
+    check("waiting-only body no holdings header",
+          "Holding at 8:00 PM PT" not in
+          "\n".join(lib.build_digest_body([], waiting)), True)
+    check("holdings-only body no waiting section",
+          "Waiting" not in "\n".join(lib.build_digest_body([xag])), True)
+    check("waiting body no venue",
+          "Bitunix" not in "\n".join(lib.build_digest_body([], waiting)), True)
+    both = lib.build_digest_body([xag], [w_line_limit])
+    check("both body holdings header first", both[0], "Holding at 8:00 PM PT")
+    check("both body waiting after holdings",
+          both.index("Waiting") > both.index("XAG short"), True)
+    check("both body blank line before waiting",
+          both[both.index("Waiting") - 1], "")
+    check("both body has line limit", "Line limit: 0.7832" in both, True)
+    w_price_now = dict(w_price)
+    w_price_now["current_price"] = 3821.5
+    both_now = lib.build_digest_body([xag], [w_price_now])
+    check("waiting body has current",
+          "Current: 3821.5" in "\n".join(both_now), True)
+    check("waiting current under trigger",
+          both_now.index("Current: 3821.5")
+          > both_now.index("Trigger: close above 3850"), True)
+    check("waiting body no current without price",
+          "Current:" not in "\n".join(lib.build_digest_body([], waiting)), True)
+    check("empty digest body", lib.build_digest_body([], []), [])
 
     print("\n%d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0

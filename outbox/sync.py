@@ -32,6 +32,10 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# The repo root (outbox/ lives at the repo root). The local staging dir
+# for the journal payload is <root>/data/journal.
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 from journal import lib
 from outbox import config
 
@@ -74,54 +78,46 @@ def count_setups(setups_dir):
 def sync(setups_dir, outbox_db, host, data_dir, dry_run=False, dest=None,
          defaults_file=None):
     """Sync to the journal host (host:data_dir) or a local dest dir.
-    Returns the sync metadata dict."""
+    Returns the sync metadata dict.
+
+    The payload is assembled into a local staging dir first: dest
+    (testing) or <root>/data/journal (the local mirror of the journal
+    host's data dir). In host mode the staging dir is then rsynced to
+    the host data dir (with --delete), so data/journal/ is a true
+    local mirror of what the journal host holds."""
     n_json, n_img = count_setups(setups_dir)
-    if dest:
-        target = dest
-        setups_target = os.path.join(dest, "setups")
-        db_target = os.path.join(dest, "outbox.db")
-        meta_target = os.path.join(dest, "synced.json")
-        if not dry_run:
-            os.makedirs(setups_target, exist_ok=True)
-        rsync_dest = None
-    else:
-        target = "%s:%s" % (host, data_dir)
-        setups_target = "%s:%s/setups/" % (host, data_dir)
-        db_target = "%s:%s/outbox.db" % (host, data_dir)
-        meta_target = "%s:%s/synced.json" % (host, data_dir)
-        _run(["ssh", host, "mkdir", "-p", data_dir + "/setups"], dry_run)
-        rsync_dest = target
+    stage = dest or os.path.join(ROOT, "data", "journal")
+    setups_stage = os.path.join(stage, "setups")
+    db_stage = os.path.join(stage, "outbox.db")
+    meta_stage = os.path.join(stage, "synced.json")
+    if not dry_run:
+        os.makedirs(setups_stage, exist_ok=True)
+    if dest is None:
+        _run(["ssh", host, "mkdir", "-p", data_dir], dry_run)
 
     # 1. Setup files + images (rsync, one-way, deletes mirror removals).
-    _run(["rsync", "-a", "--delete", setups_dir + "/",
-          setups_target if dest else setups_target], dry_run)
+    _run(["rsync", "-a", "--delete", setups_dir + "/", setups_stage],
+         dry_run)
 
     # 1b. Bitunix defaults, so the journal can resolve leverage/margin.
     if defaults_file and os.path.exists(defaults_file):
-        if dest:
-            if not dry_run:
-                shutil.copyfile(defaults_file,
-                                os.path.join(dest, "bitunix-defaults.json"))
-            print("copy %s -> %s" % (defaults_file, os.path.join(dest, "bitunix-defaults.json")))
-        else:
-            _run(["rsync", "-a", defaults_file,
-                  "%s:%s/bitunix-defaults.json" % (host, data_dir)], dry_run)
+        if not dry_run:
+            shutil.copyfile(defaults_file,
+                            os.path.join(stage, "bitunix-defaults.json"))
+        print("copy %s -> %s" % (defaults_file, os.path.join(stage, "bitunix-defaults.json")))
     else:
         print("no defaults file, skipping")
 
-    # 2. Outbox .db via the backup API, then rsync the temp copy.
+    # 2. Outbox .db via the backup API, then copy into the stage.
     tmp = None
     if os.path.exists(outbox_db):
         fd, tmp = tempfile.mkstemp(prefix="outbox-", suffix=".db")
         os.close(fd)
         if not dry_run:
             backup_sqlite(outbox_db, tmp)
-        if dest:
-            if not dry_run:
-                shutil.copyfile(tmp, db_target)
-            print("copy %s -> %s" % (tmp, db_target))
-        else:
-            _run(["rsync", "-a", tmp, db_target], dry_run)
+        if not dry_run:
+            shutil.copyfile(tmp, db_stage)
+        print("copy %s -> %s" % (tmp, db_stage))
         if tmp and not dry_run:
             os.unlink(tmp)
     else:
@@ -134,24 +130,20 @@ def sync(setups_dir, outbox_db, host, data_dir, dry_run=False, dest=None,
         "images": n_img,
         "outbox": os.path.exists(outbox_db),
     }
-    if dest:
-        if not dry_run:
-            with open(meta_target, "w") as f:
-                json.dump(meta, f, indent=2)
-        print("write %s" % meta_target)
-    else:
-        if not dry_run:
-            with tempfile.NamedTemporaryFile("w", suffix=".json",
-                                            delete=False) as f:
-                json.dump(meta, f, indent=2)
-                tmpmeta = f.name
-            _run(["rsync", "-a", tmpmeta, meta_target], dry_run)
-            os.unlink(tmpmeta)
-    # 4. Fix ownership on the journal host so the journal app (user
-    # `apps`) can read the synced files. rsync -a preserves the source
-    # ownership (root) and modes, which the app cannot read; without
-    # this the journal 502s once a real outbox.db lands.
-    if not dest:
+    if not dry_run:
+        with open(meta_stage, "w") as f:
+            json.dump(meta, f, indent=2)
+    print("write %s" % meta_stage)
+
+    # 4. In host mode, rsync the staged payload to the journal host
+    # (with --delete, so the host mirrors the stage exactly), then fix
+    # ownership so the journal app (user `apps`) can read the synced
+    # files. rsync -a preserves the source ownership (root) and modes,
+    # which the app cannot read; without this the journal 502s once a
+    # real outbox.db lands.
+    if dest is None:
+        _run(["rsync", "-a", "--delete", stage + "/",
+              "%s:%s" % (host, data_dir)], dry_run)
         _run(["ssh", host, "chown", "-R", "apps:apps", data_dir], dry_run)
 
     print("synced: %d setups, %d images, outbox=%s" % (

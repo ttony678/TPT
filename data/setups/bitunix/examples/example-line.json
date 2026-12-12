@@ -1,0 +1,51 @@
+{
+  "anchor_check": {
+    "reason": "EXAMPLE SETUP - anchors are illustrative; run the anchor check before using this as a real trade.",
+    "status": "not_applicable"
+  },
+  "bar_source": "spot",
+  "category": "thesis",
+  "chart_feed": "BITUNIX:BTCUSDT",
+  "chart_symbol": "BTCUSDT",
+  "created": "2026-01-01T00:00:00-08:00",
+  "direction": "long",
+  "entry_attempts": 0,
+  "exit": {
+    "price": 38000,
+    "timeframe": "1d"
+  },
+  "id": "example-line",
+  "instrument_class": "crypto",
+  "last_entry_attempt": null,
+  "last_entry_error": null,
+  "leverage": 5,
+  "line": {
+    "anchor1": {
+      "price": 40000,
+      "time_pt": "2026-01-01 00:00",
+      "time_utc": "2026-01-01 08:00"
+    },
+    "anchor2": {
+      "price": 42000,
+      "time_pt": "2026-01-02 00:00",
+      "time_utc": "2026-01-02 08:00"
+    },
+    "kind": "ray",
+    "log_slope_per_bar": 0.008131694028238675,
+    "scale": "log"
+  },
+  "line_timeframe": "4h",
+  "margin_mode": "CROSS",
+  "max_wait": "2 days",
+  "note": "EXAMPLE SETUP - not a real trade. A line trigger: buy BTCUSDT long on a 4h close above the rising ray (40000 through 42000), target 45000, exit on a 1d close below 38000, no stop. Copy this file to data/setups/bitunix/ and edit the anchors to make a real trade.",
+  "size": 0.001,
+  "size_unit": "BTC",
+  "status": "watching",
+  "stop": "none",
+  "symbol": "BTCUSDT",
+  "target": 45000,
+  "timeframe": "4h",
+  "trigger": "4h close above the line",
+  "venue": "bitunix",
+  "watermarks": {}
+}

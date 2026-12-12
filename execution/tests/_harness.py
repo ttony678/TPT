@@ -43,22 +43,15 @@ import tempfile
 import unittest.mock as mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MONITOR_DIR = os.path.dirname(HERE)
+EXECUTION_DIR = os.path.dirname(HERE)
+ROOT = os.path.dirname(EXECUTION_DIR)
 
 def _checker_path(venue):
     """Path of the venue's checker script, derived from this file's
-    location (never a hard-coded absolute path). Live layout: the goal
-    tests dir -> the workspace connector dir (custom.<venue>/bin/
-    check_setup.py). Clean layout: the repo monitor tests dir -> the
-    repo venue dir (<venue>/check_setup.py). The first that exists
-    wins; the live layout path is returned when neither exists."""
-    live = os.path.join(MONITOR_DIR, "..", "..", "bitunix",
-                        "custom.%s" % venue, "bin", "check_setup.py")
-    clean = os.path.join(MONITOR_DIR, "..", venue, "check_setup.py")
-    for path in (live, clean):
-        if os.path.exists(path):
-            return path
-    return live
+    location (never a hard-coded absolute path). The repo root is the
+    parent of the monitor dir; the checker is
+    <root>/<venue>/check_setup.py."""
+    return os.path.join(ROOT, venue, "check_setup.py")
 
 
 _CHECKER_PATHS = {venue: _checker_path(venue)
@@ -69,7 +62,7 @@ def load_monitor():
     """The one copy of monitor (canonical name, sys.path insert)."""
     if "monitor" in sys.modules:
         return sys.modules["monitor"]
-    sys.path.insert(0, MONITOR_DIR)
+    sys.path.insert(0, EXECUTION_DIR)
     import monitor
     return monitor
 

@@ -1,0 +1,31 @@
+{
+  "anchor_check": {
+    "reason": "EXAMPLE SETUP - no line, no anchors.",
+    "status": "not_applicable"
+  },
+  "category": "reps",
+  "chart_feed": null,
+  "chart_symbol": null,
+  "created": "2026-01-01T00:00:00-08:00",
+  "direction": "long",
+  "entry_attempts": 0,
+  "exit": {
+    "price": 7050,
+    "timeframe": "30m"
+  },
+  "id": "example-market",
+  "instrument_class": "cme_futures",
+  "last_entry_attempt": null,
+  "last_entry_error": null,
+  "max_wait": "48h",
+  "note": "EXAMPLE SETUP - not a real trade. A market entry (no entry field): buy 1 MES long immediately on the user's word, target 7200, exit on a 30m close below 7050, no stop. Copy this file to data/setups/ibkr/ and edit the terms to make a real trade.",
+  "size": 1,
+  "size_unit": "contracts",
+  "status": "watching",
+  "stop": "none",
+  "symbol": "MES",
+  "target": 7200,
+  "timeframe": "1h",
+  "venue": "ibkr",
+  "watermarks": {}
+}

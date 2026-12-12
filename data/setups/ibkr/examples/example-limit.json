@@ -1,0 +1,28 @@
+{
+  "anchor_check": {
+    "reason": "EXAMPLE SETUP - no line, no anchors.",
+    "status": "not_applicable"
+  },
+  "category": "reps",
+  "chart_feed": null,
+  "chart_symbol": null,
+  "created": "2026-01-01T00:00:00-08:00",
+  "direction": "long",
+  "entry_attempts": 0,
+  "id": "example-limit",
+  "instrument_class": "cme_futures",
+  "last_entry_attempt": null,
+  "last_entry_error": null,
+  "limit_price": 7000,
+  "max_wait": "48h",
+  "note": "EXAMPLE SETUP - not a real trade. A plain limit entry: buy 1 MES at 7000 on any touch (wick included), target 7200, no stop, no exit. Copy this file to data/setups/ibkr/ and edit the prices to make a real trade.",
+  "size": 1,
+  "size_unit": "contracts",
+  "status": "watching",
+  "stop": "none",
+  "symbol": "MES",
+  "target": 7200,
+  "timeframe": "1h",
+  "venue": "ibkr",
+  "watermarks": {}
+}

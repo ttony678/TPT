@@ -25,14 +25,14 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _harness import (FakeBroker, MONITOR_DIR, RecordingSigner,  # noqa: E402
+from _harness import (FakeBroker, EXECUTION_DIR, RecordingSigner,  # noqa: E402
                       bitunix_broker, load_monitor)
 import test_entry_refactor as ter  # noqa: E402
 
 monitor = load_monitor()
 import place  # noqa: E402  (bin/place.py; bin/ on sys.path via monitor)
 
-PLACE = os.path.join(MONITOR_DIR, "place.py")
+PLACE = os.path.join(EXECUTION_DIR, "place.py")
 NOW = "2026-12-09T05:00:00-08:00"
 
 CATCH_ALL = {

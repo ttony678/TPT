@@ -26,7 +26,7 @@ import types
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _harness import MONITOR_DIR, _CHECKER_PATHS, load_checker, run_checker
+from _harness import EXECUTION_DIR, _CHECKER_PATHS, load_checker, run_checker
 
 BITUNIX = load_checker("bitunix")
 IBKR = load_checker("ibkr")
@@ -332,7 +332,7 @@ class TestCheckerSubprocess(unittest.TestCase):
         self.assertIn("never both", out["reason"])
 
     def test_checkers_import_the_shared_instrument_module(self):
-        lib = os.path.join(MONITOR_DIR, "..", "lib", "instrument.py")
+        lib = os.path.join(EXECUTION_DIR, "..", "lib", "instrument.py")
         for venue in ("bitunix", "ibkr"):
             code = ("import runpy,sys; sys.argv=['x']; "
                     "g=runpy.run_path(%r); "

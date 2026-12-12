@@ -1,0 +1,48 @@
+{
+  "anchor_check": {
+    "reason": "EXAMPLE SETUP - anchors are illustrative; run the anchor check before using this as a real trade.",
+    "status": "not_applicable"
+  },
+  "category": "thesis",
+  "chart_feed": null,
+  "chart_symbol": null,
+  "created": "2026-01-01T00:00:00-08:00",
+  "direction": "long",
+  "entry_attempts": 0,
+  "exit": {
+    "price": 6950,
+    "timeframe": "30m"
+  },
+  "id": "example-line",
+  "instrument_class": "cme_futures",
+  "last_entry_attempt": null,
+  "last_entry_error": null,
+  "line": {
+    "anchor1": {
+      "price": 7000,
+      "time_pt": "2026-01-05 06:30",
+      "time_utc": "2026-01-05 14:30"
+    },
+    "anchor2": {
+      "price": 7100,
+      "time_pt": "2026-01-05 12:30",
+      "time_utc": "2026-01-05 20:30"
+    },
+    "kind": "ray",
+    "log_slope_per_bar": 0.0023641058319927304,
+    "scale": "log"
+  },
+  "line_timeframe": "1h",
+  "max_wait": "48h",
+  "note": "EXAMPLE SETUP - not a real trade. A line trigger: buy 1 MES long on a 1h close above the rising ray (7000 through 7100), target 7200, exit on a 30m close below 6950, no stop. Above-1h triggers are Bitunix-only; this example uses 1h. Copy this file to data/setups/ibkr/ and edit the anchors to make a real trade.",
+  "size": 1,
+  "size_unit": "contracts",
+  "status": "watching",
+  "stop": "none",
+  "symbol": "MES",
+  "target": 7200,
+  "timeframe": "1h",
+  "trigger": "1h close above the line",
+  "venue": "ibkr",
+  "watermarks": {}
+}

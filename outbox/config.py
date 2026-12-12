@@ -1,6 +1,7 @@
 """Outbox configuration: paths and settings, env-overridable.
 
-Defaults point at the live workspace layout (the agent VM). The journal
+Defaults point at the clone's data/ dir (the repo root, derived from
+this file's location: outbox/ lives at the repo root). The journal
 host and data dir are the deploy-time choices; they are env-overridable
 and flagged as open decisions until the hostname and deploy pipeline are
 settled. No secrets live here; publisher credentials come from the
@@ -9,34 +10,27 @@ environment (or a credentials file outside the repo) and are never logged.
 
 import os
 
-WORKSPACE = os.path.expanduser("~/workspace")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # The monitor handoff the watcher reads after each run.
 HANDOFF_PATH = os.environ.get(
     "TPT_HANDOFF",
-    os.path.join(WORKSPACE,
-                 "goals/trading-setup-monitoring-and-paper-trading",
-                 "hidden_files/last-run.json"))
+    os.path.join(ROOT, "data", "state", "last-run.json"))
 
-# The outbox SQLite file on the agent VM (runtime state, gitignored).
+# The outbox SQLite file (runtime state, gitignored).
 OUTBOX_DB = os.environ.get(
     "TPT_OUTBOX_DB",
-    os.path.join(WORKSPACE,
-                 "goals/trading-setup-monitoring-and-paper-trading",
-                 "hidden_files/outbox.db"))
+    os.path.join(ROOT, "data", "state", "outbox.db"))
 
-# Bitunix setup files (active and completed) on the agent VM.
+# Bitunix setup files (active and completed).
 BITUNIX_SETUPS_DIR = os.environ.get(
     "TPT_BITUNIX_SETUPS",
-    os.path.join(WORKSPACE,
-                 "custom-connectors/custom.bitunix/setups"))
+    os.path.join(ROOT, "data", "setups", "bitunix"))
 
 # Global Bitunix leverage defaults (for the margin / test-trade rule).
 BITUNIX_DEFAULTS = os.environ.get(
     "TPT_BITUNIX_DEFAULTS",
-    os.path.join(WORKSPACE,
-                 "goals/trading-setup-monitoring-and-paper-trading",
-                 "hidden_files/bitunix-defaults.json"))
+    os.path.join(ROOT, "data", "state", "bitunix-defaults.json"))
 
 # Channels to publish to. Empty by default: publishers stay OFF until
 # credentials arrive (Discord webhook URL, Telegram bot token + chat ID).

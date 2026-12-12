@@ -120,9 +120,7 @@ from zoneinfo import ZoneInfo
 def _instrument_lib_dir():
     """The shared lib/ dir holding instrument.py, derived from this
     file's own location (never a hard-coded absolute path). Live
-    layout: <workspace>/bitunix/bin ->
-    <workspace>/monitor/lib.
-    Clean (TPT) layout: <root>/bitunix -> <root>/lib."""
+    layout (clone): <root>/bitunix -> <root>/lib."""
     here = os.path.dirname(os.path.abspath(__file__))
     workspace = os.path.dirname(os.path.dirname(os.path.dirname(here)))
     for cand in (os.path.join(workspace, "goals",

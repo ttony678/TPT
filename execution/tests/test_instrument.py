@@ -22,9 +22,9 @@ import unittest
 import unittest.mock as mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _harness import MONITOR_DIR, _CHECKER_PATHS, load_checker, load_monitor, make_ctx
+from _harness import EXECUTION_DIR, _CHECKER_PATHS, load_checker, load_monitor, make_ctx
 
-sys.path.insert(0, os.path.join(MONITOR_DIR, "..", "lib"))
+sys.path.insert(0, os.path.join(EXECUTION_DIR, "..", "lib"))
 import instrument  # noqa: E402
 
 BITUNIX = load_checker("bitunix")

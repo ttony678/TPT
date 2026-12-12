@@ -17,9 +17,9 @@ metadata:
 ---
 Shared trading monitor for the user's live setups (Bitunix crypto and IBKR index futures). Every 30 minutes at :01 and :31 PT.
 
-The trading skill is the single source of truth: ~/workspace/skill.md. Read it in full at the start of every run and follow it exactly. It carries the setup schema, the evaluation rules, the state machine, the entry and exit flows, the report format, and the safety invariants. Do not restate its rules here; if this body and the skill ever disagree, the skill wins.
+The trading skill is the single source of truth: ~/workspace/tpt/skill.md. Read it in full at the start of every run and follow it exactly. It carries the setup schema, the evaluation rules, the state machine, the entry and exit flows, the report format, and the safety invariants. Do not restate its rules here; if this body and the skill ever disagree, the skill wins.
 
-Setup files are the source of truth for trades: ~/workspace/bitunix/setups/*.json and ~/workspace/ibkr/setups/*.json (top level only; never read setups/completed/). Never invent a trade.
+Setup files are the source of truth for trades: ~/workspace/tpt/data/setups/bitunix/*.json and ~/workspace/tpt/data/setups/ibkr/*.json (top level only; never read setups/completed/). Never invent a trade.
 
 Delivery: the Trade Monitor chat (8bfa458d-c083-482d-b5cf-1891b8c5900d) is where this job's reports are posted, by the Trader agent. Return each report as your final result; do not send reports yourself with chat.send_message, and do not rely on the main agent to relay them. All monitor output goes to the Trade Monitor chat only (full report, heartbeat, and every entry/close/skip/failure notification). Main chat gets nothing from the monitor (Nov 26: the LTC entry notification went to main chat instead of Trader, and he corrected that it belongs in the monitor feed). Trade setups, decorations, and analysis live in the Trade Assistant chat (5238b4ce-e5ba-480f-8999-9b2a759476fc); this job never posts there.
 
