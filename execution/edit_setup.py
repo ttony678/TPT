@@ -220,6 +220,17 @@ def _edit_setup_locked(path, sets, unsets, now, dry_run, venue_mock,
                         for e in post_errors), ctx)
     if pre_errors and not post_errors:
         out["notes"].append("edit repaired an invalid setup file")
+    # Batch C item 8: seed exit/trigger watermarks on the edited
+    # setup so a new close-based level applies only to bars closing
+    # after this edit, never to a bar that already closed. Seeded
+    # on new_setup, so every save path below (TP/SL move, resting
+    # pending_op, plain file edit) persists it with the level.
+    try:
+        out["notes"].extend(edit_ops.seed_edit_watermarks(
+            setup, new_setup, roots, now))
+    except edit_ops.EditRefused as e:
+        out["pending_op"] = setup.get("pending_op")
+        return finish(1, "refused", str(e), ctx)
     status = setup.get("status")
     venue = setup.get("venue")
     tpsl_changed = bool(roots & {"target", "stop"}) and (
@@ -313,6 +324,11 @@ def _edit_setup_locked(path, sets, unsets, now, dry_run, venue_mock,
         out["notes"].append(
             "exit edit applies only to bars closing after the change "
             "(watermark semantics)")
+    if roots & {"line", "trigger_price"} \
+            and status in ("watching", "trigger_retry"):
+        out["notes"].append(
+            "trigger edit applies only to bars closing after the "
+            "change (watermark semantics)")
     if roots & {"line", "line_limit"}:
         out["notes"].append(
             "line edit shape-validated only; the pairing guard "

@@ -90,6 +90,7 @@ sys.path.insert(0, os.path.join(
 import instrument  # noqa: E402
 import broker  # noqa: E402
 import entry  # noqa: E402
+import placement  # noqa: E402  (lib/placement.py, cap counting)
 import venue as venue_api  # noqa: E402  (lib/venue.py; aliased: `venue` is a common local name here)
 import setup as store  # noqa: E402  (lib/setup.py, Store + Setup; aliased: `setup` is the setup dict)
 import checker as checker_runner  # noqa: E402  (lib/checker.py; aliased: `checker` is a path)
@@ -181,10 +182,12 @@ class RunContext:
         self.dry_run_actions = []   # actions the script WOULD take (dry-run)
         self.log_lines = []         # run log lines
         self.in_trade_count = {"ibkr": 0, "bitunix": 0}
-        # Setup ids already counted as transitions into in_trade this
-        # run (audit item 10); baseline in-trade setups are counted by
-        # the pre-pass and are not added here.
+        # Setup ids holding a cap slot this run (audit item 10;
+        # Batch C item 9: resting orders hold slots too). The
+        # baseline pre-pass seeds it with every setup already
+        # holding a slot; transitions claim exactly once.
         self.cap_counted_setup_ids = set()
+        self.account_is_paper = None  # IBKR paper flag, once resolved
         self.checker_cache = {}     # setup path -> checker output (probe reuse)
         self.watching_count = 0
         self.in_trade_total = 0
@@ -269,13 +272,61 @@ _BROKER_MOCK = None
 
 # --- Setup processing ------------------------------------------------------
 
-def process_setup(ctx, setup, path):
-    """Handle one setup file (§4 per-setup order): the dispatcher. Returns
-    the new status. Raises SetupError for a per-setup error (the file is
-    left unchanged). The monitor decides WHEN; the components do the
-    work: Position expires a setup past max_wait (W7) and manages an
-    in-trade one (W6, exits via Exit); Entry watches a waiting one and
-    places through Placement (W2-W5)."""
+def _lifecycle_fill(ctx, setup):
+    """Order-lifecycle fill detection only, no bar evaluation
+    (Batch C items 7 and 10): a resting plain/line limit's fill is
+    read from the venue order API, which blindness (stale bars) and
+    an unalignable pending_op do not block. No placement, no move,
+    no trigger evaluation. The checker runs lazily only on a fill,
+    to seed the exit watermark; its failure degrades to the stored
+    limit price inside check_order_fill (the checker-error fill
+    backstop). Returns the setup's status after detection."""
+    strategy = entry.entry_for(setup)
+    if isinstance(strategy, entry.PlainLimitEntry) \
+            and setup.get("order_id"):
+        return strategy.detect_fill(ctx, setup, None)
+    if isinstance(strategy, entry.LineLimitEntry) \
+            and setup.get("order_id"):
+        return placement.check_order_fill(
+            ctx, setup, setup["order_id"], "line-limit",
+            lambda: checker_runner.run_checker_cached(
+                ctx, setup["id"]))
+    return setup.get("status")
+
+
+def process_setup(ctx, setup, path, blind=False):
+    """Handle one setup file (§4 per-setup order): the dispatcher.
+    Returns the new status. Raises SetupError for a per-setup error
+    (the file is left unchanged). The monitor decides WHEN; the
+    components do the work: Position expires a setup past max_wait
+    (W7) and manages an in-trade one (W6, exits via Exit); Entry
+    watches a waiting one and places through Placement (W2-W5).
+
+    `blind` (Batch C item 10): the venue order API is reachable but
+    this setup's timeframe bars are stale. Bar evaluation is
+    skipped (no trigger, no exit, no placement or move priced off
+    bars); order lifecycle still runs (expiry, pending_op repair,
+    fill detection).
+
+    A setup reaching a terminal status frees its cap slot for a
+    later setup in the same run (Batch C item 9: resting orders
+    hold slots, so expiry/cancel frees one exactly like a close)."""
+    counted_before = placement.cap_counted(setup)
+    new_status = _process_setup(ctx, setup, path, blind=blind)
+    if new_status in store.TERMINAL_STATUSES:
+        if not placement.release_cap_slot(ctx, setup) \
+                and counted_before:
+            # Counted by the baseline predicate but not seeded in
+            # the per-run set (a direct process_setup call): free
+            # the slot the old in-trade close path freed.
+            venue = setup.get("venue")
+            if venue in ctx.in_trade_count:
+                ctx.in_trade_count[venue] = max(
+                    0, ctx.in_trade_count[venue] - 1)
+    return new_status
+
+
+def _process_setup(ctx, setup, path, blind=False):
     sid = setup.get("id") or os.path.basename(path).replace(".json", "")
     setup["id"] = sid
     venue = setup.get("venue")
@@ -297,26 +348,62 @@ def process_setup(ctx, setup, path):
     # Write-ahead intent repair (Dec 11, edit CLI): a pending_op left
     # by an interrupted multi-step venue operation (TP/SL move, limit
     # move, resting-entry re-place) converges before normal
-    # processing. Unalignable intent raises SetupError (NEEDS AGENT,
-    # pending_op left in place); repair notes ride main_notes and the
-    # run log, never the report format.
+    # processing. Repair notes ride main_notes and the run log,
+    # never the report format.
+    #
+    # Batch C item 7: unalignable intent flags NEEDS AGENT loudly
+    # but does NOT abort the setup. Ambiguous TP/SL state must never
+    # block the protection paths: exit evaluation and close
+    # reconciliation still run this run for an in-trade setup, and
+    # fill detection still runs for a resting order. What repair
+    # failure does block is new entry action (placing or moving an
+    # order while intent is unalignable).
+    repair_failed = False
     if setup.get("pending_op") is not None:
-        override = edit_ops.repair_pending_op(ctx, setup)
-        if override is not None:
-            return override
+        try:
+            override = edit_ops.repair_pending_op(ctx, setup)
+        except (SetupError, RuntimeError, OSError) as e:
+            repair_failed = True
+            ctx.error(sid, "pending_op repair failed",
+                      "%s (NEEDS AGENT); protection paths still run"
+                      % str(e)[:300])
+            ctx.main_notes.append(
+                "%s pending_op repair failed; NEEDS AGENT, "
+                "protection paths still run" % sid)
+            # Filled-first repair records the fill and marks the
+            # setup in_trade before raising, so management below
+            # sees the position it must protect.
+            status = setup.get("status")
+        else:
+            if override is not None:
+                return override
+            status = setup.get("status")
     if status in store.TERMINAL_STATUSES:
+        if repair_failed:
+            setup.pop("pending_op", None)
         return status
     if status == "in_trade":
+        if blind:
+            # No bar evaluation blind: the run loop lists blind
+            # in-trade setups LIVE (unverified) and does not call
+            # here; a direct call likewise manages nothing.
+            return "in_trade"
         new_status = position_mgr.manage(ctx, setup)
-        # A setup that closes this run frees its cap slot (the baseline
-        # pre-pass already counted it); a setup that stays in trade keeps
-        # its slot. Do not re-count here.
-        if new_status != "in_trade":
-            ctx.in_trade_count[venue] -= 1
+        if new_status in store.TERMINAL_STATUSES:
+            # The position is closed; any unalignable intent is
+            # moot. Close classification already compared the fill
+            # against the file levels that actually rested.
+            setup.pop("pending_op", None)
         return new_status
-    # watching / trigger_retry: route through the Entry (Dec 10). Close
-    # triggers (line/price/market) run the checker here, as before;
-    # limit entries do not (the line limit runs it inside its Entry).
+    # watching / trigger_retry.
+    if blind or repair_failed:
+        # Order lifecycle only (Batch C items 7 and 10): expiry ran
+        # above; fill detection runs here. No trigger evaluation,
+        # no placement, no move.
+        return _lifecycle_fill(ctx, setup)
+    # Route through the Entry (Dec 10). Close triggers
+    # (line/price/market) run the checker here, as before; limit
+    # entries do not (the line limit runs it inside its Entry).
     strategy = entry.entry_for(setup)
     checker_out = None
     if isinstance(strategy, entry.TriggerEntry):
@@ -464,9 +551,12 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         for path in setup_files.get(venue) or []:
             all_paths.append((venue, path))
     all_paths.sort(key=lambda vp: os.path.basename(vp[1]))
-    # Cap baseline: count positions already open at run start, per venue.
-    # Entries this run increment the count, closes decrement it, so a slot
-    # freed by a close earlier in the loop is usable by a later entry.
+    # Cap baseline: count setups already holding a cap slot at run
+    # start, per venue (Batch C item 9: in trade, or a placed
+    # resting entry order, or partial exposure). Entries and limit
+    # placements this run claim slots exactly once
+    # (placement.count_cap_transition), terminal transitions free
+    # them, so a slot freed earlier in the loop is usable later.
     # Heartbeat baseline: count watching / in_trade setups at run start
     # (from the files' statuses, not from what this run evaluates — a setup
     # skipped because its venue is down/blind is still watching).
@@ -480,11 +570,16 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
             # Cap/heartbeat baseline is a state scan: an invalid
             # in-trade setup still holds its cap slot. Read raw;
             # the setup loop validates and flags it.
-            st = store.load_setup(path, validate=False).get("status")
+            raw = store.load_setup(path, validate=False)
         except (OSError, ValueError, SetupError):
             continue
-        if st == "in_trade":
+        st = raw.get("status")
+        if placement.cap_counted(raw):
             ctx.in_trade_count[venue] += 1
+            ctx.cap_counted_setup_ids.add(
+                (venue, raw.get("id")
+                 or os.path.basename(path)[:-5]))
+        if st == "in_trade":
             ctx.in_trade_total += 1
         elif st in ("watching", "trigger_retry"):
             ctx.watching_count += 1
@@ -492,17 +587,27 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
     # (status + "since" time); the detail stays in the run log. A paused
     # venue shows "paused" in the health line (intentional, not a failure).
     for venue, path in all_paths:
-        # Skip a setup whose venue/timeframe is down or blind: never
-        # treat "cannot fetch" as a close, a trigger, or a no-trigger
-        # (§4 run order). Blindness is per timeframe (audit item 12):
-        # a stale 30m feed blocks 30m setups only, while fresh 1h
-        # setups on the same venue still process. Offline/expired/
-        # paused block the whole venue. A paused venue is skipped
-        # silently (its positions are the user's, not the report's).
+        # Skip bar evaluation for a setup whose venue/timeframe is
+        # down or blind: never treat "cannot fetch" as a close, a
+        # trigger, or a no-trigger (§4 run order). Blindness is per
+        # timeframe (audit item 12): a stale 30m feed blocks 30m
+        # setups only, while fresh 1h setups on the same venue still
+        # process. Offline/expired/paused block the whole venue. A
+        # paused venue is skipped silently (its positions are the
+        # user's, not the report's).
+        #
+        # Batch C item 10: blindness is stale BARS with a reachable
+        # order API, so it skips bar evaluation only. A valid blind
+        # setup still runs order lifecycle (max-wait expiry,
+        # pending_op repair, fill detection) via process_setup
+        # (blind=True); it reports exactly as a blocked setup did
+        # (health line loud every run, in-trade LIVE unverified,
+        # still-watching omitted) unless lifecycle transitions it.
         # A blocked venue/timeframe's IN-TRADE setups are still listed
         # as LIVE (unverified) — the position exists, it just cannot
         # be verified this run (Bug 3, Nov 26). Blocked watching
         # setups stay omitted (they are not positions).
+        blind = False
         vs = ctx.venues.get(venue)
         if vs is not None and vs.status != "ok":
             try:
@@ -513,6 +618,7 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
                 # An invalid setup is flagged even while its venue is
                 # blocked (audit item 6): blindness must not hide a
                 # file that will never trade. Paused stays silent.
+                _errors = []
                 if vs.status in ("offline", "expired", "blind") and _st:
                     _errors = store.validate_setup(_st)
                     if _errors:
@@ -521,17 +627,30 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
                             or os.path.basename(path)[:-5],
                             "setup file unreadable",
                             str(store.SetupValidationError(_errors))[:300])
-                if vs.status in ("offline", "expired", "blind") \
-                        and _st.get("status") == "in_trade":
-                    report.collect_unverified_live(ctx, _st, venue, path)
-                if vs.status == "blind" and vs.stale_timeframes:
-                    ctx.log("%s: skipped (venue %s blind; stale timeframe %s)"
+                if vs.status == "blind" and not _errors and _st.get(
+                        "status") in ("watching", "trigger_retry",
+                                      "in_trade"):
+                    blind = True
+                    ctx.log("%s: bar evaluation skipped (venue %s "
+                            "blind; stale timeframe %s); order "
+                            "lifecycle still runs"
                             % (os.path.basename(path), venue,
                                _st.get("timeframe") or "unknown"))
                 else:
-                    ctx.log("%s: skipped (venue %s %s)"
-                            % (os.path.basename(path), venue, vs.status))
-                continue
+                    if vs.status in ("offline", "expired", "blind") \
+                            and _st.get("status") == "in_trade":
+                        report.collect_unverified_live(
+                            ctx, _st, venue, path)
+                    if vs.status == "blind" and vs.stale_timeframes:
+                        ctx.log("%s: skipped (venue %s blind; stale "
+                                "timeframe %s)"
+                                % (os.path.basename(path), venue,
+                                   _st.get("timeframe") or "unknown"))
+                    else:
+                        ctx.log("%s: skipped (venue %s %s)"
+                                % (os.path.basename(path), venue,
+                                   vs.status))
+                    continue
         try:
             setup = store.load_setup(path)
         except (OSError, ValueError, SetupError) as e:
@@ -543,7 +662,7 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         old_status = setup.get("status")
         had_pending_op = setup.get("pending_op") is not None
         try:
-            new_status = process_setup(ctx, setup, path)
+            new_status = process_setup(ctx, setup, path, blind=blind)
         except (SetupError, instrument.InstrumentError) as e:
             # A setup no instrument resolves for (unknown venue,
             # non-CME IBKR symbol) stops that setup only, exactly as a
@@ -580,10 +699,17 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         # with its condition, unless it already has an ERROR item this
         # run); a setup that entered this run renders as a LIVE block on
         # the entry run (unrealized 0.0; the next run reads the real one).
-        if new_status == "watching":
+        # A blind setup that is still watching stays omitted, as a
+        # blocked watching setup always was; a blind in-trade setup
+        # still lists LIVE (unverified). Lifecycle transitions
+        # (entered, terminal) report normally.
+        if new_status == "watching" and not blind:
             report.collect_waiting(ctx, setup, venue, path)
         if new_status == "in_trade" and old_status != "in_trade":
             report.collect_entered(ctx, setup, venue, path)
+        elif blind and new_status == "in_trade" \
+                and old_status == "in_trade":
+            report.collect_unverified_live(ctx, setup, venue, path)
         # Terminal: move the file to completed/ (after reporting).
         if new_status in store.TERMINAL_STATUSES and new_status != old_status:
             if dry_run:

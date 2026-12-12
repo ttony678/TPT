@@ -88,10 +88,11 @@ CREATION_ENTRY_TYPES = ("limit", "line_limit")
 LOCK_TIMEOUT_SECONDS = 120.0
 
 
-def _count_in_trade(setup_path):
-    """In-trade setups next to this one (the venue's setups dir, top
-    level only): the position-cap baseline, as the monitor counts it at
-    run start."""
+def _count_cap_slots(setup_path):
+    """Cap slots held next to this setup (the venue's setups dir,
+    top level only): in-trade setups plus resting entry orders
+    (Batch C item 9), the position-cap baseline as the monitor
+    counts it at run start."""
     d = os.path.dirname(os.path.abspath(setup_path))
     n = 0
     for name in sorted(os.listdir(d)):
@@ -99,13 +100,15 @@ def _count_in_trade(setup_path):
             continue
         try:
             # Cap baseline state scan: read raw, as the monitor does.
-            if store.load_setup(os.path.join(d, name),
-                                validate=False).get("status") \
-                    == "in_trade":
+            if placement.cap_counted(store.load_setup(
+                    os.path.join(d, name), validate=False)):
                 n += 1
         except (OSError, ValueError, store.SetupError):
             continue
     return n
+
+
+_count_in_trade = _count_cap_slots
 
 
 def place_setup(path, now=None, dry_run=False, checker_mock=None,
@@ -212,7 +215,7 @@ def _place_setup_locked(path, now, dry_run, checker_mock, venue_mock,
         bitunix_defaults_file or monitor.BITUNIX_DEFAULTS_FILE)
     ctx.venues = {v: health.VenueStatus(instrument.venue_label(v))
                   for v in ("ibkr", "bitunix")}
-    ctx.in_trade_count[venue] = _count_in_trade(path)
+    ctx.in_trade_count[venue] = _count_cap_slots(path)
     try:
         checker_out = checker_runner.run_checker_cached(ctx, sid)
         if etype == "line_limit":

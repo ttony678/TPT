@@ -425,6 +425,18 @@ def watermark_status(setup, timeframe, newest_open_utc):
     }
 
 
+def trigger_already_evaluated(setup, timeframe, newest_open_utc):
+    """True when the stored trigger watermark already sits on the
+    newest closed bar: that bar was evaluated (entry placed, or an
+    edit seeded the watermark past it, Batch C item 8), so the
+    trigger must not fire or past-target on it again. The next bar
+    close evaluates normally. Normal retries are unaffected: the
+    watermark advances only on entry/market-close consumption or
+    an edit seed, never on no_trigger or a guard refusal."""
+    return watermark_status(
+        setup, timeframe, newest_open_utc)["status"] == "same"
+
+
 def creation_bar(setup, bars, tf_secs):
     """The bar most recent when the setup was created (option a, Nov 26).
 
@@ -1062,6 +1074,11 @@ def evaluate_entry(config, bars, now_price, now):
             first_triggering_candidate(
                 candidates, config.direction, config.target, price_level,
                 chronological_bars)
+        if trigger_already_evaluated(
+                config.setup, config.timeframe, last_closed_start):
+            status = "no_trigger"
+            eval_open, eval_close = last_closed_start, close
+            level_value = config.trigger_price
         gap = eval_close - level_value
         # The evaluated bar is the trigger bar for the report Bar line
         # (and for the output's close/closed_bar_utc, which the monitor
@@ -1105,6 +1122,13 @@ def evaluate_entry(config, bars, now_price, now):
     status, eval_open, eval_close, line_value = first_triggering_candidate(
         candidates, config.direction, config.target, line_level,
         chronological_bars)
+    if trigger_already_evaluated(
+            config.setup, config.timeframe, last_closed_start):
+        status = "no_trigger"
+        eval_open, eval_close = last_closed_start, close
+        line_value = line_level.value_at(
+            {"open_utc": eval_open, "close": eval_close},
+            chronological_bars)
     gap = eval_close - line_value
     entry_ctx["trigger_close_dt"] = _GRID.bar_close(
         eval_open, config.timeframe)

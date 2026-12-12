@@ -567,6 +567,15 @@ def watermark_status(setup, timeframe, newest_open_utc):
     }
 
 
+def trigger_already_evaluated(setup, timeframe, newest_open_utc):
+    """True when the stored trigger watermark already sits on the
+    newest closed bar (entry placed, or an edit seeded it past
+    that bar, Batch C item 8): the trigger must not fire or
+    past-target on it again. Mirrors the Bitunix checker."""
+    return watermark_status(
+        setup, timeframe, newest_open_utc)["status"] == "same"
+
+
 def creation_bar_ibkr(setup, bars, bar_secs):
     """The bar most recent when the setup was created (option a, Nov 26).
 
@@ -1254,6 +1263,9 @@ def main():
                 status = "trigger"
             else:
                 status = "no_trigger"
+        if trigger_already_evaluated(setup, timeframe,
+                                     last_closed_start):
+            status = "no_trigger"
         out["status"] = status
         # Market-close flag (Nov 25, skill §4 entry flow step 3):
         # if the triggering bar's close coincides with the market
@@ -1417,6 +1429,9 @@ def main():
                 status = "trigger"
             else:
                 status = "no_trigger"
+        if trigger_already_evaluated(setup, timeframe,
+                                     last_closed_start):
+            status = "no_trigger"
         out["status"] = status
         if status == "trigger" and trigger_close_dt is not None:
             close_et = trigger_close_dt.astimezone(ET)

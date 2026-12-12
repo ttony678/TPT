@@ -224,6 +224,18 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
                     accounts = client.ibkr_gateway("GET", "/iserver/accounts")
                     acct_id, is_paper = store.ibkr_account_from_response(accounts)
                     vs.detail = "account %s, paper=%s" % (acct_id, is_paper)
+                    if is_paper is not True:
+                        # Paper-only enforcement (Batch C item 11):
+                        # a live-account gateway login blocks the
+                        # whole venue loudly (health line + log),
+                        # never a quiet detail string. Broker
+                        # ensure_account refuses independently.
+                        vs.status = "offline"
+                        vs.detail = (
+                            "IBKR account %s is NOT a paper account "
+                            "(isPaper=%r); IBKR is paper-only until "
+                            "proven, venue blocked (NEEDS AGENT)"
+                            % (acct_id, is_paper))
                 else:
                     client.bitunix_signer(
                         "GET", "/api/v1/futures/account",

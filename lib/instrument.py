@@ -531,6 +531,20 @@ class Instrument:
     def checker_path(cls):
         return _checker_path(cls.venue)
 
+    def newest_closed_bar_open(self, instant, timeframe):
+        """Open of the newest bar on this grid that has closed by
+        `instant`. The forming bar's open is current_bar_open; when
+        that bar has not closed yet, the newest closed bar is the
+        one containing the instant just before it opened. Used to
+        seed edit watermarks (Batch C item 8): an edited level
+        applies only to bars closing after the edit, so the
+        watermark sits on the last bar that closed before it."""
+        current = self.current_bar_open(instant, timeframe)
+        if self.bar_close(current, timeframe) <= instant:
+            return current
+        return self.current_bar_open(
+            current - dt.timedelta(seconds=1), timeframe)
+
 
 class CryptoInstrument(Instrument):
     """Bitunix crypto: 24/7 on a fixed UTC grid, bars from spot (default)
