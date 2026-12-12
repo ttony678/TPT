@@ -344,3 +344,33 @@ None of these appear in this repo, in chat, or in logs. The journal app holds no
 - Not IBKR. The IBKR side exists in the core and is paused; a mirror ignores it.
 - Not a place to edit trades. The journal is read-only; trades are managed in chat.
 - Not a scale-in system yet. Same-direction adds (averaging down / adding on) are refused until designed: one live setup per venue, symbol, and direction, regardless of size. The opposite direction on the same symbol is a separate hedge-mode position and is supported.
+
+## Known limitations
+
+Collected in one place so they are findable without reading the whole spec. Each entry states the consequence; the mechanics live in the sections referenced.
+
+**Trading scope**
+
+- **No scale-in.** Same-direction adds (averaging down / adding on) are refused until designed (see What this system is not). One live setup per venue, symbol, and direction; the opposite direction is a separate hedge-mode position and works.
+- **One entry type per setup.** A setup carries exactly one of line trigger, price trigger, limit, or line limit. A sequential pipeline (for example, close over a trend line, then a line limit on the same line) is not built; the entry abstraction is composable so it can be added without redesign.
+- **No indicator levels yet.** Trigger and exit levels come from a fixed price or a trend line. An indicator level (for example, close crossing a 50-period SMA) is a future level source behind the same interface (see Checkers); building it also needs fetch sizing for the indicator period and a fail-closed rule for insufficient history.
+- **No equities or options.** The instrument dispatch can host them (see Venues in depth), but no equities or options instrument, checker path, or order flow is built.
+- **Above-1h close triggers are Bitunix-only.** How 4h and larger bars align to the chart is unsolved for IBKR futures and stocks, so 4H/1D/1W close triggers are refused there; 30m and 1H triggers work on every venue.
+- **1d futures triggers are manual-entry.** The settlement-close exception is gated off in the checker pending a live test, so a 1d IBKR trigger notifies for manual entry instead of placing. 1w futures triggers are out of scope.
+
+**Risk controls**
+
+- **No daily loss limit and no automatic kill switch.** The kill switch is manual only, on the user's word, and the close-all execution path is not yet built; the documented semantics are the spec the build follows (see Safety invariants and kill switch).
+- **Blind plus no stop means uncapped downside.** A position with no exchange-side stop whose timeframe goes blind cannot fire its close-based exit and has no loss limit. Accepted while the strategy is built out; revisit with the kill switch.
+
+**Execution and monitoring**
+
+- **The position cap counts setup files, not the exchange.** Ten open positions per venue is enforced from setup-file state in the entry flow. A position opened manually outside the system is invisible to the cap, and the count is not verified against exchange positions.
+- **Entries do not catch up after a blind window.** Exits walk every missed bar when the feed returns; entry triggers evaluate the newest closed bar only. A trigger that fires and passes while the monitor cannot see is a missed entry.
+- **Creation-time placement does not take the monitor lock.** A limit placed at setup creation (`execution/place.py`) can race a monitor run. The window is small and the guards are idempotent, but the lock does not cover it.
+- **IBKR is paused, paper, and partly unproven.** The IBKR side is dormant behind its pause flag. Attach-after-entry (`isSingleGroup`), bracket-with-stop placement, and close reconciliation are documented as spec but have not run live against the gateway.
+
+**Reporting and publishing**
+
+- **Scratch means two things.** The monitor report marks a close scratch only at exactly 0.00 realized; the journal and published messages use a band of |realized P&L| at or below $1. A +$0.50 close reads as a win in the monitor report and a scratch in the journal. Alignment is an open decision.
+- **Telegram publishing is off** until credentials are provided. Discord publishing is on.
