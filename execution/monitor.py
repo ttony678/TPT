@@ -72,6 +72,7 @@ process_setup). The work lives in lib/:
   exit.py       Exit: the exit conditions (TP, SL, line exit, price exit)
   report.py     Reporter: the Format 1 report, Bar line, heartbeat
   runlock.py    Run lock: the flock serializing runs and place.py
+  edit.py       Edit: setup-edit validation, pending_op repair
   instrument.py / broker.py / venue.py: unchanged
 bin/place.py runs Placement at setup creation (W3).
 """
@@ -97,6 +98,7 @@ import position as position_mgr  # noqa: E402  (lib/position.py; aliased: `posit
 import report  # noqa: E402  (lib/report.py, the Reporter)
 import runlock  # noqa: E402  (lib/runlock.py, the run lock)
 import atomic  # noqa: E402  (lib/atomic.py, atomic state writes)
+import edit as edit_ops  # noqa: E402  (lib/edit.py, pending_op repair)
 from setup import PT, SetupError  # noqa: E402
 
 # --- Paths -----------------------------------------------------------------
@@ -282,13 +284,28 @@ def process_setup(ctx, setup, path):
     status = setup.get("status")
     if status not in store.KNOWN_STATUSES:
         raise SetupError("unrecognized status: %r" % (status,))
-    if status in store.TERMINAL_STATUSES:
-        return status
     # max_wait expiry (§4 step 2): watching or trigger_retry only. An in_trade
     # position past max_wait does not auto-close; max_wait ends the watch.
+    # Expiry runs before pending_op repair: an expired watch cancels its
+    # resting order, so a pending entry move is moot and is cleared.
     if status in ("watching", "trigger_retry") and store.max_wait_expired(
             setup, ctx.now):
-        return position_mgr.expire(ctx, setup)
+        new_status = position_mgr.expire(ctx, setup)
+        if new_status in store.TERMINAL_STATUSES:
+            setup.pop("pending_op", None)
+        return new_status
+    # Write-ahead intent repair (Dec 11, edit CLI): a pending_op left
+    # by an interrupted multi-step venue operation (TP/SL move, limit
+    # move, resting-entry re-place) converges before normal
+    # processing. Unalignable intent raises SetupError (NEEDS AGENT,
+    # pending_op left in place); repair notes ride main_notes and the
+    # run log, never the report format.
+    if setup.get("pending_op") is not None:
+        override = edit_ops.repair_pending_op(ctx, setup)
+        if override is not None:
+            return override
+    if status in store.TERMINAL_STATUSES:
+        return status
     if status == "in_trade":
         new_status = position_mgr.manage(ctx, setup)
         # A setup that closes this run frees its cap slot (the baseline
@@ -510,6 +527,7 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         sid = setup.get("id") or os.path.basename(path)[:-5]
         setup["id"] = sid
         old_status = setup.get("status")
+        had_pending_op = setup.get("pending_op") is not None
         try:
             new_status = process_setup(ctx, setup, path)
         except (SetupError, instrument.InstrumentError) as e:
@@ -569,12 +587,16 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
                 store.move_setup_images(path, setup, dry_run, ctx, sid)
         elif new_status != old_status or setup.get("watermarks") is not None \
                 or setup.get("filled_qty") is not None \
-                or setup.get("checker_error_streak") is not None:
+                or setup.get("checker_error_streak") is not None \
+                or had_pending_op:
             # A partial fill is tracked on the setup (filled_qty,
             # Item 3) even when the status does not change, so the
             # file must be saved for it to persist. Same for the
             # line-limit checker-error streak (Item 13): the count
             # (and its reset to 0) must survive to the next run.
+            # A repaired/cleared pending_op (and the target/stop it
+            # confirmed) must persist even when the status is
+            # unchanged and no watermark moved.
             # Persist watermark/status changes (not in dry-run).
             if not dry_run:
                 store.save_setup(path, setup, dry_run)

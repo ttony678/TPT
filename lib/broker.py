@@ -126,6 +126,9 @@ class Broker:
     def cancel_tpsl(self, ctx, setup):
         raise NotImplementedError
 
+    def place_tpsl(self, ctx, setup, target, stop, qty):
+        raise NotImplementedError
+
     def close_market(self, ctx, setup, position_id, qty):
         raise NotImplementedError
 
@@ -380,6 +383,40 @@ class BitunixBroker(Broker):
             oid = o.get("id") or o.get("orderId")
             if oid:
                 self.cancel_tpsl_order(ctx, setup, oid)
+
+    def place_tpsl(self, ctx, setup, target, stop, qty):
+        """Attach TP/SL to the open position after the fact (the edit
+        CLI's TP/SL move, Dec 11): POST /api/v1/futures/tpsl/place_order
+        with the positionId and the same tp*/sl* field set the entry
+        order carries, plus tpQty/slQty (the pending rows carry them).
+        At least one of target/stop is set; the caller verifies by
+        re-reading pending TPSL, because a success response does not
+        guarantee the order rests. Returns the response order id when
+        one is carried, else None; None in dry-run (nothing sent)."""
+        data = {"symbol": setup["symbol"],
+                "positionId": str(setup["position_id"])}
+        if target is not None:
+            data["tpPrice"] = str(target)
+            data["tpStopType"] = "MARK_PRICE"
+            data["tpOrderType"] = "MARKET"
+            data["tpQty"] = str(qty)
+        if stop is not None:
+            data["slPrice"] = str(stop)
+            data["slStopType"] = "MARK_PRICE"
+            data["slOrderType"] = "MARKET"
+            data["slQty"] = str(qty)
+        desc = ("place TP/SL: %s position %s, TP %s, stop %s, qty %s"
+                % (setup["symbol"], setup["position_id"], target, stop,
+                   qty))
+        if ctx.dry_run:
+            ctx.would(setup["id"], desc)
+            return None
+        resp = self.signer("POST", "/api/v1/futures/tpsl/place_order",
+                           data=data)
+        data_out = resp.get("data") if isinstance(resp, dict) else None
+        oid = (data_out or {}).get("orderId") \
+            if isinstance(data_out, dict) else None
+        return str(oid) if oid else None
 
     # --- fills ---
     def read_close_fill(self, ctx, setup, close_order_id):
@@ -783,6 +820,15 @@ class IBKRBroker(Broker):
         stop_id = setup.get("stop_order_id")
         if stop_id:
             self.cancel_order(ctx, setup, stop_id, "stop cancel on exit")
+
+    def place_tpsl(self, ctx, setup, target, stop, qty):
+        """Refused: moving IBKR bracket legs after entry is unproven
+        live (paused, paper). The edit CLI refuses IBKR target/stop
+        edits with a resting order or open position upstream; this is
+        the backstop."""
+        raise self.ops.SetupError(
+            "IBKR TP/SL move is not built (paused, paper, unproven "
+            "live); refusing to move bracket legs")
 
     # --- fills ---
     def read_close_fill(self, ctx, setup, close_order_id, attempts=3):

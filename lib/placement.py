@@ -823,8 +823,9 @@ def _close_past_target(ctx, setup, price):
     return "closed_past_target"
 
 
-def move_limit(ctx, setup, price):
-    """Move a resting line-limit order to `price` (W4, a new bar moved
+def move_limit(ctx, setup, price, label="line-limit",
+               stored_price_field="line_limit_price"):
+    """Move a resting limit order to `price` (W4, a new bar moved
     the line): the line-limit REPLACEMENT (Dec 10, polymorphic
     replacement). Its guard set is its own, not run_entry_guards':
     the TP guard measures the NEW limit price (a fill happens at the
@@ -849,7 +850,14 @@ def move_limit(ctx, setup, price):
     filled quantity cannot be determined, the move is refused
     (NEEDS AGENT), and when the new price is past the target with a
     partial position, the setup is not closed past-target (the
-    partial would be orphaned) but flagged instead."""
+    partial would be orphaned) but flagged instead.
+
+    Generalized Dec 11 for the edit CLI's pending_op repair: a plain
+    limit whose limit_price was edited (label="limit",
+    stored_price_field=None) and a resting entry re-placed so its
+    attached TP/SL matches an edited target/stop move through this
+    same guarded replacement. Defaults preserve the line-limit
+    behavior and wording exactly."""
     sid = setup["id"]
     # Audit item 8: refuse a non-positive new price before touching
     # anything; the resting order stays exactly as it is.
@@ -885,7 +893,8 @@ def move_limit(ctx, setup, price):
             if filled is None or size is None:
                 raise SetupError(
                     "cannot determine filled quantity for order %s; "
-                    "refusing to move the line limit (NEEDS AGENT)" % oid)
+                    "refusing to move the %s (NEEDS AGENT)"
+                    % (oid, label))
             remainder = float(size) - filled
             if remainder <= 0:
                 count_in_trade_transition(ctx, setup)
@@ -914,7 +923,7 @@ def move_limit(ctx, setup, price):
                 # The old order is still live: keep it recorded and
                 # count the failure; the next run retries the close.
                 status = record_placement_failure(
-                    ctx, setup, e, "line-limit re-place", "watching")
+                    ctx, setup, e, label + " re-place", "watching")
                 return PlacementResult(False, status)
         return PlacementResult(False, _close_past_target(ctx, setup, price),
                                current=price)
@@ -929,21 +938,23 @@ def move_limit(ctx, setup, price):
             # The old order is still live: keep it recorded and count
             # the failure; the next run retries the move.
             status = record_placement_failure(
-                ctx, setup, e, "line-limit re-place", "watching")
+                ctx, setup, e, label + " re-place", "watching")
             return PlacementResult(False, status)
     try:
         entry_id, _tp, _stop = split_entry_result(
             brk.place_limit(ctx, setup, price=price, qty=qty))
     except (RuntimeError, SetupError) as e:
         setup.pop("order_id", None)
-        setup.pop("line_limit_price", None)
+        if stored_price_field:
+            setup.pop(stored_price_field, None)
         status = record_placement_failure(ctx, setup, e,
-                                          "line-limit re-place", "watching")
+                                          label + " re-place", "watching")
         return PlacementResult(False, status)
     setup["order_id"] = entry_id
-    setup["line_limit_price"] = price
+    if stored_price_field:
+        setup[stored_price_field] = price
     setup["entry_attempts"] = 0
-    ctx.main_notes.append("%s line-limit moved to %s" % (sid, price))
+    ctx.main_notes.append("%s %s moved to %s" % (sid, label, price))
     return PlacementResult(True, "watching", entry_id, price=price)
 
 
