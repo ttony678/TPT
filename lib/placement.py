@@ -599,12 +599,17 @@ def record_placement_failure(ctx, setup, err, label, retry_status,
 
 def split_entry_result(result):
     """Normalize a Broker placement result to (entry_order_id,
-    tp_order_id). A Bitunix placement returns the order id (the TP/SL
-    rides on the order); an IBKR bracket returns (entry_id, tp_id)
-    because the TP is a separate bracket child."""
+    tp_order_id, stop_order_id). A Bitunix placement returns the order
+    id (the TP/SL rides on the order, so both leg ids are None); an
+    IBKR bracket returns the 3-tuple because the TP and stop are
+    separate bracket children (audit item 7). A 2-tuple is tolerated
+    (stop None) so older fakes keep working."""
     if isinstance(result, tuple):
-        return result[0], result[1]
-    return result, None
+        entry_id = result[0] if len(result) > 0 else None
+        tp_id = result[1] if len(result) > 1 else None
+        stop_id = result[2] if len(result) > 2 else None
+        return entry_id, tp_id, stop_id
+    return result, None, None
 
 
 
@@ -625,20 +630,24 @@ class PlacementResult:
     tp_order_id: the IBKR bracket TP id (market and plain limit only).
     price:       the limit price placed at (None for a market order).
     current:     the placement-guard price (None until that guard ran).
+    stop_order_id: the IBKR bracket stop id (market and plain limit
+                 only; audit item 7).
     """
 
     def __init__(self, placed, status, order_id=None, tp_order_id=None,
-                 price=None, current=None):
+                 price=None, current=None, stop_order_id=None):
         self.placed = placed
         self.status = status
         self.order_id = order_id
         self.tp_order_id = tp_order_id
         self.price = price
         self.current = current
+        self.stop_order_id = stop_order_id
 
     def as_dict(self):
         return {"placed": self.placed, "status": self.status,
                 "order_id": self.order_id, "tp_order_id": self.tp_order_id,
+                "stop_order_id": self.stop_order_id,
                 "price": self.price, "current": self.current}
 
     def __repr__(self):
@@ -674,6 +683,11 @@ def place(ctx, setup, checker_out, price=None):
     sid = setup["id"]
     venue = setup["venue"]
     market = price is None
+    if not market:
+        # Audit item 8: never place a 0.0/negative limit (a sub-cent
+        # line value can round to 0.0). Refuse before any guard or
+        # account-state side effect; SetupError flags NEEDS AGENT.
+        store.require_positive_limit_price(price)
     guard_status, current = run_entry_guards(
         ctx, setup, checker_out, check_market_close=market)
     if guard_status is not None:
@@ -696,9 +710,10 @@ def place(ctx, setup, checker_out, price=None):
                                              None)
     try:
         if market:
-            entry_id, tp_id = split_entry_result(brk.place_market(ctx, setup))
+            entry_id, tp_id, stop_id = split_entry_result(
+                brk.place_market(ctx, setup))
         else:
-            entry_id, tp_id = split_entry_result(
+            entry_id, tp_id, stop_id = split_entry_result(
                 brk.place_limit(ctx, setup, price=price))
     except (RuntimeError, SetupError) as e:
         status = record_placement_failure(ctx, setup, e, label, retry_status,
@@ -710,25 +725,29 @@ def place(ctx, setup, checker_out, price=None):
     # run sees it even before this setup's file is saved.
     _record_placed_claim(ctx, setup)
     if etype == "line_limit":
-        # The line limit's TP rides on the order; its stored price is
-        # the line value it was placed at (compared on the next bar).
+        # The line limit's TP/SL ride on the order; its stored price
+        # is the line value it was placed at (compared on the next bar).
         tp_id = None
+        stop_id = None
         setup["line_limit_price"] = price
-    elif tp_id:
-        setup["tp_order_id"] = tp_id
+    else:
+        if tp_id:
+            setup["tp_order_id"] = tp_id
+        if stop_id:
+            setup["stop_order_id"] = stop_id
     if market:
         guard_price = checker_out.get("close") or checker_out.get("now_price")
         record_fill(ctx, setup, venue, entry_id, guard_price)
         setup["entry_attempts"] = 0
         return PlacementResult(True, "in_trade", entry_id, tp_id,
-                               current=current)
+                               current=current, stop_order_id=stop_id)
     setup["entry_attempts"] = 0
     if etype == "line_limit":
         ctx.main_notes.append("%s line-limit order placed @ %s" % (sid, price))
     else:
         ctx.main_notes.append("%s limit order placed @ %s" % (sid, price))
     return PlacementResult(True, "watching", entry_id, tp_id, price=price,
-                           current=current)
+                           current=current, stop_order_id=stop_id)
 
 
 def _close_past_target(ctx, setup, price):
@@ -772,6 +791,9 @@ def move_limit(ctx, setup, price):
     partial position, the setup is not closed past-target (the
     partial would be orphaned) but flagged instead."""
     sid = setup["id"]
+    # Audit item 8: refuse a non-positive new price before touching
+    # anything; the resting order stays exactly as it is.
+    store.require_positive_limit_price(price)
     oid = setup.get("order_id")
     brk = broker_for_setup(ctx, setup)
     # 1. Verify the old order's state before touching it. A filled
@@ -845,7 +867,7 @@ def move_limit(ctx, setup, price):
                 ctx, setup, e, "line-limit re-place", "watching")
             return PlacementResult(False, status)
     try:
-        entry_id, _tp = split_entry_result(
+        entry_id, _tp, _stop = split_entry_result(
             brk.place_limit(ctx, setup, price=price, qty=qty))
     except (RuntimeError, SetupError) as e:
         setup.pop("order_id", None)
@@ -879,6 +901,8 @@ def replace_limit(ctx, setup, checker_out):
     sid = setup["id"]
     venue = setup["venue"]
     price = setup["limit_price"]
+    # Audit item 8: a stored non-positive limit_price never places.
+    store.require_positive_limit_price(price)
     brk = broker_for_setup(ctx, setup)
     # 1. Adapted idempotency: refuse only when a live order is
     #    actually still resting. (No order_id at all is the common
@@ -915,7 +939,7 @@ def replace_limit(ctx, setup, checker_out):
     # 4. Account state, then place.
     brk.ensure_account(ctx, setup)
     try:
-        entry_id, tp_id = split_entry_result(
+        entry_id, tp_id, stop_id = split_entry_result(
             brk.place_limit(ctx, setup, price=price))
     except (RuntimeError, SetupError) as e:
         status = record_placement_failure(ctx, setup, e, "limit placement",
@@ -924,13 +948,15 @@ def replace_limit(ctx, setup, checker_out):
     setup["order_id"] = entry_id
     if tp_id:
         setup["tp_order_id"] = tp_id
+    if stop_id:
+        setup["stop_order_id"] = stop_id
     # This run's placement claims the (venue, symbol, direction,
     # size) slot (Item 6).
     _record_placed_claim(ctx, setup)
     setup["entry_attempts"] = 0
     ctx.main_notes.append("%s limit order placed @ %s" % (sid, price))
     return PlacementResult(True, "watching", entry_id, tp_id, price=price,
-                           current=price)
+                           current=price, stop_order_id=stop_id)
 
 
 # --- Watching a resting order ----------------------------------------------

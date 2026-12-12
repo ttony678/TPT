@@ -19,6 +19,7 @@ local name for a setup dict.
 
 import datetime as dt
 import json
+import math
 import os
 import re
 
@@ -33,6 +34,28 @@ PT = dt.timezone(dt.timedelta(hours=-8), "PST")  # America/Los_Angeles, standard
 class SetupError(Exception):
     """A per-setup error: stop that setup, change nothing, flag NEEDS AGENT."""
     pass
+
+
+def require_positive_limit_price(price):
+    """Refuse a non-positive or non-finite limit price (audit item 8).
+
+    A computed line-limit price can round to 0.0 for a sub-cent coin
+    (and a stored limit_price can simply be wrong); placing either
+    would send a 0.0/negative order to the exchange. Raise SetupError
+    instead: the monitor stops that setup, changes nothing (in
+    particular a resting order is not cancelled), and flags it
+    NEEDS AGENT. Returns the price as a float when it is usable."""
+    try:
+        value = float(price)
+    except (TypeError, ValueError):
+        raise SetupError(
+            "refusing to place a limit at a non-numeric price %r "
+            "(NEEDS AGENT)" % (price,))
+    if not math.isfinite(value) or value <= 0:
+        raise SetupError(
+            "refusing to place a limit at a non-positive price %r "
+            "(NEEDS AGENT)" % (price,))
+    return value
 
 
 # --- Statuses --------------------------------------------------------------

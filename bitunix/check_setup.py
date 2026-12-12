@@ -73,7 +73,8 @@ Anchor check: `check_setup.py --anchor-check <setup.json>` verifies
 the pairing (spec core rules 1-2): the setup's `chart_feed` must be
 the bar source for this class (BITUNIX:BTCUSDT for BTCUSDT), and each
 anchor price must match an exact OHLC value on its own bar from that
-feed, to the cent. It verifies the entry line and, when the exit is a
+feed, magnitude-aware (to the cent at/above $0.01, finer below it).
+It verifies the entry line and, when the exit is a
 line, the exit line on the EXIT timeframe. A mismatch refuses to arm.
 Exit 0 on ok, 1 on refusal. The user places anchors with TradingView
 magnets, so each anchor price is an exact OHLC value on its bar by
@@ -96,7 +97,9 @@ config, same shape as `line`) is a line-limit entry. There is no
 close-based trigger to evaluate; the entry is a limit order sitting
 exactly on the line's value at the current (forming) bar, so the
 checker reports `no_trigger` and `line_limit_price` (the ray value at
-the current bar's open, rounded to 4 decimals), and still evaluates
+the current bar's open, rounded magnitude-aware: 4 decimals at/above
+$0.01, more below it so sub-cent prices keep precision), and still
+evaluates
 the exit. The monitor places the limit at that price and moves it
 when a new bar opens (at most once per line-timeframe bar). `line`,
 `limit_price`, `trigger_price`, and `line_limit` are never more than
@@ -707,7 +710,7 @@ def anchor_check(setup):
                 continue
             matched = None
             for field in ("open", "high", "low", "close"):
-                if round(bar[field], 2) == round(price, 2):
+                if instrument.prices_match(bar[field], price, 2):
                     matched = field
                     break
             if matched is None:
@@ -953,10 +956,12 @@ def evaluate_entry(config, bars, now_price, now):
         # not at the instant "now". The value is stable while a bar is
         # forming and steps only when a new bar opens, so the monitor
         # adjusts the limit at most once per line-timeframe bar (4h =
-        # every 8 polls). Rounded to 4 decimals: this is an order
-        # price, not a display value.
+        # every 8 polls). Rounded magnitude-aware (audit item 8): 4
+        # decimals at/above $0.01 exactly as before, more below it so
+        # a sub-cent line value keeps precision instead of collapsing
+        # to 0.0. This is an order price, not a display value.
         bar_open = current_bar_open(now, config.line_tf)
-        ll_price = round(
+        ll_price = instrument.round_price(
             line_value_at_instant(config.line_limit, config.line_tf_secs,
                                   bar_open), 4)
         out = base_output(config, "no_trigger", last_closed_start, close,

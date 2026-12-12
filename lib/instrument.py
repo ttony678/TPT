@@ -64,6 +64,45 @@ class InstrumentError(ValueError):
     working; the monitor converts it to its SetupError."""
 
 
+# --- Price rounding ----------------------------------------------------------
+
+def price_decimals(price, base_decimals):
+    """Decimals for rounding `price` (audit item 8).
+
+    At or above $0.01 this is exactly `base_decimals`, preserving the
+    historical behavior for every price the system trades today
+    (line-limit prices at 4 decimals, anchors at 2). Below $0.01 it
+    adds one decimal per order of magnitude:
+    ``ceil(-log10(abs(price))) + base_decimals``. For example a
+    line-limit price keeps 4 decimals at $0.01 and above, then 7 at
+    $0.009, 8 at $0.00015/$0.000123, and 9 at $0.00005, so a sub-cent
+    price keeps meaningful precision instead of collapsing to 0.0 or
+    jumping by a large fraction of itself.
+    """
+    magnitude = abs(float(price))
+    if magnitude == 0 or magnitude >= 0.01:
+        return base_decimals
+    return max(base_decimals + 1,
+               math.ceil(-math.log10(magnitude)) + base_decimals)
+
+
+def round_price(price, base_decimals):
+    """Round `price` with the magnitude-aware rule in price_decimals."""
+    return round(float(price), price_decimals(price, base_decimals))
+
+
+def prices_match(a, b, base_decimals):
+    """True when two prices agree at the precision appropriate to the
+    smaller nonzero magnitude. Two prices at/above $0.01 use exactly
+    `base_decimals` (the historical anchor comparison); a sub-cent
+    price is compared with the extra decimals from price_decimals, so
+    distinct sub-cent values no longer both round to 0.0 and match."""
+    magnitudes = [abs(float(v)) for v in (a, b) if float(v) != 0]
+    decimals = (price_decimals(min(magnitudes), base_decimals)
+                if magnitudes else base_decimals)
+    return round(float(a), decimals) == round(float(b), decimals)
+
+
 # --- Checker paths ---------------------------------------------------------
 
 def _checker_path(venue):
@@ -580,7 +619,9 @@ class CryptoInstrument(Instrument):
         return self.symbol
 
     def tick_size(self):
-        # Order prices are rounded to 4 decimals (the line-limit price).
+        # Nominal tick at/above $0.01 (the line-limit price rounds to
+        # 4 decimals there; below $0.01 rounding is magnitude-aware,
+        # see price_decimals).
         return 0.0001
 
 

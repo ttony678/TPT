@@ -22,6 +22,7 @@ A future PIPELINE is a sequence of Entry stages; it is NOT built here.
 """
 
 import checker as checker_runner  # lib/checker.py (aliased: `checker` is a path)
+import instrument  # lib/instrument.py (magnitude-aware price rounding)
 import placement  # lib/placement.py
 import report  # lib/report.py
 import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
@@ -177,7 +178,8 @@ class LineLimitEntry(Entry):
         the line's value moved (a new bar); otherwise keep it."""
         ll_price = checker_out["line_limit_price"]
         stored_price = setup.get("line_limit_price")
-        if stored_price is not None and round(stored_price, 4) == round(ll_price, 4):
+        if stored_price is not None and instrument.prices_match(
+                stored_price, ll_price, 4):
             return "watching"
         return self.replace(ctx, setup, checker_out)
 
