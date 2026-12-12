@@ -1,0 +1,24 @@
+# AGENTS.md
+
+Instructions for any coding agent working in this repo.
+
+## Read first
+
+- Read `README.md` first: it is the human-readable spec of how the system behaves. When code and README disagree, the code is fixed to match the README.
+- Read the ADR index (`docs/adr/README.md`) and the decision records touching your area before proposing or building. A proposal either fits them, or explicitly supersedes one with a new ADR recording why the old reasoning no longer holds. History is never edited silently.
+- `skill.md` is the operative rulebook for the assistant that creates and edits setups. It is symlinked into the live deployment, so wording changes take effect on merge and pull; keep it accurate.
+
+## How changes land
+
+- The live system runs from a clone of this repo. Never edit a live clone's working tree directly, and never build in it: a monitor run deciding real entries and exits reads that tree every 30 minutes.
+- Build on a branch in a git worktree off `main`, commit on the branch, open a PR, and squash-merge only on the owner's word. Re-verify the PR head SHA immediately before merging.
+- Deploy by pulling `main` into the live clone with `execution/deploy_pull.py`, which takes the monitor run lock first, so code never lands mid-run. No lock, no pull.
+- Explain changes with high-level pseudocode snippets showing the shape of the change (interfaces, callers, before/after), not just prose.
+
+## Invariants
+
+- The full test suite stays green with zero tests deleted. Report goldens stay byte-identical unless a format change was explicitly approved.
+- The monitor report format is frozen. It changes only on the owner's word, and any proposed change is presented as at least three options to pick from.
+- Agents read freely and write their own artifacts, but mutations of shared runtime state or venue state go through a CLI that locks, validates, executes, and reports (ADR-0011). Do not mutate files unless absolutely necessary.
+- Setup files are user data, never committed. Runtime state under `data/` is gitignored except the example setups.
+- Secrets never enter this repo: no exchange keys, webhook URLs, bot tokens, hostnames, account IDs, or chat IDs. This repo is public; when in doubt, generalize.
