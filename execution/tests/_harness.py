@@ -251,6 +251,8 @@ class FakeBroker:
         self.ledger_dict = dict(ledger or {})
         self.account = account
         self.calls = []
+        self.client_ids = []
+        self.client_orders = {}
         self._broker = load_broker_module()
         self._monitor = load_monitor()
         self._store = load_lib("setup")
@@ -272,11 +274,18 @@ class FakeBroker:
                 if self.venue == "ibkr" else "dry-run-order"
         return self.place_result
 
-    def place_market(self, ctx, setup):
+    def place_market(self, ctx, setup, client_id=None):
+        self.client_ids.append(client_id)
         return self._place("place_market", ctx, setup)
 
-    def place_limit(self, ctx, setup, price, qty=None):
+    def place_limit(self, ctx, setup, price, qty=None, client_id=None):
+        self.client_ids.append(client_id)
         return self._place("place_limit", ctx, setup, price, qty)
+
+    def order_by_client_id(self, symbol, client_id):
+        self.calls.append(("order_by_client_id", symbol, client_id))
+        row = self.client_orders.get(client_id)
+        return dict(row) if isinstance(row, dict) else row
 
     def cancel_order(self, ctx, setup, order_id, reason):
         self.calls.append(("cancel_order", order_id, reason))

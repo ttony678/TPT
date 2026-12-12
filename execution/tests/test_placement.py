@@ -355,14 +355,21 @@ class FailureTests(unittest.TestCase):
             "Limit placement failed (attempt 1 of 3)"))
 
     def test_third_failure_trigger_failed(self):
+        # Batch D: exhaustion archives only on a definitive venue
+        # rejection (error code present, no order created); an
+        # ambiguous failure keeps the placement intent and never
+        # archives (covered in test_batch_d.py).
         s = ter.ll_setup(entry_attempts=2)
-        ctx = ctx_with(FakeBroker(place_error="still no"), setup=s)
+        ctx = ctx_with(FakeBroker(
+            place_error='bitunix error: {"code": 20003, '
+                        '"msg": "still no"}'), setup=s)
         res = placement.place(
             ctx, s, ter.checker_out("no_trigger", 47500.0,
                                     line_limit_price=47000.0), price=47000.0)
         self.assertEqual(res.status, "trigger_failed")
         self.assertEqual(s["entry_attempts"], 3)
-        self.assertEqual(ctx.skipped[0]["reason"], "Entry failed: still no")
+        self.assertNotIn("placement_intent", s)
+        self.assertIn("still no", ctx.skipped[0]["reason"])
         self.assertEqual(ctx.error_items, [])
         self.assertIn("btc-long-ll line-limit placement failed (attempt 3 of 3)",
                       ctx.main_notes)

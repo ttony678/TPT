@@ -29,6 +29,7 @@ Standard library only.
 """
 
 import json
+import re
 import time
 
 
@@ -37,6 +38,32 @@ class BrokerPausedError(RuntimeError):
     the ignore-ibkr flag is set). The monitor skips paused IBKR flows
     upstream, so this is a backstop that should never fire; the Broker
     never re-enables a paused venue."""
+
+
+class DuplicateClientOrderError(RuntimeError):
+    """Bitunix rejected a placement because the clientId already
+    exists (error 30042, documented, not yet live-verified): the
+    order was already placed, so the caller reconciles by clientId
+    and adopts it instead of placing again (Batch D)."""
+
+    code = 30042
+
+
+def venue_error_code(err):
+    """The numeric venue error code carried by an error, or None.
+    The Bitunix signer raises RuntimeError with the venue JSON in
+    the message ({"code": 30042, ...}); a code present means the
+    venue definitively answered, so a non-duplicate code is a
+    definitive rejection (no order created), while no code
+    (timeout, SSH failure, non-JSON) is ambiguous: the order may
+    exist. Placement's failure classification keys on this."""
+    if isinstance(err, int):
+        return err
+    code = getattr(err, "code", None)
+    if isinstance(code, int):
+        return code
+    m = re.search(r'"code"\s*:\s*"?(\d+)', str(err))
+    return int(m.group(1)) if m else None
 
 
 class Position(dict):
@@ -114,10 +141,10 @@ class Broker:
     # tp_order_id, stop_order_id) because its bracket legs are separate
     # child orders. Placement.split_entry_result normalizes both to the
     # 3-tuple callers unpack.
-    def place_market(self, ctx, setup):
+    def place_market(self, ctx, setup, client_id=None):
         raise NotImplementedError
 
-    def place_limit(self, ctx, setup, price, qty=None):
+    def place_limit(self, ctx, setup, price, qty=None, client_id=None):
         raise NotImplementedError
 
     def cancel_order(self, ctx, setup, order_id, reason):
@@ -200,6 +227,69 @@ class BitunixBroker(Broker):
         raise RuntimeError("get_order_detail returned unexpected shape: %s"
                            % json.dumps(d)[:200])
 
+    def order_by_client_id(self, symbol, client_id):
+        """The order placed with this clientId, or None when the
+        venue definitively has none (Batch D reconciliation).
+        Documented venue behavior, not yet live-verified:
+        get_pending_orders accepts a clientId query parameter and
+        get_order_detail accepts orderId or clientId. Pending is
+        queried first (a resting replacement), then order detail
+        (a filled or cancelled one). Any divergence fails loud:
+        an unexpected shape, more than one distinct order for the
+        clientId, or a query error that does not read as
+        not-found raises RuntimeError, and the caller flags NEEDS
+        AGENT and places nothing. Only a successful empty pending
+        read plus a not-found detail read returns None."""
+        d = self.signer("GET", "/api/v1/futures/trade/get_pending_orders",
+                        params={"symbol": symbol, "clientId": client_id})
+        data = d.get("data") if isinstance(d, dict) else None
+        if isinstance(data, dict):
+            rows = data.get("list") or data.get("orders")
+        else:
+            rows = data
+        if not isinstance(rows, list):
+            raise RuntimeError(
+                "get_pending_orders returned unexpected shape: %s"
+                % json.dumps(d)[:200])
+        matches = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            row_client = row.get("clientId")
+            if row_client is not None \
+                    and str(row_client) != str(client_id):
+                continue
+            matches.append(row)
+        order_ids = {str(r.get("orderId") or r.get("id"))
+                     for r in matches if r.get("orderId") or r.get("id")}
+        if len(order_ids) > 1:
+            raise RuntimeError(
+                "clientId %s matches multiple pending orders %s; "
+                "ambiguous" % (client_id, sorted(order_ids)))
+        if matches:
+            return matches[0]
+        try:
+            d = self.signer(
+                "GET", "/api/v1/futures/trade/get_order_detail",
+                params={"clientId": client_id})
+        except RuntimeError as e:
+            text = str(e).lower()
+            if venue_error_code(e) == 404 or any(
+                    marker in text for marker in (
+                        "not found", "no order", "does not exist",
+                        "not exist")):
+                return None
+            raise
+        data = d.get("data") if isinstance(d, dict) else None
+        if isinstance(data, dict) and (data.get("orderId")
+                                       or data.get("id")):
+            return data
+        if data in (None, {}, []):
+            return None
+        raise RuntimeError(
+            "get_order_detail by clientId returned unexpected "
+            "shape: %s" % json.dumps(d)[:200])
+
     def pending_tpsl(self, symbol):
         d = self.signer("GET", "/api/v1/futures/tpsl/get_pending_orders",
                         params={"symbol": symbol})
@@ -266,8 +356,21 @@ class BitunixBroker(Broker):
         if ctx.dry_run:
             ctx.would(setup["id"], desc)
             return None
-        resp = self.signer("POST", "/api/v1/futures/trade/place_order",
-                           data=data)
+        try:
+            resp = self.signer("POST", "/api/v1/futures/trade/place_order",
+                               data=data)
+        except RuntimeError as e:
+            if venue_error_code(e) == DuplicateClientOrderError.code:
+                raise DuplicateClientOrderError(
+                    "duplicate clientId %s: %s"
+                    % (data.get("clientId"), str(e)[:200]))
+            raise
+        if isinstance(resp, dict) \
+                and venue_error_code(resp.get("code")) == \
+                DuplicateClientOrderError.code:
+            raise DuplicateClientOrderError(
+                "duplicate clientId %s: %s"
+                % (data.get("clientId"), json.dumps(resp)[:200]))
         data_out = resp.get("data") if isinstance(resp, dict) else None
         oid = (data_out or {}).get("orderId") if isinstance(data_out, dict) else None
         if not oid:
@@ -287,15 +390,19 @@ class BitunixBroker(Broker):
             data["slOrderType"] = "MARKET"
         return stop
 
-    def place_market(self, ctx, setup):
+    def place_market(self, ctx, setup, client_id=None):
         """Market entry (§5): side = direction, tradeSide OPEN, orderType
-        MARKET, qty = size, TP/SL attached via tpPrice/slPrice."""
+        MARKET, qty = size, TP/SL attached via tpPrice/slPrice. A
+        client_id (Batch D write-ahead intent) rides as clientId so
+        a lost response reconciles by query instead of re-placing."""
         symbol = setup["symbol"]
         direction = self.ops.direction_of(setup)
         data = {"symbol": symbol,
                 "side": "BUY" if direction == "long" else "SELL",
                 "tradeSide": "OPEN", "orderType": "MARKET",
                 "qty": str(setup.get("size"))}
+        if client_id:
+            data["clientId"] = client_id
         stop = self._attach_tpsl(setup, data)
         desc = ("place market order: %s %s %s, TP %s, stop %s"
                 % (data["side"], setup.get("size"), symbol,
@@ -303,11 +410,12 @@ class BitunixBroker(Broker):
         oid = self._place(ctx, setup, data, desc)
         return "dry-run-order" if oid is None else oid
 
-    def place_limit(self, ctx, setup, price, qty=None):
+    def place_limit(self, ctx, setup, price, qty=None, client_id=None):
         """Limit entry (§5) at `price` (REQUIRED; no default), effect GTC,
         TP/SL attached via tpPrice/slPrice. `qty` overrides the setup size
         (a line-limit move re-places the unfilled remainder only; Item 3);
-        None means the full setup size."""
+        None means the full setup size. A client_id (Batch D
+        write-ahead intent) rides as clientId."""
         self.ops.require_positive_limit_price(price)
         symbol = setup["symbol"]
         direction = self.ops.direction_of(setup)
@@ -317,6 +425,8 @@ class BitunixBroker(Broker):
                 "tradeSide": "OPEN", "orderType": "LIMIT",
                 "price": str(price), "qty": str(q),
                 "effect": "GTC"}
+        if client_id:
+            data["clientId"] = client_id
         stop = self._attach_tpsl(setup, data)
         desc = ("place limit order: %s %s %s @ %s GTC, TP %s, stop %s"
                 % (data["side"], q, symbol,
@@ -788,14 +898,18 @@ class IBKRBroker(Broker):
         return (str(entry_id), str(tp_id) if tp_id else None,
                 str(stop_id) if stop_id else None)
 
-    def place_market(self, ctx, setup):
-        """Market entry: a bracket with a MKT entry. Returns
+    def place_market(self, ctx, setup, client_id=None):
+        """Market entry: a bracket with a MKT entry. client_id is
+        accepted for interface parity and ignored: IBKR placement
+        ambiguity stays fail-stop (paused, paper; Batch D). Returns
         (entry_order_id, tp_order_id, stop_order_id) (the TP and stop
         are separate bracket children on IBKR)."""
         return self.place_bracket(ctx, setup, "MKT", None)
 
-    def place_limit(self, ctx, setup, price, qty=None):
+    def place_limit(self, ctx, setup, price, qty=None, client_id=None):
         """Limit entry at `price` (REQUIRED): a bracket with a LMT entry.
+        client_id is accepted for interface parity and ignored
+        (Batch D: IBKR ambiguity stays fail-stop).
         Returns (entry_order_id, tp_order_id, stop_order_id). `qty` is
         not supported (the line-limit replacement that sizes a re-place
         is Bitunix only); a non-None qty is refused."""

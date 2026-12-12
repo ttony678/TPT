@@ -77,10 +77,12 @@ class StatefulBroker(FakeBroker):
                      "slPrice": str(stop), "slQty": str(qty)})
         return "tpsl-1"
 
-    def place_limit(self, ctx, setup, price=None, qty=None):
+    def place_limit(self, ctx, setup, price=None, qty=None,
+                    client_id=None):
         self.placed_with.append((price, setup.get("target"),
                                  setup.get("stop")))
-        return super().place_limit(ctx, setup, price=price, qty=qty)
+        return super().place_limit(ctx, setup, price=price, qty=qty,
+                                   client_id=client_id)
 
 
 def tp_row(price, pid="pos-1", rid="tp-1"):

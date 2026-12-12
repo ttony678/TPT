@@ -197,8 +197,13 @@ class LineLimitEntryTest(unittest.TestCase):
         self.assertEqual(s["line_limit_price"], 47100.0)
 
     def test_replace_failure_counts_toward_exhaustion(self):
+        # Batch D: a definitive venue rejection (error code
+        # present) exhausts to trigger_failed; an ambiguous
+        # failure keeps the intent and stays watching.
         for attempt in range(1, 4):
-            fb = FakeBroker(place_error="boom")
+            fb = FakeBroker(
+                place_error='bitunix error: {"code": 20003, '
+                            '"msg": "boom"}')
             ctx = ctx_with(fb)
             s = ter.ll_setup(order_id="o1", line_limit_price=47000.0,
                              entry_attempts=attempt - 1)
