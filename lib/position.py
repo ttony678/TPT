@@ -229,9 +229,23 @@ def reconcile_bitunix_close(ctx, setup, brk, checker_out):
     Returns the new status via close()."""
     pending = brk.pending_tpsl(setup["symbol"])
     target = setup.get("target")
-    tp_still_pending = any(
-        tp_price_matches(o.get("tpPrice"), target)
-        for o in pending)
+    # Scoped to this position (Batch F item 19): another leg's TP
+    # at the same price is not this setup's ambiguity. An
+    # unattributed row at the target still flags: it cannot be
+    # told apart from this position's TP.
+    def _tp_is_mine_or_unattributed(o):
+        if not isinstance(o, dict):
+            return False
+        if o.get("symbol") is not None \
+                and o.get("symbol") != setup["symbol"]:
+            return False
+        row_pid = o.get("positionId")
+        if row_pid is not None and row_pid != "" \
+                and str(row_pid) != str(setup.get("position_id")):
+            return False
+        return tp_price_matches(o.get("tpPrice"), target)
+    tp_still_pending = any(_tp_is_mine_or_unattributed(o)
+                           for o in pending)
     if tp_still_pending:
         raise SetupError(
             "position %s gone but its TP order is still pending; "

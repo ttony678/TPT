@@ -10,7 +10,7 @@ Lean instructions for the periodic `trading-monitor` job, and nothing else. The 
 - Silence when nothing is happening: 0 watching, 0 in trade, no errors, and all venues ok or paused means emit nothing, no report and no message.
 - Heartbeat: at the 20:01 PT run, emit one line even if the run would otherwise be silent: `Heartbeat: alive, N watching, M in trade` (N counts `watching` plus `trigger_retry`; M counts `in_trade`). If that run already has a report, the heartbeat is a separate one-line message alongside it.
 - Errors always speak. Any error, NEEDS AGENT flag, or venue fault (offline, expired, stale) reports immediately, even with no setups.
-- A run lock guarantees one run at a time. A run that exits as skipped because another run holds the lock is normal: emit nothing.
+- A run lock guarantees one run at a time. The script waits up to 120 seconds for the lock; a run that still exits as skipped carries an error in its handoff: surface it like any other error, never stay silent.
 
 ## Never
 

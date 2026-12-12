@@ -459,16 +459,28 @@ def discover_setups(setup_dir):
     return out
 
 
-def _acquire_run_lock(hidden, dry_run=False):
-    """Acquire the run lock (exclusive, non-blocking) on
-    <hidden>/monitor.lock. Returns the fd, or None when another run
-    holds it. Raises SystemicError when the lockfile cannot be created
-    (fail closed: never run unlocked, so a second run can never place
-    the same setup's order twice). The mechanism is lib/runlock.py,
-    shared with creation-time placement; a monitor run never waits."""
+# Bounded wait for the run lock (Batch F item 21). Creation
+# placement and setup edits hold the same lock across venue calls;
+# a monitor run colliding with one used to skip silently, losing
+# that half hour's exits. Now it waits: a normal holder finishes
+# in seconds, and 120s covers slow venue calls while staying well
+# inside the 30-minute bar. Past the bound the skip is loud
+# (errors in the returned handoff), never silent.
+LOCK_WAIT_SECONDS = 120.0
+
+
+def _acquire_run_lock(hidden, dry_run=False, timeout=None):
+    """Acquire the run lock on <hidden>/monitor.lock, waiting up to
+    LOCK_WAIT_SECONDS. Returns the fd, or None when the lock is
+    still held past the bound. Raises SystemicError when the
+    lockfile cannot be created (fail closed: never run unlocked,
+    so a second run can never place the same setup's order
+    twice). The mechanism is lib/runlock.py, shared with
+    creation-time placement and setup edits."""
     try:
         return runlock.acquire(
-            hidden, timeout=0.0,
+            hidden,
+            timeout=LOCK_WAIT_SECONDS if timeout is None else timeout,
             filename=(runlock.DRY_LOCK_FILENAME if dry_run
                       else runlock.LOCK_FILENAME))
     except runlock.LockError as e:
@@ -482,23 +494,35 @@ def _release_run_lock(fd):
 
 def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
         force_expired=None, ignore_ibkr_file=None,
-        bitunix_defaults_file=None, checker_mock=None, venue_mock=None):
+        bitunix_defaults_file=None, checker_mock=None, venue_mock=None,
+        lock_timeout=None):
     """One monitor run (see _run_inner). Serialized by an flock on
-    <hidden>/monitor.lock, held for the whole run: a second run starting
-    while one holds the lock returns a skipped handoff and places
-    nothing, writes no run log and no last-run.json (so it cannot
-    clobber the running run's handoff), and exits cleanly. The OS
+    <hidden>/monitor.lock, held for the whole run. A run colliding
+    with another holder (a slow run, creation placement, an edit,
+    a deploy pull) waits up to LOCK_WAIT_SECONDS, then returns a
+    skipped handoff carrying an error (loud, never silent) and
+    places nothing, writes no run log and no last-run.json (so it
+    cannot clobber the running run's handoff). The OS
     releases the lock if the process crashes. Batch E item 12: a
     dry run takes its own lock (monitor-dry.lock) and writes its
     own handoff/log, so it can never make a live run skip or
     clobber the real handoff the outbox watcher publishes from."""
     hidden = out_dir or DEFAULT_HIDDEN
     os.makedirs(hidden, exist_ok=True)
-    lock_fd = _acquire_run_lock(hidden, dry_run=dry_run)
+    lock_fd = _acquire_run_lock(hidden, dry_run=dry_run,
+                                timeout=lock_timeout)
     if lock_fd is None:
+        waited = LOCK_WAIT_SECONDS if lock_timeout is None \
+            else lock_timeout
+        reason = ("monitor lock still held after waiting %gs "
+                  "(another run, placement, edit, or deploy is "
+                  "hung); run skipped, exits evaluate next run "
+                  "(NEEDS AGENT)" % waited)
         return {"run_time": now.astimezone(PT).isoformat(),
-                "skipped": True,
-                "reason": "another monitor run is in progress"}
+                "skipped": True, "reason": reason,
+                "errors": [{"setup_id": None,
+                            "what": "run skipped: lock held",
+                            "detail": reason}]}
     try:
         return _run_inner(now, dry_run, setup_dir, out_dir, force_down,
                           force_expired, ignore_ibkr_file,
@@ -818,6 +842,26 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         os.path.join(hidden,
                      "last-run-dry.json" if dry_run else "last-run.json"),
         handoff)
+    if not dry_run:
+        # Per-run handoff queue (Batch F item 21): last-run.json is
+        # a single slot the next run overwrites, so a watcher that
+        # misses a run (downtime, a slow cron) lost that run's
+        # entry/exit transitions silently. Each live run also
+        # queues its handoff under handoffs/; the watcher drains
+        # the queue in order and unlinks each file only after
+        # processing it, so no transition is lost and reprocessing
+        # is deduped by the outbox UNIQUE constraint.
+        queue_dir = os.path.join(hidden, "handoffs")
+        os.makedirs(queue_dir, exist_ok=True)
+        stamp = now.astimezone(PT).strftime("%Y%m%d-%H%M%S")
+        queue_path = os.path.join(
+            queue_dir, "run-%s-%d.json" % (stamp, os.getpid()))
+        n = 2
+        while os.path.exists(queue_path):
+            queue_path = os.path.join(
+                queue_dir, "run-%s-%d-%d.json" % (stamp, os.getpid(), n))
+            n += 1
+        atomic.atomic_write_json(queue_path, handoff)
     handoff["wall_clock_secs"] = round(wall, 1)
     return handoff
 

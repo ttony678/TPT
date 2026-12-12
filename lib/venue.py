@@ -137,17 +137,37 @@ class VenueClient:
         if resp is not MOCK_MISS:
             return resp
         url = IBKR_GATEWAY + path
+        # Batch F item 19: capture the HTTP status. curl without it
+        # returns a 401/500 JSON body as if it were success, and a
+        # {} ledger then reads as flat. The status rides as a
+        # trailer line after the body; non-2xx raises with the body
+        # excerpt kept for diagnosis (bare --fail would lose it).
+        trailer = " -w '\\n%{http_code}'"
         if method == "GET":
-            cmd = "curl -sk '%s'" % url
+            cmd = "curl -sk%s '%s'" % (trailer, url)
         elif method == "POST":
             body = json.dumps(data or {})
-            cmd = ("curl -sk -X POST -H 'Content-Type: application/json' "
-                   "-d %s '%s'" % (shlex.quote(body), url))
+            cmd = ("curl -sk%s -X POST -H 'Content-Type: application/json' "
+                   "-d %s '%s'" % (trailer, shlex.quote(body), url))
         elif method == "DELETE":
-            cmd = "curl -sk -X DELETE '%s'" % url
+            cmd = "curl -sk%s -X DELETE '%s'" % (trailer, url)
         else:
             raise ValueError("unsupported gateway method %r" % (method,))
         out = self.remote(cmd, timeout=timeout)
+        if out.isdigit():
+            # Empty body: the stripped output is the status alone.
+            body_text, status_text = "", out
+        else:
+            body_text, sep, status_text = out.rpartition("\n")
+            if not sep or not status_text.strip().isdigit():
+                raise RuntimeError(
+                    "gateway response carried no HTTP status; treating "
+                    "it as a failure, never as success: %s" % out[:200])
+        status = int(status_text.strip())
+        if not 200 <= status < 300:
+            raise RuntimeError(
+                "gateway HTTP %d: %s" % (status, body_text.strip()[:200]))
+        out = body_text.strip()
         if not out:
             raise RuntimeError(
                 "gateway returned empty body (session expired? re-auth required)")
@@ -206,8 +226,21 @@ class VenueClient:
         except json.JSONDecodeError:
             raise RuntimeError("bitunix signer returned non-JSON: %s"
                                % out[:200])
-        if isinstance(d, dict) and d.get("code") not in (None, 0, "0"):
-            raise RuntimeError("bitunix error: %s" % json.dumps(d)[:300])
+        if not isinstance(d, dict) or d.get("code") not in (0, "0"):
+            # Batch F item 19: success requires the venue's success
+            # code. A no-code body ({}, [], an error shape without
+            # a code) is never success; raising without a venue
+            # error code in the message keeps Batch D's
+            # classification: no code = ambiguous, the order may
+            # exist, intent stays. A coded error keeps its JSON so
+            # venue_error_code can classify it definitive.
+            if isinstance(d, dict) and d.get("code") is not None:
+                raise RuntimeError("bitunix error: %s"
+                                   % json.dumps(d)[:300])
+            raise RuntimeError(
+                "bitunix signer returned a response with no success "
+                "code (shape: %s); treating it as ambiguous, never "
+                "as success" % type(d).__name__)
         return d
 
     def transports(self, venue):

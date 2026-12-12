@@ -99,7 +99,8 @@ class LockTest(unittest.TestCase):
             ignore_ibkr_file=self.flag,
             bitunix_defaults_file=os.path.join(self.tmp.name,
                                                "no-such-defaults"),
-            checker_mock=self.checker_mock, venue_mock=self.venue_mock)
+            checker_mock=self.checker_mock, venue_mock=self.venue_mock,
+            lock_timeout=0.2)
 
     def test_second_run_skipped_while_lock_held(self):
         # A setup that WOULD place on this run (trigger + anchor ok).
@@ -119,8 +120,9 @@ class LockTest(unittest.TestCase):
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
         self.assertTrue(handoff.get("skipped"))
-        self.assertEqual(handoff["reason"],
-                         "another monitor run is in progress")
+        # Batch F item 21: past the bounded wait the skip is loud.
+        self.assertIn("lock still held", handoff["reason"])
+        self.assertEqual(len(handoff["errors"]), 1)
         # No report, no handoff file, no run log: nothing was placed
         # and nothing of the running run's output was clobbered.
         self.assertNotIn("report", handoff)

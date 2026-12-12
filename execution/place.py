@@ -148,7 +148,10 @@ def place_setup(path, now=None, dry_run=False, checker_mock=None,
     lock_dir = lock_dir or monitor.DEFAULT_HIDDEN
     try:
         os.makedirs(lock_dir, exist_ok=True)
-        lock_fd = runlock.acquire(lock_dir, timeout=timeout)
+        lock_fd = runlock.acquire(
+            lock_dir, timeout=timeout,
+            filename=(runlock.DRY_LOCK_FILENAME if dry_run
+                      else runlock.LOCK_FILENAME))
     except (runlock.LockError, OSError) as e:
         # Fail closed, exactly as the monitor does: no lock, no order.
         out["setup_id"] = os.path.basename(path)[:-5]

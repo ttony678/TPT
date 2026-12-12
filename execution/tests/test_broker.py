@@ -395,9 +395,9 @@ class BitunixBrokerTest(unittest.TestCase):
         self.assertEqual(p["positionId"], 5)
 
     def test_find_position_side_and_qty_not_positions_zero(self):
-        rows = [{"positionId": "a", "side": "SELL", "qty": "0.02"},
-                {"positionId": "b", "side": "BUY", "qty": "0.05"},
-                {"positionId": "c", "side": "BUY", "qty": "0.02"}]
+        rows = [{"positionId": "a", "symbol": "BTCUSDT", "side": "SELL", "qty": "0.02"},
+                {"positionId": "b", "symbol": "BTCUSDT", "side": "BUY", "qty": "0.05"},
+                {"positionId": "c", "symbol": "BTCUSDT", "side": "BUY", "qty": "0.02"}]
         b = bitunix_broker(self._positions_signer(rows))
         self.assertEqual(b.find_position_for_entry(bx_setup())["positionId"],
                          "c")
@@ -410,21 +410,22 @@ class BitunixBrokerTest(unittest.TestCase):
         # direction; the correct side still matches; the wrong side
         # still does not.
         b = bitunix_broker(self._positions_signer([]))
-        side_less = {"positionId": "x", "qty": "0.02"}
+        side_less = {"positionId": "x", "symbol": "BTCUSDT", "qty": "0.02"}
         self.assertFalse(b.position_matches(bx_setup(), side_less))
         self.assertFalse(b.position_matches(
             bx_setup(direction="short"), side_less))
         self.assertFalse(b.position_matches(
-            bx_setup(), {"positionId": "x", "qty": "0.02", "side": ""}))
+            bx_setup(), {"positionId": "x", "symbol": "BTCUSDT", "qty": "0.02", "side": ""}))
         self.assertTrue(b.position_matches(
-            bx_setup(), {"positionId": "x", "qty": "0.02",
-                         "side": "BUY"}))
+            bx_setup(), {"positionId": "x", "symbol": "BTCUSDT",
+                         "qty": "0.02", "side": "BUY"}))
         self.assertTrue(b.position_matches(
             bx_setup(direction="short"),
-            {"positionId": "x", "qty": "0.02", "side": "SELL"}))
+            {"positionId": "x", "symbol": "BTCUSDT",
+             "qty": "0.02", "side": "SELL"}))
         self.assertFalse(b.position_matches(
-            bx_setup(), {"positionId": "x", "qty": "0.02",
-                         "side": "SELL"}))
+            bx_setup(), {"positionId": "x", "symbol": "BTCUSDT",
+                         "qty": "0.02", "side": "SELL"}))
         # And the entry lookup therefore finds nothing to attribute.
         b2 = bitunix_broker(self._positions_signer([side_less]))
         self.assertIsNone(b2.find_position_for_entry(bx_setup()))
@@ -713,7 +714,8 @@ class FlowParityTest(unittest.TestCase):
     def test_do_entry_calls_ensure_account_before_place(self):
         setup = bx_setup()
         fake = FakeBroker("bitunix", place_result="ord-1", positions=[
-            {"positionId": "p1", "side": "BUY", "qty": "0.02",
+            {"positionId": "p1", "symbol": "BTCUSDT",
+             "side": "BUY", "qty": "0.02",
              "avgOpenPrice": "47950", "leverage": 5, "marginMode": "CROSS"}])
         ctx = self.ctx_for(setup, fake)
         status = entry.TriggerEntry().place(ctx, setup, checker_out())
@@ -804,7 +806,8 @@ class FlowParityTest(unittest.TestCase):
         setup = bx_setup(status="in_trade", position_id="p1",
                          entry_price=48000.0)
         fake = FakeBroker("bitunix", close_fill=(46005.0, -40.1), positions=[
-            {"positionId": "p1", "side": "BUY", "qty": "0.02",
+            {"positionId": "p1", "symbol": "BTCUSDT",
+             "side": "BUY", "qty": "0.02",
              "unrealizedPNL": "-30"}])
         ctx = self.ctx_for(setup, fake, {setup["id"]: checker_out(
             46100.0, exit_hit=True, exit_close=46100.0)})
@@ -819,7 +822,8 @@ class FlowParityTest(unittest.TestCase):
         setup = bx_setup(status="in_trade", position_id="p1",
                          entry_price=48000.0)
         fake = FakeBroker("bitunix", positions=[
-            {"positionId": "p1", "side": "BUY", "qty": "0.02",
+            {"positionId": "p1", "symbol": "BTCUSDT",
+             "side": "BUY", "qty": "0.02",
              "unrealizedPNL": "12.5", "leverage": 5, "marginMode": "CROSS"}])
         ctx = self.ctx_for(setup, fake, {setup["id"]: checker_out()})
         self.assertEqual(position_mgr.manage(ctx, setup), "in_trade")

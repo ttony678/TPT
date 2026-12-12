@@ -198,6 +198,14 @@ class RecordingSigner:
         self.calls.append((method, path, params, data))
         if "get_leverage_margin_mode" in path:
             return {"code": 0, "data": dict(self.account_state)}
+        if "get_pending_positions" in path:
+            return {"code": 0, "data": list(getattr(self, "positions", []))}
+        if "change_margin_mode" in path:
+            self.account_state["marginMode"] = (data or {}).get("marginMode")
+            return {"code": 0, "data": {}}
+        if "change_leverage" in path:
+            self.account_state["leverage"] = (data or {}).get("leverage")
+            return {"code": 0, "data": {}}
         if "get_order_detail" in path:
             status = "CANCELED" if self.cancelled else "NEW_"
             return {"code": 0, "data": {"status": status}}
@@ -342,8 +350,18 @@ class FakeBroker:
     def positions(self, symbol=None):
         self.calls.append(("positions", symbol))
         Position = self._broker.Position
-        return [Position.from_bitunix(p) if self.venue == "bitunix" else p
-                for p in self.positions_list]
+        rows = []
+        for p in self.positions_list:
+            if self.venue == "bitunix" and isinstance(p, dict) \
+                    and symbol and not p.get("symbol"):
+                # Venue position rows carry their symbol (Batch F
+                # item 19 attribution requires it); fixtures that
+                # omit it get the queried symbol, as the venue's
+                # symbol-filtered read would return.
+                p = dict(p, symbol=symbol)
+            rows.append(Position.from_bitunix(p)
+                        if self.venue == "bitunix" else p)
+        return rows
 
     def position_matches(self, setup, p, qty=None):
         return self._broker.BitunixBroker.position_matches(

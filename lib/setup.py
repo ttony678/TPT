@@ -469,9 +469,16 @@ def stop_of(setup):
 
 def find_by_position_id(items, pid):
     """The first position in `items` whose positionId matches `pid`
-    (compared as strings), or None. (Dec 9, item 12.)"""
+    (compared as strings), or None. (Dec 9, item 12.) A missing pid
+    never matches (Batch F item 19): str(None) == str(None) used to
+    attribute a pid-less row to a setup with no recorded position."""
+    if pid is None or pid == "":
+        return None
     for p in items or []:
-        if str(p.get("positionId")) == str(pid):
+        row_pid = p.get("positionId") if isinstance(p, dict) else None
+        if row_pid is None or row_pid == "":
+            continue
+        if str(row_pid) == str(pid):
             return p
     return None
 

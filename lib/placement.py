@@ -1635,7 +1635,7 @@ def move_limit(ctx, setup, price, label="line-limit",
         # the from-scratch retry.
         setup["filled_qty_base"] = total_filled
     try:
-        entry_id, _tp, _stop = split_entry_result(
+        entry_id, tp_id, stop_id = split_entry_result(
             brk.place_limit(ctx, setup, price=price, qty=qty,
                             client_id=client_id))
     except broker_mod.DuplicateClientOrderError:
@@ -1644,7 +1644,7 @@ def move_limit(ctx, setup, price, label="line-limit",
             raise SetupError(
                 "duplicate clientId %s but no order found by "
                 "clientId; not placing (NEEDS AGENT)" % client_id)
-        entry_id = adopted
+        entry_id, tp_id, stop_id = adopted, None, None
     except (RuntimeError, SetupError) as e:
         # The old order is gone; order_id clears so the next run
         # places from scratch. Batch D: a definitive rejection
@@ -1665,6 +1665,12 @@ def move_limit(ctx, setup, price, label="line-limit",
         return PlacementResult(False, status)
     _clear_placement_intent(setup)
     setup["order_id"] = entry_id
+    # Bracket leg ids (IBKR) are recorded, never discarded
+    # (Batch F item 18); Bitunix returns None for both.
+    if tp_id:
+        setup["tp_order_id"] = tp_id
+    if stop_id:
+        setup["stop_order_id"] = stop_id
     if stored_price_field:
         setup[stored_price_field] = price
     setup["entry_attempts"] = 0
@@ -1696,6 +1702,13 @@ def replace_limit(ctx, setup, checker_out):
     "closed_past_target" when the fixed price is past the target)."""
     sid = setup["id"]
     venue = setup["venue"]
+    if setup.get("limit_price") is None:
+        # A line-limit setup reaching the plain-limit replacement
+        # is a routing error, never a KeyError (Batch F item 18).
+        raise SetupError(
+            "replace_limit on a setup with no limit_price; "
+            "line-limit replacements route through move_limit "
+            "(NEEDS AGENT)")
     price = setup["limit_price"]
     # Audit item 8: a stored non-positive limit_price never places.
     store.require_positive_limit_price(price)

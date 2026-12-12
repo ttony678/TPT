@@ -116,7 +116,10 @@ def edit_setup(path, sets, unsets, now=None, dry_run=False,
     lock_dir = lock_dir or monitor.DEFAULT_HIDDEN
     try:
         os.makedirs(lock_dir, exist_ok=True)
-        lock_fd = runlock.acquire(lock_dir, timeout=timeout)
+        lock_fd = runlock.acquire(
+            lock_dir, timeout=timeout,
+            filename=(runlock.DRY_LOCK_FILENAME if dry_run
+                      else runlock.LOCK_FILENAME))
     except (runlock.LockError, OSError) as e:
         out["setup_id"] = os.path.basename(path)[:-5]
         return finish(2, "error",
@@ -238,8 +241,13 @@ def _edit_setup_locked(path, sets, unsets, now, dry_run, venue_mock,
     limit_changed = "limit_price" in roots and (
         setup.get("limit_price") != new_setup.get("limit_price"))
 
+    # A partially filled setup (watching, remainder resting or
+    # gone) holds a live position whose TP/SL must move with the
+    # edit, exactly like in_trade (Batch F item 18).
+    partial = edit_ops._partially_filled(setup)
     if dry_run:
-        if tpsl_changed and status == "in_trade" and venue == "bitunix":
+        if tpsl_changed and venue == "bitunix" and (
+                status == "in_trade" or partial):
             desired = edit_ops.tpsl_levels(new_setup)
             ctx.would(sid, "move TP/SL to target %s stop %s "
                            "(pending_op, cancel, place, verify)"
@@ -252,7 +260,8 @@ def _edit_setup_locked(path, sets, unsets, now, dry_run, venue_mock,
 
     # In-trade TP/SL move (Bitunix): write-ahead, execute, verify,
     # then apply every edit and clear the record in one atomic write.
-    if tpsl_changed and status == "in_trade" and venue == "bitunix":
+    if tpsl_changed and venue == "bitunix" and (
+            status == "in_trade" or (partial and not setup.get("order_id"))):
         if not setup.get("position_id"):
             return finish(
                 1, "refused",
@@ -260,12 +269,33 @@ def _edit_setup_locked(path, sets, unsets, now, dry_run, venue_mock,
                 "cannot attribute resting TP/SL orders, edit not "
                 "applied (NEEDS AGENT)", ctx)
         desired = edit_ops.tpsl_levels(new_setup)
+        # Combined edits (Batch F item 18): every non-TP/SL field
+        # edited in this invocation rides the pending_op, so a
+        # failed venue step preserves them for repair instead of
+        # silently losing them. Absent-in-new_setup roots are
+        # unsets. Watermarks ride too when seeding changed them,
+        # so an exit edit in the same invocation still applies
+        # only to post-edit bars after repair.
+        also, also_unset = {}, []
+        for root in sorted(roots - {"target", "stop"}):
+            if root in new_setup:
+                also[root] = copy.deepcopy(new_setup[root])
+            else:
+                also[root] = None
+                also_unset.append(root)
+        if new_setup.get("watermarks") != setup.get("watermarks"):
+            also["watermarks"] = copy.deepcopy(
+                new_setup.get("watermarks"))
         setup["pending_op"] = {
             "kind": "tpsl",
             "from": _fragment(setup),
             "to": _fragment(new_setup),
             "recorded_at": now.astimezone(store.PT).isoformat(),
         }
+        if also:
+            setup["pending_op"]["also"] = also
+            if also_unset:
+                setup["pending_op"]["also_unset"] = also_unset
         store.save_setup(path, setup, dry_run)
         out["saved"] = True
         out["pending_op"] = setup["pending_op"]
@@ -382,11 +412,38 @@ def main(argv=None):
     ap.add_argument("--lock-dir", default=None,
                     help="directory holding the monitor run lock "
                          "(testing only; default data/state)")
+    ap.add_argument("--repo-root", default=None,
+                    help="repo root holding data/setups (testing only)")
     ap.add_argument("--lock-timeout", type=float, default=None,
                     help="seconds to wait for the monitor run lock "
                          "(testing only; default %g)"
                          % LOCK_TIMEOUT_SECONDS)
     args = ap.parse_args(argv)
+    # Path restriction (Batch F item 18): the CLI edits only live
+    # setup files under data/setups/<venue>/ (completed/ allowed
+    # for terminal decoration, which apply_edits restricts to
+    # review/images/note). A backup or stray copy elsewhere would
+    # diverge silently from the file the monitor trades.
+    repo_root = args.repo_root or os.path.dirname(BIN_DIR)
+    target = os.path.realpath(args.setup_path)
+    allowed = [os.path.join(repo_root, "data", "setups", venue)
+               for venue in ("bitunix", "ibkr")]
+    def _under(path, root):
+        rel = os.path.relpath(path, root)
+        parts = rel.split(os.sep)
+        return (len(parts) == 1 and parts[0].endswith(".json")) or (
+            len(parts) == 2 and parts[0] == "completed"
+            and parts[1].endswith(".json"))
+    if not any(_under(target, root) for root in allowed):
+        print(json.dumps({
+            "setup_id": os.path.basename(target)[:-5],
+            "path": args.setup_path, "result": "refused",
+            "reason": "setup path %s is outside data/setups/"
+                      "<venue>/; the edit CLI only edits live setup "
+                      "files (completed/ for decoration), never a "
+                      "backup or stray copy" % args.setup_path,
+            "saved": False}, indent=2))
+        return 1
     now = store.parse_iso(args.now) if args.now else None
     venue_mock = monitor.load_mock(args.mock_venue) if args.mock_venue else None
     code, out = edit_setup(
