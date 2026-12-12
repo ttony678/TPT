@@ -142,6 +142,7 @@ def _instrument_lib_dir():
 
 sys.path.insert(0, _instrument_lib_dir())
 import instrument  # noqa: E402  (shared Instrument abstraction, Dec 10)
+import level as level_lib  # noqa: E402  (shared Level abstraction)
 
 PT = ZoneInfo("America/Los_Angeles")
 
@@ -324,10 +325,10 @@ def line_value_at_instant(line_cfg, line_tf_secs, instant):
     instant. A line-limit entry evaluates it at the current bar's
     open; the trigger evaluates it at a bar close (there the instant
     is the bar close). Crypto trades 24/7, so timestamp math is exact
-    here (no non-trading hours to skip). Delegates to Line (parsed
-    once per call); the trigger, forming-bar, and exit evaluations all
-    use this same function."""
-    return Line.from_cfg(line_cfg).value_at(line_tf_secs, instant)
+    here (no non-trading hours to skip). Delegates to the trend-line
+    level source; kept as the named helper existing callers use."""
+    return level_lib.TrendLineLevel.timestamp(
+        line_cfg, line_tf_secs).value_at({"open_utc": instant})
 
 
 def pt_window(open_utc, interval_secs):
@@ -893,10 +894,10 @@ def classify_close(direction, close, level, target):
     """trigger / past_target / no_trigger for one close vs a level.
     Long: a close above the level triggers; at or beyond the target
     it is past-target. Short: a close below the level triggers; at or
-    below the target it is past-target. The level is a price (price
-    entry) or the line value at that bar (line entry); the rule is
-    the same either way, so the price and line trigger loops share
-    it (via first_triggering_candidate)."""
+    below the target it is past-target. The level comes from a level
+    source (fixed price or trend line today); the rule is the same
+    either way, so the price and line trigger loops share it (via
+    first_triggering_candidate)."""
     if direction == "short":
         if close < level:
             if target is not None and close <= target:
@@ -910,20 +911,25 @@ def classify_close(direction, close, level, target):
     return "no_trigger"
 
 
-def first_triggering_candidate(candidates, direction, target, level_for):
+def first_triggering_candidate(candidates, direction, target, level,
+                               bars=()):
     """Walk the candidate bars in order (creation-time bar first, then
     the newest); the first that triggers (or is past-target) wins.
-    level_for(open) is the level at that bar's open (a fixed price, or
-    the line value there). Returns (status, eval_open, eval_close,
-    level). When nothing triggers, the newest bar wins (the previous
-    behavior: the output refers to the newest bar)."""
+    `level` is the level source; `bars` is the fetched series, oldest
+    first, for a source that needs bar history. Returns (status,
+    eval_open, eval_close, level_value). When nothing triggers, the
+    newest bar wins (the previous behavior: the output refers to the
+    newest bar)."""
     for cand_open, cand_close in candidates:
-        level = level_for(cand_open)
-        status = classify_close(direction, cand_close, level, target)
+        level_value = level.value_at(
+            {"open_utc": cand_open, "close": cand_close}, bars)
+        status = classify_close(direction, cand_close, level_value, target)
         if status != "no_trigger":
-            return status, cand_open, cand_close, level
+            return status, cand_open, cand_close, level_value
     eval_open, eval_close = candidates[-1]
-    return "no_trigger", eval_open, eval_close, level_for(eval_open)
+    return ("no_trigger", eval_open, eval_close,
+            level.value_at({"open_utc": eval_open, "close": eval_close},
+                           bars))
 
 
 def evaluate_entry(config, bars, now_price, now):
@@ -956,6 +962,9 @@ def evaluate_entry(config, bars, now_price, now):
     candidates.append((last_closed_start, close))
     entry_ctx = {"trigger_close_dt": trigger_close_dt,
                  "last_closed_start": last_closed_start, "close": close}
+    # Level sources take the fetched series oldest first; the checker
+    # fetches newest first.
+    chronological_bars = list(reversed(bars))
 
     if config.line_limit is not None:
         # Line-limit entry (Dec 9, corrected): no close-based trigger
@@ -969,9 +978,11 @@ def evaluate_entry(config, bars, now_price, now):
         # a sub-cent line value keeps precision instead of collapsing
         # to 0.0. This is an order price, not a display value.
         bar_open = current_bar_open(now, config.line_tf)
+        line_level = level_lib.TrendLineLevel.timestamp(
+            config.line_limit, config.line_tf_secs)
         ll_price = instrument.round_price(
-            line_value_at_instant(config.line_limit, config.line_tf_secs,
-                                  bar_open), 4)
+            line_level.current_value({"open_utc": bar_open},
+                                     chronological_bars), 4)
         out = base_output(config, "no_trigger", last_closed_start, close,
                           now_price, bars)
         out["note"] = "line-limit entry; no trigger to evaluate"
@@ -998,10 +1009,12 @@ def evaluate_entry(config, bars, now_price, now):
         # then the newest bar). Past-target applies, same as a line
         # trigger. Crypto is 24/7, so the market-close rule never
         # applies.
-        status, eval_open, eval_close, _level = first_triggering_candidate(
-            candidates, config.direction, config.target,
-            lambda _open: config.trigger_price)
-        gap = eval_close - config.trigger_price
+        price_level = level_lib.FixedPriceLevel(config.trigger_price)
+        status, eval_open, eval_close, level_value = \
+            first_triggering_candidate(
+                candidates, config.direction, config.target, price_level,
+                chronological_bars)
+        gap = eval_close - level_value
         # The evaluated bar is the trigger bar for the report Bar line
         # (and for the output's close/closed_bar_utc, which the monitor
         # uses as the placement-guard price). The local `close` /
@@ -1017,36 +1030,33 @@ def evaluate_entry(config, bars, now_price, now):
         out["target"] = config.target
         return out, entry_ctx
 
-    # Line trigger: the ray value at a bar's close (the trigger level
-    # for a close-based line trigger). Coupled: the bar's open indexes
-    # the line. Decoupled: the bar's close instant indexes it. Both go
-    # through line_value_at_instant (item 3).
-    def line_value_at(bar_open):
-        if config.line_tf == config.timeframe:
-            return line_value_at_instant(config.line, config.tf_secs,
-                                         bar_open)
-        bar_close = bar_open + dt.timedelta(seconds=config.tf_secs)
-        return line_value_at_instant(config.line, config.line_tf_secs,
-                                     bar_close)
-
-    # Line value at the forming bar's open (last closed open + one
-    # interval) / the ray value right now. Unchanged; the forming bar
-    # is always the newest one, not the evaluated candidate.
+    # Line trigger: the trend-line level for a close-based trigger.
+    # Coupled: the bar's open indexes the line. Decoupled: the bar's
+    # close instant indexes it. The forming value keeps its existing
+    # convention (forming bar open when coupled, right now when
+    # decoupled) through current_value.
     if config.line_tf == config.timeframe:
+        line_level = level_lib.TrendLineLevel.timestamp(
+            config.line, config.tf_secs)
         forming_start = last_closed_start + dt.timedelta(
             seconds=config.tf_secs)
-        forming_line = line_value_at_instant(config.line, config.tf_secs,
-                                             forming_start)
+        forming_bar = {"open_utc": forming_start}
     else:
-        forming_line = line_value_at_instant(config.line,
-                                             config.line_tf_secs, now)
+        line_level = level_lib.TrendLineLevel.timestamp(
+            config.line, config.line_tf_secs,
+            instant_offset_secs=config.tf_secs,
+            current_instant_offset_secs=0)
+        forming_bar = {"instant": now}
+    forming_line = line_level.current_value(
+        forming_bar, chronological_bars)
 
     # Evaluate the candidate bars in order (creation-time bar first
     # when present, then the newest bar). The first one that triggers
     # (or is past-target) wins; otherwise the output refers to the
     # newest bar.
     status, eval_open, eval_close, line_value = first_triggering_candidate(
-        candidates, config.direction, config.target, line_value_at)
+        candidates, config.direction, config.target, line_level,
+        chronological_bars)
     gap = eval_close - line_value
     entry_ctx["trigger_close_dt"] = _GRID.bar_close(
         eval_open, config.timeframe)
@@ -1177,18 +1187,30 @@ def evaluate_exit(config, bars, last_closed_start, close):
         missed = [{"open_utc": exit_bar.strftime("%Y-%m-%dT%H:%M:%SZ"),
                    "close": exit_close}]
         fields["missed_bars"] = missed
+    # The exit level source: fixed price or trend line today. The
+    # fetched exit series is supplied oldest first, as level sources
+    # expect; the checker fetches newest first.
+    chronological_exit_bars = list(reversed(exit_bars))
     if exit_cfg.get("price") is not None:
-        exit_price = float(exit_cfg["price"])
-        fields["exit_price"] = exit_price
+        exit_level = level_lib.FixedPriceLevel(float(exit_cfg["price"]))
+    else:
+        exit_level = level_lib.TrendLineLevel.timestamp(
+            exit_cfg["line"], exit_secs)
+
+    def exit_hit_bar(b):
         # Walk the missed bars in order (Nov 25 fix): the exit fires
-        # on the FIRST missed bar whose close is beyond the level, not
-        # only on the last closed bar. Before this fix the price exit
-        # checked only the last bar.
-        def price_hit(b):
-            return (b["close"] > exit_price if config.direction == "short"
-                    else b["close"] < exit_price)
-        hit = next((b for b in missed if price_hit(b)), None)
-        fields["exit_hit"] = hit is not None
+        # on the FIRST missed bar whose close is beyond the level for
+        # that bar, not only on the last closed bar.
+        lv = exit_level.value_at(b, chronological_exit_bars)
+        return (b["close"] > lv if config.direction == "short"
+                else b["close"] < lv)
+
+    hit = next((b for b in missed if exit_hit_bar(b)), None)
+    fields["exit_hit"] = hit is not None
+    if exit_cfg.get("price") is not None:
+        fields["exit_price"] = exit_level.value_at(
+            {"open_utc": exit_bar, "close": exit_close},
+            chronological_exit_bars)
         if hit is not None:
             # The first hit bar is the exit bar; report it (and its
             # close instant, for the report Bar line).
@@ -1198,21 +1220,9 @@ def evaluate_exit(config, bars, last_closed_start, close):
             fields["exit_close"] = hit["close"]
             exit_close_dt = _GRID.bar_close(hit_dt, config.exit_tf)
     else:
-        # Line exit: same line math as the trigger, per bar of the EXIT
-        # timeframe (via line_value_at_instant, item 3). Walk the missed
-        # bars in order; long hits on a close below the line, short on
-        # a close above it.
-        exit_line_cfg = exit_cfg["line"]
-
-        def line_hit(b):
-            open_dt = dt.datetime.fromisoformat(
-                b["open_utc"].replace("Z", "+00:00"))
-            lv = line_value_at_instant(exit_line_cfg, exit_secs, open_dt)
-            return b["close"] > lv if config.direction == "short" else b["close"] < lv
-
-        fields["exit_hit"] = any(line_hit(b) for b in missed)
-        fields["exit_line"] = round(
-            line_value_at_instant(exit_line_cfg, exit_secs, exit_bar), 1)
+        fields["exit_line"] = round(exit_level.value_at(
+            {"open_utc": exit_bar, "close": exit_close},
+            chronological_exit_bars), 1)
     return fields, exit_close_dt
 
 

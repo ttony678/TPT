@@ -54,7 +54,7 @@ Key rules: at most one entry type per setup; a setup with no TP is normal tradin
 
 ### Checkers (deterministic evaluation)
 
-`check_setup.py` per venue (Bitunix, IBKR). Given a setup file, a checker fetches bars from the exchange and answers: did the trigger fire, did the exit fire? It prints one JSON object. It makes no decisions and holds no state beyond the setup's watermarks.
+`check_setup.py` per venue (Bitunix, IBKR). Given a setup file, a checker fetches bars from the exchange and answers: did the trigger fire, did the exit fire? It prints one JSON object. It makes no decisions and holds no state beyond the setup's watermarks. Trigger, exit, and line-limit levels come from a level source (`lib/level.py`): a fixed price or a trend line today, with indicator levels as a future source. The checker compares each evaluated bar's close against the level for that bar, whichever source supplied it.
 
 ### Execution (deterministic)
 
