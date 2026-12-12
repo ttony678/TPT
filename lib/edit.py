@@ -42,6 +42,7 @@ import datetime as dt
 import math
 
 import checker as checker_runner  # lib/checker.py (aliased: `checker` is a path)
+import instrument  # lib/instrument.py (bar grids for watermark seeding)
 import placement  # lib/placement.py (move_limit / replace_limit / fill)
 import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
 from setup import SetupError
@@ -416,6 +417,86 @@ def apply_edits(setup, sets, unsets):
     return new_setup, changes
 
 
+def seed_edit_watermarks(setup, new_setup, roots, now):
+    """Seed watermarks so an edited close-based level applies only
+    to bars closing after the edit (Batch C item 8).
+
+    Exit edit on an in-trade setup (whole or nested, timeframe
+    change included): the exit watermark for the NEW exit timeframe
+    advances to the newest bar already closed at edit time. Without
+    this, a missing watermark evaluates the newest closed bar
+    against the new level, and a stale watermark after a timeframe
+    change walks pre-edit bars against it; either can close the
+    position on a bar that closed before the level existed.
+
+    Trigger analogue, confirmed in the checkers: line/trigger_price
+    edits on a watching setup likewise re-evaluated the
+    already-closed newest bar. Seeding the trigger watermark to
+    that bar, plus the checkers honoring a same-bar watermark as
+    already evaluated, makes the edited trigger apply from the
+    next bar close.
+
+    Not seeded: exit edits while watching (fill seeding owns the
+    exit watermark then, and the exit timeframe may equal the
+    trigger timeframe, where seeding could suppress a legitimate
+    trigger); exit removal (no level to protect); line_limit edits
+    (a resting limit priced off the forming bar, moved by design).
+    Watermarks only ever advance. Mutates new_setup; returns notes
+    for the CLI output. Raises EditRefused when the bar grid cannot
+    resolve: an unseeded level edit must not save silently."""
+    notes = []
+    status = setup.get("status")
+    seeds = []  # (timeframe, label)
+    if "exit" in roots and status == "in_trade" \
+            and new_setup.get("exit"):
+        exit_cfg = new_setup["exit"]
+        seeds.append(((exit_cfg.get("timeframe")
+                       or new_setup.get("timeframe")), "exit"))
+    if roots & {"line", "trigger_price"} \
+            and status in ("watching", "trigger_retry"):
+        seeds.append((new_setup.get("timeframe"), "trigger"))
+    if not seeds:
+        return notes
+    try:
+        inst = instrument.instrument_for(new_setup)
+    except instrument.InstrumentError as e:
+        raise EditRefused(
+            "cannot seed the edit watermark (bar grid unresolved: "
+            "%s); refusing the level edit rather than letting it "
+            "fire on a pre-edit bar" % e)
+    watermarks = new_setup.get("watermarks")
+    if not isinstance(watermarks, dict):
+        watermarks = {}
+        new_setup["watermarks"] = watermarks
+    for timeframe, label in seeds:
+        if not timeframe:
+            raise EditRefused(
+                "cannot seed the %s watermark: no timeframe on the "
+                "setup; refusing the level edit" % label)
+        try:
+            newest = inst.newest_closed_bar_open(now, timeframe)
+        except Exception as e:
+            raise EditRefused(
+                "cannot seed the %s watermark for timeframe %s "
+                "(%s); refusing the level edit rather than letting "
+                "it fire on a pre-edit bar" % (label, timeframe, e))
+        stamp = newest.astimezone(dt.timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+        stored = watermarks.get(timeframe)
+        if stored:
+            try:
+                if store.parse_iso(stored) >= newest:
+                    continue  # never move a watermark backward
+            except (ValueError, TypeError):
+                pass
+        watermarks[timeframe] = stamp
+        notes.append(
+            "%s watermark seeded to %s (%s): the edited %s applies "
+            "only to bars closing after this edit"
+            % (label, stamp, timeframe, label))
+    return notes
+
+
 def tpsl_levels(setup_like):
     """(target, stop) venue levels from a setup dict or a pending_op
     from/to fragment: None means no TP / no stop rests."""
@@ -618,7 +699,17 @@ def _repair_entry_move(ctx, setup, op):
             if fill_status == "in_trade" \
                     and setup.get("venue") == "bitunix":
                 desired = tpsl_levels(setup)
-                reconcile_tpsl(ctx, setup, desired[0], desired[1])
+                try:
+                    reconcile_tpsl(ctx, setup, desired[0], desired[1])
+                except (SetupError, RuntimeError, OSError):
+                    # Persist the fill record before raising (Batch C
+                    # item 7): the setup IS in trade now, and the
+                    # monitor manages/exit-evaluates it this run
+                    # instead of re-detecting the fill and re-raising
+                    # every run. pending_op stays for the next
+                    # repair attempt.
+                    setup["status"] = "in_trade"
+                    raise
             setup.pop("pending_op", None)
             ctx.log("%s: pending entry move cleared; order %s"
                     % (sid, fill_status))

@@ -553,7 +553,15 @@ def ibkr_account_from_response(resp):
     if isinstance(resp, list) and resp:
         first = resp[0]
         if isinstance(first, dict):
-            return str(first.get("id")), first.get("isPaper")
+            acct_id = first.get("id")
+            if not acct_id:
+                # Never str(None) == "None" as an account id (Batch C
+                # item 11): a list-form account with no id is no
+                # account, and downstream calls would target a
+                # literal "None" account.
+                raise RuntimeError(
+                    "accounts endpoint returned an account with no id")
+            return str(acct_id), first.get("isPaper")
         return str(first), None
     raise RuntimeError("accounts endpoint returned no account")
 

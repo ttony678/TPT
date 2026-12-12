@@ -555,6 +555,7 @@ class IBKRBroker(Broker):
         self.post_with_reply = post_with_reply or (
             lambda *a, **k: ops.ibkr_gateway_post_with_reply(*a, **k))
         self.sleep = sleep or (lambda s: time.sleep(s))
+        self._account = None  # (account_id, is_paper), resolved once
 
     def _refuse_if_paused(self, ctx, what):
         if getattr(ctx, "ibkr_paused", False):
@@ -562,21 +563,44 @@ class IBKRBroker(Broker):
                                     "refusing to %s" % what)
 
     # --- account ---
+    def _resolve_account(self, ctx=None):
+        """(account_id, is_paper) from the gateway, resolved once and
+        cached on the Broker and the run context. A preset
+        ctx.account_id without a known paper flag does not count as
+        resolved: the paper check (Batch C item 11) needs the flag
+        from the venue, never an assumption."""
+        if self._account is None:
+            if ctx is not None \
+                    and getattr(ctx, "account_id", None) is not None \
+                    and getattr(ctx, "account_is_paper", None) is not None:
+                self._account = (ctx.account_id, ctx.account_is_paper)
+            else:
+                accounts = self.gateway("GET", "/iserver/accounts")
+                self._account = self.ops.ibkr_account_from_response(
+                    accounts)
+        if ctx is not None:
+            ctx.account_id, ctx.account_is_paper = self._account
+        return self._account
+
     def account_id(self, ctx=None):
         """The IBKR account id. Cached on ctx.account_id when a ctx is given
         (resolved once per run)."""
-        if ctx is not None and getattr(ctx, "account_id", None) is not None:
-            return ctx.account_id
-        accounts = self.gateway("GET", "/iserver/accounts")
-        acct_id, _is_paper = self.ops.ibkr_account_from_response(accounts)
-        if ctx is not None:
-            ctx.account_id = acct_id
-        return acct_id
+        return self._resolve_account(ctx)[0]
 
     def ensure_account(self, ctx, setup):
-        """The paper-account readiness check as today: resolve the account
-        id (no leverage enforcement on IBKR)."""
-        self.account_id(ctx)
+        """Paper-only enforcement (Batch C item 11, skill §7 invariant
+        5): resolve the account and refuse, fail closed, when it is
+        not a paper account. isPaper false, missing, or unreadable
+        all refuse: the day IBKR unpauses against a live-account
+        gateway login, no order path may proceed on the real
+        account. SetupError flags NEEDS AGENT in the monitor."""
+        acct_id, is_paper = self._resolve_account(ctx)
+        if is_paper is not True:
+            raise self.ops.SetupError(
+                "IBKR account %s is not a paper account "
+                "(isPaper=%r); IBKR is paper-only until proven, "
+                "refusing to proceed (NEEDS AGENT)"
+                % (acct_id, is_paper))
 
     def ledger(self, ctx):
         """The ledger dict (the close source of truth, §6)."""

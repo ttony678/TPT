@@ -58,21 +58,31 @@ def _created_before(other_created, other_id, own_created, own_id):
     return str(other_id or "") < str(own_id or "")
 
 
-def count_in_trade_transition(ctx, setup):
-    """Count one setup's transition into `in_trade` against the venue
-    cap, exactly once for this run (audit item 10).
-
-    The monitor baselines `ctx.in_trade_count` from setup files that
-    were already `in_trade` at run start, so a setup still carrying
-    that status is already counted and must not be counted again.
-    Watching/trigger-retry setups are not in the baseline; when one
-    becomes in-trade during the run, this increments the count. The
-    per-run set also makes repeated transition reports for the same
-    setup harmless (for example, fill detection followed by the
-    move_limit filled-order backstop). Returns True when this call
-    performed the increment."""
-    if setup.get("status") == "in_trade":
+def cap_counted(setup):
+    """True when a setup file holds a cap slot at run start (Batch C
+    item 9): in trade, or watching/trigger-retry with a placed
+    resting entry order (order_id recorded), or with known partial
+    exposure (filled_qty > 0, the remainder may still rest). A
+    resting order fills into a position without any further guard,
+    so it must hold its slot from placement, not from fill."""
+    status = setup.get("status")
+    if status == "in_trade":
+        return True
+    if status not in ("watching", "trigger_retry"):
         return False
+    if setup.get("order_id"):
+        return True
+    try:
+        return float(setup.get("filled_qty") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _cap_key(setup):
+    return (setup.get("venue"), setup.get("id") or id(setup))
+
+
+def _cap_counted_ids(ctx):
     counted = getattr(ctx, "cap_counted_setup_ids", None)
     if counted is None:
         counted = set()
@@ -80,11 +90,57 @@ def count_in_trade_transition(ctx, setup):
             ctx.cap_counted_setup_ids = counted
         except Exception:
             counted = set()
-    key = (setup.get("venue"), setup.get("id") or id(setup))
+    return counted
+
+
+def count_cap_transition(ctx, setup):
+    """Count one setup's claim on a venue cap slot, exactly once for
+    this run (audit item 10; Batch C item 9 extends the claim to
+    resting orders).
+
+    The monitor baselines `ctx.in_trade_count` from setup files that
+    already hold a slot at run start (cap_counted: in_trade, or a
+    resting entry order, or partial exposure) and seeds
+    cap_counted_setup_ids with them, so a baseline setup transitioning
+    resting -> in_trade during the run is not counted again. A setup
+    still carrying in_trade status is likewise already counted. Any
+    other setup claiming a slot during the run (market entry, limit
+    placement, fill detection, idempotency hit) increments here. The
+    per-run set also makes repeated transition reports for the same
+    setup harmless (for example, fill detection followed by the
+    move_limit filled-order backstop). Returns True when this call
+    performed the increment."""
+    if setup.get("status") == "in_trade":
+        return False
+    counted = _cap_counted_ids(ctx)
+    key = _cap_key(setup)
     if key in counted:
         return False
     counted.add(key)
     ctx.in_trade_count[setup["venue"]] += 1
+    return True
+
+
+# Historical name (PR #16): the transition counted is now any cap
+# claim, resting orders included.
+count_in_trade_transition = count_cap_transition
+
+
+def release_cap_slot(ctx, setup):
+    """Free a setup's cap slot when it reaches a terminal status
+    during the run (close, expiry, cancel), so a later setup in the
+    same run can use it. Only a setup this run counted (baseline or
+    transition) releases; anything else is a no-op. Returns True
+    when a slot was freed."""
+    counted = _cap_counted_ids(ctx)
+    key = _cap_key(setup)
+    if key not in counted:
+        return False
+    counted.discard(key)
+    venue = setup.get("venue")
+    if venue in ctx.in_trade_count:
+        ctx.in_trade_count[venue] = max(
+            0, ctx.in_trade_count[venue] - 1)
     return True
 
 
@@ -676,18 +732,24 @@ def run_entry_guards(ctx, setup, checker_out, check_market_close=False):
     if dup is not None:
         _refuse_same_direction(ctx, setup, dup, current)
         return "watching", current
-    # 5. Position cap (10 per venue, count-based).
-    if ctx.in_trade_count[venue] >= MAX_POSITIONS_PER_VENUE:
+    # 5. Position cap (10 per venue, count-based; resting orders
+    #    hold slots too, Batch C item 9). A setup that already
+    #    holds its slot (resting order counted in the baseline, now
+    #    re-placing) does not count against itself.
+    held = ctx.in_trade_count[venue]
+    if _cap_key(setup) in _cap_counted_ids(ctx):
+        held -= 1
+    if held >= MAX_POSITIONS_PER_VENUE:
         # SKIP, not an event line: the cap skip renders in the SKIP
         # section each run it is skipped, until a slot frees. The
         # main-chat one-liner is kept.
         report.collect_skip(ctx, setup,
-                     "At cap (%d/%d)" % (ctx.in_trade_count[venue],
+                     "At cap (%d/%d)" % (held,
                                          MAX_POSITIONS_PER_VENUE),
                      current)
         ctx.main_notes.append("%s entry skipped: %s at cap" % (sid, venue))
         ctx.log("%s entry skipped: %s at cap (%d/%d)"
-                % (sid, venue, ctx.in_trade_count[venue],
+                % (sid, venue, held,
                    MAX_POSITIONS_PER_VENUE))
         return "watching", current
     # 6. Account state, through the Broker (Bitunix: leverage/margin
@@ -922,6 +984,9 @@ def place(ctx, setup, checker_out, price=None):
         return PlacementResult(True, "in_trade", entry_id, tp_id,
                                current=current, stop_order_id=stop_id)
     setup["entry_attempts"] = 0
+    # The resting order holds a cap slot from placement (Batch C
+    # item 9): it fills into a position with no further guard.
+    count_cap_transition(ctx, setup)
     if etype == "line_limit":
         ctx.main_notes.append("%s line-limit order placed @ %s" % (sid, price))
     else:
@@ -1117,6 +1182,10 @@ def move_limit(ctx, setup, price, label="line-limit",
     if stored_price_field:
         setup[stored_price_field] = price
     setup["entry_attempts"] = 0
+    # The replacement rests in the same cap slot (Batch C item 9);
+    # exactly-once counting makes this a no-op when the old order
+    # was already counted, and claims the slot when it was not.
+    count_cap_transition(ctx, setup)
     ctx.main_notes.append("%s %s moved to %s" % (sid, label, price))
     return PlacementResult(True, "watching", entry_id, price=price)
 
@@ -1166,14 +1235,20 @@ def replace_limit(ctx, setup, checker_out):
         _refuse_same_direction(ctx, setup, dup, price)
         return PlacementResult(False, "watching", current=price)
     # 3. Position cap: a re-place is a new placement, needs a slot.
-    if ctx.in_trade_count[venue] >= MAX_POSITIONS_PER_VENUE:
+    #    A setup already holding its slot (counted resting order or
+    #    partial exposure, Batch C item 9) does not count against
+    #    itself.
+    held = ctx.in_trade_count[venue]
+    if _cap_key(setup) in _cap_counted_ids(ctx):
+        held -= 1
+    if held >= MAX_POSITIONS_PER_VENUE:
         report.collect_skip(ctx, setup,
-                     "At cap (%d/%d)" % (ctx.in_trade_count[venue],
+                     "At cap (%d/%d)" % (held,
                                          MAX_POSITIONS_PER_VENUE),
                      price)
         ctx.main_notes.append("%s entry skipped: %s at cap" % (sid, venue))
         ctx.log("%s entry skipped: %s at cap (%d/%d)"
-                % (sid, venue, ctx.in_trade_count[venue],
+                % (sid, venue, held,
                    MAX_POSITIONS_PER_VENUE))
         return PlacementResult(False, "watching", current=price)
     # 4. Account state, then place. Batch A item 4: with a partial
@@ -1198,6 +1273,9 @@ def replace_limit(ctx, setup, checker_out):
     # size) slot (Item 6).
     _record_placed_claim(ctx, setup)
     setup["entry_attempts"] = 0
+    # The re-placed resting order holds its cap slot (Batch C
+    # item 9), exactly once.
+    count_cap_transition(ctx, setup)
     ctx.main_notes.append("%s limit order placed @ %s" % (sid, price))
     return PlacementResult(True, "watching", entry_id, tp_id, price=price,
                            current=price, stop_order_id=stop_id)

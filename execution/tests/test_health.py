@@ -4,8 +4,9 @@
 Bar-feed freshness is probed once per distinct timeframe present on a
 venue. A stale timeframe marks the venue blind for that timeframe
 only: setups on fresh timeframes still process, while stale-timeframe
-watching setups are skipped and stale-timeframe in-trade setups render
-LIVE (unverified). All exchange/checker calls are faked.
+setups skip bar evaluation (order lifecycle still runs, Batch C
+item 10) and stale-timeframe in-trade setups render LIVE
+(unverified). All exchange/checker calls are faked.
 """
 import datetime as dt
 import json
@@ -251,10 +252,12 @@ class PartialBlindMonitorRunTests(unittest.TestCase):
                 log = f.read()
             self.assertIn("Connectivity: Bitunix blind (bar feed stale: "
                           "30m newest closed bar", log)
-            self.assertIn("a-stale-wait.json: skipped (venue bitunix "
-                          "blind; stale timeframe 30m)", log)
-            self.assertIn("c-stale-live.json: skipped (venue bitunix "
-                          "blind; stale timeframe 30m)", log)
+            self.assertIn("a-stale-wait.json: bar evaluation skipped "
+                          "(venue bitunix blind; stale timeframe 30m); "
+                          "order lifecycle still runs", log)
+            self.assertIn("c-stale-live.json: bar evaluation skipped "
+                          "(venue bitunix blind; stale timeframe 30m); "
+                          "order lifecycle still runs", log)
             self.assertNotIn("b-fresh-wait.json: skipped", log)
             self.assertNotIn("d-fresh-live.json: skipped", log)
 
