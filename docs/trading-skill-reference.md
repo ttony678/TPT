@@ -1,6 +1,6 @@
 # Trading skill reference (history)
 
-This file holds the history that used to live in the trading skill's appendices: the verification log and the open questions. It is reference, not the operational manual. The skill (`~/workspace/skill.md`) is the single source of truth for behavior; this file records what was verified and what is still pending.
+This file holds the history that used to live in the trading skill's appendices: the verification log and the open questions. It is reference, not the operational manual. The skill (`skill.md` in the repo root) is the execution rulebook and `README.md` the human-readable spec (ADR-0009); this file records what was verified and what is still pending.
 
 ## Trade categories
 

@@ -26,6 +26,7 @@ The publishing and journal layer is a separate add-on on top of the trading core
 - **Runtime state is gitignored.** Setup files, run logs, the outbox database, and credentials live on the deployment VM, never in this repo. A friend's copy starts with zero setups and creates their own.
 - **Correctness first.** Speed and resilience are layered on top later.
 - **The agent boundary.** Agents read freely and write their own artifacts, but mutations of shared runtime state or venue state go through a CLI that locks, validates, executes, and reports. The assistant supplies intent; deterministic code enforces invariants. Setup edits are the working example: `execution/edit_setup.py` is the one path that changes a live setup, so an edit can never race a monitor run or silently diverge from a resting order.
+- **Decisions are recorded.** [`docs/adr/`](docs/adr/README.md) holds the architecture decision records: why each load-bearing choice was made, what was discarded, and which tradeoffs were accepted. Before proposing or building in an area, read the index and the records touching that area; a proposal either fits them or explicitly supersedes one with a new record. Coding agents also read [`AGENTS.md`](AGENTS.md) at the repo root.
 
 ## Features
 
@@ -297,6 +298,7 @@ The roles the assistant plays, kept separate: the Trade Assistant chat writes se
 - `ibkr/` — the IBKR venue: checker and gateway tickle.
   - `ibkr/check_setup.py`, `ibkr/tickle.py`
 - `docs/` — reference, journal design, and build history.
+  - `docs/adr/` — architecture decision records: why each load-bearing choice was made (index at `docs/adr/README.md`).
   - `docs/trading-skill-reference.md`
   - `docs/trading-journal-design-round1.md`, `docs/journal-mockup-b.html`
   - `docs/prompts/` — the build prompts, one per change.
@@ -317,7 +319,7 @@ The roles the assistant plays, kept separate: the Trade Assistant chat writes se
   - `outbox/crons/` — the schedule definitions for the agent VM.
   - `outbox/tests/` — tests for the outbox jobs.
 
-Current state (Dec 11, 2026): this repo is the source of truth and the live system runs from it. The monitor and outbox jobs run from the clone's code and data (`data/setups/`, `data/state/`), and the trading skill is symlinked from the workspace to `skill.md`. The journal is live at trades.nomsops.com (the author's instance; a mirror uses its own domain, configured on its own journal host) (Direction B, "Review desk"; `journal/` is a read-only stdlib-only web app, `outbox/` holds the watcher, digest, worker, publishers, and sync). Discord publishing is on; Telegram stays off until credentials arrive. 627 tests pass (monitor 486, journal 89, outbox 52).
+Current state (Dec 11, 2026): this repo is the source of truth and the live system runs from it. The monitor and outbox jobs run from the clone's code and data (`data/setups/`, `data/state/`), and the trading skill is symlinked from the workspace to `skill.md`. The journal is live at trades.nomsops.com (the author's instance; a mirror uses its own domain, configured on its own journal host) (Direction B, "Review desk"; `journal/` is a read-only stdlib-only web app, `outbox/` holds the watcher, digest, worker, publishers, and sync). Discord publishing is on; Telegram stays off until credentials arrive. The full test suite passes with zero tests deleted (see `AGENTS.md`).
 
 ## Mirroring this system (for a friend's assistant)
 

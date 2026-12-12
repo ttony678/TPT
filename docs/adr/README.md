@@ -1,0 +1,40 @@
+# Architecture decision records
+
+Why this system is the way it is. The README says what the system is now, `skill.md` says how the assistant acts, and these records say why each load-bearing choice was made, what was discarded, and which tradeoffs were accepted.
+
+## How to use them
+
+Before proposing or building in an area, read this index and the records touching that area. A proposal either fits them, or explicitly supersedes one with a new record explaining why the old reasoning no longer holds. History is never edited silently: a changed decision gets a new ADR, and the old one is marked superseded with a pointer to its replacement. Numbers are assigned as the next integer and never reused.
+
+Each record follows one format:
+
+```
+# ADR-NNNN: Title
+Date: YYYY-MM-DD · Status: accepted | superseded by ADR-MMMM
+
+## Context
+## Decision
+## Alternatives discarded
+## Tradeoffs accepted
+## Consequences
+```
+
+Keep records short and concrete. Engineering reasoning only: no hostnames, account details, credentials, or personal details; this repo is public.
+
+## Index
+
+| # | Title | Date | Status |
+|---|---|---|---|
+| [0001](0001-setup-file-is-the-contract.md) | The setup file is the contract; no LLM in the execution loop | 2026-11 | accepted |
+| [0002](0002-deterministic-polling-monitor.md) | Deterministic polling monitor on a 30-minute cron | 2026-11 | accepted |
+| [0003](0003-manual-kill-switch-no-loss-limit.md) | Manual kill switch, no daily loss limit, accepted blind risk | 2026-11-24 | accepted |
+| [0004](0004-log-scale-exact-ohlc-anchors.md) | Log scale always; anchors are exact OHLC values | 2026-11-25 | accepted |
+| [0005](0005-above-1h-triggers-bitunix-only.md) | Above-1h close triggers are Bitunix-only | 2026-11-27 | accepted |
+| [0006](0006-journal-readonly-outbox-addon.md) | Journal is a read-only mirror; publishing is a separate outbox add-on | 2026-12-06 | accepted |
+| [0007](0007-instrument-broker-entry-abstractions.md) | Instrument, Broker, and Entry abstractions; checker dispatch by instrument | 2026-12-10 | accepted |
+| [0008](0008-repo-is-source-of-truth.md) | The repo is the source of truth; the live system runs from the clone | 2026-12-11 | accepted |
+| [0009](0009-readme-spec-skill-rulebook.md) | README is the human spec; skill.md is the execution rulebook | 2026-12-11 | accepted |
+| [0010](0010-reconciliation-outbox-write-ahead-intent.md) | Reconciliation for trading, outbox for publishing, write-ahead intent for multi-step venue operations | 2026-12-11 | accepted |
+| [0011](0011-agent-boundary-cli-mutations.md) | Agent boundary: mutations go through CLIs | 2026-12-11 | accepted |
+| [0012](0012-level-abstraction.md) | Level abstraction for trigger and exit evaluation | 2026-12-11 | accepted |
+| [0013](0013-same-direction-adds-locked-out.md) | Same-direction adds locked out until a tranche design exists | 2026-12-11 | accepted |
