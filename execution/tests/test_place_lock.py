@@ -35,11 +35,13 @@ NOW = ter.utc(2026, 12, 9, 13, 0)
 
 
 class PlaceLockTests(tpc.CliCase):
-    def hold_lock(self):
+    def hold_lock(self, filename=None):
         """Hold the run lock from this process (a separate fd, so
         flock contention is real, in-process and cross-process)."""
         os.makedirs(self.lock_dir, exist_ok=True)
-        fd = runlock.acquire(self.lock_dir, timeout=0)
+        fd = runlock.acquire(
+            self.lock_dir, timeout=0,
+            filename=filename or runlock.LOCK_FILENAME)
         self.assertIsNotNone(fd)
         self.addCleanup(self._release_quietly, fd)
         return fd
@@ -121,10 +123,13 @@ class PlaceLockTests(tpc.CliCase):
         self.assertEqual(fb.names(), [])
 
     def test_dry_run_takes_the_lock_too(self):
+        # Batch F item 21: dry-run takes the DRY lock, so it can
+        # never block a live monitor run; it still serializes
+        # against other dry runs.
         s = ter.limit_setup()
         path = self.write(s)
         before = self.read(path)
-        self.hold_lock()
+        self.hold_lock(filename="monitor-dry.lock")
         code, out = self.place_in_process(
             path, s, dry_run=True, lock_timeout=0.3)
         self.assertEqual((code, out["result"]), (1, "not_placed"))

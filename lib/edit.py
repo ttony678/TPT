@@ -305,6 +305,20 @@ def _set_path(setup, parts, value):
     cur[parts[-1]] = value
 
 
+def _partially_filled(setup):
+    """True when part of the entry has filled (Batch F item 18):
+    filled_qty / filled_qty_base recorded by placement. A partial
+    position is live exposure even while status is watching and
+    no order rests, so edit guards must see it."""
+    for field in ("filled_qty", "filled_qty_base"):
+        try:
+            if float(setup.get(field) or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            return True  # unreadable fill state: fail closed
+    return False
+
+
 def apply_edits(setup, sets, unsets):
     """Validate and apply `sets` [(dotted_path, value)] and `unsets`
     [dotted_path] to a copy of `setup`. Returns (new_setup, changes)
@@ -362,11 +376,13 @@ def apply_edits(setup, sets, unsets):
                     "%s cannot change while in_trade; the entry already "
                     "happened" % root)
         if root in PRE_PLACEMENT_ONLY_FIELDS and (
-                status == "in_trade" or setup.get("order_id")):
+                status == "in_trade" or setup.get("order_id")
+                or _partially_filled(setup)):
             raise EditRefused(
                 "%s describes what was actually placed and cannot "
-                "change once an order rests or a position is open; "
-                "cancel/recreate the setup instead" % root)
+                "change once an order rests, a position is open, or "
+                "part of the entry has filled; cancel/recreate the "
+                "setup instead" % root)
         if root == "limit_price" and status == "in_trade":
             raise EditRefused(
                 "limit_price cannot change while in_trade; the entry "
@@ -385,6 +401,13 @@ def apply_edits(setup, sets, unsets):
     if setup.get("venue") == "ibkr" and (
             status == "in_trade" or setup.get("order_id")):
         for root in roots:
+            if root == "limit_price":
+                raise EditRefused(
+                    "limit_price cannot change on an IBKR setup with "
+                    "a resting order: moving it would cancel the "
+                    "bracket entry and orphan its TP/stop legs "
+                    "(paused, paper, unproven live); refusing "
+                    "preserves file/venue alignment")
             if root in ("target", "stop"):
                 raise EditRefused(
                     "%s cannot change on an IBKR setup with a resting "
@@ -420,7 +443,55 @@ def apply_edits(setup, sets, unsets):
             "edit would switch the entry type %s -> %s; that is a new "
             "setup, not an edit" % (old_type, new_type))
     _reconcile_line_slopes(setup, new_setup, sets, changes)
+    if set(roots) & {"target", "stop", "limit_price",
+                     "trigger_price"}:
+        _validate_target_stop_side(setup, new_setup)
     return new_setup, changes
+
+
+def _validate_target_stop_side(setup, new_setup):
+    """Refuse a wrong-side target/stop edit (Batch F item 18): a
+    long's target sits above the reference price and its stop
+    below; a short's the reverse. Reference is the entry price
+    when filled, else the resting entry price when the setup
+    carries one; with no reference (line/market entry) the
+    target/stop ordering against each other is still checked."""
+    direction = str(new_setup.get("direction") or "").lower()
+    if direction not in ("long", "short"):
+        return  # validation elsewhere names the bad direction
+    target = new_setup.get("target")
+    stop = store.stop_of(new_setup)
+    ref = None
+    for field in ("entry_price", "limit_price", "trigger_price",
+                  "line_limit_price"):
+        # An edited entry price is the reference the levels must
+        # sit correctly against; otherwise the recorded entry.
+        value = new_setup.get(field)
+        if value is None:
+            value = setup.get(field)
+        if _is_number(value):
+            ref = float(value)
+            break
+    def refuse(field, value, relation):
+        raise EditRefused(
+            "%s %s is on the wrong side for a %s (must be %s); "
+            "edit not applied" % (field, value, direction, relation))
+    if ref is not None:
+        if target is not None:
+            if direction == "long" and not float(target) > ref:
+                refuse("target", target, "above %s" % ref)
+            if direction == "short" and not float(target) < ref:
+                refuse("target", target, "below %s" % ref)
+        if stop is not None:
+            if direction == "long" and not float(stop) < ref:
+                refuse("stop", stop, "below %s" % ref)
+            if direction == "short" and not float(stop) > ref:
+                refuse("stop", stop, "above %s" % ref)
+    elif target is not None and stop is not None:
+        if direction == "long" and not float(stop) < float(target):
+            refuse("stop", stop, "below target %s" % target)
+        if direction == "short" and not float(target) < float(stop):
+            refuse("target", target, "below stop %s" % stop)
 
 
 def _line_locations(setup_like):
@@ -545,8 +616,8 @@ def seed_edit_watermarks(setup, new_setup, roots, now):
     notes = []
     status = setup.get("status")
     seeds = []  # (timeframe, label)
-    if "exit" in roots and status == "in_trade" \
-            and new_setup.get("exit"):
+    if "exit" in roots and new_setup.get("exit") and (
+            status == "in_trade" or _partially_filled(setup)):
         exit_cfg = new_setup["exit"]
         seeds.append(((exit_cfg.get("timeframe")
                        or new_setup.get("timeframe")), "exit"))
@@ -633,21 +704,31 @@ def _resting_tpsl(brk, setup):
         if not isinstance(row, dict) or not row:
             continue
         row_pid = row.get("positionId")
-        if row_pid is None:
+        if row_pid is None or row_pid == "":
             unattributed.append(row)
         elif str(row_pid) == str(pid):
             mine.append(row)
-    tps = [r["tpPrice"] for r in mine if r.get("tpPrice") is not None]
-    sls = [r["slPrice"] for r in mine if r.get("slPrice") is not None]
+    tps = [(r["tpPrice"], r.get("tpQty")) for r in mine
+           if r.get("tpPrice") is not None]
+    sls = [(r["slPrice"], r.get("slQty")) for r in mine
+           if r.get("slPrice") is not None]
     if len(tps) > 1 or len(sls) > 1:
         raise SetupError(
             "multiple resting TP/SL orders for position %s; ambiguous "
             "state (NEEDS AGENT)" % pid)
     try:
-        current = (float(tps[0]) if tps else None,
-                   float(sls[0]) if sls else None)
+        # (tp price, sl price, tp qty, sl qty): verify checks the
+        # quantities too (Batch F item 18), a right price on the
+        # wrong quantity is not aligned. Missing qty reads None
+        # and never matches a desired quantity.
+        current = (float(tps[0][0]) if tps else None,
+                   float(sls[0][0]) if sls else None,
+                   float(tps[0][1]) if tps and tps[0][1] is not None
+                   else None,
+                   float(sls[0][1]) if sls and sls[0][1] is not None
+                   else None)
     except (TypeError, ValueError) as e:
-        raise SetupError("resting TP/SL price unreadable: %s "
+        raise SetupError("resting TP/SL price/qty unreadable: %s "
                          "(NEEDS AGENT)" % e)
     return mine, unattributed, current
 
@@ -667,14 +748,25 @@ def reconcile_tpsl(ctx, setup, target, stop):
     if mine_pos is None:
         return "position_gone"
     rows, unattributed, current = _resting_tpsl(brk, setup)
-    desired = (target, stop)
-    if _levels_match(current, desired):
-        return "aligned"
+    # Unattributed rows fail closed ALWAYS (Batch F item 18),
+    # including when the attributed levels already match and
+    # including remove-all: a pid-less row may be this position's
+    # TP/SL, so "aligned" cannot be concluded while it rests.
     if unattributed:
         raise SetupError(
             "pending TP/SL order(s) with no positionId cannot be "
-            "attributed; refusing to place a possible duplicate "
-            "(NEEDS AGENT)")
+            "attributed; refusing to conclude alignment or place a "
+            "possible duplicate (NEEDS AGENT)")
+    qty = mine_pos.get("qty") or setup.get("size")
+    try:
+        qty_f = float(qty) if qty is not None else None
+    except (TypeError, ValueError):
+        qty_f = None
+    desired = (target, stop,
+               qty_f if target is not None else None,
+               qty_f if stop is not None else None)
+    if _levels_match(current, desired):
+        return "aligned"
     if ctx.dry_run:
         ctx.would(setup["id"],
                   "move TP/SL to target %s stop %s (cancel %d resting, "
@@ -688,9 +780,12 @@ def reconcile_tpsl(ctx, setup, target, stop):
                 "(NEEDS AGENT)")
         brk.cancel_tpsl_order(ctx, setup, oid)
     if target is not None or stop is not None:
-        qty = mine_pos.get("qty") or setup.get("size")
         brk.place_tpsl(ctx, setup, target, stop, qty)
-    _rows, _unattributed, after = _resting_tpsl(brk, setup)
+    _rows, after_unattributed, after = _resting_tpsl(brk, setup)
+    if after_unattributed:
+        raise SetupError(
+            "TP/SL move did not verify: unattributed TP/SL row(s) "
+            "appeared (NEEDS AGENT)")
     if not _levels_match(after, desired):
         raise SetupError(
             "TP/SL move did not verify: resting %s, wanted %s "
@@ -720,6 +815,16 @@ def _repair_tpsl(ctx, setup, op):
         return None  # dry-run: leave pending_op, manage proceeds
     if result != "position_gone":
         _apply_fragment(setup, op.get("to") or {})
+        # Combined edits (Batch F item 18): non-TP/SL fields edited
+        # in the same invocation ride the pending_op as `also`
+        # (field -> new value, absent key = unset) so a failed
+        # venue step never silently loses them; they apply only
+        # once the TP/SL move verifies, all-or-nothing.
+        for field, value in (op.get("also") or {}).items():
+            if value is None and field in (op.get("also_unset") or []):
+                setup.pop(field, None)
+            else:
+                setup[field] = copy.deepcopy(value)
     # Position gone: the intended levels are NOT applied. Close
     # classification compares the fill against the file's target/stop,
     # and the levels resting when the position closed are the honest
@@ -769,21 +874,36 @@ def _repair_entry_move(ctx, setup, op):
         ctx.would(sid, "repair pending %s (re-place resting entry "
                        "order)" % op.get("kind"))
         return "watching"
+    if setup.get("venue") == "ibkr":
+        # Batch F item 18: an IBKR entry move cancels the bracket
+        # entry and orphans its TP/stop legs; the edit CLI refuses
+        # creating one, and a legacy/hand-written record fails
+        # closed here instead of executing.
+        raise SetupError(
+            "pending %s on an IBKR setup; bracket-leg moves are "
+            "unproven live, refusing (NEEDS AGENT)" % op.get("kind"))
     if op.get("kind") == "move_limit":
         price = op.get("to")
         label, stored_field = "limit", None
     else:  # replace_entry: same price, new TP/SL attached
-        price = (setup.get("limit_price")
-                 if setup.get("limit_price") is not None
-                 else setup.get("line_limit_price"))
-        label = ("limit" if setup.get("limit_price") is not None
-                 else "line-limit")
-        stored_field = ("line_limit_price"
-                        if setup.get("limit_price") is None else None)
-        if price is None:
-            raise SetupError(
-                "pending replace_entry with no stored entry price; "
-                "cannot re-place (NEEDS AGENT)")
+        if setup.get("limit_price") is not None:
+            price = setup.get("limit_price")
+            label, stored_field = "limit", None
+        else:
+            # Line-limit: re-price from the line NOW, never the
+            # stale stored price (Batch F item 18). The checker
+            # output carries the current bar's line value; without
+            # it the repair waits flagged instead of re-placing
+            # at a price the line has moved away from.
+            label, stored_field = "line-limit", "line_limit_price"
+            checker_out = checker_runner.run_checker_cached(ctx, sid)
+            price = (checker_out or {}).get("line_limit_price")
+            if price is None:
+                raise SetupError(
+                    "pending replace_entry on a line-limit setup "
+                    "with no fresh line value from the checker; "
+                    "not re-placing at the stale stored price "
+                    "(NEEDS AGENT)")
     # Batch D: reconcile a leftover placement intent before the
     # fill check on the recorded order id. The crash window this
     # closes: replacement placed, order_id never persisted, file
@@ -846,12 +966,32 @@ def _repair_entry_move(ctx, setup, op):
         result = placement.move_limit(
             ctx, setup, price, label=label,
             stored_price_field=stored_field)
-    else:
+    elif setup.get("limit_price") is not None:
         # The old order is already gone (a previous move cancelled it
         # and the re-place failed): the plain-limit replacement path
         # places at the file's limit_price under its guards.
         result = placement.replace_limit(ctx, setup, None)
+    else:
+        # Line-limit with no resting order: move_limit's
+        # from-scratch path places at the fresh line price under
+        # the replacement guards. (replace_limit reads
+        # setup["limit_price"] and KeyErrored here, Batch F
+        # item 18.)
+        result = placement.move_limit(
+            ctx, setup, price, label=label,
+            stored_price_field=stored_field)
     if result.status == "watching" and setup.get("order_id"):
+        if op.get("kind") == "replace_entry" \
+                and _partially_filled(setup) \
+                and setup.get("position_id") \
+                and setup.get("venue") == "bitunix":
+            # The remainder now rests with the new TP/SL attached;
+            # the already-filled part's position still carries the
+            # old levels. Converge it too, or the partial keeps
+            # exits the file no longer describes. Failure raises
+            # with pending_op in place for the next run.
+            desired = tpsl_levels(setup)
+            reconcile_tpsl(ctx, setup, desired[0], desired[1])
         setup.pop("pending_op", None)
         ctx.log("%s: pending entry move done; order %s resting at %s"
                 % (sid, setup["order_id"], price))

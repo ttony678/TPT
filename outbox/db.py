@@ -178,19 +178,41 @@ def recover_stale_claims(conn, now, stale_after):
     return cur.rowcount
 
 
-def mark_sent(conn, delivery_id, sent_at):
-    conn.execute("UPDATE deliveries SET status = 'sent', sent_at = ?, "
-                 "error = NULL, claimed_at = NULL WHERE id = ?",
-                 (sent_at, delivery_id))
+def mark_sent(conn, delivery_id, sent_at, claimed_at=None):
+    """Mark sent, guarded by claim ownership when claimed_at is
+    given (Batch F item 21): only the worker still holding the
+    claim may settle it. Returns True when the row was settled."""
+    if claimed_at is None:
+        cur = conn.execute(
+            "UPDATE deliveries SET status = 'sent', sent_at = ?, "
+            "error = NULL, claimed_at = NULL WHERE id = ?",
+            (sent_at, delivery_id))
+    else:
+        cur = conn.execute(
+            "UPDATE deliveries SET status = 'sent', sent_at = ?, "
+            "error = NULL, claimed_at = NULL WHERE id = ? "
+            "AND status = 'sending' AND claimed_at = ?",
+            (sent_at, delivery_id, claimed_at))
     conn.commit()
+    return cur.rowcount == 1
 
 
-def mark_failed(conn, delivery_id, error):
+def mark_failed(conn, delivery_id, error, claimed_at=None):
     # 'failed' is terminal (retry is from chat, never automatic), so
-    # a failed delivery is never claimable again.
-    conn.execute("UPDATE deliveries SET status = 'failed', error = ?, "
-                 "claimed_at = NULL WHERE id = ?", (error, delivery_id))
+    # a failed delivery is never claimable again. Guarded by claim
+    # ownership like mark_sent; returns True when settled.
+    if claimed_at is None:
+        cur = conn.execute(
+            "UPDATE deliveries SET status = 'failed', error = ?, "
+            "claimed_at = NULL WHERE id = ?", (error, delivery_id))
+    else:
+        cur = conn.execute(
+            "UPDATE deliveries SET status = 'failed', error = ?, "
+            "claimed_at = NULL WHERE id = ? "
+            "AND status = 'sending' AND claimed_at = ?",
+            (error, delivery_id, claimed_at))
     conn.commit()
+    return cur.rowcount == 1
 
 
 def digest_exists_for_date(conn, pt_date):

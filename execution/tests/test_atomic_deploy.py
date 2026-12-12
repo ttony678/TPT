@@ -120,9 +120,16 @@ class DeployPullTests(unittest.TestCase):
                 os.rmdir(os.path.join(root, name))
         os.rmdir(self.tmp)
 
-    def fake_runner(self, returncode=0):
-        def run(cmd):
+    def fake_runner(self, returncode=0, branch="main", dirty=""):
+        def run(cmd, **kw):
             self.calls.append(cmd)
+            self.kwargs = kw
+            if "rev-parse" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=branch + "\n")
+            if "status" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=dirty)
             return subprocess.CompletedProcess(cmd, returncode)
         return run
 
@@ -142,8 +149,8 @@ class DeployPullTests(unittest.TestCase):
 
     def test_lock_free_pulls_and_releases(self):
         self.assertEqual(self.pull(), 0)
-        self.assertEqual(self.calls,
-                         [["git", "-C", self.tmp, "pull", "--ff-only"]])
+        self.assertIn(["git", "-C", self.tmp, "pull", "--ff-only"],
+                      self.calls)
         self.assert_lock_free()
 
     def test_lock_held_past_bound_no_pull(self):
@@ -157,11 +164,10 @@ class DeployPullTests(unittest.TestCase):
 
     def test_lock_released_on_pull_failure(self):
         self.assertEqual(self.pull(runner=self.fake_runner(128)), 128)
-        self.assertEqual(len(self.calls), 1)
         self.assert_lock_free()
 
     def test_lock_released_when_git_missing(self):
-        def no_git(cmd):
+        def no_git(cmd, **kw):
             raise OSError("git not found")
         self.assertEqual(self.pull(runner=no_git), 2)
         self.assert_lock_free()

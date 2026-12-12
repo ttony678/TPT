@@ -183,7 +183,7 @@ class TestClassification(EditCliCase):
         self.assertIn("entry type", out["reason"])
 
     def test_editable_fields_apply_old_to_new(self):
-        s = ter.limit_setup(target=110.0, category="thesis")
+        s = ter.limit_setup(limit_price=100.0, target=110.0, category="thesis")
         self.write(s)
         code, out = self.edit([("target", 115.0), ("category", "reps"),
                                ("note", "moved up")])
@@ -283,12 +283,14 @@ class TestLock(EditCliCase):
         self.assertEqual(self.broker.calls, [])
 
     def test_dry_run_takes_lock_and_writes_nothing(self):
-        before = self.write(ter.limit_setup(target=110.0))
+        before = self.write(ter.limit_setup(limit_price=100.0, target=110.0))
         code, out = self.edit([("target", 115.0)], dry_run=True)
         self.assertEqual(code, 0, out)
         self.assertEqual(self.bytes(), before)
         self.assertEqual(self.broker.calls, [])
-        fd = runlock.acquire(self.lock_dir, timeout=1)
+        # Batch F item 21: dry-run edit takes the dry lock.
+        fd = runlock.acquire(self.lock_dir, timeout=1,
+                             filename=runlock.DRY_LOCK_FILENAME)
         try:
             code, out = self.edit([("target", 115.0)], dry_run=True,
                                   lock_timeout=0.2)
@@ -380,7 +382,8 @@ class TestTpslMove(EditCliCase):
         self.assertIn("IBKR", out["reason"])
 
     def test_waiting_resting_entry_records_replace_intent(self):
-        self.write(ter.limit_setup(order_id="ord-1", target=110.0))
+        self.write(ter.limit_setup(order_id="ord-1", limit_price=100.0,
+                                   target=110.0))
         code, out = self.edit([("target", 120.0)])
         self.assertEqual(code, 0, out)
         got = self.read()
@@ -517,7 +520,17 @@ class TestRepair(EditCliCase):
 
 
 class TestCliSubprocess(EditCliCase):
+    def live_path(self):
+        # Batch F item 18: the CLI only edits under
+        # data/setups/<venue>/; subprocess tests use that layout
+        # under a temp repo root.
+        d = os.path.join(self.dir, "data", "setups", "bitunix")
+        os.makedirs(d, exist_ok=True)
+        self.path = os.path.join(d, "s.json")
+        return self.path
+
     def test_cli_json_result_and_exit_code(self):
+        self.live_path()
         self.write(ter.limit_setup(target=110.0,
                                    exit={"price": 90.0,
                                          "timeframe": "1d"}))
@@ -525,7 +538,7 @@ class TestCliSubprocess(EditCliCase):
             [sys.executable,
              os.path.join(os.path.dirname(HERE), "edit_setup.py"),
              self.path, "--set", "exit.price=88",
-             "--set", "category=reps",
+             "--set", "category=reps", "--repo-root", self.dir,
              "--lock-dir", self.lock_dir, "--lock-timeout", "5"],
             capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -535,11 +548,13 @@ class TestCliSubprocess(EditCliCase):
         self.assertEqual(self.read()["category"], "reps")
 
     def test_cli_refusal_exit_code(self):
+        self.live_path()
         self.write(ter.limit_setup())
         proc = subprocess.run(
             [sys.executable,
              os.path.join(os.path.dirname(HERE), "edit_setup.py"),
              self.path, "--set", "status=in_trade",
+             "--repo-root", self.dir,
              "--lock-dir", self.lock_dir, "--lock-timeout", "5"],
             capture_output=True, text=True)
         self.assertEqual(proc.returncode, 1, proc.stderr)

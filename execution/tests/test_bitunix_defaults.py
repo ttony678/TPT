@@ -38,10 +38,16 @@ class FakeSigner:
         self.calls.append((method, path, params, data))
         if "get_leverage_margin_mode" in path:
             return {"code": 0, "data": dict(self.get_data)}
-        if "change_margin_mode" in path and "change_margin_mode" in self.fail_on:
-            raise RuntimeError(self.fail_on["change_margin_mode"])
-        if "change_leverage" in path and "change_leverage" in self.fail_on:
-            raise RuntimeError(self.fail_on["change_leverage"])
+        if "get_pending_positions" in path:
+            return {"code": 0, "data": list(getattr(self, "positions", []))}
+        if "change_margin_mode" in path:
+            if "change_margin_mode" in self.fail_on:
+                raise RuntimeError(self.fail_on["change_margin_mode"])
+            self.get_data["marginMode"] = (data or {}).get("marginMode")
+        if "change_leverage" in path:
+            if "change_leverage" in self.fail_on:
+                raise RuntimeError(self.fail_on["change_leverage"])
+            self.get_data["leverage"] = (data or {}).get("leverage")
         return {"code": 0, "data": {}}
 
     def posts(self, endpoint):
@@ -111,7 +117,7 @@ class TestInheritance(unittest.TestCase):
             {"marginMode": "CROSS", "leverage": 50}, {})
         self.assertEqual(signer.posts("change_leverage"), [])
         self.assertEqual(signer.posts("change_margin_mode"), [])
-        # Only the read happened.
+        # Only the guard read happened; nothing was set.
         self.assertEqual(len(signer.calls), 1)
         self.assertIn("get_leverage_margin_mode", signer.calls[0][1])
 
@@ -147,16 +153,15 @@ class TestInheritance(unittest.TestCase):
         self.assertEqual(lev[0][3]["leverage"], 10)
 
     def test_set_fails_open_position_logs_and_proceeds(self):
-        # A set that fails because a position/order is open logs and
-        # proceeds with the account's current values; it is NOT an entry
-        # failure (no exception).
-        ctx, signer = run_ensure(
-            {"id": "t8", "symbol": "ETHUSDT"},
-            {"marginMode": "CROSS", "leverage": 50}, DEFAULTS,
-            fail_on={"change_leverage": "cannot change leverage: position open"})
-        self.assertEqual(len(signer.posts("change_leverage")), 1)
-        self.assertTrue(any("proceeding with current values" in l
-                            for l in ctx.log_lines))
+        # Batch F item 20: a set that fails because a position/order
+        # is open no longer proceeds at the account's current
+        # values; it fails closed (SetupError, no entry placed).
+        with self.assertRaises(store.SetupError):
+            run_ensure(
+                {"id": "t8", "symbol": "ETHUSDT"},
+                {"marginMode": "CROSS", "leverage": 50}, DEFAULTS,
+                fail_on={"change_leverage":
+                         "cannot change leverage: position open"})
 
     def test_set_fails_other_reason_raises(self):
         # Any other set failure is an entry failure (SetupError).

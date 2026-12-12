@@ -12,9 +12,15 @@ Claim-before-send: each delivery is claimed (pending -> sending) in
 one UPDATE before its publisher is called, so two overlapping workers
 (a run stretched past its 5-minute schedule by a hung publisher POST,
 or a manual retry during a scheduled run) can never both send the
-same delivery; the loser skips it. A claim older than
+same delivery; the loser skips it. Settling (sent/failed) is guarded
+by claim ownership, so a worker whose claim was recovered as stale
+cannot overwrite the new owner's state. A claim older than
 STALE_CLAIM_SECONDS (its worker crashed mid-send) is recovered to
-pending at the start of a run.
+pending at the start of a run: delivery is at-least-once, because a
+crash after the POST lands but before mark-sent is indistinguishable
+from a crash before it, and the channels offer no idempotency key.
+A duplicate after such a crash is preferred over a lost message; any
+send failure, publisher or not, settles failed and never resends.
 
 The body is sent exactly as stored in the outbox. The worker never
 reformats it and never adds size or P&L.
@@ -85,13 +91,37 @@ def run(outbox_db, dry_run=False, limit=None, now=None,
         try:
             pub.send(body)
         except publishers.PublisherError as e:
-            db.mark_failed(conn, row["delivery_id"], str(e))
-            print("FAILED #%s via %s: %s" % (row["id"], channel, e))
+            settled = db.mark_failed(conn, row["delivery_id"], str(e),
+                                     claimed_at=claim_at)
+            print("FAILED #%s via %s: %s%s"
+                  % (row["id"], channel, e,
+                     "" if settled else " (claim lost; not settled)"))
+            failed += 1
+        except Exception as e:
+            # Non-publisher failure: the POST may or may not have
+            # landed. Settle failed (terminal) rather than leaving
+            # the claim to stale-recover and resend a possible
+            # duplicate (Batch F item 21).
+            settled = db.mark_failed(
+                conn, row["delivery_id"],
+                "ambiguous send outcome: %r" % (e,),
+                claimed_at=claim_at)
+            print("FAILED #%s via %s: ambiguous send outcome %r%s"
+                  % (row["id"], channel, e,
+                     "" if settled else " (claim lost; not settled)"))
             failed += 1
         else:
-            db.mark_sent(conn, row["delivery_id"], lib.pt_now().isoformat())
-            print("SENT #%s via %s" % (row["id"], channel))
-            sent += 1
+            settled = db.mark_sent(conn, row["delivery_id"],
+                                   lib.pt_now().isoformat(),
+                                   claimed_at=claim_at)
+            if settled:
+                print("SENT #%s via %s" % (row["id"], channel))
+                sent += 1
+            else:
+                print("SENT #%s via %s but claim was lost before "
+                      "settling; another worker owns it now"
+                      % (row["id"], channel))
+                failed += 1
     return sent, failed
 
 

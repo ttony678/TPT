@@ -200,22 +200,31 @@ class BitunixBroker(Broker):
         self.signer = signer or (lambda *a, **k: ops.bitunix_signer(*a, **k))
 
     # --- raw reads ---
+    @staticmethod
+    def _rows(d, what):
+        """The `data` list of a signer response, or raise (Batch F
+        item 19): an unexpected shape is never an empty list. A
+        malformed read masquerading as "nothing there" reconciles
+        closes that never happened and verifies cancels that never
+        took; a legitimately empty list still returns []."""
+        data = d.get("data") if isinstance(d, dict) else None
+        if not isinstance(data, list) \
+                or not all(isinstance(r, dict) for r in data):
+            raise RuntimeError("%s returned unexpected shape: %s"
+                               % (what, json.dumps(d)[:200]))
+        return data
+
     def _positions_raw(self, symbol=None):
         params = {}
         if symbol:
             params["symbol"] = symbol
         d = self.signer("GET", "/api/v1/futures/position/get_pending_positions",
                         params=params)
-        data = d.get("data") if isinstance(d, dict) else None
-        if isinstance(data, list):
-            return data
-        if isinstance(data, dict):
-            return [data]
-        return []
+        return self._rows(d, "get_pending_positions")
 
     def positions(self, symbol=None):
         """Pending positions, as Position objects (raw rows preserved)."""
-        return [Position.from_bitunix(p) if isinstance(p, dict) else p
+        return [Position.from_bitunix(p)
                 for p in self._positions_raw(symbol)]
 
     def order_detail(self, order_id):
@@ -293,34 +302,42 @@ class BitunixBroker(Broker):
     def pending_tpsl(self, symbol):
         d = self.signer("GET", "/api/v1/futures/tpsl/get_pending_orders",
                         params={"symbol": symbol})
-        data = d.get("data") if isinstance(d, dict) else None
-        if isinstance(data, list):
-            return data
-        return []
+        return self._rows(d, "tpsl/get_pending_orders")
 
     def history_positions(self, symbol):
         """Closed positions for a symbol (the reconcile source): each with
-        positionId, closePrice, realizedPNL (net, includes fee/funding)."""
+        positionId, closePrice, realizedPNL (net, includes fee/funding).
+        Unexpected shape raises, never [] (Batch F item 19)."""
         d = self.signer("GET",
                         "/api/v1/futures/position/get_history_positions",
                         params={"symbol": symbol})
         data = d.get("data") if isinstance(d, dict) else None
-        if isinstance(data, dict):
-            lst = data.get("positionList")
-            if isinstance(lst, list):
-                return lst
-        return []
+        lst = data.get("positionList") if isinstance(data, dict) else None
+        if not isinstance(lst, list) \
+                or not all(isinstance(r, dict) for r in lst):
+            raise RuntimeError(
+                "get_history_positions returned unexpected shape: %s"
+                % json.dumps(d)[:200])
+        return lst
 
     # --- position matching ---
     def position_matches(self, setup, p, qty=None):
-        """True if position p matches this setup (side + qty). Fail
-        closed on a missing/blank side (audit item 14): Bitunix
-        pending-position rows carry `side` in normal operation, and
-        matching on qty alone could attribute a position across
-        directions in hedge mode. `qty` overrides the setup size (a
-        partial fill's position is smaller than the setup size; Batch
-        A item 5)."""
+        """True if position p matches this setup: symbol + side +
+        qty + positionId, all present (Batch F item 19). Side-only
+        attribution adopted an unrelated same-side position as this
+        setup's fill; a missing symbol/qty/positionId on the row,
+        or a qty that does not parse, never matches. A recorded
+        setup position_id must equal the row's. `qty` overrides
+        the setup size (a partial fill's position is smaller than
+        the setup size; Batch A item 5)."""
         if not isinstance(p, dict):
+            return False
+        if not p.get("positionId"):
+            return False
+        if setup.get("position_id") and \
+                str(p["positionId"]) != str(setup["position_id"]):
+            return False
+        if p.get("symbol") != setup.get("symbol"):
             return False
         direction = self.ops.direction_of(setup)
         want_side = "BUY" if direction == "long" else "SELL"
@@ -328,13 +345,12 @@ class BitunixBroker(Broker):
         if pside != want_side:
             return False
         size = setup.get("size") if qty is None else qty
-        if size is not None and p.get("qty") is not None:
-            try:
-                if abs(float(p["qty"]) - float(size)) > 1e-9:
-                    return False
-            except (TypeError, ValueError):
-                return False
-        return True
+        if size is None or p.get("qty") is None:
+            return False
+        try:
+            return abs(float(p["qty"]) - float(size)) <= 1e-9
+        except (TypeError, ValueError):
+            return False
 
     def find_position_for_entry(self, setup, qty=None):
         """The position an entry order just opened: pending positions for
@@ -584,11 +600,20 @@ class BitunixBroker(Broker):
 
     # --- account ---
     def ensure_account(self, ctx, setup):
-        """Leverage / margin mode, set only the values that differ. The
-        setup's declared value wins per field, else the global default
-        (ctx.bitunix_defaults, the 5x Cross default); neither -> nothing is
-        set. A set refused because a position/order is open proceeds with
-        the current values (logged); any other failure is a SetupError."""
+        """Leverage / margin mode, set only the values that differ,
+        verified by re-read (Batch F item 20). The setup's declared
+        value wins per field, else the global default
+        (ctx.bitunix_defaults, the 5x Cross default); neither ->
+        the account is read (the guard step) and nothing is set.
+
+        Fail closed: a set that fails for any reason (including a
+        position/order open on the symbol), or a re-read that does
+        not show the wanted values, raises SetupError and no order
+        is placed at whatever leverage the account happens to be
+        in. Leverage/margin are per-symbol account state, so a
+        change is also refused while any position is live on the
+        symbol: a new setup never mutates a live position's
+        leverage from under it."""
         SetupError = self.ops.SetupError
         symbol = setup["symbol"]
         defaults = getattr(ctx, "bitunix_defaults", None) or {}
@@ -598,48 +623,90 @@ class BitunixBroker(Broker):
         want_mode = setup.get("margin_mode")
         if want_mode is None:
             want_mode = defaults.get("margin_mode")
-        try:
-            cur = self.signer(
-                "GET", "/api/v1/futures/account/get_leverage_margin_mode",
-                params={"symbol": symbol, "marginCoin": "USDT"})
-        except RuntimeError as e:
-            raise SetupError("could not read leverage/margin mode: %s" % e)
-        data = cur.get("data") if isinstance(cur, dict) else None
-        if not isinstance(data, dict):
-            raise SetupError("leverage/margin mode returned unexpected shape")
+        def read_state():
+            try:
+                cur = self.signer(
+                    "GET",
+                    "/api/v1/futures/account/get_leverage_margin_mode",
+                    params={"symbol": symbol, "marginCoin": "USDT"})
+            except RuntimeError as e:
+                raise SetupError(
+                    "could not read leverage/margin mode: %s" % e)
+            data = cur.get("data") if isinstance(cur, dict) else None
+            if not isinstance(data, dict):
+                raise SetupError(
+                    "leverage/margin mode returned unexpected shape")
+            return data
+
+        def lev_differs(data):
+            if want_lev is None:
+                return False
+            try:
+                return float(data.get("leverage")) != float(want_lev)
+            except (TypeError, ValueError):
+                return True
+
+        def mode_differs(data):
+            return want_mode is not None \
+                and data.get("marginMode") != want_mode
+
+        data = read_state()
         if want_lev is None and want_mode is None:
+            return
+        if not lev_differs(data) and not mode_differs(data):
             return
         # Dry-run must not mutate live account state: record the
         # change the run WOULD make instead of POSTing it (Item 5).
-        # The GET above is a read, fine in dry-run; the POSTs are not.
-        if want_mode is not None and data.get("marginMode") != want_mode:
-            if ctx.dry_run:
-                ctx.would(setup["id"], "set margin mode to %s" % want_mode)
-            else:
-                try:
-                    self.signer("POST", "/api/v1/futures/account/change_margin_mode",
-                                data={"marginMode": want_mode, "symbol": symbol,
-                                      "marginCoin": "USDT"})
-                except RuntimeError as e:
-                    if "position" in str(e).lower() or "order" in str(e).lower():
-                        ctx.log("%s: margin mode set failed (position/order open); "
-                                "proceeding with current values" % setup["id"])
-                    else:
-                        raise SetupError("margin mode set failed: %s" % e)
-        if want_lev is not None and data.get("leverage") != want_lev:
-            if ctx.dry_run:
+        if ctx.dry_run:
+            if mode_differs(data):
+                ctx.would(setup["id"],
+                          "set margin mode to %s" % want_mode)
+            if lev_differs(data):
                 ctx.would(setup["id"], "set leverage to %s" % want_lev)
-            else:
-                try:
-                    self.signer("POST", "/api/v1/futures/account/change_leverage",
-                                data={"symbol": symbol, "leverage": want_lev,
-                                      "marginCoin": "USDT"})
-                except RuntimeError as e:
-                    if "position" in str(e).lower() or "order" in str(e).lower():
-                        ctx.log("%s: leverage set failed (position/order open); "
-                                "proceeding with current values" % setup["id"])
-                    else:
-                        raise SetupError("leverage set failed: %s" % e)
+            return
+        # A live position on the symbol keeps its leverage/margin:
+        # refuse the change (and therefore the entry) rather than
+        # mutating account state under it or entering at values
+        # other than the setup's.
+        try:
+            live = self.positions(symbol)
+        except RuntimeError as e:
+            raise SetupError(
+                "could not read positions before leverage/margin "
+                "set: %s" % e)
+        if live:
+            raise SetupError(
+                "leverage/margin change for %s refused: a position "
+                "is live on the symbol and keeps its account state; "
+                "entry not placed at unintended leverage/margin "
+                "(NEEDS AGENT)" % symbol)
+        if mode_differs(data):
+            try:
+                self.signer(
+                    "POST",
+                    "/api/v1/futures/account/change_margin_mode",
+                    data={"marginMode": want_mode, "symbol": symbol,
+                          "marginCoin": "USDT"})
+            except RuntimeError as e:
+                raise SetupError("margin mode set failed: %s; entry "
+                                 "not placed" % e)
+        if lev_differs(data):
+            try:
+                self.signer(
+                    "POST", "/api/v1/futures/account/change_leverage",
+                    data={"symbol": symbol, "leverage": want_lev,
+                          "marginCoin": "USDT"})
+            except RuntimeError as e:
+                raise SetupError("leverage set failed: %s; entry "
+                                 "not placed" % e)
+        after = read_state()
+        if lev_differs(after) or mode_differs(after):
+            raise SetupError(
+                "leverage/margin set did not verify for %s: wanted "
+                "leverage %s margin %s, account shows leverage %s "
+                "margin %s; entry not placed (NEEDS AGENT)"
+                % (symbol, want_lev, want_mode,
+                   after.get("leverage"), after.get("marginMode")))
 
     def account_id(self, ctx):
         """Bitunix has no account id (the signer uses the API key)."""

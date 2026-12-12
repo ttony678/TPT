@@ -13,7 +13,11 @@ Fail closed: no lock, no pull. If the lock is still held past the
 bound, or the lockfile cannot be created, nothing is pulled and the
 exit is non-zero with a clear message. A pull failure is reported
 (git's own output, then a summary line) and the lock is still
-released.
+released. Batch F item 21: every git call is time-bounded with
+terminal prompts disabled (a hung pull must not hold the run lock
+forever), and the clone must be on main with a clean tree before
+the pull and verified again after; anything else refuses loudly
+instead of deploying onto a branch or over local edits.
 
 Generic enough for a mirror deployment: paths derive from this
 file's location; no host, chat, or account specifics.
@@ -42,12 +46,19 @@ import runlock  # noqa: E402  (lib/runlock.py, the run lock)
 # something is hung; retry the deploy rather than pulling unlocked.
 LOCK_TIMEOUT_SECONDS = 120.0
 
+# Bound on each git invocation under the lock. A pull that cannot
+# finish in a minute is hung (network/credential prompt); prompts
+# are disabled outright via GIT_TERMINAL_PROMPT=0.
+GIT_TIMEOUT_SECONDS = 60.0
+
 
 def deploy_pull(repo_root=None, lock_dir=None, lock_timeout=None,
-                runner=subprocess.run):
+                runner=subprocess.run, git_timeout=None):
     """Pull under the run lock. Returns an exit code: 0 pulled,
     1 lock still held past the bound (nothing pulled), 2 lockfile
-    unusable (nothing pulled), otherwise git's exit code."""
+    unusable / wrong branch / dirty tree / git timeout (nothing
+    pulled, or pulled-but-unverified reported loudly), otherwise
+    git's exit code."""
     repo_root = repo_root or ROOT
     lock_dir = lock_dir or os.path.join(repo_root, "data", "state")
     timeout = LOCK_TIMEOUT_SECONDS if lock_timeout is None else lock_timeout
@@ -64,10 +75,47 @@ def deploy_pull(repo_root=None, lock_dir=None, lock_timeout=None,
               "not pulling (a run is in progress or hung); retry"
               % timeout, file=sys.stderr)
         return 1
+    git_timeout = GIT_TIMEOUT_SECONDS if git_timeout is None \
+        else git_timeout
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+
+    def git(*args, capture=False):
+        return runner(["git", "-C", repo_root] + list(args),
+                      timeout=git_timeout, env=env,
+                      stdin=subprocess.DEVNULL,
+                      capture_output=capture, text=capture)
+
+    def verify(where):
+        """(ok, problem): on main, clean tree."""
+        branch = git("rev-parse", "--abbrev-ref", "HEAD",
+                     capture=True)
+        name = (branch.stdout or "").strip() \
+            if branch.returncode == 0 else ""
+        if name != "main":
+            return False, ("%s: clone is on branch %r, not main; "
+                           "refusing to deploy" % (where, name or "?"))
+        status = git("status", "--porcelain", capture=True)
+        if status.returncode != 0:
+            return False, ("%s: git status failed (exit %d)"
+                           % (where, status.returncode))
+        if (status.stdout or "").strip():
+            return False, ("%s: working tree is dirty; refusing to "
+                           "deploy over local edits:\n%s"
+                           % (where, status.stdout.strip()[:500]))
+        return True, None
+
     try:
         try:
-            result = runner(["git", "-C", repo_root,
-                             "pull", "--ff-only"])
+            ok, problem = verify("before pull")
+            if not ok:
+                print("deploy pull: %s" % problem, file=sys.stderr)
+                return 2
+            result = git("pull", "--ff-only")
+        except subprocess.TimeoutExpired:
+            print("deploy pull: git timed out after %gs under the "
+                  "run lock; nothing deployed, lock released"
+                  % git_timeout, file=sys.stderr)
+            return 2
         except OSError as e:
             print("deploy pull: could not run git: %s" % e,
                   file=sys.stderr)
@@ -76,6 +124,16 @@ def deploy_pull(repo_root=None, lock_dir=None, lock_timeout=None,
             print("deploy pull: git pull --ff-only failed (exit %d)"
                   % result.returncode, file=sys.stderr)
             return result.returncode
+        try:
+            ok, problem = verify("after pull")
+        except (subprocess.TimeoutExpired, OSError) as e:
+            print("deploy pull: pulled, but post-pull verification "
+                  "failed to run: %s" % e, file=sys.stderr)
+            return 2
+        if not ok:
+            print("deploy pull: pulled, but verification failed: %s"
+                  % problem, file=sys.stderr)
+            return 2
         print("deploy pull: up to date with origin (pulled under the "
               "monitor run lock)")
         return 0
