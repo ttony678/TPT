@@ -326,6 +326,13 @@ def process_setup(ctx, setup, path, blind=False):
     return new_status
 
 
+def _partial_filled(setup):
+    try:
+        return float(setup.get("filled_qty") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 def _process_setup(ctx, setup, path, blind=False):
     sid = setup.get("id") or os.path.basename(path).replace(".json", "")
     setup["id"] = sid
@@ -344,6 +351,9 @@ def _process_setup(ctx, setup, path, blind=False):
         new_status = position_mgr.expire(ctx, setup)
         if new_status in store.TERMINAL_STATUSES:
             setup.pop("pending_op", None)
+        # A partial on expiry already flagged NEEDS AGENT and had
+        # its remainder cancelled; exit management runs next run
+        # through the watching path, not as a second flag here.
         return new_status
     # Write-ahead intent repair (Dec 11, edit CLI): a pending_op left
     # by an interrupted multi-step venue operation (TP/SL move, limit
@@ -408,7 +418,15 @@ def _process_setup(ctx, setup, path, blind=False):
     checker_out = None
     if isinstance(strategy, entry.TriggerEntry):
         checker_out = checker_runner.run_checker_cached(ctx, sid)
-    return strategy.watch(ctx, setup, checker_out)
+    new_status = strategy.watch(ctx, setup, checker_out)
+    # Batch E item 16: a partial position is exit-managed while
+    # the remainder rests (the Entry watch recorded the partial;
+    # Position owns the exit). Only with an exit configured:
+    # without one the TP/SL on the position is the protection.
+    if new_status == "watching" and setup.get("exit") \
+            and _partial_filled(setup):
+        return position_mgr.manage_partial(ctx, setup)
+    return new_status
 
 
 # --- Main run ---------------------------------------------------------------
@@ -441,7 +459,7 @@ def discover_setups(setup_dir):
     return out
 
 
-def _acquire_run_lock(hidden):
+def _acquire_run_lock(hidden, dry_run=False):
     """Acquire the run lock (exclusive, non-blocking) on
     <hidden>/monitor.lock. Returns the fd, or None when another run
     holds it. Raises SystemicError when the lockfile cannot be created
@@ -449,7 +467,10 @@ def _acquire_run_lock(hidden):
     the same setup's order twice). The mechanism is lib/runlock.py,
     shared with creation-time placement; a monitor run never waits."""
     try:
-        return runlock.acquire(hidden, timeout=0.0)
+        return runlock.acquire(
+            hidden, timeout=0.0,
+            filename=(runlock.DRY_LOCK_FILENAME if dry_run
+                      else runlock.LOCK_FILENAME))
     except runlock.LockError as e:
         raise SystemicError(str(e))
 
@@ -467,10 +488,13 @@ def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
     while one holds the lock returns a skipped handoff and places
     nothing, writes no run log and no last-run.json (so it cannot
     clobber the running run's handoff), and exits cleanly. The OS
-    releases the lock if the process crashes."""
+    releases the lock if the process crashes. Batch E item 12: a
+    dry run takes its own lock (monitor-dry.lock) and writes its
+    own handoff/log, so it can never make a live run skip or
+    clobber the real handoff the outbox watcher publishes from."""
     hidden = out_dir or DEFAULT_HIDDEN
     os.makedirs(hidden, exist_ok=True)
-    lock_fd = _acquire_run_lock(hidden)
+    lock_fd = _acquire_run_lock(hidden, dry_run=dry_run)
     if lock_fd is None:
         return {"run_time": now.astimezone(PT).isoformat(),
                 "skipped": True,
@@ -514,7 +538,9 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
     if ctx.bitunix_defaults:
         ctx.log("Bitunix defaults: %s" % ctx.bitunix_defaults)
     run_start = dt.datetime.now(dt.timezone.utc)
-    log_name = "run-%s.log" % now.astimezone(PT).strftime("%Y-%m-%d-%H%M")
+    log_name = "run-%s%s.log" % (
+        now.astimezone(PT).strftime("%Y-%m-%d-%H%M"),
+        "-dry" if dry_run else "")
     log_path = os.path.join(hidden, log_name)
 
     setup_files = discover_setups(setup_dir)
@@ -729,6 +755,7 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
                 store.move_setup_images(path, setup, dry_run, ctx, sid)
         elif new_status != old_status or setup.get("watermarks") is not None \
                 or setup.get("filled_qty") is not None \
+                or setup.get("order_checked_at") is not None \
                 or setup.get("checker_error_streak") is not None \
                 or had_pending_op \
                 or had_placement_intent \
@@ -765,6 +792,7 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         "errors": ctx.errors,
         "log_path": log_path,
         "setups_changed": ctx.setups_changed,
+        "dry_run": dry_run,
         "dry_run_actions": ctx.dry_run_actions,
         "venue_status": {
             v: {"status": vs.status,
@@ -786,7 +814,10 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
     # old handoff or the new one, never torn JSON; a crash mid-write
     # leaves the previous run's files intact.
     atomic.atomic_write_text(log_path, "\n".join(ctx.log_lines) + "\n")
-    atomic.atomic_write_json(os.path.join(hidden, "last-run.json"), handoff)
+    atomic.atomic_write_json(
+        os.path.join(hidden,
+                     "last-run-dry.json" if dry_run else "last-run.json"),
+        handoff)
     handoff["wall_clock_secs"] = round(wall, 1)
     return handoff
 

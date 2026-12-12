@@ -184,19 +184,26 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(res.current, 50000.0)
         self.assertEqual(ctx.skipped[0]["reason"], "TP exceeded")
         self.assertNotIn("place_market", fb.names())
+        # Batch E item 13: a short limit beyond its target
+        # (39000 < TP 40000) closes past-target even though
+        # current (48000) has not reached it; the guard measures
+        # the limit price, not current.
         short = ter.limit_setup(direction="short", target=40000,
-                                limit_price=48000.0)
+                                limit_price=39000.0)
         ctx2 = ctx_with(FakeBroker(), setup=short)
         res2 = placement.place(ctx2, short,
-                               ter.checker_out("no_trigger", 39999.0),
-                               price=48000.0)
+                               ter.checker_out("no_trigger", 48000.0),
+                               price=39000.0)
         self.assertEqual(res2.status, "closed_past_target")
 
     def test_no_current_price_raises(self):
-        s = ter.limit_setup()
+        # A market placement measures current price; none given
+        # raises. (A limit placement measures its limit price
+        # and needs no current price, Batch E item 13.)
+        s = ter.line_setup()
         ctx = ctx_with(FakeBroker(), setup=s)
         with self.assertRaises(store.SetupError):
-            placement.place(ctx, s, {"status": "no_trigger"}, price=47000.0)
+            placement.place(ctx, s, {"status": "trigger"})
 
     def test_position_cap(self):
         s = ter.limit_setup()
@@ -899,7 +906,10 @@ class BadSetupFileTest(unittest.TestCase):
             finally:
                 monitor._BROKER_MOCK = old_brokers
             # The run completed and wrote its handoff.
+            # Dry-run handoff is its own file (Batch E item 12).
             self.assertTrue(os.path.exists(
+                os.path.join(out_dir, "last-run-dry.json")))
+            self.assertFalse(os.path.exists(
                 os.path.join(out_dir, "last-run.json")))
             # The bad file is flagged, once, and nothing else is.
             self.assertEqual(len(handoff["errors"]), 1)

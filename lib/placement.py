@@ -28,6 +28,7 @@ from a module global, so tests inject a fake Broker through the context.
 Dry-run places nothing: the Broker records what it would have done.
 """
 
+import datetime as dt
 import os
 import re
 
@@ -514,9 +515,9 @@ def price_past_target(setup, price):
     its price, so the price that matters is the price that would fill.
     Long: price >= target refuses. Short: price <= target refuses.
     No target -> never refuses. Returns True when the price is past
-    the target. (The first-placement placement_guard_passes measures
-    the CURRENT price instead: a market/trigger entry fills at the
-    current price, so that is the right price there.)"""
+    the target. (Batch E item 13: EVERY limit placement measures
+    this price, first placement included; only a market/trigger
+    entry, which fills at the current price, measures current.)"""
     target = setup.get("target")
     if target is None:
         return False
@@ -715,16 +716,33 @@ def remaining_qty(setup):
     return remainder
 
 
-def pairing_check(ctx, setup, checker_out):
+def _line_involved(setup):
+    """True when any trend line participates in this setup: entry
+    line, line limit, or a line exit (Batch E item 14)."""
+    if setup.get("line") is not None \
+            or setup.get("line_limit") is not None:
+        return True
+    return (setup.get("exit") or {}).get("line") is not None
+
+
+def pairing_check(ctx, setup, checker_out=None):
     """Pairing check (§4 entry flow step 2): chart_feed must match the
     class's bar source and anchor_check must match each anchor price to an
     exact OHLC value on its own bar, to the cent. Run via the checker's
-    --anchor-check. For a price/market entry there is no line, so this is a
-    no-op. Returns True if the pairing passes. Raises SetupError if the
-    checker cannot evaluate it."""
-    if store.entry_type(setup) in ("price", "market"):
+    --anchor-check. Batch E item 14: pairing runs wherever a line is
+    involved, entry OR exit, on every placement path (first
+    placement, plain-limit re-place, line-limit move); a price/market
+    entry with a line exit pairs its exit line. No line anywhere is
+    the only no-op. Returns True if the pairing passes. Raises
+    SetupError if the checker cannot evaluate it (fail closed: an
+    unverifiable line never arms)."""
+    if not _line_involved(setup):
         return True
-    path = ctx.setup_paths[setup["id"]]
+    path = (getattr(ctx, "setup_paths", None) or {}).get(setup["id"])
+    if not path:
+        raise SetupError(
+            "pairing check for %s has no setup path; refusing to arm "
+            "an unverified line (NEEDS AGENT)" % setup["id"])
     out = checker_runner.run_checker(path, anchor_check=True,
                       checker_mock=getattr(ctx, "checker_mock", None))
     status = out.get("status")
@@ -733,6 +751,16 @@ def pairing_check(ctx, setup, checker_out):
     if status == "anchor_refused":
         return False
     raise SetupError("anchor check returned unrecognized status: %r" % (status,))
+
+
+def _pairing_refused(ctx, setup, current=None):
+    """Record a pairing refusal the same way on every placement path:
+    ERROR item + main-chat note, setup stays watching, no retry
+    attempt consumed."""
+    report.collect_error(ctx, setup,
+                  "Pairing refused (chart_feed/anchor mismatch); "
+                  "not arming", current)
+    ctx.main_notes.append("%s pairing refused; not arming" % setup["id"])
 
 
 def record_fill(ctx, setup, venue, entry_id, guard_price,
@@ -816,7 +844,104 @@ def record_fill(ctx, setup, venue, entry_id, guard_price,
                     "guard price (unverified)" % sid)
 
 
-def detect_fill(ctx, setup, oid, checker_out, label, filled_qty=None):
+def _parse_venue_time(value):
+    """A venue timestamp as aware UTC, or None. Accepts epoch
+    milliseconds/seconds (Bitunix ctime-style) and ISO strings.
+    Opportunistic only: no caller depends on the venue sending one."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        secs = value / 1000.0 if value > 1e11 else float(value)
+        try:
+            return dt.datetime.fromtimestamp(secs, dt.timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    try:
+        return store.parse_iso(str(value))
+    except (ValueError, TypeError):
+        return None
+
+
+def order_fill_time(detail):
+    """The fill/update time from an order detail when the venue
+    reports one (ctime/updateTime), else None."""
+    if not isinstance(detail, dict):
+        return None
+    for key in ("updateTime", "ctime", "createTime", "filled_at"):
+        parsed = _parse_venue_time(detail.get(key))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def seed_exit_watermark_for_fill(ctx, setup, checker_out=None,
+                                 fill_time=None):
+    """Seed the exit watermark for a fill (Batch E item 16).
+
+    The seed sits on the newest exit bar that had closed by the
+    fill bound, so the exit walk covers every bar closing after
+    the fill and no pre-entry bar. The bound is the venue fill
+    time when reported, else `order_checked_at` (the last run the
+    order was seen unfilled, so the fill is after it), else the
+    detection-time checker output. A checker-error fill therefore
+    still seeds from the bound instead of seeding nothing. An
+    existing seed (a partial fill seeded earlier) is kept: moving
+    it forward at full-fill detection would skip exit bars crossed
+    while the partial rested. Returns the stamp or None."""
+    existing = store.exit_watermark(setup)
+    if existing:
+        return existing
+    bound = fill_time or _parse_venue_time(
+        setup.get("order_checked_at"))
+    if bound is not None:
+        try:
+            inst = instrument.instrument_for(setup)
+            newest = inst.newest_closed_bar_open(
+                bound, store.exit_timeframe(setup))
+        except Exception:
+            newest = None
+        if newest is not None:
+            stamp = newest.astimezone(dt.timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ")
+            return store.set_exit_watermark_stamp(setup, stamp)
+    if isinstance(checker_out, dict) and checker_out:
+        return store.set_exit_watermark(setup, checker_out)
+    return None
+
+
+def adopt_filled_position(ctx, setup, checker_out=None, label="limit",
+                          filled_qty=None, fill_time=None):
+    """Transition to in_trade for a position/order already filled
+    (Batch E item 16): idempotency hits and move-filled backstops
+    record the fill, position, and exit watermark exactly like
+    detect_fill, instead of entering in_trade bare (a pre-entry
+    bar could then fire the exit, or ambiguous adoption errored
+    before exit evaluation). Counts the cap slot exactly once."""
+    venue = setup["venue"]
+    sid = setup["id"]
+    guard_price = (setup.get("limit_price")
+                   or setup.get("line_limit_price"))
+    if guard_price is None and isinstance(checker_out, dict):
+        guard_price = checker_out.get("close") \
+            or checker_out.get("now_price")
+    if filled_qty is not None:
+        setup["filled_qty"] = filled_qty
+    record_fill(ctx, setup, venue, setup.get("order_id"), guard_price,
+                read_in_dry_run=True, filled_qty=filled_qty)
+    seeded = seed_exit_watermark_for_fill(
+        ctx, setup, checker_out, fill_time=fill_time)
+    if seeded is None and (setup.get("exit") or {}):
+        ctx.error(sid, "exit watermark unseeded",
+                  "filled position adopted with no exit watermark "
+                  "seed; exit walk is unbounded (NEEDS AGENT)")
+    count_in_trade_transition(ctx, setup)
+    ctx.main_notes.append("%s %s filled @ %s"
+                          % (sid, label, setup.get("entry_price")))
+    return "in_trade"
+
+
+def detect_fill(ctx, setup, oid, checker_out, label, filled_qty=None,
+                fill_time=None):
     """Shared fill detection for limit and line-limit entries (Dec 9
     refactor, item 2). The caller has already confirmed the order
     status is FILLED (Bitunix) / filled (IBKR). Records the actual
@@ -845,7 +970,15 @@ def detect_fill(ctx, setup, oid, checker_out, label, filled_qty=None):
     record_fill(ctx, setup, venue, oid, guard_price,
                       read_in_dry_run=True, filled_qty=filled_qty)
     fill = setup.get("entry_price")
-    store.set_exit_watermark(setup, checker_out)
+    # Batch E item 16: seed from the fill bound, not detection
+    # time, so exit bars crossed while the fill was undetected
+    # are walked; a checker-error fallback still seeds.
+    seeded = seed_exit_watermark_for_fill(
+        ctx, setup, checker_out, fill_time=fill_time)
+    if seeded is None and (setup.get("exit") or {}):
+        ctx.error(sid, "exit watermark unseeded",
+                  "fill recorded with no exit watermark seed; exit "
+                  "walk is unbounded (NEEDS AGENT)")
     count_in_trade_transition(ctx, setup)
     # No event line: the fill renders as a LIVE block on this run
     # (added by the main loop from the status change). The main-chat
@@ -854,7 +987,33 @@ def detect_fill(ctx, setup, oid, checker_out, label, filled_qty=None):
     return "in_trade"
 
 
-def run_entry_guards(ctx, setup, checker_out, check_market_close=False):
+def _fresh_current_price(ctx, setup, checker_out):
+    """Re-read the current price immediately before placing (Batch
+    E item 13): the checker output the guards were handed may be
+    the health probe's cached run from minutes earlier. A fresh
+    checker run (never the cache) is the price source; its
+    now_price wins. Only a cached output is stale: an output
+    that did not come from this run's checker cache (creation
+    placement just ran the checker; unit fakes hand canned
+    output) is already fresh. A fresh-run failure raises:
+    never place on a stale price."""
+    cache = getattr(ctx, "checker_cache", None) or {}
+    if not any(cached is checker_out for cached in cache.values()):
+        return checker_out
+    path = (getattr(ctx, "setup_paths", None) or {}).get(setup["id"])
+    if not path:
+        return checker_out
+    fresh = checker_runner.run_checker(
+        path, checker_mock=getattr(ctx, "checker_mock", None))
+    if isinstance(fresh, dict) and (
+            fresh.get("now_price") is not None
+            or fresh.get("close") is not None):
+        return fresh
+    return checker_out
+
+
+def run_entry_guards(ctx, setup, checker_out, check_market_close=False,
+                     limit_price=None):
     """Shared entry guards (§4 entry flow steps 1, 2, 4, 5, 6), used by
     the market placement and both limit placement paths (Dec 9 refactor, item 1).
     Returns (early_status, current): the status to return early when a
@@ -880,17 +1039,14 @@ def run_entry_guards(ctx, setup, checker_out, check_market_close=False):
         ctx.log("%s: order/position already exists (idempotency); treating "
                 "entry as placed" % sid)
         return "in_trade", None
-    # 2. Pairing check (no-op for price/market entries).
+    # 2. Pairing check (no-op only when no line is involved at
+    # all; a line exit pairs even on a price/market entry).
     if not pairing_check(ctx, setup, checker_out):
         # ERROR, not an event line: the setup cannot arm (chart_feed/
         # anchor mismatch). It stays watching, but the WAIT append is
         # skipped for a setup with an ERROR item this run, so the ERROR
         # item is its only report presence.
-        report.collect_error(ctx, setup,
-                      "Pairing refused (chart_feed/anchor mismatch); "
-                      "not arming",
-                      checker_out.get("now_price"))
-        ctx.main_notes.append("%s pairing refused; not arming" % sid)
+        _pairing_refused(ctx, setup, checker_out.get("now_price"))
         return "watching", None
     # 3. Market-close trigger (IBKR only; settlement exception gated).
     #    Trigger entries only (the market placement); a limit placement has no
@@ -911,8 +1067,20 @@ def run_entry_guards(ctx, setup, checker_out, check_market_close=False):
                                   % sid)
             store.advance_watermark(setup, checker_out)
             return "watching", None
-    # 4. Placement guard.
-    passes, current = placement_guard_passes(setup, checker_out)
+    # 4. Placement guard (Batch E item 13). A limit placement
+    # measures the LIMIT price, exactly like the replacements: a
+    # fill happens at that price, so a limit beyond the target
+    # refuses even when current is below it, and a pullback limit
+    # below the target places even when current is already past
+    # it. A market placement measures the current price, re-read
+    # fresh immediately before placing (never the health probe's
+    # cached checker output).
+    if limit_price is not None:
+        passes = not price_past_target(setup, limit_price)
+        current = limit_price
+    else:
+        passes, current = placement_guard_passes(
+            setup, _fresh_current_price(ctx, setup, checker_out))
     if not passes:
         # SKIP, not an event line: the past-target skip renders in the
         # SKIP section (Trigger/Target/Current/Reason), and the raw
@@ -1144,13 +1312,17 @@ def place(ctx, setup, checker_out, price=None):
             return PlacementResult(True, "watching", adopted,
                                    price=intent_price)
     guard_status, current = run_entry_guards(
-        ctx, setup, checker_out, check_market_close=market)
+        ctx, setup, checker_out, check_market_close=market,
+        limit_price=None if market else price)
     if guard_status is not None:
         if guard_status == "in_trade":
             # Idempotency found this setup's existing order/position.
-            # It was watching at run start, so it was not in the cap
-            # baseline; count its slot now (audit item 10).
-            count_in_trade_transition(ctx, setup)
+            # Batch E item 16: record the fill, position, and exit
+            # watermark like a detected fill (and count the cap
+            # slot, audit item 10) instead of entering in_trade bare.
+            label = ("line-limit" if store.entry_type(setup)
+                     == "line_limit" else "limit")
+            adopt_filled_position(ctx, setup, checker_out, label)
         return PlacementResult(False, guard_status, current=current)
     etype = store.entry_type(setup)
     brk = broker_for_setup(ctx, setup)
@@ -1264,7 +1436,7 @@ def _close_past_target(ctx, setup, price):
 
 
 def move_limit(ctx, setup, price, label="line-limit",
-               stored_price_field="line_limit_price"):
+               stored_price_field="line_limit_price", checker_out=None):
     """Move a resting limit order to `price` (W4, a new bar moved
     the line): the line-limit REPLACEMENT (Dec 10, polymorphic
     replacement). Its guard set is its own, not run_entry_guards':
@@ -1337,10 +1509,18 @@ def move_limit(ctx, setup, price, label="line-limit",
     state = old_order_state(ctx, setup, oid) if oid else "gone"
     if state == "filled":
         # The order filled after fill detection (or this backstop was
-        # reached directly): the setup was watching at run start and
-        # was not in the cap baseline, so count it now (item 10).
-        count_in_trade_transition(ctx, setup)
+        # reached directly). Batch E item 16: record fill, position,
+        # and exit watermark like a detected fill (cap slot counted
+        # exactly once inside).
+        adopt_filled_position(ctx, setup, checker_out, label)
         return PlacementResult(False, "in_trade")
+    # 1b. Pairing (Batch E item 14): a line edit since placement
+    # re-pairs before the move; a refusal leaves the old order
+    # resting untouched and stays watching. No line anywhere
+    # (plain-limit edit repair) is a no-op.
+    if not pairing_check(ctx, setup, checker_out):
+        _pairing_refused(ctx, setup, price)
+        return PlacementResult(False, "watching", current=price)
     # 2. Account state BEFORE touching the live order.
     brk.ensure_account(ctx, setup)
     # 3. Partial fill: size the re-place to the unfilled remainder,
@@ -1390,7 +1570,10 @@ def move_limit(ctx, setup, price, label="line-limit",
         setup["filled_qty"] = total_filled
         remainder = float(size) - total_filled
         if remainder <= 0:
-            count_in_trade_transition(ctx, setup)
+            # Fully filled across orders: adopt like a detected
+            # fill (Batch E item 16).
+            adopt_filled_position(ctx, setup, checker_out, label,
+                                  filled_qty=total_filled)
             return PlacementResult(False, "in_trade")
         qty = remainder
         ctx.log("%s: partially filled %s of %s; moving remainder %s"
@@ -1540,6 +1723,13 @@ def replace_limit(ctx, setup, checker_out):
     if check_idempotency(ctx, setup):
         ctx.log("%s: live order still resting; not re-placing" % sid)
         return PlacementResult(False, "watching")
+    # 1b. Pairing (Batch E item 14): a creation-time pairing
+    # refusal must not be placed by the next monitor run's
+    # re-place. A plain limit with a line exit pairs the exit
+    # line; no line anywhere is a no-op.
+    if not pairing_check(ctx, setup, checker_out):
+        _pairing_refused(ctx, setup, price)
+        return PlacementResult(False, "watching", current=price)
     # 2. TP guard on the FIXED limit price, not the current price.
     if price_past_target(setup, price):
         return PlacementResult(False, _close_past_target(ctx, setup, price),
@@ -1663,7 +1853,39 @@ def _cancelled_partial_status(ctx, setup, oid, label, checker_out_fn,
             "the partial position is in trade"
             % (sid, label, total, setup.get("size")))
     return detect_fill(ctx, setup, oid, checker_out_fn(), label,
-                       filled_qty=total)
+                       filled_qty=total,
+                       fill_time=order_fill_time(detail))
+
+
+def _note_order_checked(ctx, setup):
+    """Record when the resting order was last seen unfilled
+    (Batch E item 16): the fill bound exit-watermark seeding
+    uses when the venue reports no fill time. Dry-run persists
+    nothing, so it records nothing."""
+    if not ctx.dry_run:
+        setup["order_checked_at"] = ctx.now.astimezone(
+            dt.timezone.utc).isoformat()
+
+
+def _record_partial_position(ctx, setup, detail):
+    """Record a partial fill as a live position (Batch E item
+    16): accumulated quantity, fill price/positionId, and the
+    exit watermark seeded from the fill bound, so the partial
+    is exit-managed while the remainder rests instead of being
+    invisible until full fill or expiry. Returns the total."""
+    total = record_partial_fill(ctx, setup, detail)
+    if total is None or total <= 0:
+        return total
+    if setup.get("entry_price") is None \
+            or store.exit_watermark(setup) is None:
+        guard_price = (setup.get("limit_price")
+                       or setup.get("line_limit_price"))
+        record_fill(ctx, setup, setup["venue"],
+                    setup.get("order_id"), guard_price,
+                    read_in_dry_run=True, filled_qty=total)
+        seed_exit_watermark_for_fill(
+            ctx, setup, None, fill_time=order_fill_time(detail))
+    return total
 
 
 def check_order_fill(ctx, setup, oid, label, checker_out):
@@ -1684,7 +1906,10 @@ def check_order_fill(ctx, setup, oid, label, checker_out):
     status is read from the exchange first; only a confirmed fill
     needs checker output (guard price / exit watermark seed), and an
     error there degrades to the stored limit price as the guard price
-    with no watermark seed, never to a missed fill."""
+    and seeds the exit watermark from the fill bound (Batch E item
+    16), never to a missed fill. A partial fill records the partial
+    position (fill, positionId, exit watermark) so it is
+    exit-managed while the remainder rests."""
     venue = setup["venue"]
     sid = setup["id"]
     brk = broker_for_setup(ctx, setup)
@@ -1712,7 +1937,8 @@ def check_order_fill(ctx, setup, oid, label, checker_out):
         status = (st.get("status") or "").lower()
         if status == "filled":
             return detect_fill(ctx, setup, oid, _checker_out(), label,
-                               filled_qty=_accumulated_total(setup, st))
+                               filled_qty=_accumulated_total(setup, st),
+                               fill_time=order_fill_time(st))
         if status in ("cancelled", "canceled", "rejected"):
             partial_status = _cancelled_partial_status(
                 ctx, setup, oid, label, _checker_out, st)
@@ -1727,8 +1953,10 @@ def check_order_fill(ctx, setup, oid, label, checker_out):
             # A partial fill is still watching, but the accumulated
             # fill is recorded on the setup so the position is
             # tracked, not invisible (Item 3, Batch A item 4).
-            record_partial_fill(ctx, setup, st)
+            _record_partial_position(ctx, setup, st)
+            _note_order_checked(ctx, setup)
             return "watching"
+        _note_order_checked(ctx, setup)
         return "watching"
     detail = brk.order_detail(oid)
     status = detail.get("status") or ""
@@ -1739,7 +1967,8 @@ def check_order_fill(ctx, setup, oid, label, checker_out):
         # intent is stale and clears with the fill.
         _clear_placement_intent(setup)
         return detect_fill(ctx, setup, oid, _checker_out(), label,
-                           filled_qty=_accumulated_total(setup, detail))
+                           filled_qty=_accumulated_total(setup, detail),
+                           fill_time=order_fill_time(detail))
     if status == "CANCELED":
         # Batch D: a leftover placement intent beside a cancelled
         # recorded order means a replacement may have been placed
@@ -1766,6 +1995,8 @@ def check_order_fill(ctx, setup, oid, label, checker_out):
         # is recorded on the setup so the position is tracked, not
         # invisible (Item 3, Batch A item 4). The move sizes its
         # re-place to the remainder.
-        record_partial_fill(ctx, setup, detail)
+        _record_partial_position(ctx, setup, detail)
+        _note_order_checked(ctx, setup)
         return "watching"
+    _note_order_checked(ctx, setup)
     return "watching"

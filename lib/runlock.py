@@ -28,6 +28,11 @@ import os
 import time
 
 LOCK_FILENAME = "monitor.lock"
+# Batch E item 12: a dry run takes its OWN lock. It mutates no
+# setup file and places no order, so it must never make a live
+# run skip silently; two dry runs still serialize against each
+# other, and dry-run output files are separate (monitor.py).
+DRY_LOCK_FILENAME = "monitor-dry.lock"
 
 # Poll interval while waiting for the lock (place.py). Short against a
 # monitor run measured in seconds; the wait is bounded by the caller's
@@ -40,7 +45,7 @@ class LockError(Exception):
     run or place without the lock."""
 
 
-def acquire(hidden, timeout=0.0):
+def acquire(hidden, timeout=0.0, filename=LOCK_FILENAME):
     """Acquire the exclusive run lock on <hidden>/monitor.lock.
 
     Returns the fd on success (release it with release()). Returns
@@ -50,7 +55,7 @@ def acquire(hidden, timeout=0.0):
     (including a missing `hidden` directory; callers that want the
     directory created do it themselves, as the monitor run does).
     """
-    lock_path = os.path.join(hidden, LOCK_FILENAME)
+    lock_path = os.path.join(hidden, filename)
     try:
         fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
     except OSError as e:

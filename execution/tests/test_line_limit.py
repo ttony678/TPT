@@ -535,6 +535,7 @@ class MonitorLineLimitTest(unittest.TestCase):
                                        line_limit_price=47000.0))
         self.checker_mock = {
             "btc-long-ll": ll_checker_out(47000.0, 48000.0),
+            "btc-long-ll:anchor-check": {"status": "anchor_ok"},
         }
         self.venue_mock = dict(VENUE_ACCOUNT)
         self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
@@ -559,6 +560,7 @@ class MonitorLineLimitTest(unittest.TestCase):
                                        line_limit_price=47000.00004))
         self.checker_mock = {
             "btc-long-ll": ll_checker_out(47000.0, 48000.0),
+            "btc-long-ll:anchor-check": {"status": "anchor_ok"},
         }
         self.venue_mock = dict(VENUE_ACCOUNT)
         self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
@@ -596,6 +598,7 @@ class MonitorLineLimitTest(unittest.TestCase):
                                        line_limit_price=47000.0))
         self.checker_mock = {
             "btc-long-ll": ll_checker_out(47100.0, 48000.0),
+            "btc-long-ll:anchor-check": {"status": "anchor_ok"},
         }
         self.venue_mock = dict(VENUE_ACCOUNT)
         self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
@@ -618,6 +621,7 @@ class MonitorLineLimitTest(unittest.TestCase):
                                        line_limit_price=47000.0))
         self.checker_mock = {
             "btc-long-ll": ll_checker_out(47000.0, 48000.0),
+            "btc-long-ll:anchor-check": {"status": "anchor_ok"},
         }
         self.venue_mock = dict(VENUE_ACCOUNT)
         self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
@@ -638,6 +642,7 @@ class MonitorLineLimitTest(unittest.TestCase):
                                        line_limit_price=47000.0))
         self.checker_mock = {
             "btc-long-ll": ll_checker_out(47000.0, 48000.0),
+            "btc-long-ll:anchor-check": {"status": "anchor_ok"},
         }
         self.venue_mock = dict(VENUE_ACCOUNT)
         self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
@@ -657,6 +662,7 @@ class MonitorLineLimitTest(unittest.TestCase):
             created="2026-12-06T10:00:00-08:00"))
         self.checker_mock = {
             "btc-long-ll": ll_checker_out(47000.0, 48000.0),
+            "btc-long-ll:anchor-check": {"status": "anchor_ok"},
         }
         self.venue_mock = dict(VENUE_ACCOUNT)
         # expire reads the order detail to check for a partial fill
@@ -688,6 +694,7 @@ class MonitorLineLimitTest(unittest.TestCase):
             created="2026-12-06T10:00:00-08:00"))
         self.checker_mock = {
             "btc-long-ll": ll_checker_out(47000.0, 48000.0),
+            "btc-long-ll:anchor-check": {"status": "anchor_ok"},
         }
         self.venue_mock = dict(VENUE_ACCOUNT)
         self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
@@ -744,6 +751,7 @@ class MonitorLineLimitTest(unittest.TestCase):
                                              line_limit_price=47000.0))
         self.checker_mock = {
             "btc-short-ll": ll_checker_out(46900.0, 46000.0),
+            "btc-short-ll:anchor-check": {"status": "anchor_ok"},
         }
         self.venue_mock = dict(VENUE_ACCOUNT)
         self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
@@ -769,6 +777,7 @@ class MonitorLineLimitTest(unittest.TestCase):
                                              line_limit_price=47000.0))
         self.checker_mock = {
             "btc-short-ll": ll_checker_out(46900.0, 46000.0),
+            "btc-short-ll:anchor-check": {"status": "anchor_ok"},
         }
         self.venue_mock = dict(VENUE_ACCOUNT)
         self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
@@ -789,6 +798,7 @@ class MonitorLineLimitTest(unittest.TestCase):
                                              line_limit_price=47000.0))
         self.checker_mock = {
             "btc-short-ll": ll_checker_out(43900.0, 44500.0),
+            "btc-short-ll:anchor-check": {"status": "anchor_ok"},
         }
         self.venue_mock = dict(VENUE_ACCOUNT)
         self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
@@ -815,6 +825,7 @@ class MonitorLineLimitTest(unittest.TestCase):
             created="2026-12-06T10:00:00-08:00"))
         self.checker_mock = {
             "btc-short-ll": ll_checker_out(47000.0, 46000.0),
+            "btc-short-ll:anchor-check": {"status": "anchor_ok"},
         }
         self.venue_mock = dict(VENUE_ACCOUNT)
         self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
@@ -834,11 +845,11 @@ class MonitorLineLimitTest(unittest.TestCase):
         self.assertIn(("btc-short-ll", "watching", "expired"), changed)
 
     def test_placement_guard_past_target(self):
-        # Now price already at/beyond the target: close as
-        # closed_past_target, no order placed.
+        # Batch E item 13: the line value itself is beyond the
+        # target: close as closed_past_target, no order placed.
         self.write_setup(ll_setup_file())
         self.checker_mock = {
-            "btc-long-ll": ll_checker_out(47000.0, 50100.0),
+            "btc-long-ll": ll_checker_out(50100.0, 50100.0),
             "btc-long-ll:anchor-check": {"status": "anchor_ok"},
         }
         self.venue_mock = dict(VENUE_ACCOUNT)
@@ -964,7 +975,10 @@ class LineLimitReplaceTest(unittest.TestCase):
         # The run's checker mock, on the RunContext (Dec 10).
         ctx = monitor.RunContext(
             utc(2026, 12, 9, 18, 1), dry_run=False,
-            checker_mock={setup["id"]: ll_checker_out(ll_price, 48000.0)})
+            checker_mock={setup["id"]: ll_checker_out(ll_price, 48000.0),
+                          # Batch E item 14: moves re-pair.
+                          setup["id"] + ":anchor-check":
+                              {"status": "anchor_ok"}})
         ctx.bitunix_defaults = {}
         ctx.ibkr_paused = False
         inject_broker(ctx, bitunix_broker(signer))

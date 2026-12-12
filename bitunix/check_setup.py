@@ -737,7 +737,14 @@ def anchor_check(setup):
         _interval, tf_secs = INTERVALS[tf]
         results = []
         refused = False
-        for name, a in sorted(extract_anchors(line_cfg).items()):
+        anchors = extract_anchors(line_cfg)
+        if len(anchors) != 2:
+            # Batch E item 14: a line is defined by exactly two
+            # anchors; zero or one voided the exact-OHLC check.
+            return [], True, ("%s line must carry exactly two "
+                              "anchors, got %d"
+                              % (label, len(anchors)))
+        for name, a in sorted(anchors.items()):
             price = float(a["price"])
             a_time = dt.datetime.strptime(a["time_utc"], "%Y-%m-%d %H:%M")
             a_time = a_time.replace(tzinfo=dt.timezone.utc)

@@ -79,6 +79,8 @@ MONITOR_OWNED_FIELDS = {
     # Batch D placement intent: write-ahead clientId record,
     # reconciled by placement paths only.
     "placement_intent", "placement_seq",
+    # Batch E item 16: last unfilled-order check (fill bound).
+    "order_checked_at",
 }
 
 IDENTITY_FIELDS = {
@@ -417,7 +419,100 @@ def apply_edits(setup, sets, unsets):
         raise EditRefused(
             "edit would switch the entry type %s -> %s; that is a new "
             "setup, not an edit" % (old_type, new_type))
+    _reconcile_line_slopes(setup, new_setup, sets, changes)
     return new_setup, changes
+
+
+def _line_locations(setup_like):
+    """(field, line_cfg, timeframe) for every trend line in a
+    setup: entry line / line limit on the line timeframe, exit
+    line on the exit timeframe."""
+    out = []
+    for root in ("line", "line_limit"):
+        if isinstance(setup_like.get(root), dict):
+            out.append((root, setup_like[root],
+                        (setup_like.get("line_timeframe")
+                         or setup_like.get("timeframe"))))
+    exit_cfg = setup_like.get("exit") or {}
+    if isinstance(exit_cfg.get("line"), dict):
+        out.append(("exit.line", exit_cfg["line"],
+                    (exit_cfg.get("timeframe")
+                     or setup_like.get("timeframe"))))
+    return out
+
+
+def _reconcile_line_slopes(old_setup, new_setup, sets, changes):
+    """Slope integrity on line edits (Batch E item 14).
+
+    The checker evaluates the stored log_slope_per_bar, so an
+    anchor edit that keeps the old slope silently trades a
+    different line than the anchors describe. Bitunix bars are
+    gapless 24/7, so the slope recomputes exactly from the
+    anchors: ln(p2/p1) / bars_between. A nested anchor edit
+    recomputes it (recorded as its own change); an explicitly
+    supplied slope that disagrees with the anchors is refused.
+    CME bars skip halts/weekends, so wall-time division would
+    be wrong there: an IBKR anchor edit must carry the
+    recomputed slope in the same invocation or it is refused."""
+    set_paths = {path for path, _v in sets}
+    old_lines = {f: cfg for f, cfg, _tf in _line_locations(old_setup)}
+    for field, cfg, timeframe in _line_locations(new_setup):
+        root = field.split(".")[0]
+        if root not in {p.split(".")[0] for p in set_paths}:
+            continue
+        old_cfg = old_lines.get(field) or {}
+        anchors_changed = any(
+            old_cfg.get(a) != cfg.get(a)
+            for a in ("anchor1", "anchor2"))
+        slope_path = field + ".log_slope_per_bar"
+        slope_explicit = slope_path in set_paths or field in set_paths
+        if not anchors_changed and slope_path not in set_paths:
+            continue
+        if new_setup.get("venue") != "bitunix":
+            if anchors_changed and not slope_explicit:
+                raise EditRefused(
+                    "%s anchors changed without log_slope_per_bar: "
+                    "CME bar counts skip halts/weekends, so the "
+                    "slope cannot be recomputed from wall time; "
+                    "set %s (recomputed from the anchors) in the "
+                    "same invocation" % (field, slope_path))
+            continue
+        secs = instrument.INTERVALS.get(
+            str(timeframe or "").lower(), (None, None))[1]
+        if not secs:
+            raise EditRefused(
+                "cannot recompute %s slope: unknown timeframe %r"
+                % (field, timeframe))
+        try:
+            t1 = dt.datetime.strptime(
+                str(cfg["anchor1"]["time_utc"]), "%Y-%m-%d %H:%M")
+            t2 = dt.datetime.strptime(
+                str(cfg["anchor2"]["time_utc"]), "%Y-%m-%d %H:%M")
+            p1 = float(cfg["anchor1"]["price"])
+            p2 = float(cfg["anchor2"]["price"])
+        except (KeyError, TypeError, ValueError) as e:
+            raise EditRefused(
+                "cannot recompute %s slope from its anchors: %s"
+                % (field, e))
+        bars = (t2 - t1).total_seconds() / secs
+        if bars <= 0 or abs(bars - round(bars)) > 1e-9:
+            raise EditRefused(
+                "%s anchors must sit a whole number of %s bars "
+                "apart, got %s bars" % (field, timeframe, bars))
+        recomputed = math.log(p2 / p1) / bars
+        if slope_explicit and not math.isclose(
+                float(cfg["log_slope_per_bar"]), recomputed,
+                rel_tol=0.0, abs_tol=1e-7):
+            raise EditRefused(
+                "%s.log_slope_per_bar %r disagrees with its "
+                "anchors (recomputed %r); refusing a stale slope"
+                % (field, cfg["log_slope_per_bar"], recomputed))
+        if cfg.get("log_slope_per_bar") != recomputed:
+            changes.append({
+                "field": slope_path,
+                "old": copy.deepcopy(cfg.get("log_slope_per_bar")),
+                "new": recomputed})
+            cfg["log_slope_per_bar"] = recomputed
 
 
 def seed_edit_watermarks(setup, new_setup, roots, now):

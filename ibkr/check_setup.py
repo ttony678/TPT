@@ -904,7 +904,15 @@ def anchor_check(setup):
         (results, refused)."""
         results = []
         refused = False
-        for name, a in sorted(extract_anchors(line_cfg).items()):
+        anchors = extract_anchors(line_cfg)
+        if len(anchors) != 2:
+            # Batch E item 14: exactly two anchors define a line.
+            return ([{"line": label, "anchor": None, "price": None,
+                      "matched_field": None,
+                      "reason": "%s line must carry exactly two "
+                                "anchors, got %d"
+                                % (label, len(anchors))}], True)
+        for name, a in sorted(anchors.items()):
             price = float(a["price"])
             a_time = dt.datetime.strptime(a["time_utc"], "%Y-%m-%d %H:%M")
             a_time = a_time.replace(tzinfo=dt.timezone.utc)
