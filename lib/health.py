@@ -27,10 +27,12 @@ from setup import SetupError, fmt_pt_time, parse_iso
 
 # --- Paths -----------------------------------------------------------------
 
-HOME = os.path.expanduser("~")
-MONITOR_DIR = os.path.join(
-    HOME, "workspace/monitor")
-DEFAULT_HIDDEN = os.path.join(MONITOR_DIR, "hidden_files")
+# The repo root, derived from this file's location (lib/ lives at the
+# repo root). Every runtime path in the system derives from it; nothing
+# hardcodes the deployment layout. (Migration: TPT is the source of
+# truth; the live workspace layout is retired.)
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_HIDDEN = os.path.join(ROOT, "data", "state")
 
 
 # Venue status enum (§4 health line, Nov 26): the internal status is

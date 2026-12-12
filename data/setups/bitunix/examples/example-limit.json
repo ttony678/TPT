@@ -1,0 +1,31 @@
+{
+  "anchor_check": {
+    "reason": "EXAMPLE SETUP - no line, no anchors.",
+    "status": "not_applicable"
+  },
+  "bar_source": "spot",
+  "category": "reps",
+  "chart_feed": "BITUNIX:BTCUSDT",
+  "chart_symbol": "BTCUSDT",
+  "created": "2026-01-01T00:00:00-08:00",
+  "direction": "long",
+  "entry_attempts": 0,
+  "id": "example-limit",
+  "instrument_class": "crypto",
+  "last_entry_attempt": null,
+  "last_entry_error": null,
+  "leverage": 5,
+  "limit_price": 40000,
+  "margin_mode": "CROSS",
+  "max_wait": "2 days",
+  "note": "EXAMPLE SETUP - not a real trade. A plain limit entry: buy BTCUSDT at 40000 on any touch (wick included), target 45000, no stop, no exit. Copy this file to data/setups/bitunix/ and edit the prices to make a real trade.",
+  "size": 0.001,
+  "size_unit": "BTC",
+  "status": "watching",
+  "stop": "none",
+  "symbol": "BTCUSDT",
+  "target": 45000,
+  "timeframe": "4h",
+  "venue": "bitunix",
+  "watermarks": {}
+}

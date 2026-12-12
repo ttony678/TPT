@@ -193,6 +193,49 @@ def is_open_setup(setup):
     return setup.get("status") == "in_trade"
 
 
+def is_waiting_setup(setup):
+    """True when a setup is waiting for its entry conditions."""
+    return setup.get("status") in ("watching", "trigger_retry")
+
+
+def waiting_entry_line(setup):
+    """The entry-condition line for a waiting setup, or None when the
+    setup has no entry condition to show: a market entry (it places
+    immediately, so there is no trigger), or a line limit whose price
+    has not been placed yet (no stored line_limit_price).
+
+    Line limit: "Line limit: <stored line_limit_price>" (the line's
+    value at the current forming bar; it moves with the line). Plain
+    limit: "Limit: <limit_price>". Price trigger: "Trigger: close
+    above/below <trigger_price>" by direction. Line trigger: the
+    setup's own trigger wording, or the derived "close above/below
+    the line" when it has none.
+    """
+    if setup.get("line_limit") is not None:
+        price = setup.get("line_limit_price")
+        if price is None:
+            return None
+        return "Line limit: %s" % format_price(price)
+    if setup.get("line") is not None:
+        trigger = setup.get("trigger")
+        if trigger:
+            return "Trigger: %s" % trigger
+        direction = (setup.get("direction") or "").lower()
+        word = "above" if direction == "long" else "below"
+        tf = setup.get("timeframe") or ""
+        text = ("%s close %s the line" % (tf, word) if tf
+                else "close %s the line" % word)
+        return "Trigger: %s" % text
+    if setup.get("limit_price") is not None:
+        return "Limit: %s" % format_price(setup["limit_price"])
+    if setup.get("trigger_price") is not None:
+        direction = (setup.get("direction") or "").lower()
+        word = "above" if direction == "long" else "below"
+        return ("Trigger: close %s %s"
+                % (word, format_price(setup["trigger_price"])))
+    return None
+
+
 def never_entered(setup):
     """True when a setup never opened a position."""
     return setup.get("entry_price") is None
@@ -307,32 +350,62 @@ def build_exit_body(setup):
     return lines
 
 
-def build_digest_body(holdings):
-    """Published 8pm holdings text, as a list of lines.
+def build_digest_body(holdings, waiting=None):
+    """Published 8pm holdings (and waiting) text, as a list of lines.
 
-    holdings is a list of setup dicts currently in_trade. Each may
+    holdings is a list of setup dicts currently in_trade; waiting is a
+    list of setup dicts waiting for their entry conditions. Each may
     carry an optional "current_price" (attached by the digest job);
-    when present it renders as a Current line under Entry, matching
-    the monitor's live-block order (Entry, Current, Target, Exit).
-    No unrealized P&L (the setup files do not record one).
-    No venue line.
+    when present it renders as a Current line under the entry
+    condition, matching the monitor's live-block order (Entry, Current,
+    Target, Exit). No unrealized P&L (the setup files do not record
+    one). No venue line.
+
+    The holdings section is omitted entirely when holdings is empty,
+    so a waiting-only digest starts with "Waiting", never a misleading
+    holdings header. The waiting section is omitted entirely when
+    waiting is empty (today's holdings-only behavior).
     """
-    lines = ["Holding at 8:00 PM PT", ""]
-    for setup in holdings:
-        sym = base_symbol(setup.get("symbol"))
-        direction = (setup.get("direction") or "").lower()
-        lines.append("%s %s" % (sym, direction))
-        lines.append("Entry: %s" % format_price(setup.get("entry_price")))
-        if setup.get("current_price") is not None:
-            lines.append("Current: %s"
-                         % format_price(setup.get("current_price")))
-        if setup.get("target") is not None:
-            lines.append("Target: %s" % format_price(setup.get("target")))
-        ex = exit_description(setup)
-        if ex:
-            lines.append("Exit: %s" % ex)
+    lines = []
+    if holdings:
+        lines.append("Holding at 8:00 PM PT")
         lines.append("")
-    if lines and lines[-1] == "":
+        for setup in holdings:
+            sym = base_symbol(setup.get("symbol"))
+            direction = (setup.get("direction") or "").lower()
+            lines.append("%s %s" % (sym, direction))
+            lines.append("Entry: %s" % format_price(setup.get("entry_price")))
+            if setup.get("current_price") is not None:
+                lines.append("Current: %s"
+                             % format_price(setup.get("current_price")))
+            if setup.get("target") is not None:
+                lines.append("Target: %s" % format_price(setup.get("target")))
+            ex = exit_description(setup)
+            if ex:
+                lines.append("Exit: %s" % ex)
+            lines.append("")
+        lines.pop()
+    if waiting:
+        if lines:
+            lines.append("")
+        lines.append("Waiting")
+        lines.append("")
+        for setup in waiting:
+            sym = base_symbol(setup.get("symbol"))
+            direction = (setup.get("direction") or "").lower()
+            lines.append("%s %s" % (sym, direction))
+            cond = waiting_entry_line(setup)
+            if cond:
+                lines.append(cond)
+            if setup.get("current_price") is not None:
+                lines.append("Current: %s"
+                             % format_price(setup.get("current_price")))
+            if setup.get("target") is not None:
+                lines.append("Target: %s" % format_price(setup.get("target")))
+            ex = exit_description(setup)
+            if ex:
+                lines.append("Exit: %s" % ex)
+            lines.append("")
         lines.pop()
     return lines
 

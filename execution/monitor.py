@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Scripted trading monitor — the mechanical run of skill §4.
 
-Implements the monitor loop from ~/workspace/skill.md
+Implements the monitor loop from skill.md
 §4 exactly as the skill defines it: connectivity first, the setup loop (checkers
 as subprocesses), the full state machine and entry/exit flows, Format 1 report
 rendering, main-chat one-liners, the 20:01 heartbeat, and run logging.
@@ -30,10 +30,11 @@ Usage:
   --dry-run: do everything except place/cancel orders and modify setup files.
              Each action the script WOULD take is logged and recorded in the
              handoff file as a `dry_run_actions` list.
-  --setup-dir: scan setup files from DIR instead of the live setups dirs.
-               DIR must contain `bitunix/` and `ibkr/` subdirs (each with
-               `setups/` inside), or be a single venue's setups dir.
-  --out-dir: write last-run.json and the run log to DIR instead of hidden_files.
+  --setup-dir: scan setup files from DIR instead of data/setups.
+               DIR must contain `bitunix/` and `ibkr/` subdirs, or be a
+               single venue's setups dir. (The old nested form,
+               `<venue>/setups/` under DIR, is also accepted.)
+  --out-dir: write last-run.json and the run log to DIR instead of data/state.
   --force-venue-down: simulate a venue being unreachable (testing only).
   --force-venue-expired: simulate a venue answering 401, session expired
              (testing only).
@@ -98,8 +99,7 @@ from setup import PT, SetupError  # noqa: E402
 
 # --- Paths -----------------------------------------------------------------
 
-DEFAULT_HIDDEN = health.DEFAULT_HIDDEN  # <goal>/hidden_files (from $HOME)
-HOME = health.HOME
+DEFAULT_HIDDEN = health.DEFAULT_HIDDEN  # <root>/data/state
 # IBKR skip flag (Feature 2): when this file exists, the monitor skips all
 # IBKR flows (no connectivity check, no setup evaluation, no orders). The
 # Trader agent creates/deletes it on the user's word; the monitor only reads
@@ -111,10 +111,8 @@ IGNORE_IBKR_FLAG = os.path.join(DEFAULT_HIDDEN, "ignore-ibkr")
 # reads it; the Trader agent edits it on the user's word. A
 # --bitunix-defaults-file path (testing only) overrides it.
 BITUNIX_DEFAULTS_FILE = os.path.join(DEFAULT_HIDDEN, "bitunix-defaults.json")
-BITUNIX_SETUPS = os.path.join(
-    HOME, "workspace/bitunix/setups")
-IBKR_SETUPS = os.path.join(
-    HOME, "workspace/ibkr/setups")
+BITUNIX_SETUPS = os.path.join(health.ROOT, "data", "setups", "bitunix")
+IBKR_SETUPS = os.path.join(health.ROOT, "data", "setups", "ibkr")
 
 
 # Run lock (Item 2): the lockfile a run holds for its whole duration,
@@ -385,11 +383,11 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         force_expired=None, ignore_ibkr_file=None,
         bitunix_defaults_file=None, checker_mock=None, venue_mock=None):
     """One monitor run. Returns the handoff dict. Writes the run log and
-    last-run.json to out_dir (default hidden_files). ignore_ibkr_file is the
+    last-run.json to out_dir (default data/state). ignore_ibkr_file is the
     path of the IBKR skip flag (testing only); the default is the real flag
-    file (hidden_files/ignore-ibkr). bitunix_defaults_file is the path of
+    file (data/state/ignore-ibkr). bitunix_defaults_file is the path of
     the Bitunix leverage defaults (testing only); the default is the real
-    file (hidden_files/bitunix-defaults.json). checker_mock / venue_mock
+    file (data/state/bitunix-defaults.json). checker_mock / venue_mock
     are the --mock-checker / --mock-venue contents (testing only), carried
     on the RunContext."""
     hidden = out_dir or DEFAULT_HIDDEN

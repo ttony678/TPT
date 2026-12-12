@@ -27,7 +27,7 @@ import shlex
 import shutil
 import subprocess
 
-SSH_CONFIG = "/home/hatch/.ssh/config"
+SSH_CONFIG = os.path.expanduser("~/.ssh/config")
 SSH_BASE = ["ssh", "-F", SSH_CONFIG, "-o", "ConnectTimeout=15", "hobby-vm"]
 IBKR_GATEWAY = "https://localhost:5000/v1/portal"
 

@@ -18,7 +18,7 @@ metadata:
 Nightly trade-decoration reminder for the user's trading system. Delivers to the Trade Assistant chat ONLY (chat_id 5238b4ce-e5ba-480f-8999-9b2a759476fc). Never message the main chat, never message the Trade Monitor chat.
 
 Each night, check two things:
-1. Active setups: read ~/workspace/bitunix/setups/*.json and ~/workspace/ibkr/setups/*.json (top level only, never setups/completed/). Any setup in watching, trigger_retry, or in_trade status with no `category` field (or an empty one) needs its intent picked: thesis (the user believes the direction; exit is structural invalidation) or reps (testing the system; tight close-based exit).
+1. Active setups: read ~/workspace/tpt/data/setups/bitunix/*.json and ~/workspace/tpt/data/setups/ibkr/*.json (top level only, never setups/completed/). Any setup in watching, trigger_retry, or in_trade status with no `category` field (or an empty one) needs its intent picked: thesis (the user believes the direction; exit is structural invalidation) or reps (testing the system; tight close-based exit).
 2. Recently closed trades: read setups/completed/*.json in both venue dirs. Any setup whose closed_at is within the last 24 hours and that has no `review` object needs review tags: direction right or wrong, and exit too tight, right, or too wide.
 
 If there is nothing in either list, stay silent: emit nothing, no message.

@@ -202,6 +202,103 @@ def main():
               digest_mod.run(os.path.join(tmp, "outbox5.db"), empty, [], t,
                              price_fn=lambda s: None), False)
 
+        # --- digest waiting section (Dec 11): fires when setups are
+        # waiting even with no holdings; reason reflects the content.
+        def make_waiting_setups_dir(tmp):
+            """A setups dir with one waiting setup of each entry type."""
+            wdir = os.path.join(tmp, "waiting-setups")
+            os.makedirs(wdir)
+            waiting = [
+                {"id": "w-limit", "symbol": "BTCUSDT", "direction": "long",
+                 "timeframe": "4h", "status": "watching",
+                 "limit_price": 40000, "target": 45000,
+                 "exit": {"price": 38000, "timeframe": "1d"},
+                 "created": "2026-12-05T10:00:00-08:00"},
+                {"id": "w-line-limit", "symbol": "XRPUSDT",
+                 "direction": "short", "timeframe": "30m",
+                 "status": "watching",
+                 "line_limit": {"anchor1": {"price": 0.8},
+                                "anchor2": {"price": 0.795}},
+                 "line_limit_price": 0.7832, "target": 0.767,
+                 "created": "2026-12-06T10:00:00-08:00"},
+                {"id": "w-price", "symbol": "ETHUSDT", "direction": "long",
+                 "timeframe": "4h", "status": "watching",
+                 "trigger_price": 3850, "target": 4100,
+                 "exit": {"price": 3600, "timeframe": "1d"},
+                 "created": "2026-12-04T10:00:00-08:00"},
+                {"id": "w-market", "symbol": "BTCUSDT", "direction": "long",
+                 "timeframe": "4h", "status": "watching",
+                 "target": 45000, "exit": {"price": 42000, "timeframe": "1d"},
+                 "created": "2026-12-03T10:00:00-08:00"},
+            ]
+            for s in waiting:
+                with open(os.path.join(wdir, s["id"] + ".json"), "w") as f:
+                    json.dump(s, f)
+            return wdir
+
+        wdir = make_waiting_setups_dir(tmp)
+        outbox6w = os.path.join(tmp, "outbox6w.db")
+        check("digest inserted when waiting only",
+              digest_mod.run(outbox6w, wdir, [], t,
+                             price_fn=lambda s: None), True)
+        dw = db.list_messages(db.connect(outbox6w))[0]
+        check("digest waiting reason", dw["reason"], "8pm waiting")
+        check("digest waiting body starts with Waiting",
+              dw["body"].splitlines()[0], "Waiting")
+        check("digest waiting body no holdings header",
+              "Holding at 8:00 PM PT" not in dw["body"], True)
+        check("digest waiting body line limit",
+              "Line limit: 0.7832" in dw["body"], True)
+        check("digest waiting body limit",
+              "Limit: 40000" in dw["body"], True)
+        check("digest waiting body trigger",
+              "Trigger: close above 3850" in dw["body"], True)
+        check("digest waiting body market no condition",
+              len([ln for ln in dw["body"].splitlines()
+                   if ln.startswith(("Limit:", "Line limit:", "Trigger:"))]),
+              3)
+        # Waiting setups get a Current line from the live price, and a
+        # price outage never blocks the digest (fail open, no line).
+        outbox6wb = os.path.join(tmp, "outbox6wb.db")
+        check("digest inserted waiting with price",
+              digest_mod.run(outbox6wb, wdir, [], t,
+                             price_fn=lambda s: 3821.5), True)
+        dw2 = db.list_messages(db.connect(outbox6wb))[0]
+        check("digest waiting body has current",
+              "Current: 3821.5" in dw2["body"], True)
+        outbox6wc = os.path.join(tmp, "outbox6wc.db")
+        check("digest inserted waiting when price fails",
+              digest_mod.run(outbox6wc, wdir, [], t, price_fn=_boom), True)
+        dw3 = db.list_messages(db.connect(outbox6wc))[0]
+        check("digest waiting body no current when price fails",
+              "Current:" not in dw3["body"], True)
+        # Holdings and waiting together: both sections, reason names both.
+        # Copy the setups dir (one in_trade holding plus the completed
+        # files) to a fresh dir and add the waiting files there, so the
+        # shared setups dir stays untouched for the later sync test.
+        both_dir = os.path.join(tmp, "both-setups")
+        shutil.copytree(setups, both_dir)
+        for name in os.listdir(wdir):
+            shutil.copy(os.path.join(wdir, name), both_dir)
+        outbox7w = os.path.join(tmp, "outbox7w.db")
+        check("digest inserted holdings and waiting",
+              digest_mod.run(outbox7w, both_dir, [], t,
+                             price_fn=lambda s: None), True)
+        d7 = db.list_messages(db.connect(outbox7w))[0]
+        check("digest both reason", d7["reason"], "8pm holdings and waiting")
+        check("digest both body holdings header",
+              d7["body"].splitlines()[0], "Holding at 8:00 PM PT")
+        check("digest both body waiting section",
+              "Waiting" in d7["body"] and "Line limit: 0.7832" in d7["body"],
+              True)
+        check("digest holdings-only reason", d["reason"], "8pm holdings")
+        # Closed setups only: nothing holding, nothing waiting, no digest.
+        closed_only = os.path.join(tmp, "closed-only-setups")
+        shutil.copytree(os.path.join(setups, "completed"), closed_only)
+        check("digest none when only closed",
+              digest_mod.run(os.path.join(tmp, "outbox8w.db"), closed_only,
+                             [], t, price_fn=lambda s: None), False)
+
         # --- worker: no publishers -> nothing sent ---
         check("worker no publishers", worker.run(outbox3), (0, 0))
 
@@ -257,8 +354,8 @@ def main():
         dest = os.path.join(tmp, "journal-data")
         meta = sync_mod.sync(setups, outbox2, host="no-such-host",
                              data_dir="/opt/journal/data", dest=dest)
-        check("sync setups count", meta["setups"], 26)  # 25 completed + 1 active
-        check("sync images count", meta["images"], 7)
+        check("sync setups count", meta["setups"], 27)  # 26 completed + 1 active
+        check("sync images count", meta["images"], 8)
         check("sync outbox copied", os.path.exists(os.path.join(dest, "outbox.db")), True)
         check("sync setups copied",
               os.path.exists(os.path.join(dest, "setups", "completed",

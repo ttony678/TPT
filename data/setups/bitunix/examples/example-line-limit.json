@@ -1,0 +1,46 @@
+{
+  "anchor_check": {
+    "reason": "EXAMPLE SETUP - anchors are illustrative; run the anchor check before using this as a real trade.",
+    "status": "not_applicable"
+  },
+  "bar_source": "spot",
+  "category": "reps",
+  "chart_feed": "BITUNIX:XRPUSDT",
+  "chart_symbol": "XRPUSDT",
+  "created": "2026-01-01T00:00:00-08:00",
+  "direction": "short",
+  "entry_attempts": 0,
+  "id": "example-line-limit",
+  "instrument_class": "crypto",
+  "last_entry_attempt": null,
+  "last_entry_error": null,
+  "leverage": 5,
+  "line_limit": {
+    "anchor1": {
+      "price": 0.8,
+      "time_pt": "2026-01-01 13:30",
+      "time_utc": "2026-01-01 21:30"
+    },
+    "anchor2": {
+      "price": 0.795,
+      "time_pt": "2026-01-01 17:00",
+      "time_utc": "2026-01-02 01:00"
+    },
+    "kind": "ray",
+    "log_slope_per_bar": -0.0008956590019421963,
+    "scale": "log"
+  },
+  "line_timeframe": "30m",
+  "margin_mode": "CROSS",
+  "max_wait": "2 days",
+  "note": "EXAMPLE SETUP - not a real trade. A line-limit entry: sell XRPUSDT short on a limit sitting exactly on the falling 30m ray (0.8000 through 0.7950), moved only when a new bar opens, target 0.7700, no stop, no exit. Bitunix only. Copy this file to data/setups/bitunix/ and edit the anchors to make a real trade.",
+  "size": 10,
+  "size_unit": "XRP",
+  "status": "watching",
+  "stop": "none",
+  "symbol": "XRPUSDT",
+  "target": 0.77,
+  "timeframe": "30m",
+  "venue": "bitunix",
+  "watermarks": {}
+}
