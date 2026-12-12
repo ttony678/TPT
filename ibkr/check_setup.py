@@ -110,6 +110,7 @@ def _instrument_lib_dir():
 
 sys.path.insert(0, _instrument_lib_dir())
 import instrument  # noqa: E402  (shared Instrument abstraction, Dec 10)
+import level as level_lib  # noqa: E402  (shared Level abstraction)
 
 ET = ZoneInfo("America/New_York")
 PT = ZoneInfo("America/Los_Angeles")
@@ -340,8 +341,9 @@ def covering_1d(conid, anchor_ts, bars=None):
 
 
 # Nominal bar-to-bar spacing in seconds, for the interpolation
-# fraction when the next line bar has not been fetched yet.
-LINE_TF_SECONDS = {"30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400}
+# fraction when the next line bar has not been fetched yet. Owned by
+# the Level abstraction; this name is the same object for callers.
+LINE_TF_SECONDS = level_lib.LINE_TF_SECONDS
 
 
 def line_value_at(line_cfg, line_bars, line_tf, t):
@@ -361,33 +363,8 @@ def line_value_at(line_cfg, line_bars, line_tf, t):
     instead, so this helper is only called when the timeframes
     differ.
     """
-    ray = instrument.Line.from_cfg(line_cfg)
-    a2_time = ray.a2_ts
-    t_ts = int(t.timestamp())
-    # The line bar containing t: the last bar with open_ts <= t_ts.
-    idx = None
-    for i, b in enumerate(line_bars):
-        if b["open_ts"] <= t_ts:
-            idx = i
-        else:
-            break
-    if idx is None:
-        raise RuntimeError("no line bar at or before target instant")
-    # Whole bars from the anchor to this bar (inclusive).
-    W = count_bars_between(line_bars, a2_time, line_bars[idx]["open_ts"])
-    bar_open_ts = line_bars[idx]["open_ts"]
-    if idx + 1 < len(line_bars):
-        next_open_ts = line_bars[idx + 1]["open_ts"]
-    else:
-        # Next bar not fetched (forming); use the nominal spacing.
-        next_open_ts = bar_open_ts + LINE_TF_SECONDS[line_tf]
-    if next_open_ts > bar_open_ts:
-        f = (t_ts - bar_open_ts) / (next_open_ts - bar_open_ts)
-    else:
-        f = 0.0
-    f = max(0.0, min(1.0, f))
-    N = W + f
-    return ray.value_at_bars(N)
+    return level_lib.TrendLineLevel.interpolated(
+        line_cfg, line_tf).value_at({"instant": t}, line_bars)
 
 
 def fetch_line_bars(conid, line_tf, anchor_ts):
@@ -1044,9 +1021,19 @@ def main():
         a2_time = dt.datetime.strptime(a2["time_utc"], "%Y-%m-%d %H:%M")
         a2_time = a2_time.replace(tzinfo=dt.timezone.utc).timestamp()
         slope = line["log_slope_per_bar"]
-        # The shared ray (instrument.Line); this checker supplies the
-        # CME bar-index counting (bars that printed), the Line the math.
-        ray = instrument.Line.from_cfg(line)
+        # The trend-line level source; this checker supplies the CME
+        # bar-index counting (bars that printed), the level the math.
+        # Coupled setups count whole bars (the forming bar adds one
+        # index step, below); decoupled setups interpolate.
+        if line_tf == timeframe:
+            line_level = level_lib.TrendLineLevel.counted(
+                line,
+                count_4h_between if timeframe == "4h"
+                else count_bars_between,
+                current_index_offset=1)
+        else:
+            line_level = level_lib.TrendLineLevel.interpolated(
+                line, line_tf)
         if timeframe not in TRIGGER_TIMEFRAMES:
             err("trigger timeframe %s not supported yet (%s)" % (
                 timeframe, ", ".join(TRIGGER_TIMEFRAMES)),
@@ -1169,39 +1156,31 @@ def main():
             # Whole-bar counting on that timeframe (unchanged).
             if timeframe == "30m":
                 count_list = covering_30m(conid, a2_time, bars_tf)
-                bars_n = count_bars_between(count_list, a2_time, last_closed_ts)
-                forming_n = count_bars_between(
-                    count_list, a2_time, int(cur_open.timestamp())) + 1
             elif timeframe == "1h":
                 count_list = covering_1h(conid, a2_time, bars_1h)
-                bars_n = count_bars_between(count_list, a2_time, last_closed_ts)
-                forming_n = count_bars_between(
-                    count_list, a2_time, int(cur_open.timestamp())) + 1
             elif timeframe == "1d":
                 count_list = covering_1d(conid, a2_time, bars_1d)
-                bars_n = count_bars_between(count_list, a2_time, last_closed_ts)
-                forming_n = count_bars_between(
-                    count_list, a2_time, int(cur_open.timestamp())) + 1
             else:  # 4h: count 4h buckets, not 1h bars (slope is per 4h bar).
                 count_list_1h = covering_1h(conid, a2_time, bars_1h)
-                bars_4h_count = aggregate_4h(count_list_1h)
-                bars_n = count_4h_between(bars_4h_count, a2_time, last_closed_ts)
-                forming_n = count_4h_between(
-                    bars_4h_count, a2_time, int(cur_open.timestamp())) + 1
-            # forming_n adds 1 for the forming bar itself (it is a bar,
-            # just incomplete). During the halt hour the forming bar does
+                count_list = aggregate_4h(count_list_1h)
+            # The forming value adds 1 for the forming bar itself (it
+            # is a bar, just incomplete), via the level's current-bar
+            # convention. During the halt hour the forming bar does
             # not exist, so forming_line may be one slope step low then;
             # it is informational only.
-            line_value = ray.value_at_bars(bars_n)
-            forming_line = ray.value_at_bars(forming_n)
+            line_value = line_level.value_at(closed_bar, count_list)
+            forming_line = line_level.current_value(
+                {"open_utc": cur_open}, count_list)
         else:
             # Decoupled: the line lives on line_tf, the trigger fires
-            # on timeframe closes. Interpolate the ray value at the
+            # on timeframe closes. Interpolate the level at the
             # trigger bar's close instant (and at now for the forming
             # line). The line-timeframe bars cover the anchor.
             line_bars = fetch_line_bars(conid, line_tf, a2_time)
-            line_value = line_value_at(line, line_bars, line_tf, trigger_close_dt)
-            forming_line = line_value_at(line, line_bars, line_tf, now)
+            line_value = line_level.value_at(
+                {"instant": trigger_close_dt, "close": close}, line_bars)
+            forming_line = line_level.current_value(
+                {"instant": now}, line_bars)
         gap = close - line_value
         out["closed_bar_utc"] = last_closed_start.strftime("%Y-%m-%d %H:%M")
         out["close"] = close
@@ -1251,10 +1230,12 @@ def main():
         # entry). Past-target and the market-close rule apply, same
         # as for a line trigger. The 1d line rule does NOT apply
         # (there is no line).
+        trigger_bars = bars_1h
         if timeframe == "30m":
             buckets, _ = fetch_30m_bars(conid)
             if not buckets:
                 err("no 30m buckets available", setup=setup.get("id"))
+            trigger_bars = buckets
             closed_bar = buckets[-1]
             last_closed_start = dt.datetime.fromtimestamp(
                 closed_bar["open_ts"], tz=dt.timezone.utc)
@@ -1278,6 +1259,7 @@ def main():
             evaluated_on_settlement = False
         elif timeframe == "4h":
             bars_4h = aggregate_4h(bars_1h)
+            trigger_bars = bars_4h
             closed_4h = [(s, bk) for (s, bk) in
                          [(bk["start_et"], bk) for bk in bars_4h]
                          if s + dt.timedelta(hours=4) <= now.astimezone(ET)]
@@ -1298,6 +1280,7 @@ def main():
             evaluated_on_settlement = False
         elif timeframe == "1d":
             bars_1d, _, forming_1d = fetch_1d_bars(conid, period="1y")
+            trigger_bars = bars_1d
             if not bars_1d:
                 err("no 1d bars available", setup=setup.get("id"))
             evaluated_on_settlement = False
@@ -1331,6 +1314,7 @@ def main():
             err("trigger timeframe %s not supported yet" % timeframe,
                 setup=setup.get("id"))
         close = closed_bar["close"]
+        price_level = level_lib.FixedPriceLevel(trigger_price)
         # Creation-time bar (option a, Nov 26): on the first run, the
         # trigger may have fired on the bar most recent at setup
         # creation. 1h only here (bars_1h is always fetched); 30m/4h/1d
@@ -1344,24 +1328,28 @@ def main():
             _cb = creation_bar_ibkr(setup, bars_1h, 3600)
             if _cb is not None and _cb[0] != last_closed_start:
                 _c_open, _c_close = _cb
+                _c_level = price_level.value_at(
+                    {"open_utc": _c_open, "close": _c_close}, trigger_bars)
                 if direction == "short":
                     _st = ("past_target"
-                           if target is not None and _c_close < trigger_price and _c_close <= target
-                           else "trigger" if _c_close < trigger_price
+                           if target is not None and _c_close < _c_level and _c_close <= target
+                           else "trigger" if _c_close < _c_level
                            else "no_trigger")
                 else:
                     _st = ("past_target"
-                           if target is not None and _c_close > trigger_price and _c_close >= target
-                           else "trigger" if _c_close > trigger_price
+                           if target is not None and _c_close > _c_level and _c_close >= target
+                           else "trigger" if _c_close > _c_level
                            else "no_trigger")
                 if _st != "no_trigger":
                     eval_open, eval_close = _c_open, _c_close
                     trigger_close_dt = _c_open + dt.timedelta(hours=1)
         close = eval_close
+        level_value = price_level.value_at(
+            {"open_utc": eval_open, "close": close}, trigger_bars)
         out["closed_bar_utc"] = eval_open.strftime("%Y-%m-%d %H:%M")
         out["close"] = close
         out["trigger_price"] = trigger_price
-        out["gap"] = round(close - trigger_price, 2)
+        out["gap"] = round(close - level_value, 2)
         out["target"] = target
         out["bar"] = bar_id
         out["bars"] = recent_bars
@@ -1369,16 +1357,16 @@ def main():
             "trigger": watermark_status(setup, timeframe, last_closed_start),
         }
         if direction == "short":
-            if target is not None and close < trigger_price and close <= target:
+            if target is not None and close < level_value and close <= target:
                 status = "past_target"
-            elif close < trigger_price:
+            elif close < level_value:
                 status = "trigger"
             else:
                 status = "no_trigger"
         else:
-            if target is not None and close > trigger_price and close >= target:
+            if target is not None and close > level_value and close >= target:
                 status = "past_target"
-            elif close > trigger_price:
+            elif close > level_value:
                 status = "trigger"
             else:
                 status = "no_trigger"
@@ -1416,6 +1404,7 @@ def main():
             exit_a2_time = exit_a2_time.replace(
                 tzinfo=dt.timezone.utc).timestamp()
         exit_bars = None
+        exit_series = bars_1h
         exit_is_4h = False
         if exit_tf == "1h":
             # Last closed 1h bar, taken from the data (not computed by
@@ -1446,6 +1435,7 @@ def main():
                            "close": exit_bar["close"]}]
         elif exit_tf == "4h":
             bars_4h = aggregate_4h(bars_1h)
+            exit_series = bars_4h
             # Last closed 4h bucket: the most recent bucket whose end
             # (start + 4h) is <= now. The forming bucket is excluded.
             closed_4h = [(s, c) for (s, c) in
@@ -1490,6 +1480,7 @@ def main():
             if not bars_30m:
                 err("no closed 30m bars in gateway history (exit)",
                     setup=setup.get("id"))
+            exit_series = bars_30m
             exit_bar = bars_30m[-1]
             last_closed_start = dt.datetime.fromtimestamp(
                 exit_bar["open_ts"], tz=dt.timezone.utc)
@@ -1523,43 +1514,37 @@ def main():
         # cannot trigger the exit. An empty missed list means nothing
         # new to evaluate, so no exit.
         if exit_cfg.get("price") is not None:
-            exit_price = float(exit_cfg["price"])
-            out["exit_price"] = exit_price
-            if direction == "short":
-                out["exit_hit"] = any(b["close"] > exit_price for b in missed)
-            else:
-                out["exit_hit"] = any(b["close"] < exit_price for b in missed)
+            exit_level = level_lib.FixedPriceLevel(
+                float(exit_cfg["price"]))
+            level_bars = exit_series
         else:
             # Line exit: the same line math as the trigger, per bar of
-            # the EXIT timeframe. For each missed bar, compute the line
-            # value at that bar's open; long hits on a close below the
-            # line, short on a close above it.
+            # the EXIT timeframe. Bar-index counting, same as the
+            # trigger: count the bars that actually printed from the
+            # anchor to each bar's open. Never timestamp hours.
             exit_line_cfg = exit_cfg["line"]
             a2 = exit_line_cfg["anchor2"]
             a2_time = dt.datetime.strptime(a2["time_utc"], "%Y-%m-%d %H:%M")
             a2_time = a2_time.replace(tzinfo=dt.timezone.utc).timestamp()
             slope = exit_line_cfg["log_slope_per_bar"]
-            exit_ray = instrument.Line.from_cfg(exit_line_cfg)
+            exit_level = level_lib.TrendLineLevel.counted(
+                exit_line_cfg,
+                count_4h_between if exit_is_4h else count_bars_between)
+            level_bars = exit_bars
 
-            def exit_line_at(open_dt):
-                # Bar-index counting, same as the trigger: count the
-                # bars that actually printed from the anchor to this
-                # bar's open. Never timestamp hours.
-                target_ts = int(open_dt.timestamp())
-                if exit_is_4h:
-                    n = count_4h_between(exit_bars, a2_time, target_ts)
-                else:
-                    n = count_bars_between(exit_bars, a2_time, target_ts)
-                return exit_ray.value_at_bars(n)
+        def exit_hit_bar(b):
+            lv = exit_level.value_at(b, level_bars)
+            return b["close"] > lv if direction == "short" else b["close"] < lv
 
-            def line_hit(b):
-                open_dt = dt.datetime.fromisoformat(
-                    b["open_utc"].replace("Z", "+00:00"))
-                lv = exit_line_at(open_dt)
-                return b["close"] > lv if direction == "short" else b["close"] < lv
-
-            out["exit_hit"] = any(line_hit(b) for b in missed)
-            out["exit_line"] = round(exit_line_at(last_closed_open), 1)
+        out["exit_hit"] = any(exit_hit_bar(b) for b in missed)
+        if exit_cfg.get("price") is not None:
+            out["exit_price"] = exit_level.value_at(
+                {"open_utc": last_closed_open, "close": out["exit_close"]},
+                level_bars)
+        else:
+            out["exit_line"] = round(exit_level.value_at(
+                {"open_utc": last_closed_open, "close": out["exit_close"]},
+                level_bars), 1)
 
     # Report Bar line: the most significant timeframe whose bar closed
     # at the bar this block is about (the exit bar when there is one,

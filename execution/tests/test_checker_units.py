@@ -86,7 +86,9 @@ class TestFirstTriggeringCandidate(unittest.TestCase):
         cands = [(utc(2026, 12, 9, 16), 48000.0),
                  (utc(2026, 12, 9, 18), 46000.0)]
         status, o, c, level = BITUNIX.first_triggering_candidate(
-            cands, "long", 50000, lambda _open: 47000.0)
+            cands, "long", 50000,
+            BITUNIX.level_lib.FixedPriceLevel(47000.0),
+            [{"open_utc": o, "close": c} for o, c in cands])
         self.assertEqual(status, "trigger")
         self.assertEqual(o, utc(2026, 12, 9, 16))
         self.assertEqual(c, 48000.0)
@@ -96,7 +98,9 @@ class TestFirstTriggeringCandidate(unittest.TestCase):
         cands = [(utc(2026, 12, 9, 16), 46000.0),
                  (utc(2026, 12, 9, 18), 46500.0)]
         status, o, c, level = BITUNIX.first_triggering_candidate(
-            cands, "long", 50000, lambda _open: 47000.0)
+            cands, "long", 50000,
+            BITUNIX.level_lib.FixedPriceLevel(47000.0),
+            [{"open_utc": o, "close": c} for o, c in cands])
         self.assertEqual(status, "no_trigger")
         self.assertEqual(o, utc(2026, 12, 9, 18))
         self.assertEqual(c, 46500.0)
@@ -105,7 +109,9 @@ class TestFirstTriggeringCandidate(unittest.TestCase):
         cands = [(utc(2026, 12, 9, 16), 51000.0),
                  (utc(2026, 12, 9, 18), 48000.0)]
         status, o, c, _level = BITUNIX.first_triggering_candidate(
-            cands, "long", 50000, lambda _open: 47000.0)
+            cands, "long", 50000,
+            BITUNIX.level_lib.FixedPriceLevel(47000.0),
+            [{"open_utc": o, "close": c} for o, c in cands])
         self.assertEqual(status, "past_target")
         self.assertEqual(o, utc(2026, 12, 9, 16))
 
