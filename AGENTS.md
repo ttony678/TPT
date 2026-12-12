@@ -7,6 +7,7 @@ Instructions for any coding agent working in this repo.
 - Read `README.md` first: it is the human-readable spec of how the system behaves. When code and README disagree, the code is fixed to match the README.
 - Read the ADR index (`docs/adr/README.md`) and the decision records touching your area before proposing or building. A proposal either fits them, or explicitly supersedes one with a new ADR recording why the old reasoning no longer holds. History is never edited silently.
 - `skill.md` is the operative rulebook for the assistant that creates and edits setups. It is symlinked into the live deployment, so wording changes take effect on merge and pull; keep it accurate.
+- `monitor-runbook.md` is the lean instruction set the periodic monitor job reads every run (ADR-0014). Keep it lean: procedure and prohibitions only, mechanics stay in `skill.md` and this README.
 
 ## How changes land
 
