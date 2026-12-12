@@ -67,7 +67,12 @@ open_utc of the last bar evaluated). The checker compares the newest
 closed bar's open to the stored watermark and reports `new` or `same`
 per timeframe, plus `missed_bars` for the exit timeframe (bars after
 the stored watermark, oldest first, so an exit can walk them in
-order). The monitor writes the new open back after evaluating.
+order). The monitor writes the new open back after evaluating. The
+normal fetch is 10 bars; when the exit watermark is farther behind,
+the exit fetch widens to cover the gap (capped at the API's 500-bar
+limit). If even that cannot reach the first unevaluated bar, the
+output carries `exit_evaluation_incomplete` so the in-trade path can
+flag NEEDS AGENT instead of advancing past bars it never evaluated.
 
 Anchor check: `check_setup.py --anchor-check <setup.json>` verifies
 the pairing (spec core rules 1-2): the setup's `chart_feed` must be
@@ -139,6 +144,9 @@ sys.path.insert(0, _instrument_lib_dir())
 import instrument  # noqa: E402  (shared Instrument abstraction, Dec 10)
 
 PT = ZoneInfo("America/Los_Angeles")
+
+DEFAULT_BAR_LIMIT = 10
+MAX_BAR_LIMIT = 500  # Bitunix bars API limit maximum (spot and perp)
 
 # Spot/fapi hosts and interval maps live on the instrument (Dec 10);
 # these names are the same objects, kept for callers and tests.
@@ -1051,6 +1059,35 @@ def evaluate_entry(config, bars, now_price, now):
     return out, entry_ctx
 
 
+def _fetch_exit_bars(config, limit):
+    """Exit-timeframe bars at `limit`, with the checker's usual
+    unreachable / empty refusals."""
+    try:
+        bars = fetch_bars(config.symbol, config.exit_tf,
+                          config.bar_source, limit=limit)
+    except Exception as e:
+        raise CheckerError(
+            "bitunix %s unreachable (exit): %s" % (config.bar_source, e),
+            config.setup_id)
+    if not bars:
+        raise CheckerError(
+            "no closed %s bars returned (exit)" % config.bar_source,
+            config.setup_id)
+    return bars
+
+
+def _parse_exit_watermark(stored, setup_id):
+    try:
+        stored_dt = dt.datetime.fromisoformat(
+            str(stored).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        raise CheckerError("exit watermark is unparseable: %r" % (stored,),
+                           setup_id)
+    if stored_dt.tzinfo is None:
+        stored_dt = stored_dt.replace(tzinfo=dt.timezone.utc)
+    return stored_dt
+
+
 def evaluate_exit(config, bars, last_closed_start, close):
     """Evaluate the exit (price level or line, on the exit timeframe).
     Returns (exit_fields, exit_close_dt): `exit_fields` is the exit
@@ -1077,29 +1114,61 @@ def evaluate_exit(config, bars, last_closed_start, close):
         exit_bar = last_closed_start
         exit_bars = bars
     else:
-        try:
-            e_bars = fetch_bars(config.symbol, config.exit_tf,
-                                config.bar_source, limit=10)
-        except Exception as e:
-            raise CheckerError(
-                "bitunix %s unreachable (exit): %s" % (config.bar_source, e),
-                config.setup_id)
-        if not e_bars:
-            raise CheckerError(
-                "no closed %s bars returned (exit)" % config.bar_source,
-                config.setup_id)
-        exit_bar, exit_close = e_bars[0]["open_utc"], e_bars[0]["close"]
-        exit_bars = e_bars
+        exit_bars = _fetch_exit_bars(config, DEFAULT_BAR_LIMIT)
+        exit_bar, exit_close = exit_bars[0]["open_utc"], exit_bars[0]["close"]
+    # Watermark for the exit timeframe, plus missed bars to walk.
+    # Audit item 9: the normal 10-bar fetch silently truncated the
+    # walk when the watermark was farther behind (a long blind
+    # window), and the watermark then advanced past bars that were
+    # never evaluated. When the gap exceeds the normal window,
+    # refetch wide enough to include the watermark bar itself
+    # (gap + 1 bars), capped at the API maximum. Entry evaluation
+    # above is untouched: triggers still evaluate the newest bar
+    # (plus the creation bar) by design.
+    stored = (config.setup.get("watermarks") or {}).get(config.exit_tf)
+    stored_dt = (_parse_exit_watermark(stored, config.setup_id)
+                 if stored else None)
+    if stored_dt is not None:
+        gap_bars = int((exit_bar - stored_dt).total_seconds()
+                       // exit_secs)
+        if gap_bars > DEFAULT_BAR_LIMIT:
+            fetch_limit = min(MAX_BAR_LIMIT, gap_bars + 1)
+            initial_exit_bar = exit_bar
+            exit_bars = _fetch_exit_bars(config, fetch_limit)
+            exit_bar = exit_bars[0]["open_utc"]
+            exit_close = exit_bars[0]["close"]
+            fields["exit_fetch_limit"] = fetch_limit
+            # Recompute against the widened fetch's newest bar (a bar
+            # may have closed between the two fetches), then verify
+            # every unevaluated bar is actually present. A gap over
+            # the API maximum cannot be covered by construction;
+            # do not enumerate it.
+            gap_bars = int((exit_bar - stored_dt).total_seconds()
+                           // exit_secs)
+            covered = False
+            if exit_bar >= initial_exit_bar and 0 < gap_bars <= MAX_BAR_LIMIT:
+                fetched_opens = {b["open_utc"] for b in exit_bars}
+                covered = all(
+                    stored_dt + dt.timedelta(seconds=exit_secs * i)
+                    in fetched_opens
+                    for i in range(1, gap_bars + 1))
+            if not covered:
+                fields["exit_evaluation_incomplete"] = (
+                    "exit evaluation incomplete: exit watermark %s is "
+                    "%d %s bars behind newest closed bar %s; the "
+                    "%d-bar fetch cannot reach the first unevaluated "
+                    "bar, so the exit walk would skip bars "
+                    "(NEEDS AGENT)"
+                    % (stored, gap_bars, config.exit_tf,
+                       exit_bar.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       fetch_limit))
     fields["exit_bar_utc"] = exit_bar.strftime("%Y-%m-%d %H:%M")
     fields["exit_close"] = exit_close
     # Exit bar's close instant for the report Bar line.
     exit_close_dt = _GRID.bar_close(exit_bar, config.exit_tf)
-    # Watermark for the exit timeframe, plus missed bars to walk.
     wm = watermark_status(config.setup, config.exit_tf, exit_bar)
     fields["watermark"] = {"exit": wm}
-    stored = wm["stored"]
-    if stored:
-        stored_dt = dt.datetime.fromisoformat(stored.replace("Z", "+00:00"))
+    if stored_dt is not None:
         missed = [{"open_utc": b["open_utc"].strftime("%Y-%m-%dT%H:%M:%SZ"),
                    "close": b["close"]}
                   for b in reversed(exit_bars) if b["open_utc"] > stored_dt]
@@ -1179,7 +1248,7 @@ def main():
         config = validate(setup)
         try:
             bars = fetch_bars(config.symbol, config.timeframe,
-                              config.bar_source, limit=10)
+                              config.bar_source, limit=DEFAULT_BAR_LIMIT)
         except Exception as e:
             raise CheckerError(
                 "bitunix %s unreachable: %s" % (config.bar_source, e),

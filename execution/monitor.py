@@ -554,10 +554,13 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
                 ctx.log("%s: moved to %s" % (sid, dest))
                 store.move_setup_images(path, setup, dry_run, ctx, sid)
         elif new_status != old_status or setup.get("watermarks") is not None \
-                or setup.get("filled_qty") is not None:
+                or setup.get("filled_qty") is not None \
+                or setup.get("checker_error_streak") is not None:
             # A partial fill is tracked on the setup (filled_qty,
             # Item 3) even when the status does not change, so the
-            # file must be saved for it to persist.
+            # file must be saved for it to persist. Same for the
+            # line-limit checker-error streak (Item 13): the count
+            # (and its reset to 0) must survive to the next run.
             # Persist watermark/status changes (not in dry-run).
             if not dry_run:
                 store.save_setup(path, setup, dry_run)

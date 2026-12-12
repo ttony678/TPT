@@ -146,6 +146,26 @@ class PlainLimitEntryTest(unittest.TestCase):
         self.assertEqual(entry.PlainLimitEntry().detect_fill(ctx, s, None),
                          "trigger_failed")
 
+    def test_checker_error_on_fill_still_records_fill(self):
+        # Audit item 13, plain limit: the checker runs lazily only
+        # on a fill, and its failure must not lose that fill. The
+        # order status comes from the exchange; the fill price from
+        # the matched position.
+        fb = FakeBroker(
+            order_details={"o1": {"status": "FILLED"}},
+            positions=[{"positionId": "pos-1", "side": "BUY",
+                        "qty": "0.02", "avgOpenPrice": 46950.0,
+                        "leverage": 5, "marginMode": "CROSS"}])
+        ctx = ctx_with(fb)
+        s = ter.limit_setup(order_id="o1")
+        with mock.patch.object(
+                checker_runner, "run_checker_cached",
+                side_effect=store.SetupError("checker failed: stale")):
+            st = entry.PlainLimitEntry().watch(ctx, s)
+        self.assertEqual(st, "in_trade")
+        self.assertEqual(s["entry_price"], 46950.0)
+        self.assertEqual(s["position_id"], "pos-1")
+
 
 class LineLimitEntryTest(unittest.TestCase):
     def test_places_at_line_value(self):
@@ -189,6 +209,107 @@ class LineLimitEntryTest(unittest.TestCase):
             self.assertNotIn("order_id", s)
             self.assertEqual(st, "trigger_failed" if attempt == 3
                              else "watching")
+
+    def _resting(self, **kw):
+        return ter.ll_setup(order_id="o1", line_limit_price=47000.0, **kw)
+
+    def _filled_broker(self):
+        return FakeBroker(
+            order_details={"o1": {"status": "FILLED"}},
+            positions=[{"positionId": "pos-1", "side": "BUY",
+                        "qty": "0.02", "avgOpenPrice": 46900.0,
+                        "leverage": 5, "marginMode": "CROSS"}])
+
+    def test_checker_error_still_detects_fill(self):
+        # Audit item 13(a): checker error + resting order filled ->
+        # in_trade on this run; no move attempted.
+        fb = self._filled_broker()
+        ctx = ctx_with(fb)
+        s = self._resting()
+        st = entry.LineLimitEntry().watch(
+            ctx, s, {"status": "error", "reason": "bars stale"})
+        self.assertEqual(st, "in_trade")
+        self.assertEqual(s["entry_price"], 46900.0)
+        self.assertEqual(s["position_id"], "pos-1")
+        self.assertEqual(s["checker_error_streak"], 1)
+        self.assertNotIn("cancel_order", fb.names())
+        self.assertNotIn("place_limit", fb.names())
+
+    def test_checker_runner_failure_still_detects_fill(self):
+        # The production path: run_checker_cached raises SetupError
+        # on a checker failure instead of returning an error dict.
+        fb = self._filled_broker()
+        ctx = ctx_with(fb)
+        s = self._resting()
+        with mock.patch.object(
+                checker_runner, "run_checker_cached",
+                side_effect=store.SetupError("checker failed: stale")):
+            st = entry.LineLimitEntry().watch(ctx, s)
+        self.assertEqual(st, "in_trade")
+        self.assertEqual(s["position_id"], "pos-1")
+
+    def test_checker_error_unfilled_watching_no_move_streak(self):
+        # Audit item 13(b): checker error + resting order not filled
+        # -> still watching, no move, streak incremented, ERROR item.
+        fb = FakeBroker()  # order detail defaults to NEW_
+        ctx = ctx_with(fb)
+        s = self._resting()
+        st = entry.LineLimitEntry().watch(
+            ctx, s, {"status": "error", "reason": "bars stale"})
+        self.assertEqual(st, "watching")
+        self.assertEqual(s["checker_error_streak"], 1)
+        self.assertEqual(s["order_id"], "o1")
+        self.assertNotIn("cancel_order", fb.names())
+        self.assertNotIn("place_limit", fb.names())
+        self.assertEqual(len(ctx.error_items), 1)
+        self.assertIn("attempt 1 of 3", ctx.error_items[0]["reason"])
+        self.assertEqual(ctx.errors, [])
+
+    def test_three_checker_errors_escalate_needs_agent(self):
+        # Audit item 13(c): the third consecutive checker error
+        # escalates to NEEDS AGENT (ctx.errors), not just an ERROR.
+        s = self._resting()
+        for attempt in (1, 2, 3):
+            fb = FakeBroker()
+            ctx = ctx_with(fb)
+            st = entry.LineLimitEntry().watch(
+                ctx, s, {"status": "error", "reason": "bars stale"})
+            self.assertEqual(st, "watching")
+            self.assertEqual(s["checker_error_streak"], attempt)
+            if attempt < 3:
+                self.assertEqual(ctx.errors, [])
+            else:
+                self.assertEqual(len(ctx.errors), 1)
+                self.assertIn("NEEDS AGENT", ctx.errors[0]["detail"])
+                self.assertIn("attempt 3 of 3", ctx.errors[0]["detail"])
+
+    def test_good_checker_run_resets_streak(self):
+        # Audit item 13(d).
+        fb = FakeBroker()
+        ctx = ctx_with(fb)
+        s = self._resting(checker_error_streak=2)
+        st = entry.LineLimitEntry().watch(
+            ctx, s, ter.checker_out("no_trigger", 47500.0,
+                                    line_limit_price=47000.0))
+        self.assertEqual(st, "watching")
+        self.assertEqual(s["checker_error_streak"], 0)
+        self.assertEqual(ctx.error_items, [])
+        self.assertEqual(ctx.errors, [])
+
+    def test_checker_error_no_order_blocks_placement(self):
+        # Audit item 13(e): no resting order and no line value ->
+        # nothing placed; the error counts toward the streak.
+        fb = FakeBroker()
+        ctx = ctx_with(fb)
+        s = ter.ll_setup()
+        st = entry.LineLimitEntry().watch(
+            ctx, s, {"status": "error", "reason": "bars stale"})
+        self.assertEqual(st, "watching")
+        self.assertEqual(s["checker_error_streak"], 1)
+        self.assertNotIn("order_id", s)
+        self.assertNotIn("place_limit", fb.names())
+        self.assertEqual(len(ctx.error_items), 1)
+        self.assertIn("not placed", ctx.error_items[0]["reason"])
 
 
 class AccountBeforePlacementTest(unittest.TestCase):

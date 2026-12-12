@@ -152,13 +152,27 @@ class LineLimitEntry(Entry):
 
     def watch(self, ctx, setup, checker_out=None):
         if checker_out is None:
-            checker_out = checker_runner.run_checker_cached(
-                ctx, setup["venue"], setup["id"])
-        if checker_out.get("status") == "error":
-            raise SetupError("checker error: %s"
-                             % checker_out.get("reason", "?"))
+            try:
+                checker_out = checker_runner.run_checker_cached(
+                    ctx, setup["venue"], setup["id"])
+            except SetupError as e:
+                # The checker runner raises on a checker failure
+                # (non-zero exit / error JSON); normalize it to the
+                # error dict so the handling below is the one path.
+                checker_out = {"status": "error", "reason": str(e)}
+        if not isinstance(checker_out, dict) or \
+                checker_out.get("status") == "error":
+            reason = (checker_out.get("reason", "?")
+                      if isinstance(checker_out, dict) else "?")
+            return self._checker_error(ctx, setup, reason)
         if checker_out.get("line_limit_price") is None:
-            raise SetupError("checker gave no line_limit_price")
+            return self._checker_error(
+                ctx, setup, "checker gave no line_limit_price")
+        # A good checker run resets the consecutive-error streak
+        # (audit item 13). Keep the key at 0 so the run loop saves
+        # the reset even when the status does not change.
+        if setup.get("checker_error_streak"):
+            setup["checker_error_streak"] = 0
         if not setup.get("order_id"):
             return self.place(ctx, setup, checker_out)
         status = self.detect_fill(ctx, setup, checker_out)
@@ -166,6 +180,48 @@ class LineLimitEntry(Entry):
             return status
         # Still open: move the limit when the line moved.
         return self.adjust(ctx, setup, checker_out) or "watching"
+
+    def _checker_error(self, ctx, setup, reason):
+        """A checker error on a line-limit run (audit item 13).
+
+        The move (or first placement) genuinely needs the line
+        value, so it is skipped. Fill detection does not: with an
+        order resting, read its status from the exchange so a fill
+        is picked up on this run instead of being blinded by the
+        checker. Consecutive errors count on the setup
+        (`checker_error_streak`, persisted by the run loop); the
+        first runs report an ERROR item, and at the retry threshold
+        (MAX_ENTRY_ATTEMPTS, the same 3 as placement failures) it
+        escalates to NEEDS AGENT instead of repeating forever. A
+        good checker run resets the streak in watch()."""
+        sid = setup["id"]
+        try:
+            streak = int(setup.get("checker_error_streak") or 0) + 1
+        except (TypeError, ValueError):
+            streak = 1
+        setup["checker_error_streak"] = streak
+        if setup.get("order_id"):
+            status = self.detect_fill(
+                ctx, setup,
+                {"status": "error", "reason": reason,
+                 "close": setup.get("line_limit_price")})
+            if status != "watching":
+                return status
+            action = "line limit not moved"
+        else:
+            action = "line limit not placed"
+        limit = placement.MAX_ENTRY_ATTEMPTS
+        message = ("Checker error (attempt %d of %d): %s; %s"
+                   % (streak, limit, reason, action))
+        report.collect_error(ctx, setup, message,
+                             setup.get("line_limit_price"))
+        ctx.main_notes.append("%s checker error (attempt %d of %d); %s"
+                              % (sid, streak, limit, action))
+        ctx.log("%s: %s" % (sid, message))
+        if streak >= limit:
+            ctx.error(sid, "checker error streak",
+                      "%s (NEEDS AGENT)" % message)
+        return "watching"
 
     def place(self, ctx, setup, checker_out=None):
         """A LIMIT at the line's value for the forming bar (the

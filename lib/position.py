@@ -254,6 +254,13 @@ def evaluate_exit_bitunix(ctx, setup, checker_out, position):
     cancel pending TP/SL orders and close at market -> closed_exit.
     Otherwise advance the exit watermark and collect for the report."""
     sid = setup["id"]
+    incomplete = checker_out.get("exit_evaluation_incomplete")
+    if incomplete:
+        # Audit item 9: the checker could not fetch back to the exit
+        # watermark, so some bars were never evaluated. Flag NEEDS
+        # AGENT and leave the watermark exactly where it is; never
+        # advance past unevaluated bars or close on a partial walk.
+        raise SetupError(str(incomplete))
     if exit_rules.evaluate_exit(ctx, setup, checker_out, position).hit:
         brk = ctx.broker_for(setup)
         brk.cancel_tpsl(ctx, setup)

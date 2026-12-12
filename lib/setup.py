@@ -358,8 +358,9 @@ def set_exit_watermark(setup, checker_out):
     the save_setup branch (watermarks is not None). Blind-window
     behavior is preserved: the watermark sits at the last bar the
     checker evaluated, so bars that closed while blind are still in
-    the walk when it comes back (bounded by the checker's 10-bar
-    fetch)."""
+    the walk when it comes back (the checker widens the exit fetch
+    past its normal 10 bars to cover the gap, capped at 500; an
+    uncoverable gap flags NEEDS AGENT and never advances)."""
     exit_tf = ((setup.get("exit") or {}).get("timeframe")
                or setup.get("timeframe") or "30m").lower()
     # The checker reports the exit bar's open in exit_bar_utc, or the

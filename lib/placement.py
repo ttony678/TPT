@@ -970,13 +970,32 @@ def check_order_fill(ctx, setup, oid, label, checker_out):
 
     `checker_out` is the checker output, or a zero-argument callable
     returning it: the plain limit passes a callable so the checker only
-    runs when the order actually filled (as before the split)."""
+    runs when the order actually filled (as before the split). Audit
+    item 13: a checker error must not blind fill detection. The order
+    status is read from the exchange first; only a confirmed fill
+    needs checker output (guard price / exit watermark seed), and an
+    error there degrades to the stored limit price as the guard price
+    with no watermark seed, never to a missed fill."""
     venue = setup["venue"]
     sid = setup["id"]
     brk = broker_for_setup(ctx, setup)
 
     def _checker_out():
-        return checker_out() if callable(checker_out) else checker_out
+        try:
+            out = checker_out() if callable(checker_out) else checker_out
+        except SetupError as e:
+            ctx.log("%s: checker error during fill detection (%s); "
+                    "recording the fill from the exchange" % (sid, e))
+            out = None
+        if not isinstance(out, dict) or out.get("status") == "error":
+            fallback = None
+            if isinstance(out, dict):
+                fallback = out.get("close") or out.get("now_price")
+            if fallback is None:
+                fallback = (setup.get("limit_price")
+                            or setup.get("line_limit_price"))
+            return {"close": fallback} if fallback is not None else {}
+        return out
 
     if venue == "ibkr":
         ctx.ibkr_account()

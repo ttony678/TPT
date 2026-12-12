@@ -16,6 +16,7 @@ import datetime as dt
 import os
 import sys
 import unittest
+import unittest.mock as mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _harness import load_checker
@@ -285,6 +286,140 @@ class TestEvaluateExit(unittest.TestCase):
             utc(2026, 12, 9, 18), 47000.0)
         self.assertTrue(fields["exit_hit"])
         self.assertEqual(fields["exit_line"], 47000.0)
+
+    def _bars_30m(self, newest, count, closes=None):
+        bars = []
+        for i in range(count):
+            close = (closes[i] if closes is not None else 47000.0)
+            bars.append({
+                "open_utc": newest - dt.timedelta(minutes=30 * i),
+                "open": close, "high": close, "low": close,
+                "close": close})
+        return bars  # newest first
+
+    def test_stale_exit_watermark_widens_fetch_and_walks_all_missed(self):
+        # Audit item 9(a): watermark 15 bars behind on 30m. The
+        # normal 10-bar window cannot reach the first unevaluated
+        # bar; the exit fetch widens to gap + 1 = 16 and the exit in
+        # the older part of the window (first missed bar) fires.
+        newest = utc(2026, 12, 9, 7, 30)
+        stored = newest - dt.timedelta(minutes=30 * 15)
+        cfg = BITUNIX.validate(base_setup(
+            timeframe="30m", trigger_price=47500.0,
+            exit={"price": 46000, "timeframe": "30m"},
+            watermarks={"30m": stored.strftime("%Y-%m-%dT%H:%M:%SZ")}))
+        initial = self._bars_30m(newest, 10)
+        wide_closes = [47000.0] * 16
+        wide_closes[14] = 45500.0  # first missed bar (stored + 30m)
+        wide = self._bars_30m(newest, 16, wide_closes)
+        calls = []
+
+        def fake_fetch(symbol, timeframe, bar_source, limit=10,
+                       end_time_s=None):
+            calls.append((symbol, timeframe, bar_source, limit))
+            return wide
+
+        with mock.patch.object(BITUNIX, "fetch_bars", fake_fetch):
+            fields, _close_dt = BITUNIX.evaluate_exit(
+                cfg, initial, newest, 47000.0)
+        self.assertEqual(calls, [("BTCUSDT", "30m", "spot", 16)])
+        self.assertEqual(fields["exit_fetch_limit"], 16)
+        self.assertEqual(len(fields["missed_bars"]), 15)
+        self.assertTrue(fields["exit_hit"])
+        self.assertEqual(fields["exit_close"], 45500.0)
+        self.assertNotIn("exit_evaluation_incomplete", fields)
+
+    def test_normal_exit_watermark_does_not_widen_fetch(self):
+        # Audit item 9(b): watermark inside the normal 10-bar window
+        # is unchanged behavior, with no extra fetch.
+        cfg = BITUNIX.validate(base_setup(
+            trigger_price=47500.0,
+            exit={"price": 46000, "timeframe": "1h"},
+            watermarks={"1h": "2026-12-09T08:00:00Z"}))
+        with mock.patch.object(
+                BITUNIX, "fetch_bars",
+                side_effect=AssertionError("must not refetch")):
+            fields, _close_dt = BITUNIX.evaluate_exit(
+                cfg, bars_for([47000.0] * 10),
+                utc(2026, 12, 9, 18), 47000.0)
+        self.assertEqual(len(fields["missed_bars"]), 10)
+        self.assertNotIn("exit_fetch_limit", fields)
+        self.assertNotIn("exit_evaluation_incomplete", fields)
+
+    def test_exit_watermark_beyond_500_bars_is_incomplete(self):
+        # Audit item 9(c): 501 bars behind on 30m. The fetch caps at
+        # the API maximum (500), still cannot reach the first
+        # unevaluated bar, and the output says so explicitly instead
+        # of silently truncating the walk.
+        newest = utc(2026, 12, 9, 7, 30)
+        stored = newest - dt.timedelta(minutes=30 * 501)
+        cfg = BITUNIX.validate(base_setup(
+            timeframe="30m", trigger_price=47500.0,
+            exit={"price": 46000, "timeframe": "30m"},
+            watermarks={"30m": stored.strftime("%Y-%m-%dT%H:%M:%SZ")}))
+        initial = self._bars_30m(newest, 10)
+        wide = self._bars_30m(newest, 500)
+        calls = []
+
+        def fake_fetch(symbol, timeframe, bar_source, limit=10,
+                       end_time_s=None):
+            calls.append(limit)
+            return wide
+
+        with mock.patch.object(BITUNIX, "fetch_bars", fake_fetch):
+            fields, _close_dt = BITUNIX.evaluate_exit(
+                cfg, initial, newest, 47000.0)
+        self.assertEqual(calls, [500])
+        self.assertEqual(fields["exit_fetch_limit"], 500)
+        self.assertEqual(len(fields["missed_bars"]), 500)
+        self.assertIn("501 30m bars behind",
+                      fields["exit_evaluation_incomplete"])
+        self.assertIn("NEEDS AGENT",
+                      fields["exit_evaluation_incomplete"])
+
+    def test_stale_exit_watermark_other_timeframe_widens_fetch(self):
+        # Exit timeframe differs from the trigger timeframe: the
+        # initial exit fetch is the normal 10, then the widened
+        # refetch covers the 15-bar gap.
+        newest = utc(2026, 12, 9, 7, 30)
+        stored = newest - dt.timedelta(minutes=30 * 15)
+        cfg = BITUNIX.validate(base_setup(
+            timeframe="1h", trigger_price=47500.0,
+            exit={"price": 46000, "timeframe": "30m"},
+            watermarks={"30m": stored.strftime("%Y-%m-%dT%H:%M:%SZ")}))
+        calls = []
+
+        def fake_fetch(symbol, timeframe, bar_source, limit=10,
+                       end_time_s=None):
+            calls.append(limit)
+            return self._bars_30m(newest, limit)
+
+        with mock.patch.object(BITUNIX, "fetch_bars", fake_fetch):
+            fields, _close_dt = BITUNIX.evaluate_exit(
+                cfg, bars_for([47000.0] * 10), utc(2026, 12, 9, 18),
+                47000.0)
+        self.assertEqual(calls, [10, 16])
+        self.assertEqual(len(fields["missed_bars"]), 15)
+        self.assertNotIn("exit_evaluation_incomplete", fields)
+
+    def test_exit_watermark_exactly_500_bars_behind_is_covered(self):
+        # Boundary: 500 bars behind needs no watermark bar in the
+        # fetch; the 500 fetched bars are exactly the missed bars.
+        newest = utc(2026, 12, 9, 7, 30)
+        stored = newest - dt.timedelta(minutes=30 * 500)
+        cfg = BITUNIX.validate(base_setup(
+            timeframe="30m", trigger_price=47500.0,
+            exit={"price": 46000, "timeframe": "30m"},
+            watermarks={"30m": stored.strftime("%Y-%m-%dT%H:%M:%SZ")}))
+        with mock.patch.object(
+                BITUNIX, "fetch_bars",
+                lambda symbol, timeframe, bar_source, limit=10,
+                end_time_s=None: self._bars_30m(newest, limit)):
+            fields, _close_dt = BITUNIX.evaluate_exit(
+                cfg, self._bars_30m(newest, 10), newest, 47000.0)
+        self.assertEqual(fields["exit_fetch_limit"], 500)
+        self.assertEqual(len(fields["missed_bars"]), 500)
+        self.assertNotIn("exit_evaluation_incomplete", fields)
 
 
 class TestReportBar(unittest.TestCase):
