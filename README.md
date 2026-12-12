@@ -282,6 +282,7 @@ The roles the assistant plays, kept separate: the Trade Assistant chat writes se
 
 - `README.md` — this map.
 - `skill.md` — instructions for the LLM assistant that creates setups (setup schema, creation flow, safety rules). The human-readable spec lives in this README.
+- `monitor-runbook.md` — lean instructions for the periodic monitor job: run the script, relay the report, escalate flags. The job reads this every run and the full `skill.md` only on escalation (ADR-0014).
 - `execution/` — the deterministic execution engine and its tests.
   - `execution/monitor.py` — the monitor loop.
   - `execution/place.py` — creation-time limit placement, under the run lock.

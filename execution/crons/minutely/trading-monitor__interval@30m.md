@@ -17,7 +17,7 @@ metadata:
 ---
 Shared trading monitor for the user's live setups (Bitunix crypto and IBKR index futures). Every 30 minutes at :01 and :31 PT.
 
-The trading skill is the execution rulebook: ~/workspace/tpt/skill.md. Read it in full at the start of every run and follow it exactly. It carries the setup schema, the evaluation rules, the state machine, the entry and exit flows, the report format, and the safety invariants. README.md is the human-readable spec and docs/adr/ records why decisions were made; this job executes, so the skill governs the run. Do not restate its rules here; if this body and the skill ever disagree, the skill wins and the disagreement is worth flagging.
+The periodic monitor job reads the lean runbook: ~/workspace/tpt/monitor-runbook.md. Read it in full at the start of every run and follow it exactly: run the script, relay the report verbatim, honor the silence and heartbeat rules, escalate what the script flags. The full rulebook (~/workspace/tpt/skill.md) is read only on escalation, as the runbook describes; README.md is the human-readable spec and docs/adr/ records why decisions were made. Do not restate the runbook's rules here; if this body and the runbook ever disagree, the runbook wins and the disagreement is worth flagging.
 
 Setup files are the source of truth for trades: ~/workspace/tpt/data/setups/bitunix/*.json and ~/workspace/tpt/data/setups/ibkr/*.json (top level only; never read setups/completed/). Never invent a trade.
 

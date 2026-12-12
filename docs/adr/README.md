@@ -38,3 +38,5 @@ Keep records short and concrete. Engineering reasoning only: no hostnames, accou
 | [0011](0011-agent-boundary-cli-mutations.md) | Agent boundary: mutations go through CLIs | 2026-12-11 | accepted |
 | [0012](0012-level-abstraction.md) | Level abstraction for trigger and exit evaluation | 2026-12-11 | accepted |
 | [0013](0013-same-direction-adds-locked-out.md) | Same-direction adds locked out until a tranche design exists | 2026-12-11 | accepted |
+| [0014](0014-lean-monitor-runbook.md) | Lean monitor runbook for the periodic job | 2026-12-12 | accepted |
+| [0015](0015-context-budget-frequency-judgment.md) | Agent context budget follows frequency and judgment | 2026-12-12 | accepted |
