@@ -127,7 +127,7 @@ def manage(ctx, setup):
     ('in_trade', 'closed_exit', 'closed_tp', or 'closed_other')."""
     venue = setup["venue"]
     sid = setup["id"]
-    checker_out = checker_runner.run_checker_cached(ctx, venue, sid)
+    checker_out = checker_runner.run_checker_cached(ctx, sid)
     brk = ctx.broker_for(setup)
     # 1. Is the position still open?
     if venue == "ibkr":

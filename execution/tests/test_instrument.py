@@ -364,14 +364,33 @@ class TestCheckerGridPins(unittest.TestCase):
 
 
 class TestMonitorUsesInstrument(unittest.TestCase):
-    def test_checker_selection(self):
-        self.assertEqual(instrument.checker_for("ibkr"), checker_runner.IBKR_CHECKER)
-        self.assertEqual(instrument.checker_for("bitunix"), checker_runner.BITUNIX_CHECKER)
-        self.assertEqual(checker_runner.IBKR_CHECKER, instrument.CMEInstrument.checker_path())
-        self.assertEqual(checker_runner.BITUNIX_CHECKER,
+    """Checker dispatch goes through the setup's Instrument
+    (instrument_for), never the venue string, so a venue hosting a
+    second instrument class later dispatches by instrument."""
+
+    def _write_setup(self, setup):
+        f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        json.dump(setup, f)
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    def test_checker_selection_by_instrument(self):
+        # Each setup resolves to its instrument class, whose
+        # checker_path is the checker that runs for it.
+        crypto = instrument.instrument_for(
+            {"venue": "bitunix", "symbol": "BTCUSDT"})
+        cme = instrument.instrument_for({"venue": "ibkr", "symbol": "MES"})
+        self.assertEqual(type(crypto).checker_path(),
                          instrument.CryptoInstrument.checker_path())
-        self.assertEqual(os.path.realpath(checker_runner.IBKR_CHECKER),
-                         os.path.realpath(_CHECKER_PATHS["ibkr"]))
+        self.assertEqual(type(cme).checker_path(),
+                         instrument.CMEInstrument.checker_path())
+        self.assertEqual(
+            os.path.realpath(type(cme).checker_path()),
+            os.path.realpath(_CHECKER_PATHS["ibkr"]))
+        self.assertEqual(
+            os.path.realpath(type(crypto).checker_path()),
+            os.path.realpath(_CHECKER_PATHS["bitunix"]))
 
     def test_run_checker_invokes_instrument_checker(self):
         seen = []
@@ -380,23 +399,60 @@ class TestMonitorUsesInstrument(unittest.TestCase):
             seen.append(cmd)
             return subprocess.CompletedProcess(cmd, 0, '{"status": "no_trigger"}', "")
 
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-            json.dump({"id": "m1"}, f)
-            path = f.name
-        try:
-            # No checker mock is passed (run_checker's checker_mock
-            # defaults to None, Dec 10), so the real subprocess path runs.
-            with mock.patch.object(checker_runner.subprocess, "run", fake_run):
-                for venue in ("ibkr", "bitunix"):
-                    out = checker_runner.run_checker(venue, path)
-                    self.assertEqual(out["status"], "no_trigger")
-                checker_runner.run_checker("bitunix", path, anchor_check=True)
-        finally:
-            os.unlink(path)
+        ibkr_path = self._write_setup(
+            {"id": "m1", "venue": "ibkr", "symbol": "MES"})
+        bitunix_path = self._write_setup(
+            {"id": "m2", "venue": "bitunix", "symbol": "BTCUSDT"})
+        # No checker mock is passed (run_checker's checker_mock
+        # defaults to None, Dec 10), so the real subprocess path runs.
+        with mock.patch.object(checker_runner.subprocess, "run", fake_run):
+            out = checker_runner.run_checker(ibkr_path)
+            self.assertEqual(out["status"], "no_trigger")
+            out = checker_runner.run_checker(bitunix_path)
+            self.assertEqual(out["status"], "no_trigger")
+            checker_runner.run_checker(bitunix_path, anchor_check=True)
         self.assertEqual(seen[0][1], instrument.CMEInstrument.checker_path())
+        self.assertEqual(seen[0][2], ibkr_path)
         self.assertEqual(seen[1][1], instrument.CryptoInstrument.checker_path())
+        self.assertEqual(seen[1][2], bitunix_path)
         self.assertEqual(seen[2][1:3], [instrument.CryptoInstrument.checker_path(),
                                         "--anchor-check"])
+
+    def test_run_checker_unknown_venue_raises_no_subprocess(self):
+        path = self._write_setup(
+            {"id": "x", "venue": "kraken", "symbol": "BTCUSDT"})
+        with mock.patch.object(checker_runner.subprocess, "run") as run:
+            with self.assertRaises(instrument.InstrumentError):
+                checker_runner.run_checker(path)
+        run.assert_not_called()
+
+    def test_run_checker_non_cme_ibkr_symbol_raises_no_subprocess(self):
+        path = self._write_setup(
+            {"id": "x", "venue": "ibkr", "symbol": "SPY"})
+        with mock.patch.object(checker_runner.subprocess, "run") as run:
+            with self.assertRaises(instrument.InstrumentError):
+                checker_runner.run_checker(path)
+        run.assert_not_called()
+
+    def test_run_checker_cached_reuses_result_within_run(self):
+        path = self._write_setup(
+            {"id": "m1", "venue": "bitunix", "symbol": "BTCUSDT"})
+        ctx = make_ctx()
+        ctx.setup_paths = {"m1": path}
+        ctx.checker_cache = {}
+        ctx.checker_mock = None
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, '{"status": "no_trigger"}', "")
+
+        with mock.patch.object(checker_runner.subprocess, "run", fake_run):
+            first = checker_runner.run_checker_cached(ctx, "m1")
+            second = checker_runner.run_checker_cached(ctx, "m1")
+        self.assertEqual(first, {"status": "no_trigger"})
+        self.assertIs(second, first)
+        self.assertEqual(len(calls), 1)
 
     def test_venue_label_and_units(self):
         self.assertEqual(instrument.venue_label("ibkr"), "IBKR")
@@ -405,9 +461,10 @@ class TestMonitorUsesInstrument(unittest.TestCase):
         self.assertEqual(instrument.realized_unit("bitunix"), "USDT")
 
     def test_supported_timeframes(self):
-        self.assertIn("4h", instrument.supported_timeframes("bitunix"))
-        self.assertIn("1w", instrument.supported_timeframes("bitunix"))
-        self.assertEqual(instrument.supported_timeframes("ibkr"), {"30m", "1h"})
+        self.assertIn("4h", instrument.CryptoInstrument.supported_timeframes())
+        self.assertIn("1w", instrument.CryptoInstrument.supported_timeframes())
+        self.assertEqual(instrument.CMEInstrument.supported_timeframes(),
+                         {"30m", "1h"})
 
     def test_unknown_venue_refused_with_existing_wording(self):
         ctx = make_ctx()
@@ -415,7 +472,6 @@ class TestMonitorUsesInstrument(unittest.TestCase):
             monitor.process_setup(ctx, {"id": "x", "venue": "kraken",
                                         "status": "watching"}, "/tmp/x.json")
         self.assertEqual(str(cm.exception), "unrecognized venue: 'kraken'")
-
 
 if __name__ == "__main__":
     unittest.main()

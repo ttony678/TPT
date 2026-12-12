@@ -498,8 +498,8 @@ def count_4h_between(bars_4h, anchor_ts, target_ts):
 class Instrument:
     """Base: the properties of a tradable market. Subclasses fill in
     the grid, session, data, and labels. Labels, units, timeframes and
-    the checker path are classmethods, so the monitor can ask by venue
-    without a symbol (`instrument_class(venue).venue_label()`)."""
+    the checker path are classmethods on the class, so dispatch through
+    instrument_for(setup) selects them by instrument, not venue."""
     venue = None
     VENUE_LABEL = None
     REALIZED_UNIT = None
@@ -790,27 +790,33 @@ class CMEInstrument(Instrument):
         return self.spec["tick_size"]
 
 
-INSTRUMENT_CLASSES = {
+# The venue -> instrument-class registry instrument_for dispatches
+# through. Today each venue hosts exactly one class; when a venue hosts
+# a second (e.g. an IBKR stock beside CME futures), instrument_for
+# grows the symbol classification and this stops being one-to-one.
+# Private: instrument_for(setup) is the one public dispatch point, so
+# callers never select behavior by venue string.
+_INSTRUMENT_CLASSES = {
     "bitunix": CryptoInstrument,
     "ibkr": CMEInstrument,
 }
 
-
-def instrument_class(venue):
-    """The Instrument class for a venue string. Raises InstrumentError
-    for an unknown venue."""
-    cls = INSTRUMENT_CLASSES.get(venue)
-    if cls is None:
-        raise InstrumentError("unrecognized venue: %r" % (venue,))
-    return cls
+# Venues a setup may declare, for venue validation only (the monitor
+# and place.py refuse anything else before dispatch).
+KNOWN_VENUES = frozenset(_INSTRUMENT_CLASSES)
 
 
 def instrument_for(setup, feed=None):
     """Resolve a setup dict to its Instrument, from setup['venue'],
-    setup['symbol'], and setup.get('bar_source'). Raises InstrumentError
-    (a ValueError) for an unknown venue, an unsupported bar_source, or
-    an IBKR symbol that is not a CME future."""
-    cls = instrument_class(setup.get("venue"))
+    setup['symbol'], and setup.get('bar_source'). The single dispatch
+    point for instrument behavior (bar grid, checker path, labels):
+    callers resolve through here, never by venue string. Raises
+    InstrumentError (a ValueError) for an unknown venue, an unsupported
+    bar_source, or an IBKR symbol that is not a CME future."""
+    cls = _INSTRUMENT_CLASSES.get(setup.get("venue"))
+    if cls is None:
+        raise InstrumentError(
+            "unrecognized venue: %r" % (setup.get("venue"),))
     symbol = setup.get("symbol")
     if cls is CryptoInstrument:
         return CryptoInstrument(symbol, bar_source_for(setup), feed=feed)
@@ -822,36 +828,26 @@ def instrument_for(setup, feed=None):
 
 
 # --- Label wrappers (Dec 10, moved from bin/monitor.py) ---------------------
-# Thin delegations to the venue's Instrument class, used by the Reporter
-# (labels, units), the checker runner (checker path), and the setup
-# workflow (timeframes). They lived in the monitor until the monitor split.
+# The Reporter labels report entries by the setup's venue string, so
+# these two lookups legitimately key off venue; they are display only
+# and select no behavior. Everything behavioral (checker path, bar
+# grid, timeframes) dispatches through instrument_for(setup).
 
-def instrument_class_for(venue):
-    """The Instrument class for a setup's venue. A venue other than
-    "ibkr" resolves to the crypto (Bitunix) instrument, exactly as the
-    old `"IBKR" if venue == "ibkr" else "Bitunix"` branches did; venue
-    validation (the monitor's process_setup) refuses an unknown venue
-    before this matters. Unlike instrument_class, it never raises."""
-    return INSTRUMENT_CLASSES.get(venue, CryptoInstrument)
-
-
-def checker_for(venue):
-    """The venue's checker script, from its instrument."""
-    return instrument_class_for(venue).checker_path()
+def _label_class(venue):
+    """The Instrument class whose labels a venue string renders with.
+    A venue other than "ibkr" resolves to the crypto (Bitunix)
+    instrument, exactly as the old `"IBKR" if venue == "ibkr" else
+    "Bitunix"` branches did; venue validation (the monitor's
+    process_setup) refuses an unknown venue before this matters. Never
+    raises, so report rendering cannot fail on a label."""
+    return _INSTRUMENT_CLASSES.get(venue, CryptoInstrument)
 
 
 def venue_label(venue):
     """'IBKR' or 'Bitunix' for the report, from the instrument."""
-    return instrument_class_for(venue).venue_label()
+    return _label_class(venue).venue_label()
 
 
 def realized_unit(venue):
     """'paper' (IBKR) or 'USDT' (Bitunix), from the instrument."""
-    return instrument_class_for(venue).realized_unit()
-
-
-def supported_timeframes(venue):
-    """Close-trigger timeframes the venue's instrument supports (crypto
-    30m/1h/4h/1d/1w; CME 30m/1h). Informational for the setup
-    workflow; the monitor does not refuse on it (see SKILL.md)."""
-    return instrument_class_for(venue).supported_timeframes()
+    return _label_class(venue).realized_unit()

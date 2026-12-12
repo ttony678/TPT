@@ -31,6 +31,7 @@ Dry-run places nothing: the Broker records what it would have done.
 import os
 
 import checker as checker_runner  # lib/checker.py (aliased: `checker` is a path)
+import instrument  # lib/instrument.py (InstrumentError from checker dispatch)
 import report  # lib/report.py (SKIP/ERROR items for guard refusals, failures)
 import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
 from setup import SetupError
@@ -361,9 +362,8 @@ def pairing_check(ctx, setup, checker_out):
     checker cannot evaluate it."""
     if store.entry_type(setup) in ("price", "market"):
         return True
-    venue = setup["venue"]
     path = ctx.setup_paths[setup["id"]]
-    out = checker_runner.run_checker(venue, path, anchor_check=True,
+    out = checker_runner.run_checker(path, anchor_check=True,
                       checker_mock=getattr(ctx, "checker_mock", None))
     status = out.get("status")
     if status == "anchor_ok":
@@ -1023,7 +1023,7 @@ def check_order_fill(ctx, setup, oid, label, checker_out):
     def _checker_out():
         try:
             out = checker_out() if callable(checker_out) else checker_out
-        except SetupError as e:
+        except (SetupError, instrument.InstrumentError) as e:
             ctx.log("%s: checker error during fill detection (%s); "
                     "recording the fill from the exchange" % (sid, e))
             out = None

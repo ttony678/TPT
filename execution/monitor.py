@@ -272,7 +272,7 @@ def process_setup(ctx, setup, path):
     sid = setup.get("id") or os.path.basename(path).replace(".json", "")
     setup["id"] = sid
     venue = setup.get("venue")
-    if venue not in instrument.INSTRUMENT_CLASSES:
+    if venue not in instrument.KNOWN_VENUES:
         raise SetupError("unrecognized venue: %r" % (venue,))
     status = setup.get("status")
     if status not in store.KNOWN_STATUSES:
@@ -298,7 +298,7 @@ def process_setup(ctx, setup, path):
     strategy = entry.entry_for(setup)
     checker_out = None
     if isinstance(strategy, entry.TriggerEntry):
-        checker_out = checker_runner.run_checker_cached(ctx, venue, sid)
+        checker_out = checker_runner.run_checker_cached(ctx, sid)
     return strategy.watch(ctx, setup, checker_out)
 
 
@@ -516,7 +516,11 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         old_status = setup.get("status")
         try:
             new_status = process_setup(ctx, setup, path)
-        except SetupError as e:
+        except (SetupError, instrument.InstrumentError) as e:
+            # A setup no instrument resolves for (unknown venue,
+            # non-CME IBKR symbol) stops that setup only, exactly as a
+            # checker failure did before dispatch moved to the
+            # instrument.
             ctx.error(sid, "setup stopped", str(e)[:300])
             continue
         except (RuntimeError, OSError, ValueError, KeyError) as e:

@@ -22,7 +22,7 @@ import re
 import checker as checker_runner  # lib/checker.py
 import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
 import venue as venue_api  # lib/venue.py
-from instrument import venue_label
+from instrument import InstrumentError, venue_label
 from setup import SetupError, fmt_pt_time, parse_iso
 
 # --- Paths -----------------------------------------------------------------
@@ -261,7 +261,7 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
             for timeframe, path in probes.items():
                 try:
                     probe = checker_runner.run_checker(
-                        venue, path, checker_mock=checker_mock)
+                        path, checker_mock=checker_mock)
                     checker_cache[path] = probe
                     newest = checker_runner.newest_closed_bar(probe)
                     if newest is None:
@@ -281,7 +281,7 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
                             % (timeframe or "unknown timeframe",
                                newest.strftime("%H:%M UTC"),
                                int(age // 60)))
-                except SetupError as e:
+                except (SetupError, InstrumentError) as e:
                     # A checker error on a probe is a per-setup error,
                     # not a venue-down signal. It does not mark that
                     # timeframe blind; the setup loop will flag the

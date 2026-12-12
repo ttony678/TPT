@@ -91,7 +91,7 @@ class CheckConnectivityTimeframeTests(unittest.TestCase):
             cache = {}
             probed = []
 
-            def fake_run_checker(venue, path, checker_mock=None):
+            def fake_run_checker(path, checker_mock=None):
                 probed.append(path)
                 sid = os.path.basename(path)[:-5]
                 return outputs[sid]
