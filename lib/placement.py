@@ -43,16 +43,6 @@ MAX_ENTRY_ATTEMPTS = 3               # §4 Retry: 3 attempts per trigger event
 SETTLEMENT_EXCEPTION_ACTIVE = False  # §4 step 3, §6: gated, pending Nov 30 test
 
 
-def _same_qty(a, b):
-    """True when two sizes are the same quantity (float compare with
-    the position-matching tolerance). Unparseable sizes never match:
-    the guard only fires on a confirmed duplicate, never on a guess."""
-    try:
-        return abs(float(a) - float(b)) <= 1e-9
-    except (TypeError, ValueError):
-        return False
-
-
 def _created_before(other_created, other_id, own_created, own_id):
     """True when the other setup was created before this one (tie-break
     for two unplaced duplicates: the earlier-created setup claims the
@@ -100,9 +90,11 @@ def count_in_trade_transition(ctx, setup):
 
 def _record_placed_claim(ctx, setup):
     """Record this run's placement claim on (venue, symbol, direction,
-    size, id), so a duplicate setup processed later in the same run
-    sees it even before the first setup's file is saved. Defensive:
-    a context without the attribute (unit-test fakes) gets one."""
+    size, id), so a same-direction setup processed later in the same
+    run sees it even before the first setup's file is saved. The size
+    stays in the tuple for shape compatibility; the lockout check
+    ignores it. Defensive: a context without the attribute
+    (unit-test fakes) gets one."""
     try:
         direction = store.direction_of(setup)
     except (KeyError, ValueError, TypeError):
@@ -119,25 +111,35 @@ def _record_placed_claim(ctx, setup):
 
 
 def find_duplicate_setup(ctx, setup):
-    """The setup already claiming this setup's (venue, symbol,
-    direction, size) slot, or None (Item 6).
+    """The live setup already claiming this setup's (venue, symbol,
+    direction) slot, or None (Item 6, widened Dec 11, 2026).
 
-    Two identical fills break attribution: on Bitunix, same-direction
-    orders on one symbol merge into a single position, and
-    get_order_detail carries no positionId (official docs), so neither
-    setup could ever learn which position is its own — both would go
-    in-trade unverified and unmonitored. The guard refuses the second
-    setup before it places, so the broken state can never arise.
+    Same-direction adds (averaging down / adding on) are explicitly
+    not supported yet, until a tranche design lands. On Bitunix,
+    same-direction orders on one symbol merge into a single position
+    (hedge mode), and get_order_detail carries no positionId
+    (official docs), so two setup files would claim one exchange
+    position with conflicting TP/exit ownership and wrong P&L
+    attribution. The guard therefore refuses a second same-direction
+    setup on the same venue and symbol regardless of size, before it
+    places, so the broken state can never arise. Opposite direction
+    on the same symbol is a separate hedge-mode position and stays
+    allowed.
 
-    A sibling setup claims the slot when it is watching, trigger_retry,
-    or in_trade with the same venue, symbol, direction, and size, and
-    either it already placed (order_id / position_id set) or it was
-    created first (the earlier-created setup claims the slot; the
-    later one waits until the first resolves). Same-run placements
-    are covered by ctx.placed_claims. Unreadable sibling files and
-    unparseable fields are skipped, never treated as duplicates; a
-    setup whose own path is unknown cannot be checked and is allowed
-    (the check is a guard, not a gate)."""
+    A sibling setup claims the slot when it is watching,
+    trigger_retry, or in_trade with the same venue, symbol, and
+    direction (size is ignored), and either it already placed
+    (order_id / position_id set) or it was created first (the
+    earlier-created setup claims the slot; the later one waits until
+    the first resolves). Same-run placements are covered by
+    ctx.placed_claims (the claim tuple still carries qty; the check
+    ignores it). The setup never claims against itself: its own
+    same-run claim, its own file, and any file carrying its own id
+    are all excluded, so replace_limit re-placing its own order and
+    the line-limit move keep working. Unreadable sibling files are
+    skipped; a setup whose own path is unknown cannot be checked
+    against sibling files and is allowed (the check is a guard, not
+    a gate), though same-run claims still apply."""
     sid = setup.get("id")
     venue = setup.get("venue")
     symbol = setup.get("symbol")
@@ -145,12 +147,10 @@ def find_duplicate_setup(ctx, setup):
         direction = store.direction_of(setup)
     except (KeyError, ValueError, TypeError):
         return None
-    size = setup.get("size")
     # 1. Same-run placements (the run loop may not have saved the
-    #    first setup's file yet).
-    for (v, s, d, q, oid) in getattr(ctx, "placed_claims", set()) or set():
-        if oid != sid and v == venue and s == symbol and d == direction \
-                and _same_qty(q, size):
+    #    first setup's file yet). Qty is ignored: any size locks out.
+    for (v, s, d, _q, oid) in getattr(ctx, "placed_claims", set()) or set():
+        if oid != sid and v == venue and s == symbol and d == direction:
             return oid
     # 2. Sibling setup files in the same venue dir.
     paths = getattr(ctx, "setup_paths", None) or {}
@@ -173,6 +173,8 @@ def find_duplicate_setup(ctx, setup):
             other = store.load_setup(path)
         except (OSError, ValueError, SetupError):
             continue
+        if other.get("id") == sid:
+            continue  # itself, never a claimant against itself
         if other.get("venue") != venue or other.get("symbol") != symbol:
             continue
         if other.get("status") not in ("watching", "trigger_retry",
@@ -183,14 +185,40 @@ def find_duplicate_setup(ctx, setup):
                 continue
         except (KeyError, ValueError, TypeError):
             continue
-        if not _same_qty(other.get("size"), size):
-            continue
         if other.get("order_id") or other.get("position_id"):
             return other.get("id") or name[:-5]
         if _created_before(other.get("created"), other.get("id"),
                            own_created, sid):
             return other.get("id") or name[:-5]
     return None
+
+
+def same_direction_skip_reason(dup):
+    """The SKIP reason for the same-direction lockout: plain that
+    adds are not supported yet, naming the live claimant."""
+    return "Same-direction setup %s live; adds not supported yet" % dup
+
+
+def _refuse_same_direction(ctx, setup, dup, current):
+    """Report a same-direction lockout refusal exactly as the old
+    duplicate refusal was reported (SKIP item, main-chat note, log
+    line); only the matching rule and the reason text changed. The
+    setup stays watching, so it can place once the claimant
+    resolves (closes, expires, or fails) -- like a cap skip."""
+    sid = setup["id"]
+    report.collect_skip(ctx, setup, same_direction_skip_reason(dup),
+                        current)
+    ctx.main_notes.append(
+        "%s same-direction setup %s live; adds not supported yet; "
+        "not placing" % (sid, dup))
+    try:
+        direction = store.direction_of(setup)
+    except (KeyError, ValueError, TypeError):
+        direction = "?"
+    ctx.log("%s blocked by same-direction setup %s (same %s %s %s); "
+            "adds not supported yet; not placing"
+            % (sid, dup, setup.get("venue"), setup.get("symbol"),
+               direction))
 
 
 def broker_for_setup(ctx, setup):
@@ -551,17 +579,14 @@ def run_entry_guards(ctx, setup, checker_out, check_market_close=False):
         ctx.log("%s past target at placement guard (now %s, target %s)"
                 % (sid, current, setup.get("target")))
         return "closed_past_target", current
-    # 4b. Duplicate setup (Item 6): another watching/in_trade setup
-    #    already claims this (venue, symbol, direction, size) slot.
-    #    The setup stays watching, so it can place once the claimant
-    #    resolves (closes, expires, or fails) — like a cap skip.
+    # 4b. Same-direction lockout (Item 6, widened): another live
+    #    setup already claims this (venue, symbol, direction) slot,
+    #    regardless of size. Adds are not supported yet. The setup
+    #    stays watching, so it can place once the claimant resolves
+    #    (closes, expires, or fails), like a cap skip.
     dup = find_duplicate_setup(ctx, setup)
     if dup is not None:
-        report.collect_skip(ctx, setup, "Duplicate setup %s" % dup, current)
-        ctx.main_notes.append("%s duplicate setup %s; not placing"
-                              % (sid, dup))
-        ctx.log("%s duplicate of %s (same %s %s %s); not placing"
-                % (sid, dup, venue, setup.get("symbol"), setup.get("size")))
+        _refuse_same_direction(ctx, setup, dup, current)
         return "watching", current
     # 5. Position cap (10 per venue, count-based).
     if ctx.in_trade_count[venue] >= MAX_POSITIONS_PER_VENUE:
@@ -755,8 +780,8 @@ def place(ctx, setup, checker_out, price=None):
                                           fail_current)
         return PlacementResult(False, status, current=current)
     setup["order_id"] = entry_id
-    # This run's placement claims the (venue, symbol, direction,
-    # size) slot (Item 6): a duplicate setup processed later in this
+    # This run's placement claims the (venue, symbol, direction)
+    # slot (Item 6): a same-direction setup processed later in this
     # run sees it even before this setup's file is saved.
     _record_placed_claim(ctx, setup)
     if etype == "line_limit":
@@ -931,9 +956,11 @@ def replace_limit(ctx, setup, checker_out):
     its own, not run_entry_guards': the TP guard measures the FIXED
     limit price (a fill happens at that price, not the current
     price); idempotency is adapted (refuse only when a live order is
-    actually still resting); the position cap applies (a re-place is
-    a new placement and needs a slot); account state runs before
-    placing, as before. Place the limit, record the order id.
+    actually still resting); the same-direction lockout applies (but
+    never against the setup itself); the position cap applies (a
+    re-place is a new placement and needs a slot); account state
+    runs before placing, as before. Place the limit, record the
+    order id.
     `checker_out` is accepted for the Entry's uniform replace
     signature; the replacement does not read the current price.
     Returns a PlacementResult (status "watching" on success,
@@ -954,16 +981,15 @@ def replace_limit(ctx, setup, checker_out):
     if price_past_target(setup, price):
         return PlacementResult(False, _close_past_target(ctx, setup, price),
                                current=price)
-    # 2b. Duplicate setup (Item 6): another setup already claims this
-    #     (venue, symbol, direction, size) slot. The setup stays
-    #     watching, so it can place once the claimant resolves.
+    # 2b. Same-direction lockout (Item 6, widened): another live
+    #     setup already claims this (venue, symbol, direction) slot,
+    #     regardless of size. Adds are not supported yet. The setup
+    #     stays watching, so it can place once the claimant resolves.
+    #     The setup never claims against itself, so re-placing its
+    #     own order is unaffected.
     dup = find_duplicate_setup(ctx, setup)
     if dup is not None:
-        report.collect_skip(ctx, setup, "Duplicate setup %s" % dup, price)
-        ctx.main_notes.append("%s duplicate setup %s; not placing"
-                              % (sid, dup))
-        ctx.log("%s duplicate of %s (same %s %s %s); not placing"
-                % (sid, dup, venue, setup.get("symbol"), setup.get("size")))
+        _refuse_same_direction(ctx, setup, dup, price)
         return PlacementResult(False, "watching", current=price)
     # 3. Position cap: a re-place is a new placement, needs a slot.
     if ctx.in_trade_count[venue] >= MAX_POSITIONS_PER_VENUE:

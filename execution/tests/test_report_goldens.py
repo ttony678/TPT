@@ -350,10 +350,12 @@ class TestEndToEndGoldens(unittest.TestCase):
         setups = [
             bx("a-limit-wait", limit_price=88000.0, order_id="ord-a",
                exit={"price": 87000.0, "timeframe": "1h"}),
-            # size 0.02, not the bx() default 0.01: a-limit-wait already
-            # holds a resting BTCUSDT long 0.01 limit, so a second
-            # 0.01 long would be refused by the duplicate guard (Item 6).
+            # BCHUSDT, not BTCUSDT: a-limit-wait and d-in-trade are
+            # live BTCUSDT longs, so a second BTCUSDT long at any
+            # size would be refused by the same-direction lockout
+            # (adds not supported yet).
             bx("b-line-trigger", line=LINE, trigger="30m close above the line",
+               symbol="BCHUSDT", chart_feed="BITUNIX:BCHUSDT",
                size=0.02),
             bx("c-price-wait", trigger_price=95000.0, symbol="ETHUSDT"),
             bx("d-in-trade", status="in_trade", position_id="pos-d",
@@ -432,22 +434,22 @@ class TestEndToEndGoldens(unittest.TestCase):
         # an order to cancel.
         setups = [
             bx("q-fail-first", trigger_price=95000.0),
-            # size 0.02, not the bx() default 0.01: q-fail-first is the
-            # same BTCUSDT long 0.01 trigger, so a second 0.01 would be
-            # refused by the duplicate guard (Item 6) before its
-            # third-strike failure could be exercised.
+            # BCHUSDT, not BTCUSDT: q-fail-first is a live BTCUSDT
+            # long trigger, so a second BTCUSDT long at any size
+            # would be refused by the same-direction lockout before
+            # its third-strike failure could be exercised.
             bx("r-fail-third", trigger_price=95000.0, entry_attempts=2,
-               status="trigger_retry", size=0.02),
+               status="trigger_retry", symbol="BCHUSDT", size=0.02),
             bx("s-ll-move", line_limit=LINE, order_id="ord-s",
                line_limit_price=60000.0, direction="short", target=50000.0),
             bx("t-ll-same", line_limit=LINE, order_id="ord-t",
                line_limit_price=61000.5, direction="short", target=50000.0),
-            # size 0.03: q-fail-first and r-fail-third are the BTCUSDT
-            # long 0.01/0.02 triggers, and this setup holds a resting
-            # limit order, so a shared size would make the duplicate
-            # guard (Item 6) refuse one of the triggers before its
-            # placement failure could be exercised.
+            # LTCUSDT, not BTCUSDT: this setup holds a resting limit
+            # order, so as a BTCUSDT long it would claim the slot and
+            # the same-direction lockout would refuse q-fail-first
+            # before its placement failure could be exercised.
             bx("u-limit-expired", limit_price=80000.0, order_id="ord-u",
+               symbol="LTCUSDT", chart_feed="BITUNIX:LTCUSDT",
                created="2026-12-01T09:00:00-08:00", size=0.03),
         ]
         cm = {

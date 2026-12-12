@@ -183,9 +183,10 @@ class RunContext:
         self.watching_count = 0
         self.in_trade_total = 0
         # (venue, symbol, direction, size, setup id) claims placed by
-        # this run (Item 6): a duplicate setup processed later in the
-        # same run sees the claim even before the first setup's file
-        # is saved. Populated by Placement on a successful placement.
+        # this run (Item 6): a same-direction setup processed later
+        # in the same run sees the claim (size ignored by the
+        # lockout) even before the first setup's file is saved.
+        # Populated by Placement on a successful placement.
         self.placed_claims = set()
         # venue -> Broker (execution, Dec 10). Seeded from _BROKER_MOCK
         # (testing only: a fake Broker per venue for whole-run tests).

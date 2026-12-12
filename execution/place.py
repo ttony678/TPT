@@ -6,9 +6,9 @@ creation flow (Trade Assistant) runs it as a subprocess right after it
 writes a limit or line-limit setup file, so the order goes in at
 creation instead of on the next monitor run. It runs the exact same
 guarded placement the monitor runs (lib/placement.py place: idempotency,
-pairing, placement guard, position cap, account state with the 5x Cross
-default, the Broker call, recording the order id and price, failure
-counting).
+pairing, placement guard, same-direction lockout (adds not supported
+yet), position cap, account state with the 5x Cross default, the Broker
+call, recording the order id and price, failure counting).
 
 Price source:
   plain limit ("limit_price"): the setup's limit_price.
