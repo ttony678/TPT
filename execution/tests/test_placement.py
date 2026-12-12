@@ -852,7 +852,11 @@ class BadSetupFileTest(unittest.TestCase):
                     store.load_setup(path)
             good = os.path.join(tmp, "good.json")
             with open(good, "w", encoding="utf-8") as f:
-                json.dump({"id": "x", "status": "watching"}, f)
+                json.dump({"id": "x", "status": "watching",
+                       "venue": "bitunix", "symbol": "BTCUSDT",
+                       "direction": "long", "timeframe": "30m",
+                       "category": "reps", "size": 0.01,
+                       "created": "2026-12-09T10:00:00-08:00"}, f)
             self.assertEqual(store.load_setup(good)["id"], "x")
 
     def test_bad_file_flagged_and_skipped_run_completes(self):

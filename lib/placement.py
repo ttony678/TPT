@@ -97,7 +97,7 @@ def _record_placed_claim(ctx, setup):
     (unit-test fakes) gets one."""
     try:
         direction = store.direction_of(setup)
-    except (KeyError, ValueError, TypeError):
+    except (KeyError, ValueError, TypeError, SetupError):
         return
     claims = getattr(ctx, "placed_claims", None)
     if claims is None:
@@ -145,7 +145,7 @@ def find_duplicate_setup(ctx, setup):
     symbol = setup.get("symbol")
     try:
         direction = store.direction_of(setup)
-    except (KeyError, ValueError, TypeError):
+    except (KeyError, ValueError, TypeError, SetupError):
         return None
     # 1. Same-run placements (the run loop may not have saved the
     #    first setup's file yet). Qty is ignored: any size locks out.
@@ -170,7 +170,10 @@ def find_duplicate_setup(ctx, setup):
         if os.path.abspath(path) == os.path.abspath(own_path):
             continue
         try:
-            other = store.load_setup(path)
+            # Sibling state scan: an invalid sibling that holds a
+            # position still claims its slot; read raw (the sibling
+            # itself is flagged by the setup loop, never traded).
+            other = store.load_setup(path, validate=False)
         except (OSError, ValueError, SetupError):
             continue
         if other.get("id") == sid:
@@ -183,7 +186,7 @@ def find_duplicate_setup(ctx, setup):
         try:
             if store.direction_of(other) != direction:
                 continue
-        except (KeyError, ValueError, TypeError):
+        except (KeyError, ValueError, TypeError, SetupError):
             continue
         if other.get("order_id") or other.get("position_id"):
             return other.get("id") or name[:-5]
@@ -213,7 +216,7 @@ def _refuse_same_direction(ctx, setup, dup, current):
         "not placing" % (sid, dup))
     try:
         direction = store.direction_of(setup)
-    except (KeyError, ValueError, TypeError):
+    except (KeyError, ValueError, TypeError, SetupError):
         direction = "?"
     ctx.log("%s blocked by same-direction setup %s (same %s %s %s); "
             "adds not supported yet; not placing"

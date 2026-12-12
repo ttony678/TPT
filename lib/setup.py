@@ -38,6 +38,21 @@ class SetupError(Exception):
     pass
 
 
+class SetupValidationError(SetupError):
+    """A setup file that fails schema validation at load (audit item 6).
+
+    Carries `errors`: a list of {"field", "error"} dicts naming every
+    invalid field, so a caller (the future create/validate CLI) can
+    show structured feedback instead of parsing the message. The
+    message itself names the fields too, because the monitor report
+    renders only the message."""
+    def __init__(self, errors):
+        self.errors = list(errors)
+        super().__init__(
+            "invalid setup: " + "; ".join(
+                "%s: %s" % (e["field"], e["error"]) for e in self.errors))
+
+
 def require_positive_limit_price(price):
     """Refuse a non-positive or non-finite limit price (audit item 8).
 
@@ -142,17 +157,34 @@ def max_wait_expired(setup, now):
 
 # --- Setup file IO ---------------------------------------------------------
 
-def load_setup(path):
-    """Load a setup file as a dict. A file that parses to JSON but is
-    not an object (a list, a string, a number, null) is not a setup:
-    raise SetupError instead of returning it, so a bad file is flagged
-    and skipped by the run loop instead of crashing the whole run
-    (Item 1)."""
+def _reject_json_constant(name):
+    """json parse_constant hook: NaN / Infinity / -Infinity are not
+    JSON and never valid setup values (audit item 6: a NaN target
+    passed classify and str(nan) was sent as tpPrice)."""
+    raise ValueError("invalid JSON constant %s in setup file" % name)
+
+
+def load_setup(path, validate=True):
+    """Load a setup file as a dict, validating it against the schema
+    (validate_setup) unless validate=False. A file that parses to
+    JSON but is not an object (a list, a string, a number, null) is
+    not a setup: raise SetupError instead of returning it, so a bad
+    file is flagged and skipped by the run loop instead of crashing
+    the whole run (Item 1). An invalid setup raises
+    SetupValidationError naming every bad field; the run loop flags
+    it NEEDS AGENT and never trades it (audit item 6). NaN/Infinity
+    literals are rejected at parse. validate=False exists for the
+    one caller that must read an invalid file in order to repair it
+    (the edit CLI); every trading path validates."""
     with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+        data = json.load(f, parse_constant=_reject_json_constant)
     if not isinstance(data, dict):
         raise SetupError(
             "setup file %s is not a JSON object" % path)
+    if validate:
+        errors = validate_setup(data)
+        if errors:
+            raise SetupValidationError(errors)
     return data
 
 
@@ -249,10 +281,188 @@ def validate_single_entry_type(setup):
     return None
 
 
+DIRECTIONS = ("long", "short")
+VENUES = ("bitunix", "ibkr")
+TIMEFRAMES = ("30m", "1h", "4h", "1d", "1w")
+CATEGORIES = ("thesis", "reps")
+
+
+def _is_number(value):
+    return (isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def validate_setup(setup):
+    """Validate a setup dict against the schema (skill §1). Pure:
+    returns a list of {"field", "error"} dicts, empty when valid,
+    naming every invalid field (not just the first), so the future
+    create/validate CLI can reuse it for creation-time feedback and
+    load_setup can fail closed with the full list.
+
+    The setup file is the authorization (skill §7): a field the
+    system cannot interpret must never be silently defaulted into a
+    trade. Direction is the sharp case (audit item 6): the checkers
+    treated anything not "short" as long while the broker treated
+    anything not "long" as short, so direction "buy" fired long
+    logic and placed a SELL. Missing target is normal no-TP and is
+    valid; missing required fields are not."""
+    errors = []
+
+    def err(field, message):
+        errors.append({"field": field, "error": message})
+
+    def positive(field, value):
+        if not _is_number(value) or value <= 0:
+            err(field, "must be a finite positive number, got %r"
+                % (value,))
+
+    def validate_line(cfg, field):
+        if not isinstance(cfg, dict):
+            err(field, "must be an object, got %r" % (cfg,))
+            return
+        if cfg.get("kind") is not None and cfg["kind"] not in (
+                "ray", "horizontal", "trendline"):
+            err(field + ".kind",
+                "must be ray|horizontal|trendline, got %r"
+                % (cfg["kind"],))
+        if cfg.get("scale") is not None and cfg["scale"] != "log":
+            err(field + ".scale", "is always log, got %r"
+                % (cfg["scale"],))
+        for anchor in ("anchor1", "anchor2"):
+            a = cfg.get(anchor)
+            if not isinstance(a, dict):
+                err("%s.%s" % (field, anchor),
+                    "must be an object with price and time_utc")
+                continue
+            positive("%s.%s.price" % (field, anchor), a.get("price"))
+            try:
+                dt.datetime.strptime(str(a.get("time_utc")),
+                                     "%Y-%m-%d %H:%M")
+            except (ValueError, TypeError):
+                err("%s.%s.time_utc" % (field, anchor),
+                    "must be 'YYYY-MM-DD HH:MM', got %r"
+                    % (a.get("time_utc"),))
+        if not _is_number(cfg.get("log_slope_per_bar")):
+            err(field + ".log_slope_per_bar",
+                "must be a finite number, got %r"
+                % (cfg.get("log_slope_per_bar"),))
+
+    if not isinstance(setup, dict):
+        return [{"field": "setup",
+                 "error": "must be a JSON object, got %r" % (setup,)}]
+
+    # Required identity fields (skill §1).
+    for field in ("id", "symbol"):
+        value = setup.get(field)
+        if not isinstance(value, str) or not value:
+            err(field, "is required and must be a non-empty string, "
+                "got %r" % (value,))
+    if setup.get("venue") not in VENUES:
+        err("venue", "must be one of %s, got %r"
+            % ("|".join(VENUES), setup.get("venue")))
+    direction = setup.get("direction")
+    if not isinstance(direction, str) \
+            or direction.lower() not in DIRECTIONS:
+        err("direction", "must be long|short, got %r" % (direction,))
+    timeframe = setup.get("timeframe")
+    if not isinstance(timeframe, str) \
+            or timeframe.lower() not in TIMEFRAMES:
+        err("timeframe", "must be one of %s, got %r"
+            % ("|".join(TIMEFRAMES), timeframe))
+    if setup.get("category") not in CATEGORIES:
+        err("category", "must be thesis|reps, got %r"
+            % (setup.get("category"),))
+    created = setup.get("created")
+    if not isinstance(created, str) or "T" not in created:
+        err("created", "is required and must be a full ISO-8601 "
+            "timestamp, got %r" % (created,))
+    else:
+        try:
+            parse_iso(created)
+        except ValueError:
+            err("created", "must be a full ISO-8601 timestamp, got %r"
+                % (created,))
+
+    # Size and prices: finite positive numbers, never strings, never
+    # NaN/Infinity (json parse rejects the literals; a computed
+    # 1e999 still lands here as inf). Target/stop absent or null is
+    # normal (no TP / no stop); present means a real price, so
+    # stop: 0 is refused, never attached as slPrice "0".
+    positive("size", setup.get("size"))
+    if setup.get("target") is not None:
+        positive("target", setup["target"])
+    stop = setup.get("stop")
+    if stop not in (None, "none"):
+        positive("stop", stop)
+    for field in ("limit_price", "trigger_price"):
+        if setup.get(field) is not None:
+            positive(field, setup[field])
+    if setup.get("leverage") is not None:
+        positive("leverage", setup["leverage"])
+    margin_mode = setup.get("margin_mode")
+    if margin_mode is not None and margin_mode not in (
+            "CROSS", "ISOLATED"):
+        err("margin_mode", "must be CROSS|ISOLATED, got %r"
+            % (margin_mode,))
+
+    # Exactly one entry type (market is the absence of all four);
+    # line_limit is Bitunix only (entry_type's rule, checked here so
+    # load fails closed with the rest).
+    entry_err = validate_single_entry_type(setup)
+    if entry_err is not None:
+        err("entry_type", entry_err)
+    if setup.get("line_limit") is not None \
+            and setup.get("venue") != "bitunix":
+        err("line_limit", "entry is Bitunix only; setup venue is %r"
+            % (setup.get("venue"),))
+    for field in ("line", "line_limit"):
+        if setup.get(field) is not None:
+            validate_line(setup[field], field)
+    line_tf = setup.get("line_timeframe")
+    if line_tf is not None and (
+            not isinstance(line_tf, str)
+            or line_tf.lower() not in TIMEFRAMES):
+        err("line_timeframe", "must be one of %s, got %r"
+            % ("|".join(TIMEFRAMES), line_tf))
+
+    # Exit: optional, exactly one of price or line, never both.
+    exit_cfg = setup.get("exit")
+    if exit_cfg is not None:
+        if not isinstance(exit_cfg, dict):
+            err("exit", "must be an object or null, got %r"
+                % (exit_cfg,))
+        else:
+            has_price = exit_cfg.get("price") is not None
+            has_line = exit_cfg.get("line") is not None
+            if has_price == has_line:
+                err("exit", "must carry exactly one of price or line, "
+                    "never both and never neither")
+            if has_price:
+                positive("exit.price", exit_cfg["price"])
+            if has_line:
+                validate_line(exit_cfg["line"], "exit.line")
+            exit_tf = exit_cfg.get("timeframe")
+            if exit_tf is not None and (
+                    not isinstance(exit_tf, str)
+                    or exit_tf.lower() not in TIMEFRAMES):
+                err("exit.timeframe", "must be one of %s, got %r"
+                    % ("|".join(TIMEFRAMES), exit_tf))
+    return errors
+
+
 def direction_of(setup):
-    """The setup's direction, lowercase, defaulting to long (Dec 9,
-    item 12)."""
-    return (setup.get("direction") or "long").lower()
+    """The setup's direction, lowercase. Raises SetupError on anything
+    that is not long/short (audit item 6): an unknown direction is an
+    error, never a default side. load_setup validation catches it
+    first; this is the defense-in-depth check for every caller that
+    holds a setup dict from anywhere else."""
+    direction = setup.get("direction")
+    if not isinstance(direction, str) \
+            or direction.lower() not in DIRECTIONS:
+        raise SetupError("direction must be long|short, got %r"
+                         % (direction,))
+    return direction.lower()
 
 
 def stop_of(setup):
@@ -298,15 +508,25 @@ def entry_type(setup):
     return "market"
 
 
+def checked_direction(direction):
+    if not isinstance(direction, str) \
+            or direction.lower() not in DIRECTIONS:
+        raise SetupError("direction must be long|short, got %r"
+                         % (direction,))
+    return direction.lower()
+
+
 def closing_side(direction):
-    """The closing side for a position: long closes SELL, short closes BUY."""
-    return "SELL" if (direction or "long").lower() == "long" else "BUY"
+    """The closing side for a position: long closes SELL, short closes
+    BUY. Unknown direction raises, never defaults (audit item 6)."""
+    return "SELL" if checked_direction(direction) == "long" else "BUY"
 
 
 def position_side(direction):
-    """The position side: long is BUY, short is SELL. Bitunix CLOSE orders
-    use the POSITION side (§5)."""
-    return "BUY" if (direction or "long").lower() == "long" else "SELL"
+    """The position side: long is BUY, short is SELL. Bitunix CLOSE
+    orders use the POSITION side (§5). Unknown direction raises,
+    never defaults (audit item 6)."""
+    return "BUY" if checked_direction(direction) == "long" else "SELL"
 
 
 def ticker_for(setup):

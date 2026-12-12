@@ -283,6 +283,7 @@
   "files": {
    "bitunix/setups/completed/w-chart.png": "png",
    "bitunix/setups/completed/w-tp-closed.json": {
+    "category": "reps",
     "chart_feed": "BITUNIX:BTCUSDT",
     "close_price": 92010.0,
     "close_reason": "TP 92000 filled at 92010",
@@ -313,6 +314,7 @@
     "venue": "bitunix"
    },
    "bitunix/setups/completed/x-expired.json": {
+    "category": "reps",
     "chart_feed": "BITUNIX:BTCUSDT",
     "created": "2026-12-01T09:00:00-08:00",
     "direction": "long",
@@ -330,6 +332,7 @@
     "venue": "bitunix"
    },
    "bitunix/setups/v-limit-fill.json": {
+    "category": "reps",
     "chart_feed": "BITUNIX:BTCUSDT",
     "created": "2026-12-10T09:00:00-08:00",
     "direction": "long",
@@ -358,6 +361,7 @@
     }
    },
    "bitunix/setups/y-price-wait.json": {
+    "category": "reps",
     "chart_feed": "BITUNIX:BTCUSDT",
     "created": "2026-12-10T09:00:00-08:00",
     "direction": "long",

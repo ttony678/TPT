@@ -254,7 +254,8 @@ def bx(sid, **kw):
          "direction": "long", "timeframe": "30m", "status": "watching",
          "target": 99000.0, "stop": "none", "exit": None, "size": 0.01,
          "size_unit": "BTC", "created": "2026-12-10T09:00:00-08:00",
-         "max_wait": "2 days", "chart_feed": "BITUNIX:BTCUSDT"}
+         "max_wait": "2 days", "chart_feed": "BITUNIX:BTCUSDT",
+         "category": "reps"}
     s.update(kw)
     return s
 
@@ -263,7 +264,8 @@ def ib(sid, **kw):
     s = {"id": sid, "venue": "ibkr", "symbol": "MES", "direction": "long",
          "timeframe": "30m", "status": "watching", "target": 7400.0,
          "stop": "none", "exit": None, "size": 1,
-         "created": "2026-12-10T09:00:00-08:00", "max_wait": "2 days"}
+         "created": "2026-12-10T09:00:00-08:00", "max_wait": "2 days",
+         "category": "reps"}
     s.update(kw)
     return s
 

@@ -248,7 +248,9 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
             probes = {}  # timeframe -> first loadable setup path
             for path in files:
                 try:
-                    setup = store.load_setup(path)
+                    # State scan only (which timeframes to probe):
+                    # read raw, validation is the setup loop's job.
+                    setup = store.load_setup(path, validate=False)
                 except (OSError, ValueError, SetupError):
                     continue
                 if setup.get("status") in store.TERMINAL_STATUSES:

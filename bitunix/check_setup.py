@@ -534,6 +534,31 @@ def err(reason, **extra):
     sys.exit(1)
 
 
+def _reject_json_constant(name):
+    raise ValueError("invalid JSON constant %s in setup file" % name)
+
+
+def load_setup_file(path):
+    """Load a setup file, rejecting NaN/Infinity literals at parse
+    (audit item 6). Raises ValueError on bad JSON or a non-object."""
+    with open(path, "r", encoding="utf-8") as f:
+        setup = json.load(f, parse_constant=_reject_json_constant)
+    if not isinstance(setup, dict):
+        raise ValueError("setup file is not a JSON object")
+    return setup
+
+
+def checked_direction(setup):
+    """The setup direction, lowercase; anything not long/short is an
+    error, never a default side (audit item 6). Returns None when
+    invalid, for callers that report via err()/CheckerError."""
+    direction = setup.get("direction")
+    if isinstance(direction, str) \
+            and direction.lower() in ("long", "short"):
+        return direction.lower()
+    return None
+
+
 # Entry-type fields, in the order the error message names them (skill §1
 # dispatch). The field order is part of the message: the legacy line +
 # limit_price pair keeps its own message, and any other multiple lists
@@ -598,8 +623,13 @@ def anchor_check(setup):
     timeframe, which may differ from the trigger timeframe. Each
     anchor result carries a `line` label ("entry" or "exit"). Prints
     the result JSON; exit 0 on ok, 1 on refusal."""
-    symbol = setup["symbol"]
+    symbol = setup.get("symbol")
     setup_id = setup.get("id")
+    if not isinstance(symbol, str) or not symbol:
+        out = {"status": "anchor_refused", "setup": setup_id,
+               "reason": "symbol is required, got %r" % (symbol,)}
+        print(json.dumps(out))
+        return 1
     bad = validate_category_review(setup)
     if bad is not None:
         out = {"status": "anchor_refused", "setup": setup_id,
@@ -790,14 +820,29 @@ def validate(setup):
     """Validate a setup dict and derive the values evaluation needs.
     Returns a Config. Raises CheckerError on any refusal (bad
     category/review/images, bad bar source, multiple entry types,
-    unsupported timeframe, 1d line rule). A missing `symbol` or
-    `target` key raises KeyError, as before (main read them directly,
-    before any validation)."""
+    unsupported timeframe, 1d line rule). A missing `target` key is
+    normal no-TP (target None, no past-target); a missing `symbol`
+    or an unknown `direction` is a refusal, never a default
+    (audit item 6)."""
     cfg = Config()
     cfg.setup = setup
     cfg.setup_id = setup.get("id")
-    cfg.symbol = setup["symbol"]
-    cfg.target = setup["target"]
+    cfg.symbol = setup.get("symbol")
+    if not isinstance(cfg.symbol, str) or not cfg.symbol:
+        raise CheckerError("symbol is required, got %r" % (cfg.symbol,),
+                           cfg.setup_id)
+    cfg.target = setup.get("target")
+    if cfg.target is not None and (
+            not isinstance(cfg.target, (int, float))
+            or isinstance(cfg.target, bool)
+            or not math.isfinite(cfg.target) or cfg.target <= 0):
+        raise CheckerError(
+            "target must be a finite positive number, got %r"
+            % (cfg.target,), cfg.setup_id)
+    cfg.direction = checked_direction(setup)
+    if cfg.direction is None:
+        raise CheckerError("direction must be long|short, got %r"
+                           % (setup.get("direction"),), cfg.setup_id)
 
     bad = validate_category_review(setup)
     if bad is not None:
@@ -821,7 +866,6 @@ def validate(setup):
     cfg.line_limit = setup.get("line_limit")
     cfg.limit_price = setup.get("limit_price")
     cfg.trigger_price = setup.get("trigger_price")
-    cfg.direction = (setup.get("direction") or "long").lower()
 
     cfg.timeframe = (setup.get("timeframe") or "1h").lower()
     if cfg.timeframe not in INTERVALS:
@@ -897,7 +941,11 @@ def classify_close(direction, close, level, target):
     below the target it is past-target. The level comes from a level
     source (fixed price or trend line today); the rule is the same
     either way, so the price and line trigger loops share it (via
-    first_triggering_candidate)."""
+    first_triggering_candidate). Unknown direction raises, never
+    defaults to long (audit item 6)."""
+    if direction not in ("long", "short"):
+        raise ValueError("direction must be long|short, got %r"
+                         % (direction,))
     if direction == "short":
         if close < level:
             if target is not None and close <= target:
@@ -1243,13 +1291,17 @@ def main():
     if args and args[0] == "--anchor-check":
         if len(args) != 2:
             err("usage: check_setup.py --anchor-check <setup.json>")
-        with open(args[1], "r", encoding="utf-8") as f:
-            setup = json.load(f)
+        try:
+            setup = load_setup_file(args[1])
+        except (OSError, ValueError) as e:
+            err("setup file unreadable: %s" % e)
         sys.exit(anchor_check(setup))
     if len(args) != 1:
         err("usage: check_setup.py <setup.json> [--anchor-check <setup.json>]")
-    with open(args[0], "r", encoding="utf-8") as f:
-        setup = json.load(f)
+    try:
+        setup = load_setup_file(args[0])
+    except (OSError, ValueError) as e:
+        err("setup file unreadable: %s" % e)
     # Thin wrapper: validate, fetch, evaluate entry, evaluate exit,
     # report bar. The units above do the work and raise CheckerError
     # on any refusal; main turns that into the error JSON and exits 1,

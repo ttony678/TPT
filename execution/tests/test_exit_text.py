@@ -37,10 +37,13 @@ class TestExitText(unittest.TestCase):
             report.exit_text(setup("long", {"line": {"anchor1": {}, "anchor2": {}}, "timeframe": "4h"})),
             "4h close below the line")
 
-    def test_line_exit_defaults_to_long(self):
-        self.assertEqual(
-            report.exit_text({"exit": {"line": {}, "timeframe": "1h"}}),
-            "1h close below the line")
+    def test_line_exit_missing_direction_refused(self):
+        # Audit item 6: unknown/missing direction is an error,
+        # never a default long.
+        with self.assertRaises(Exception) as cm:
+            report.exit_text({"exit": {"line": {}, "timeframe": "1h"}})
+        self.assertIn("direction must be long|short",
+                      str(cm.exception))
 
     def test_price_exit_unchanged(self):
         self.assertEqual(

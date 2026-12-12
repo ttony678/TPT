@@ -280,6 +280,7 @@ class ArchiveMoveTests(unittest.TestCase):
             # below, so the setup expires (terminal, archives).
             "created": "2026-11-30T10:00:00-08:00",
             "max_wait": "2 days", "status": "watching",
+            "category": "thesis",
             "images": [
                 {"file": "aaa-btc-short-test-review-4h-fvg.jpg",
                  "role": "review",

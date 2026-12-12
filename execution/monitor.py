@@ -434,7 +434,7 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
     for venue, files in setup_files.items():
         for path in files:
             try:
-                sid = store.load_setup(path).get("id") or os.path.basename(path)[:-5]
+                sid = store.load_setup(path, validate=False).get("id") or os.path.basename(path)[:-5]
             except (OSError, ValueError, SetupError):
                 sid = os.path.basename(path)[:-5]
             ctx.setup_paths[sid] = path
@@ -477,7 +477,10 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         if venue == "ibkr" and ctx.ibkr_paused:
             continue
         try:
-            st = store.load_setup(path).get("status")
+            # Cap/heartbeat baseline is a state scan: an invalid
+            # in-trade setup still holds its cap slot. Read raw;
+            # the setup loop validates and flags it.
+            st = store.load_setup(path, validate=False).get("status")
         except (OSError, ValueError, SetupError):
             continue
         if st == "in_trade":
@@ -503,10 +506,21 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         vs = ctx.venues.get(venue)
         if vs is not None and vs.status != "ok":
             try:
-                _st = store.load_setup(path)
+                _st = store.load_setup(path, validate=False)
             except (OSError, ValueError, SetupError):
                 _st = {}
             if vs.blocks_timeframe(_st.get("timeframe")):
+                # An invalid setup is flagged even while its venue is
+                # blocked (audit item 6): blindness must not hide a
+                # file that will never trade. Paused stays silent.
+                if vs.status in ("offline", "expired", "blind") and _st:
+                    _errors = store.validate_setup(_st)
+                    if _errors:
+                        ctx.error(
+                            _st.get("id")
+                            or os.path.basename(path)[:-5],
+                            "setup file unreadable",
+                            str(store.SetupValidationError(_errors))[:300])
                 if vs.status in ("offline", "expired", "blind") \
                         and _st.get("status") == "in_trade":
                     report.collect_unverified_live(ctx, _st, venue, path)
