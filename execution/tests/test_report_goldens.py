@@ -118,8 +118,13 @@ def _skip(**kw):
 
 BLOCK_CASES = {
     "block_exit_win": (_exit(), "exit"),
-    "block_exit_loss_no_realized": (
-        _exit(wl="L", realized=None, close=None), "exit"),
+    # Audit item 11: unknown realized P&L carries no outcome marker
+    # (this golden legitimately changed from "(L)"), and a rounded-
+    # zero close renders as scratch "(S)".
+    "block_exit_no_realized": (
+        _exit(wl="", realized=None, close=None), "exit"),
+    "block_exit_scratch": (
+        _exit(wl="S", realized=0.0, close=90000.0), "exit"),
     "block_live_leverage": (_live(), "live"),
     "block_live_plain_unverified": (
         _live(leverage=None, now_price=None, unrealized=None, exit=None,

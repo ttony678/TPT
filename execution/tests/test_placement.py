@@ -242,6 +242,94 @@ class GuardTests(unittest.TestCase):
                         signer.index_of("POST", "place_order"))
 
 
+class CapCountingTests(unittest.TestCase):
+    """Audit item 10: transitions into in_trade that do not place a
+    new order still consume a cap slot exactly once. The baseline
+    counts setups already in_trade at run start; watching setups
+    that become in-trade during the run must increment it."""
+
+    def test_trigger_idempotency_increments_once(self):
+        s = ter.line_setup(position_id="pos-7")
+        fb = FakeBroker(positions=[matching_position(s, pid="pos-7")])
+        ctx = ctx_with(fb, setup=s)
+        ctx.in_trade_count["bitunix"] = 9
+        status = entry.TriggerEntry().place(
+            ctx, s, ter.checker_out("trigger", 47100.0))
+        self.assertEqual(status, "in_trade")
+        self.assertEqual(ctx.in_trade_count["bitunix"], 10)
+        self.assertNotIn("place_market", fb.names())
+        # A repeated transition report for the same setup in the
+        # same run does not count the slot twice.
+        status = entry.TriggerEntry().place(
+            ctx, s, ter.checker_out("trigger", 47100.0))
+        self.assertEqual(status, "in_trade")
+        self.assertEqual(ctx.in_trade_count["bitunix"], 10)
+
+    def test_move_limit_filled_backstop_increments_once(self):
+        s = ter.ll_setup(order_id="ll-1", line_limit_price=47000.0)
+        fb = FakeBroker(order_details={"ll-1": {"status": "FILLED"}})
+        ctx = ctx_with(fb, setup=s)
+        ctx.in_trade_count["bitunix"] = 9
+        res = placement.move_limit(ctx, s, 47250.0)
+        self.assertEqual((res.placed, res.status), (False, "in_trade"))
+        self.assertEqual(ctx.in_trade_count["bitunix"], 10)
+        res = placement.move_limit(ctx, s, 47250.0)
+        self.assertEqual(res.status, "in_trade")
+        self.assertEqual(ctx.in_trade_count["bitunix"], 10)
+        self.assertNotIn("cancel_order", fb.names())
+        self.assertNotIn("place_limit", fb.names())
+
+    def test_move_limit_fully_filled_partial_increments_once(self):
+        s = ter.ll_setup(id="xrp-long-ll", symbol="XRPUSDT", size=64,
+                         size_unit="XRP", target=0.9, order_id="xrp-1",
+                         line_limit_price=0.78)
+        fb = FakeBroker(order_details={
+            "xrp-1": {"status": "PART_FILLED", "qty": "64",
+                      "tradeQty": "64"}})
+        ctx = ctx_with(fb, setup=s)
+        res = placement.move_limit(ctx, s, 0.79)
+        self.assertEqual((res.placed, res.status), (False, "in_trade"))
+        self.assertEqual(ctx.in_trade_count["bitunix"], 1)
+
+    def test_transition_to_cap_refuses_next_entry(self):
+        # At 9/10, the idempotency transition takes the last slot;
+        # the next entry in the same run is refused at cap.
+        s = ter.line_setup(position_id="pos-7")
+        fb = FakeBroker(positions=[matching_position(s, pid="pos-7")])
+        ctx = ctx_with(fb, setup=s)
+        ctx.in_trade_count["bitunix"] = 9
+        self.assertEqual(entry.TriggerEntry().place(
+            ctx, s, ter.checker_out("trigger", 47100.0)), "in_trade")
+        self.assertEqual(ctx.in_trade_count["bitunix"], 10)
+
+        nxt = ter.limit_setup(id="eth-long-limit", symbol="ETHUSDT",
+                              limit_price=3000.0, target=4000.0, size=1.0)
+        # Register the second setup file for the duplicate guard.
+        path = os.path.join(ctx._tmpdir.name, nxt["id"] + ".json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(nxt, f)
+        ctx.setup_paths[nxt["id"]] = path
+        res = placement.place(ctx, nxt,
+                              ter.checker_out("no_trigger", 3100.0),
+                              price=3000.0)
+        self.assertEqual((res.placed, res.status), (False, "watching"))
+        self.assertEqual(ctx.skipped[-1]["reason"], "At cap (10/10)")
+        self.assertNotIn("place_limit", fb.names())
+
+    def test_baseline_in_trade_not_double_counted(self):
+        # A setup already in_trade at run start is in the baseline
+        # count; an idempotency transition report for it must not
+        # increment again.
+        s = ter.line_setup(status="in_trade", position_id="pos-7")
+        fb = FakeBroker(positions=[matching_position(s, pid="pos-7")])
+        ctx = ctx_with(fb, setup=s)
+        ctx.in_trade_count["bitunix"] = 1  # the run-start baseline
+        status = entry.TriggerEntry().place(
+            ctx, s, ter.checker_out("trigger", 47100.0))
+        self.assertEqual(status, "in_trade")
+        self.assertEqual(ctx.in_trade_count["bitunix"], 1)
+
+
 class FailureTests(unittest.TestCase):
     def test_market_failure_counts_and_retries(self):
         s = ter.line_setup()

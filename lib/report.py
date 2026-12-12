@@ -467,8 +467,9 @@ def render_block(entry, kind):
     direction = entry["direction"].lower()
     lines = []
     if kind == "exit":
-        lines.append("**%s %s closed (%s) — %s**"
-                     % (ticker, direction, entry["wl"], venue))
+        marker = " (%s)" % entry["wl"] if entry.get("wl") else ""
+        lines.append("**%s %s closed%s — %s**"
+                     % (ticker, direction, marker, venue))
         lines.append("Entry: %s" % fmt_num(entry.get("entry")))
         lines.append("Close: %s" % fmt_num(entry.get("close")))
         if entry.get("realized") is not None:
@@ -585,9 +586,11 @@ def render_report(ctx):
             bitunix.label() if bitunix else "ok"))
     state_lines = []
     if ctx.exits:
+        def _exit_item(e):
+            marker = " (%s)" % e["wl"] if e.get("wl") else ""
+            return "%s %s%s" % (e["ticker"], e["direction"].lower(), marker)
         state_lines.append("**EXIT:** " + ", ".join(
-            "%s %s (%s)" % (e["ticker"], e["direction"].lower(), e["wl"])
-            for e in ctx.exits))
+            _exit_item(e) for e in ctx.exits))
     if ctx.live:
         state_lines.append("**LIVE:** " + ", ".join(
             "%s %s%s" % (p["ticker"], p["direction"].lower(),
@@ -728,7 +731,12 @@ def collect_live(ctx, setup, venue, checker_out, unrealized, position=None):
     }
     if position is not None:
         entry["basis"] = checker_out.get("basis")
-    entry["unverified"] = ctx.venues[venue].status != "ok"
+    venue_status = ctx.venues[venue]
+    # Blindness is per timeframe (audit item 12): a live setup on a
+    # fresh timeframe is verified even when another timeframe on the
+    # same venue probed stale.
+    entry["unverified"] = venue_status.blocks_timeframe(
+        setup.get("timeframe"))
     if position is not None:
         # The position's actual leverage/margin mode (Nov 26): from
         # the live position payload, for the live-block header.

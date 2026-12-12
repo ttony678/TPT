@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""Tests for Health (lib/health.py), audit item 12.
+
+Bar-feed freshness is probed once per distinct timeframe present on a
+venue. A stale timeframe marks the venue blind for that timeframe
+only: setups on fresh timeframes still process, while stale-timeframe
+watching setups are skipped and stale-timeframe in-trade setups render
+LIVE (unverified). All exchange/checker calls are faked.
+"""
+import datetime as dt
+import json
+import os
+import sys
+import tempfile
+import unittest
+import unittest.mock as mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness import FakeBroker, load_lib, load_monitor  # noqa: E402
+
+monitor = load_monitor()
+health = load_lib("health")
+
+NOW = dt.datetime(2026, 12, 11, 3, 1, tzinfo=dt.timezone.utc)
+
+
+class FakeVenueClient:
+    def bitunix_signer(self, method, path, params=None, data=None,
+                       timeout=30):
+        return {"code": 0, "data": {"marginCoin": "USDT"}}
+
+    def ibkr_gateway(self, method, path, data=None, timeout=30):
+        return {"accounts": ["DUA190049"], "isPaper": True,
+                "selectedAccount": "DUA190049"}
+
+
+def checker_out(timeframe, closed_bar_utc, now_price=100.0, **kw):
+    out = {
+        "status": "no_trigger",
+        "now_price": now_price,
+        "close": now_price,
+        "timeframe": timeframe,
+        "closed_bar_utc": closed_bar_utc,
+        "watermark": {
+            "trigger": {"stored": None,
+                        "newest_open_utc": "2026-12-11T02:00:00Z"},
+            "exit": {"stored": None,
+                     "newest_open_utc": "2026-12-11T02:00:00Z"}},
+        "report_bar": {"timeframe": timeframe,
+                       "window": "6:00 PM - 7:00 PM"},
+    }
+    out.update(kw)
+    return out
+
+
+# At NOW (03:01 UTC): a 30m bar opened 02:30 closed 03:00 (fresh);
+# opened 01:30 closed 02:00 (stale). A 1h bar opened 02:00 closed
+# 03:00 (fresh); opened 00:00 closed 01:00 (stale).
+FRESH_30M = checker_out("30m", "2026-12-11 02:30")
+STALE_30M = checker_out("30m", "2026-12-11 01:30")
+FRESH_1H = checker_out("1h", "2026-12-11 02:00")
+STALE_1H = checker_out("1h", "2026-12-11 00:00")
+
+
+def write_setup(directory, sid, timeframe, **kw):
+    setup = {
+        "id": sid, "venue": "bitunix", "symbol": "BTCUSDT",
+        "direction": "long", "timeframe": timeframe,
+        "status": "watching", "target": 99000.0, "stop": "none",
+        "exit": None, "size": 0.01, "size_unit": "BTC",
+        "created": "2026-12-10T09:00:00-08:00", "max_wait": "2 days",
+        "trigger_price": 95000.0,
+    }
+    setup.update(kw)
+    path = os.path.join(directory, sid + ".json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(setup, f)
+    return path
+
+
+class CheckConnectivityTimeframeTests(unittest.TestCase):
+    def _check(self, setups, outputs):
+        """setups: [(sid, timeframe)]; outputs: sid -> checker output.
+        Returns (venue_status, checker_cache, probed_paths)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for item in setups:
+                sid, tf = item[:2]
+                kw = item[2] if len(item) > 2 else {}
+                paths.append(write_setup(tmp, sid, tf, **kw))
+            cache = {}
+            probed = []
+
+            def fake_run_checker(venue, path, checker_mock=None):
+                probed.append(path)
+                sid = os.path.basename(path)[:-5]
+                return outputs[sid]
+
+            with mock.patch.object(health, "DEFAULT_HIDDEN", tmp), \
+                    mock.patch.object(health.checker_runner, "run_checker",
+                                      side_effect=fake_run_checker):
+                venues = health.check_connectivity(
+                    NOW, {"bitunix": paths, "ibkr": []},
+                    checker_cache=cache, ibkr_paused=True,
+                    venue_client=FakeVenueClient())
+            return venues["bitunix"], cache, probed, paths
+
+    def test_stale_30m_fresh_1h_partial_blind(self):
+        vs, cache, probed, paths = self._check(
+            [("a-30m", "30m"), ("b-1h", "1h")],
+            {"a-30m": STALE_30M, "b-1h": FRESH_1H})
+        self.assertEqual(vs.status, "blind")
+        self.assertEqual(vs.stale_timeframes, {"30m"})
+        self.assertIn("30m", vs.detail)
+        self.assertTrue(vs.blocks_timeframe("30m"))
+        self.assertFalse(vs.blocks_timeframe("1h"))
+        # Both probes ran and both results are cached for the loop.
+        self.assertEqual(probed, paths)
+        self.assertEqual(set(cache), set(paths))
+
+    def test_fresh_30m_stale_1h_partial_blind(self):
+        vs, _cache, _probed, _paths = self._check(
+            [("a-30m", "30m"), ("b-1h", "1h")],
+            {"a-30m": FRESH_30M, "b-1h": STALE_1H})
+        self.assertEqual(vs.status, "blind")
+        self.assertEqual(vs.stale_timeframes, {"1h"})
+        self.assertFalse(vs.blocks_timeframe("30m"))
+        self.assertTrue(vs.blocks_timeframe("1h"))
+
+    def test_all_timeframes_fresh_ok(self):
+        vs, _cache, _probed, _paths = self._check(
+            [("a-30m", "30m"), ("b-1h", "1h")],
+            {"a-30m": FRESH_30M, "b-1h": FRESH_1H})
+        self.assertEqual(vs.status, "ok")
+        self.assertEqual(vs.stale_timeframes, set())
+        self.assertFalse(vs.blocks_timeframe("30m"))
+        self.assertFalse(vs.blocks_timeframe("1h"))
+
+    def test_single_timeframe_unchanged(self):
+        vs, _cache, probed, paths = self._check(
+            [("a-30m", "30m")], {"a-30m": STALE_30M})
+        self.assertEqual(vs.status, "blind")
+        self.assertEqual(vs.stale_timeframes, {"30m"})
+        self.assertEqual(probed, paths)
+
+        vs, _cache, _probed, _paths = self._check(
+            [("a-30m", "30m")], {"a-30m": FRESH_30M})
+        self.assertEqual(vs.status, "ok")
+        self.assertEqual(vs.stale_timeframes, set())
+
+    def test_terminal_setup_does_not_blind_timeframe(self):
+        vs, _cache, probed, paths = self._check(
+            [("a-closed", "30m", {"status": "closed_tp"}),
+             ("b-1h", "1h")],
+            {"b-1h": FRESH_1H})
+        self.assertEqual(vs.status, "ok")
+        self.assertEqual(vs.stale_timeframes, set())
+        self.assertEqual(probed, [paths[1]])
+
+    def test_one_probe_per_distinct_timeframe(self):
+        vs, cache, probed, paths = self._check(
+            [("a-30m", "30m"), ("b-30m", "30m"), ("c-1h", "1h"),
+             ("d-1h", "1h")],
+            {"a-30m": FRESH_30M, "c-1h": FRESH_1H})
+        self.assertEqual(vs.status, "ok")
+        # Only the first setup of each timeframe is probed/cached.
+        self.assertEqual(probed, [paths[0], paths[2]])
+        self.assertEqual(set(cache), {paths[0], paths[2]})
+
+
+class PartialBlindMonitorRunTests(unittest.TestCase):
+    def test_fresh_timeframe_processes_stale_timeframe_skips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            setup_dir = os.path.join(tmp, "setups")
+            out_dir = os.path.join(tmp, "out")
+            bitunix_dir = os.path.join(setup_dir, "bitunix", "setups")
+            ibkr_dir = os.path.join(setup_dir, "ibkr", "setups")
+            os.makedirs(bitunix_dir)
+            os.makedirs(ibkr_dir)
+            write_setup(bitunix_dir, "a-stale-wait", "30m")
+            write_setup(bitunix_dir, "b-fresh-wait", "1h",
+                        symbol="ETHUSDT", trigger_price=3100.0, size=1.0,
+                        target=4000.0)
+            write_setup(bitunix_dir, "c-stale-live", "30m",
+                        symbol="SOLUSDT", status="in_trade",
+                        position_id="pos-c", entry_price=100.0, size=1.0,
+                        target=120.0)
+            write_setup(bitunix_dir, "d-fresh-live", "1h",
+                        symbol="XRPUSDT", status="in_trade",
+                        position_id="pos-d", entry_price=0.8, size=64,
+                        target=0.9,
+                        exit={"price": 0.7, "timeframe": "1h"},
+                        watermarks={})
+            checker_mock = {
+                "a-stale-wait": checker_out("30m", "2026-12-11 01:30",
+                                            now_price=90000.0),
+                "b-fresh-wait": checker_out("1h", "2026-12-11 02:00",
+                                            now_price=3000.0),
+                "c-stale-live": checker_out("30m", "2026-12-11 01:30",
+                                            now_price=110.0,
+                                            exit_hit=False),
+                "d-fresh-live": checker_out("1h", "2026-12-11 02:00",
+                                            now_price=0.82,
+                                            exit_hit=False),
+            }
+            fb = FakeBroker("bitunix", positions=[{
+                "positionId": "pos-d", "avgOpenPrice": 0.8, "qty": "64",
+                "side": "BUY", "unrealizedPNL": 1.28, "leverage": 5,
+                "marginMode": "CROSS"}])
+            flag = os.path.join(tmp, "ignore-ibkr")
+            with open(flag, "w") as f:
+                f.write("")
+            hidden = os.path.join(tmp, "hidden")
+            os.makedirs(hidden)
+            old_brokers = monitor._BROKER_MOCK
+            monitor._BROKER_MOCK = {"bitunix": fb}
+            try:
+                with mock.patch.object(health, "DEFAULT_HIDDEN", hidden):
+                    handoff = monitor.run(
+                        NOW, dry_run=True, setup_dir=setup_dir,
+                        out_dir=out_dir, ignore_ibkr_file=flag,
+                        bitunix_defaults_file=os.path.join(tmp, "no-defaults"),
+                        checker_mock=checker_mock,
+                        venue_mock={
+                            "GET /api/v1/futures/account": {
+                                "code": 0, "data": {"marginCoin": "USDT"}}})
+            finally:
+                monitor._BROKER_MOCK = old_brokers
+
+            self.assertEqual(handoff["errors"], [])
+            self.assertEqual(handoff["venue_status"]["bitunix"]["status"],
+                             "blind")
+            report_text = handoff["report"]
+            self.assertIn("Bitunix stale", report_text)
+            # Fresh 1h waiting setup processes; stale 30m waiting
+            # setup is omitted, not evaluated on stale bars.
+            self.assertIn("**WAIT:** ETHUSDT long @3100.0", report_text)
+            self.assertNotIn("BTCUSDT long @95000", report_text)
+            # Fresh 1h live setup is verified; stale 30m live setup
+            # is listed unverified.
+            self.assertIn("XRPUSDT long", report_text)
+            self.assertIn("SOLUSDT long (unverified)", report_text)
+            blocks = report_text.split("\n\n")
+            xrp_block = next(b for b in blocks
+                             if b.startswith("**XRPUSDT long"))
+            sol_block = next(b for b in blocks
+                             if b.startswith("**SOLUSDT long"))
+            self.assertNotIn("Unverified this run", xrp_block)
+            self.assertIn("Unverified this run", sol_block)
+            with open(handoff["log_path"], encoding="utf-8") as f:
+                log = f.read()
+            self.assertIn("Connectivity: Bitunix blind (bar feed stale: "
+                          "30m newest closed bar", log)
+            self.assertIn("a-stale-wait.json: skipped (venue bitunix "
+                          "blind; stale timeframe 30m)", log)
+            self.assertIn("c-stale-live.json: skipped (venue bitunix "
+                          "blind; stale timeframe 30m)", log)
+            self.assertNotIn("b-fresh-wait.json: skipped", log)
+            self.assertNotIn("d-fresh-live.json: skipped", log)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

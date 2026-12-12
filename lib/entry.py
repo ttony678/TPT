@@ -91,7 +91,6 @@ class TriggerEntry(Entry):
         """A MARKET order through Placement (guards, account state,
         place_market, the fill read); then seed the exit watermark,
         advance the trigger watermark, count the cap slot."""
-        venue = setup["venue"]
         sid = setup["id"]
         result = placement.place(ctx, setup, checker_out)
         if not result.placed:
@@ -100,7 +99,7 @@ class TriggerEntry(Entry):
         store.advance_watermark(setup, checker_out)
         if ctx.dry_run and seeded:
             ctx.would(sid, "seed the exit watermark to %s" % seeded)
-        ctx.in_trade_count[venue] += 1
+        placement.count_in_trade_transition(ctx, setup)
         ctx.main_notes.append("%s entered %s %s"
                               % (sid, setup.get("direction"),
                                  setup.get("symbol")))
