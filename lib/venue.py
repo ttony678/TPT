@@ -24,8 +24,9 @@ connection check.
 import json
 import os
 import shlex
-import shutil
 import subprocess
+
+import atomic
 
 SSH_CONFIG = os.path.expanduser("~/.ssh/config")
 SSH_BASE = ["ssh", "-F", SSH_CONFIG, "-o", "ConnectTimeout=15", "hobby-vm"]
@@ -59,7 +60,7 @@ def ensure_ssh_config():
     replacements wipe. Restore it from the persistent copy if missing (§6)."""
     if not os.path.exists("/root/.ssh/config"):
         try:
-            shutil.copy(SSH_CONFIG, "/root/.ssh/config")
+            atomic.atomic_copy_file(SSH_CONFIG, "/root/.ssh/config")
         except OSError:
             pass
 

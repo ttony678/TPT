@@ -350,6 +350,80 @@ def main():
         finally:
             publishers.configured_publishers = orig
 
+        # --- worker claim-before-send: exactly one worker sends ---
+        # Two connections racing the same delivery: one claim wins.
+        outbox7 = os.path.join(tmp, "outbox7.db")
+        c7a = db.connect(outbox7)
+        db.insert_message(c7a, kind="entry", setup_id="z", ticker="BTC",
+                          direction="long", venue="bitunix", entry_price=90000.0,
+                          close_price=None, realized_pnl=None,
+                          created_at="2026-12-06T10:00:00-08:00",
+                          reason="r", body="BTC long opened",
+                          channels=["discord"])
+        did7 = db.pending_deliveries(c7a)[0]["delivery_id"]
+        c7b = db.connect(outbox7)
+        wins = [db.claim_delivery(c7a, did7, 1000.0),
+                db.claim_delivery(c7b, did7, 1000.0)]
+        check("claim exactly one winner", sorted(wins), [False, True])
+
+        # A fresh claim is not stolen: the worker sends nothing.
+        FakePub.sent_bodies = []
+        publishers.configured_publishers = lambda: {"discord": FakePub()}
+        try:
+            sent, failed = worker.run(outbox7, now=1100.0)
+            check("worker fresh claim not stolen", (sent, failed), (0, 0))
+            check("worker fresh claim nothing sent",
+                  len(FakePub.sent_bodies), 0)
+            # A stale claim past the bound is recovered and sent.
+            sent, failed = worker.run(
+                outbox7, now=1000.0 + worker.STALE_CLAIM_SECONDS + 1)
+            check("worker stale claim recovered", (sent, failed), (1, 0))
+            check("worker stale claim sent once",
+                  FakePub.sent_bodies, ["BTC long opened"])
+            m7 = db.list_messages(db.connect(outbox7))[0]
+            check("worker stale claim ends sent",
+                  m7["deliveries"][0]["status"], "sent")
+            # Dry-run claims and recovers nothing.
+            check("worker dry-run after sent",
+                  worker.run(outbox7, dry_run=True), (0, 0))
+        finally:
+            publishers.configured_publishers = orig
+
+        # A failed delivery is terminal: never reclaimed or resent.
+        publishers.configured_publishers = lambda: {"discord": FakePub()}
+        try:
+            check("worker failed stays failed", worker.run(outbox6), (0, 0))
+        finally:
+            publishers.configured_publishers = orig
+
+        # Migration: a pre-claim DB gains claimed_at, rows intact.
+        outbox8 = os.path.join(tmp, "outbox8.db")
+        raw = sqlite3.connect(outbox8)
+        raw.executescript(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, kind TEXT NOT NULL,"
+            " setup_id TEXT, ticker TEXT, direction TEXT, venue TEXT,"
+            " entry_price REAL, close_price REAL, realized_pnl REAL,"
+            " created_at TEXT NOT NULL, reason TEXT, body TEXT NOT NULL,"
+            " UNIQUE(setup_id, kind));"
+            "CREATE TABLE deliveries (id INTEGER PRIMARY KEY,"
+            " message_id INTEGER NOT NULL REFERENCES messages(id),"
+            " channel TEXT NOT NULL, status TEXT NOT NULL, sent_at TEXT,"
+            " error TEXT, UNIQUE(message_id, channel));"
+            "INSERT INTO messages VALUES (1, 'entry', 'old', 'BTC', 'long',"
+            " 'bitunix', 1.0, NULL, NULL, '2026-12-01T00:00:00-08:00',"
+            " 'r', 'old body');"
+            "INSERT INTO deliveries VALUES (1, 1, 'discord', 'pending',"
+            " NULL, NULL);")
+        raw.commit()
+        raw.close()
+        c8 = db.connect(outbox8)
+        cols8 = [r[1] for r in c8.execute("PRAGMA table_info(deliveries)")]
+        check("migration adds claimed_at", "claimed_at" in cols8, True)
+        check("migration keeps pending row",
+              len(db.pending_deliveries(c8)), 1)
+        check("migration row claimable",
+              db.claim_delivery(c8, 1, 2000.0), True)
+
         # --- sync: --dest to a local dir ---
         dest = os.path.join(tmp, "journal-data")
         meta = sync_mod.sync(setups, outbox2, host="no-such-host",

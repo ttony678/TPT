@@ -46,7 +46,7 @@ The publishing and journal layer is a separate add-on on top of the trading core
 
 ### Setup files (source of truth for trades)
 
-One JSON file per trade. Active setups live in `data/setups/<venue>/`; finished ones move to `data/setups/<venue>/completed/` and are never deleted.
+One JSON file per trade. Active setups live in `data/setups/<venue>/`; finished ones move to `data/setups/<venue>/completed/` and are never deleted. State files (setup files, the handoff, run logs, sync metadata) are written atomically via `lib/atomic.py` (temp file, fsync, rename), so a crash mid-write leaves the previous file intact and readers never see torn JSON.
 
 A setup carries: `id`, `symbol`, `venue`, `direction` (long/short), `timeframe`, the entry (one of `line`, `limit_price`, `trigger_price`), `target` (TP), `stop` (SL, optional), `exit` (close-based exit, optional), `max_wait` (from the timeframe: 1W 2 months, 1D 2 weeks, 4H/1H/30m 2 days), `category` (`thesis` or `reps`), `review` (on closed setups only: direction right/wrong, exit too_tight/right/too_wide, optional note), and `images` (chart screenshots, filename only, sitting next to the setup file).
 
@@ -82,6 +82,7 @@ A SQLite database on the agent VM, two tables: `messages` (one row per publishab
 ### Watcher, digest, publishers, sync (the journal-side jobs)
 
 - **Watcher.** After each monitor run, reads `last-run.json` and inserts a row for each new entry or exit. Dedup by a UNIQUE constraint on (setup_id, kind) with INSERT OR IGNORE, so nothing is published twice and a re-run is safe. A --backfill mode inserts any missing rows from the setup files.
+- **Worker.** Sends pending deliveries every 5 minutes, claiming each one (pending to sending) in a single update before calling its publisher, so overlapping workers can never post the same delivery twice; a claim older than 10 minutes (a crashed worker) is recovered and resent. A failed delivery stays failed; retry is from chat.
 - **Digest.** At 20:00, inserts a holdings-and-waiting row when positions are open or setups are waiting. This is not the 20:01 heartbeat; the heartbeat stays in the monitor chat.
 - **Publishers.** Discord (per-channel webhook, one POST) and Telegram (a BotFather bot added to a channel or group as admin, one POST), behind one interface so a channel can be added or removed as a config change. Each reads the outbox, posts, and records delivery state. There is no Retry button anywhere; a failed delivery is retried from chat.
 - **Sync.** Copies the setup files, images, and an outbox mirror from the agent VM to the journal host. The journal shows a "synced at" time.
@@ -130,7 +131,7 @@ Then the monitor places the entry (market order with TP attached) and records th
 
 **Error handling.** On any checker error, unexpected API response, or state the script does not know how to handle, the script stops that setup: it leaves the file unchanged, records the error with a NEEDS AGENT marker in the log and the handoff, and continues with the other setups. One exception: a checker error on a line-limit run does not blind fill detection. With an order resting, the monitor still reads its status from the exchange (only the move is skipped, since it needs the line value); consecutive checker errors count on the setup (`checker_error_streak`, reset by a good checker run), report an ERROR item, and escalate to NEEDS AGENT at 3. A systemic error stops the whole run. The script never guesses, never places or cancels an order on ambiguous state, and never treats an error as a signal. The agent investigates what the script flags; that is the judgment part.
 
-**Handoff, log, dry-run.** Each run writes `data/state/last-run.json` (run time, report, heartbeat, errors, log path, setups changed, dry-run actions, venue status) and a run log at `data/state/run-<YYYY-MM-DD-HHMM>.log`. `monitor.py --dry-run` does everything except place, cancel, or modify any order and modify any setup file; instead it logs each action it WOULD take. Dry-run is how the system is verified without live orders. Two runs with the same setup files, bar data, and API responses produce identical outputs.
+**Handoff, log, dry-run.** Each run writes `data/state/last-run.json` (run time, report, heartbeat, errors, log path, setups changed, dry-run actions, venue status) and a run log at `data/state/run-<YYYY-MM-DD-HHMM>.log`, both atomically (temp file plus rename), so the watcher reading the handoff sees the old run or the new one, never a torn file. `monitor.py --dry-run` does everything except place, cancel, or modify any order and modify any setup file; instead it logs each action it WOULD take. Dry-run is how the system is verified without live orders. Two runs with the same setup files, bar data, and API responses produce identical outputs.
 
 **Heartbeat and silence.** Once a day, at the 20:01 PT run, the monitor emits a one-line heartbeat to the Trade Monitor chat even if that run would otherwise be silent: `Heartbeat: alive, N watching, M in trade`. Silence is a claim, not an absence: a quiet run asserts every dependency was reachable, every bar was fresh and complete, every setup was evaluated, and nothing changed. When nothing is watching, nothing is in trade, and nothing is wrong, the monitor stays silent. Any dependency unreachable or stale, any status change, any expiry, any order placed, filled, failed, or refused, any pairing refusal, and any open position always report. A truncated bar on a market holiday is expected (note it, do not trade it).
 
@@ -279,6 +280,8 @@ The roles the assistant plays, kept separate: the Trade Assistant chat writes se
 - `skill.md` — instructions for the LLM assistant that creates setups (setup schema, creation flow, safety rules). The human-readable spec lives in this README.
 - `execution/` — the deterministic execution engine and its tests.
   - `execution/monitor.py` — the monitor loop.
+  - `execution/place.py` — creation-time limit placement, under the run lock.
+  - `execution/deploy_pull.py` — deploy pull under the run lock.
   - `execution/tests/` — the unit tests.
   - `execution/crons/` — the schedule definitions (monitor every 30 min, decorate reminder, ssh-config guard).
   - `data/` — runtime state (gitignored except the example setups): local data, never checked in.
@@ -322,7 +325,8 @@ A friend who wants their own copy needs these, and nothing else:
 4. **Their LLM assistant of choice.** Grok, Muse, Claude, or another. It plays the same roles described above: setup writer, glue, triage. It does not need to be the same assistant as anyone else's; the setup file is the shared contract, and any assistant that can write the JSON and run the scripts can operate the system.
 5. **A scheduler.** Cron or the equivalent, running the monitor every 30 minutes and the digest at 20:00. The monitor is a script; the scheduler is what makes it a system.
 6. **Publishing channels, if they want them.** A Discord webhook URL and/or a Telegram bot token plus chat ID, stored as secrets on their VM. Optional; the journal and the monitor work without them.
-7. **The journal, if they want it.** Deploy the journal app on the VM, or another host, and configure their own domain (nginx + DNS on the journal host). Optional; the trading system works without it.
+7. **A deploy habit.** Updates are pulled with `execution/deploy_pull.py`, which takes the monitor run lock before `git pull --ff-only`, so a deploy can never land mid-run and create a mixed-version run; no lock, no pull.
+8. **The journal, if they want it.** Deploy the journal app on the VM, or another host, and configure their own domain (nginx + DNS on the journal host). Optional; the trading system works without it.
 
 What a mirror does not need: access to the user's VM, the user's exchange accounts, the user's setup files, or the user's journal host. Each copy is fully separate. No one's assistant can touch another person's money or setups, because the credentials and the state live on that person's own VM.
 

@@ -96,6 +96,7 @@ import health  # noqa: E402  (lib/health.py)
 import position as position_mgr  # noqa: E402  (lib/position.py; aliased: `position` is a payload)
 import report  # noqa: E402  (lib/report.py, the Reporter)
 import runlock  # noqa: E402  (lib/runlock.py, the run lock)
+import atomic  # noqa: E402  (lib/atomic.py, atomic state writes)
 from setup import PT, SetupError  # noqa: E402
 
 # --- Paths -----------------------------------------------------------------
@@ -610,15 +611,13 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
             % (len(ctx.exits), len(ctx.live), len(ctx.waiting), len(ctx.errors)))
     if report_text is None:
         ctx.log("Report: silent")
-    with open(log_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(ctx.log_lines) + "\n")
-    with open(os.path.join(hidden, "last-run.json"), "w", encoding="utf-8") as f:
-        json.dump(handoff, f, indent=2)
-        f.write("\n")
     wall = (dt.datetime.now(dt.timezone.utc) - run_start).total_seconds()
     ctx.log("Wall clock: %.1fs" % wall)
-    with open(log_path, "a", encoding="utf-8") as f:
-        f.write("Wall clock: %.1fs\n" % wall)
+    # Atomic writes: a concurrent reader (the outbox watcher) sees the
+    # old handoff or the new one, never torn JSON; a crash mid-write
+    # leaves the previous run's files intact.
+    atomic.atomic_write_text(log_path, "\n".join(ctx.log_lines) + "\n")
+    atomic.atomic_write_json(os.path.join(hidden, "last-run.json"), handoff)
     handoff["wall_clock_secs"] = round(wall, 1)
     return handoff
 
