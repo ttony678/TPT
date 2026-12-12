@@ -1,11 +1,13 @@
 """Checker runner (Dec 10, 2026, monitor split; pulled forward with
 Health, which probes the bar feed through it).
 
-Invoking a venue checker (custom.<venue>/bin/check_setup.py) as a
-subprocess and parsing its JSON, the per-run cache (the connectivity
-probe's output is reused by the setup loop), and the checker mock
-(testing only: canned output per setup id, carried on the run context).
-The checker is the source of truth for trigger/exit evaluation; nothing
+Invoking a setup's checker as a subprocess and parsing its JSON, the
+per-run cache (the connectivity probe's output is reused by the setup
+loop), and the checker mock (testing only: canned output per setup id,
+carried on the run context). Which checker runs is decided by the
+setup's Instrument (instrument_for), not by its venue string, so a
+venue hosting a second instrument class dispatches by instrument. The
+checker is the source of truth for trigger/exit evaluation; nothing
 here re-implements its math. Split out of bin/monitor.py.
 
 Importers alias it (`import checker as checker_runner`): `checker` is
@@ -20,29 +22,30 @@ import subprocess
 import instrument
 from setup import SetupError, load_setup, parse_iso
 
-# Checker paths come from the instrument (derived from lib/'s location,
-# the same live-layout paths as before); kept as names for callers.
-IBKR_CHECKER = instrument.CMEInstrument.checker_path()
-BITUNIX_CHECKER = instrument.CryptoInstrument.checker_path()
-
 TIMEFRAME_SECONDS = {
     "30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800,
 }
 
 
-def run_checker(venue, setup_path, anchor_check=False, checker_mock=None):
-    """Run the venue's checker as a subprocess and parse its JSON output.
-    Returns the parsed dict. Raises SetupError on a non-zero exit, empty
-    output, or unparseable output. The checker is the source of truth for
-    trigger/exit evaluation; this script does not re-implement its math.
-    When the run carries a checker mock (testing only; callers pass
-    ctx.checker_mock), returns the canned output for this setup id
-    instead."""
+def run_checker(setup_path, anchor_check=False, checker_mock=None):
+    """Run the setup's checker as a subprocess and parse its JSON output.
+    The checker script comes from the setup's Instrument
+    (instrument_for), never from the venue string. Returns the parsed
+    dict. Raises InstrumentError (fail closed, before any subprocess)
+    for a setup no instrument resolves for (unknown venue, unsupported
+    bar_source, non-CME IBKR symbol), and SetupError on a non-zero
+    exit, empty output, or unparseable output. The checker is the
+    source of truth for trigger/exit evaluation; this script does not
+    re-implement its math. When the run carries a checker mock
+    (testing only; callers pass ctx.checker_mock), returns the canned
+    output for this setup id instead; the instrument still resolves
+    first, so a mock cannot mask an unresolvable setup."""
+    # load_setup validates: a file that is not a JSON object raises
+    # SetupError (Item 1), never an AttributeError.
+    setup = load_setup(setup_path)
+    checker = type(instrument.instrument_for(setup)).checker_path()
     if checker_mock is not None:
-        # load_setup validates: a file that is not a JSON object
-        # raises SetupError (Item 1), never an AttributeError.
-        sid = load_setup(setup_path).get("id") or os.path.basename(
-            setup_path)[:-5]
+        sid = setup.get("id") or os.path.basename(setup_path)[:-5]
         # An anchor-check run looks up "<id>:anchor-check" first, then the
         # plain id (a mock may not distinguish the two runs).
         key = sid + ":anchor-check" if anchor_check else sid
@@ -59,7 +62,6 @@ def run_checker(venue, setup_path, anchor_check=False, checker_mock=None):
                                  % out.get("reason", "?"))
             return out
         # No canned output for this setup: fall through to the real checker.
-    checker = instrument.checker_for(venue)
     cmd = ["python3", checker]
     if anchor_check:
         cmd.append("--anchor-check")
@@ -86,13 +88,14 @@ def run_checker(venue, setup_path, anchor_check=False, checker_mock=None):
         raise SetupError("checker returned unparseable output: %s" % out[:200])
 
 
-def run_checker_cached(ctx, venue, setup_id):
+def run_checker_cached(ctx, setup_id):
     """Run the checker for a setup, reusing the connectivity probe result
-    when this run already computed it."""
+    when this run already computed it. The cache is keyed by setup
+    path, as before: same setup, same cached result within a run."""
     path = ctx.setup_paths[setup_id]
     if path in ctx.checker_cache:
         return ctx.checker_cache[path]
-    out = run_checker(venue, path,
+    out = run_checker(path,
                       checker_mock=getattr(ctx, "checker_mock", None))
     ctx.checker_cache[path] = out
     return out

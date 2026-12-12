@@ -140,8 +140,7 @@ class PlainLimitEntry(Entry):
         return placement.check_order_fill(
             ctx, setup, setup["order_id"], "limit",
             lambda: checker_out if checker_out is not None else
-            checker_runner.run_checker_cached(ctx, setup["venue"],
-                                              setup["id"]))
+            checker_runner.run_checker_cached(ctx, setup["id"]))
 
 
 class LineLimitEntry(Entry):
@@ -153,8 +152,8 @@ class LineLimitEntry(Entry):
         if checker_out is None:
             try:
                 checker_out = checker_runner.run_checker_cached(
-                    ctx, setup["venue"], setup["id"])
-            except SetupError as e:
+                    ctx, setup["id"])
+            except (SetupError, instrument.InstrumentError) as e:
                 # The checker runner raises on a checker failure
                 # (non-zero exit / error JSON); normalize it to the
                 # error dict so the handling below is the one path.

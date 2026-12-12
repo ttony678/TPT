@@ -112,7 +112,7 @@ def place_setup(path, now=None, dry_run=False, checker_mock=None,
     out["setup_id"] = sid
     out["status"] = setup.get("status")
     venue = setup.get("venue")
-    if venue not in instrument.INSTRUMENT_CLASSES:
+    if venue not in instrument.KNOWN_VENUES:
         return finish(2, "error", "unrecognized venue: %r" % (venue,))
     try:
         etype = store.entry_type(setup)
@@ -143,7 +143,7 @@ def place_setup(path, now=None, dry_run=False, checker_mock=None,
                   for v in ("ibkr", "bitunix")}
     ctx.in_trade_count[venue] = _count_in_trade(path)
     try:
-        checker_out = checker_runner.run_checker_cached(ctx, venue, sid)
+        checker_out = checker_runner.run_checker_cached(ctx, sid)
         if etype == "line_limit":
             if checker_out.get("status") == "error":
                 raise store.SetupError("checker error: %s"
