@@ -22,9 +22,7 @@ Run: python3 sync.py [--dry-run] [--dest DIR]
 """
 
 import argparse
-import json
 import os
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -37,6 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 from journal import lib
+from lib import atomic
 from outbox import config
 
 
@@ -102,8 +101,8 @@ def sync(setups_dir, outbox_db, host, data_dir, dry_run=False, dest=None,
     # 1b. Bitunix defaults, so the journal can resolve leverage/margin.
     if defaults_file and os.path.exists(defaults_file):
         if not dry_run:
-            shutil.copyfile(defaults_file,
-                            os.path.join(stage, "bitunix-defaults.json"))
+            atomic.atomic_copy_file(
+                defaults_file, os.path.join(stage, "bitunix-defaults.json"))
         print("copy %s -> %s" % (defaults_file, os.path.join(stage, "bitunix-defaults.json")))
     else:
         print("no defaults file, skipping")
@@ -116,7 +115,7 @@ def sync(setups_dir, outbox_db, host, data_dir, dry_run=False, dest=None,
         if not dry_run:
             backup_sqlite(outbox_db, tmp)
         if not dry_run:
-            shutil.copyfile(tmp, db_stage)
+            atomic.atomic_copy_file(tmp, db_stage)
         print("copy %s -> %s" % (tmp, db_stage))
         if tmp and not dry_run:
             os.unlink(tmp)
@@ -131,8 +130,8 @@ def sync(setups_dir, outbox_db, host, data_dir, dry_run=False, dest=None,
         "outbox": os.path.exists(outbox_db),
     }
     if not dry_run:
-        with open(meta_stage, "w") as f:
-            json.dump(meta, f, indent=2)
+        # No trailing newline: byte-identical to the direct write.
+        atomic.atomic_write_json(meta_stage, meta, trailing_newline=False)
     print("write %s" % meta_stage)
 
     # 4. In host mode, rsync the staged payload to the journal host

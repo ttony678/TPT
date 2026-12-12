@@ -8,6 +8,14 @@ already marked sent is never resent. A failed delivery stays failed
 (error recorded); retry is from chat, never automatic and never from a
 button in the app.
 
+Claim-before-send: each delivery is claimed (pending -> sending) in
+one UPDATE before its publisher is called, so two overlapping workers
+(a run stretched past its 5-minute schedule by a hung publisher POST,
+or a manual retry during a scheduled run) can never both send the
+same delivery; the loser skips it. A claim older than
+STALE_CLAIM_SECONDS (its worker crashed mid-send) is recovered to
+pending at the start of a run.
+
 The body is sent exactly as stored in the outbox. The worker never
 reformats it and never adds size or P&L.
 
@@ -18,20 +26,38 @@ Run: python3 worker.py [--dry-run] [--limit N]
 import argparse
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from journal import lib
 from outbox import config, db, publishers
 
+# How old a 'sending' claim must be before another worker may recover
+# and resend it. Must exceed the worst-case publisher send: both
+# publishers POST with a 30s socket timeout, so a single send is
+# bounded by a small multiple of 30s even across connect/read phases.
+# 600s is 20x that timeout and twice the worker's 5-minute schedule,
+# so a legitimately slow send is never stolen, while a crashed
+# worker's delivery is recovered within about 10-15 minutes.
+STALE_CLAIM_SECONDS = 600.0
 
-def run(outbox_db, dry_run=False, limit=None):
-    """Send pending deliveries. Returns (sent, failed) counts."""
+
+def run(outbox_db, dry_run=False, limit=None, now=None,
+        stale_after=STALE_CLAIM_SECONDS):
+    """Send pending deliveries. Returns (sent, failed) counts.
+    `now` (epoch seconds) and `stale_after` are testing seams."""
     conn = db.connect(outbox_db)
     pubs = publishers.configured_publishers()
     if not pubs:
         print("no publishers configured, nothing to send")
         return 0, 0
+    injected_now = now
+    now = time.time() if now is None else now
+    if not dry_run:
+        recovered = db.recover_stale_claims(conn, now, stale_after)
+        if recovered:
+            print("recovered %d stale claim(s)" % recovered)
     pending = db.pending_deliveries(conn)
     if limit is not None:
         pending = pending[:limit]
@@ -47,6 +73,14 @@ def run(outbox_db, dry_run=False, limit=None):
             print("WOULD SEND #%s via %s: %s" % (
                 row["id"], channel, body.splitlines()[0] if body else ""))
             sent += 1
+            continue
+        # Stamp the claim when it is taken, not at run start: a long
+        # run sending many deliveries must not make a fresh claim
+        # look stale to another worker.
+        claim_at = injected_now if injected_now is not None else time.time()
+        if not db.claim_delivery(conn, row["delivery_id"], claim_at):
+            print("SKIP delivery %s: claimed by another worker"
+                  % row["delivery_id"])
             continue
         try:
             pub.send(body)

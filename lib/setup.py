@@ -23,6 +23,8 @@ import math
 import os
 import re
 
+import atomic
+
 PT = dt.timezone(dt.timedelta(hours=-8), "PST")  # America/Los_Angeles, standard
 # Note: PT here is PST (UTC-8). Runs in Nov–Mar are PST; the skill's times are
 # stated in PT and the cron is anchored to America/Los_Angeles. For the
@@ -159,9 +161,7 @@ def save_setup(path, setup, dry_run):
     setup file)."""
     if dry_run:
         return
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(setup, f, indent=2)
-        f.write("\n")
+    atomic.atomic_write_json(path, setup)
 
 
 def move_to_completed(path, dry_run):

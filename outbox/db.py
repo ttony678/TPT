@@ -16,6 +16,11 @@ messages table carries a `reason` TEXT column, fixed at insert time, so
 the journal renders what was published without re-deriving it from the
 setup file. The design doc appendix should gain this column too.
 
+Claim-before-send: the worker claims a delivery (pending -> sending,
+claimed_at stamped) in one UPDATE before sending, so two overlapping
+workers can never both send the same delivery. A claim older than the
+worker's stale bound (a crashed worker) is recovered to pending.
+
 Dedup: a setup enters once and exits once, so (setup_id, kind) is unique
 for entry/exit rows (setup_id NOT NULL there). A digest has NULL setup_id
 and is deduped by the digest job checking for today's digest before insert.
@@ -48,6 +53,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
     status TEXT NOT NULL,
     sent_at TEXT,
     error TEXT,
+    claimed_at REAL,
     UNIQUE(message_id, channel)
 );
 
@@ -59,11 +65,19 @@ CHANNELS = ("discord", "telegram")
 
 
 def connect(path):
-    """Open the outbox DB, creating it and the schema if needed."""
+    """Open the outbox DB, creating it and the schema if needed.
+    Migrates a pre-claim DB in place (adds deliveries.claimed_at);
+    existing rows are unaffected."""
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    # Overlapping workers/watcher contend for the write lock; wait for
+    # it briefly instead of failing with "database is locked".
+    conn.execute("PRAGMA busy_timeout = 5000")
     conn.executescript(SCHEMA)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(deliveries)")]
+    if "claimed_at" not in cols:
+        conn.execute("ALTER TABLE deliveries ADD COLUMN claimed_at REAL")
     conn.commit()
     return conn
 
@@ -138,15 +152,44 @@ def pending_deliveries(conn):
     return [dict(r) for r in rows]
 
 
+def claim_delivery(conn, delivery_id, claimed_at):
+    """Claim one pending delivery for sending (pending -> sending) in
+    a single UPDATE. Returns True when this caller won the claim;
+    False when another worker already claimed, sent, or failed it.
+    Only the winner may send."""
+    cur = conn.execute(
+        "UPDATE deliveries SET status = 'sending', claimed_at = ? "
+        "WHERE id = ? AND status = 'pending'", (claimed_at, delivery_id))
+    conn.commit()
+    return cur.rowcount == 1
+
+
+def recover_stale_claims(conn, now, stale_after):
+    """Return deliveries stuck in 'sending' past the stale bound to
+    'pending' (their worker crashed after claiming). A claim with no
+    timestamp is treated as stale. Returns how many were recovered.
+    Fresh claims are never touched."""
+    cur = conn.execute(
+        "UPDATE deliveries SET status = 'pending', claimed_at = NULL "
+        "WHERE status = 'sending' "
+        "AND (claimed_at IS NULL OR claimed_at <= ?)",
+        (now - stale_after,))
+    conn.commit()
+    return cur.rowcount
+
+
 def mark_sent(conn, delivery_id, sent_at):
-    conn.execute("UPDATE deliveries SET status = 'sent', sent_at = ?, error = NULL "
-                 "WHERE id = ?", (sent_at, delivery_id))
+    conn.execute("UPDATE deliveries SET status = 'sent', sent_at = ?, "
+                 "error = NULL, claimed_at = NULL WHERE id = ?",
+                 (sent_at, delivery_id))
     conn.commit()
 
 
 def mark_failed(conn, delivery_id, error):
-    conn.execute("UPDATE deliveries SET status = 'failed', error = ? WHERE id = ?",
-                 (error, delivery_id))
+    # 'failed' is terminal (retry is from chat, never automatic), so
+    # a failed delivery is never claimable again.
+    conn.execute("UPDATE deliveries SET status = 'failed', error = ?, "
+                 "claimed_at = NULL WHERE id = ?", (error, delivery_id))
     conn.commit()
 
 
