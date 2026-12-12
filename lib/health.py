@@ -60,6 +60,27 @@ class VenueStatus:
         self.status = "ok"          # ok | paused | offline | expired | blind (internal)
         self.since = None           # datetime the venue was first observed down/blind
         self.detail = ""
+        # Timeframes whose bar feed probed stale (audit item 12).
+        # Empty for a non-blind venue and for a legacy/all-timeframe
+        # blind state; when non-empty, only setups on these
+        # timeframes are blocked by blindness.
+        self.stale_timeframes = set()
+
+    def blocks_timeframe(self, timeframe):
+        """True when this venue state blocks a setup on `timeframe`.
+
+        Offline/expired/paused block every setup. Blindness with a
+        known stale-timeframe set blocks only those timeframes, so a
+        stale 30m feed does not stop fresh 1h setups. Blindness with
+        no timeframe detail blocks all, preserving the old
+        all-or-nothing behavior for states that carry no probe
+        detail."""
+        if self.status == "ok":
+            return False
+        if self.status == "blind" and self.stale_timeframes:
+            return str(timeframe or "").strip().lower() \
+                in self.stale_timeframes
+        return True
 
     def label(self):
         """The status string for the health line (§4 Format 1): the enum
@@ -166,11 +187,14 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
                        venue_client=None, checker_mock=None):
     """Connectivity first (§4 run order). Returns {venue: VenueStatus}.
     (1) Bitunix signer responds. (2) IBKR GET /iserver/accounts returns the
-    account. (3) Bar feed fresh per class: the newest closed bar is no more
-    than one interval old, probed by running the checker on the first setup
-    of each venue (the checker is read-only; the probe result is cached and
-    reused in the setup loop). A venue with no setups has no bar feed to
-    check and is ok on bars. When ibkr_paused is True (the ignore-ibkr flag
+    account. (3) Bar feed fresh per timeframe: the newest closed bar is no
+    more than one interval old, probed by running the checker on one setup
+    per distinct timeframe present on each venue (the checker is read-only;
+    each probe result is cached and reused in the setup loop). A stale
+    timeframe marks the venue blind for that timeframe only
+    (`stale_timeframes`), so fresh timeframes still trade. A venue with no
+    active setups has no bar feed to check and is ok on bars. When
+    ibkr_paused is True (the ignore-ibkr flag
     file exists), IBKR is skipped entirely: no accounts call, no bar probe,
     status 'paused' (intentional, not a failure). A venue that cannot be
     reached is 'offline'; a venue that answers with a 401 (session expired)
@@ -211,45 +235,66 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
                 # HTTP error is 'offline'.
                 vs.status = classify_down_error(e)
                 vs.detail = str(e)[:200]
-        # Bar feed freshness (only if the API is reachable and setups exist).
-        # The probe file is the first setup that loads: a bad file (not
-        # a JSON object, Item 1) is skipped, not probed, so it cannot
-        # fail the freshness check for the whole venue.
+        # Bar feed freshness (only if the API is reachable and setups
+        # exist). Probe one setup per distinct timeframe present
+        # (audit item 12): probing only the first setup let a fresh
+        # 1h feed mask a stale 30m feed. Bad files (not a JSON
+        # object, Item 1) are skipped, not probed, so one cannot fail
+        # the freshness check for the whole venue. Cost is bounded at
+        # one checker probe per distinct timeframe per venue, and
+        # every probe result is cached for the setup loop.
         if vs.status == "ok":
             files = setup_files.get(venue) or []
-            first = None
+            probes = {}  # timeframe -> first loadable setup path
             for path in files:
                 try:
-                    store.load_setup(path)
+                    setup = store.load_setup(path)
                 except (OSError, ValueError, SetupError):
                     continue
-                first = path
-                break
-            if first is not None:
+                if setup.get("status") in store.TERMINAL_STATUSES:
+                    continue
+                timeframe = str(setup.get("timeframe") or "").strip().lower()
+                probes.setdefault(timeframe, path)
+            if checker_cache is None:
+                checker_cache = {}
+            stale_details = []
+            for timeframe, path in probes.items():
                 try:
-                    probe = checker_runner.run_checker(venue, first,
-                                        checker_mock=checker_mock)
-                    checker_cache[first] = probe
+                    probe = checker_runner.run_checker(
+                        venue, path, checker_mock=checker_mock)
+                    checker_cache[path] = probe
                     newest = checker_runner.newest_closed_bar(probe)
-                    if newest is not None:
-                        interval = checker_runner.interval_seconds_for(probe)
-                        # Age is measured from the bar's CLOSE (open + one
-                        # interval), not its open: a bar that opened 44 min
-                        # ago closed 14 min ago on a 30m grid, and is fresh.
-                        closed_at = newest + dt.timedelta(seconds=interval)
-                        age = (now - closed_at).total_seconds()
-                        if age > interval:
-                            vs.status = "blind"
-                            vs.detail = ("bar feed stale: newest closed bar "
-                                         "%s is %d min old"
-                                         % (newest.strftime("%H:%M UTC"),
-                                            int(age // 60)))
+                    if newest is None:
+                        continue
+                    interval = checker_runner.TIMEFRAME_SECONDS.get(
+                        timeframe,
+                        checker_runner.interval_seconds_for(probe))
+                    # Age is measured from the bar's CLOSE (open + one
+                    # interval), not its open: a bar that opened 44 min
+                    # ago closed 14 min ago on a 30m grid, and is fresh.
+                    closed_at = newest + dt.timedelta(seconds=interval)
+                    age = (now - closed_at).total_seconds()
+                    if age > interval:
+                        vs.stale_timeframes.add(timeframe)
+                        stale_details.append(
+                            "%s newest closed bar %s is %d min old"
+                            % (timeframe or "unknown timeframe",
+                               newest.strftime("%H:%M UTC"),
+                               int(age // 60)))
                 except SetupError as e:
-                    # A checker error on the probe is a per-setup error, not
-                    # a venue-down signal. Leave the venue ok; the setup loop
-                    # will flag the errored setup. Do not treat it as blind.
+                    # A checker error on a probe is a per-setup error,
+                    # not a venue-down signal. It does not mark that
+                    # timeframe blind; the setup loop will flag the
+                    # errored setup. Other timeframes still probe.
                     vs.detail += " (probe checker error on %s: %s)" % (
-                        os.path.basename(first), str(e)[:120])
+                        os.path.basename(path), str(e)[:120])
+            if vs.stale_timeframes:
+                vs.status = "blind"
+                detail = "bar feed stale: " + "; ".join(stale_details)
+                if "probe checker error" in vs.detail:
+                    detail += vs.detail[vs.detail.index(
+                        " (probe checker error"):]
+                vs.detail = detail
         # Carry the "since" time forward from the previous run; if newly
         # offline/expired/blind, the "since" time is this run's start time.
         # The carry-forward only matches the SAME internal status: an

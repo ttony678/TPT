@@ -25,6 +25,7 @@ import test_entry_refactor as ter  # noqa: E402
 monitor = load_monitor()
 import exit as exit_rules  # noqa: E402  (lib/exit.py)
 import position as position_mgr  # noqa: E402  (lib/position.py)
+import report  # noqa: E402  (lib/report.py)
 
 NOW = ter.utc(2026, 12, 9, 13, 0)
 
@@ -249,6 +250,92 @@ class PositionActsOnExitTests(unittest.TestCase):
             position_mgr.manage(ctx, s)
         self.assertIn("no position found", str(cm.exception))
         self.assertNotIn("position_id", s)
+
+
+class CloseOutcomeMarkerTests(unittest.TestCase):
+    """Audit item 11: the monitor EXIT marker is W/L/S by the sign
+    of the recorded (2-decimal) realized P&L; unknown realized P&L
+    carries no marker, matching the publisher's empty outcome
+    letter, and never renders as a loss."""
+
+    def _close(self, realized, **kw):
+        s = in_trade(**kw)
+        ctx = make_ctx(now=NOW, dry_run=False)
+        status = position_mgr.close(
+            ctx, s, "closed_other", kw.get("close_price", 47000.0), {},
+            realized=realized)
+        self.assertEqual(status, "closed_other")
+        return ctx, s
+
+    def test_scratch_win_loss_markers(self):
+        for realized, marker in ((0.0, "S"), (0.004, "S"), (-0.004, "S"),
+                                 (0.01, "W"), (12.34, "W"),
+                                 (-0.01, "L"), (-12.34, "L")):
+            with self.subTest(realized=realized):
+                ctx, s = self._close(realized)
+                self.assertEqual(ctx.exits[0]["wl"], marker)
+                self.assertEqual(s["realized_pnl"], round(realized, 2))
+                block = report.render_block(ctx.exits[0], "exit")
+                self.assertIn("closed (%s) —" % marker, block)
+                rendered = report.render_report(ctx)
+                self.assertIn("**EXIT:** BTC long (%s)" % marker, rendered)
+
+    def test_unknown_realized_has_no_marker(self):
+        ctx, s = self._close(None, entry_price=None, close_price=None)
+        self.assertEqual(ctx.exits[0]["wl"], "")
+        self.assertIsNone(s["realized_pnl"])
+        block = report.render_block(ctx.exits[0], "exit")
+        self.assertIn("**BTC long closed — Bitunix**", block)
+        self.assertNotIn("(L)", block)
+        rendered = report.render_report(ctx)
+        self.assertIn("**EXIT:** BTC long\n", rendered)
+        self.assertNotIn("BTC long (L)", rendered)
+
+
+class TpPriceReconciliationTests(unittest.TestCase):
+    """Audit item 15: a pending TP order is identified by a tight
+    relative tolerance, so representation noise still flags the
+    contradictory state while a genuinely different TP price does
+    not block reconciliation."""
+
+    def _reconcile(self, tp_price):
+        s = in_trade(target=0.767, symbol="XRPUSDT", size=64)
+        fb = FakeBroker(
+            positions=[],
+            pending=[{"tpPrice": tp_price}],
+            history=[{"positionId": "pos-1", "closePrice": "0.75",
+                      "realizedPNL": "-1.09"}])
+        ctx = ctx_for(s, fb, out_with(False))
+        return position_mgr.reconcile_bitunix_close(ctx, s, fb, {}), s, ctx
+
+    def test_exact_tp_price_still_pending_flags(self):
+        with self.assertRaises(position_mgr.SetupError) as cm:
+            self._reconcile("0.767")
+        self.assertIn("TP order is still pending", str(cm.exception))
+
+    def test_tp_price_representation_noise_still_flags(self):
+        for tp_price in ("0.7670000001", 0.7670000001):
+            with self.subTest(tp_price=tp_price):
+                with self.assertRaises(position_mgr.SetupError) as cm:
+                    self._reconcile(tp_price)
+                self.assertIn("TP order is still pending",
+                              str(cm.exception))
+        self.assertTrue(position_mgr.tp_price_matches("0.7670000001", 0.767))
+
+    def test_different_tp_price_does_not_block_reconciliation(self):
+        # One 0.0001 tick away is a genuinely different TP price:
+        # far outside the 1e-9 relative identity tolerance.
+        status, s, _ctx = self._reconcile("0.7671")
+        self.assertEqual(status, "closed_other")
+        self.assertEqual(s["close_price"], 0.75)
+        self.assertEqual(s["realized_pnl"], -1.09)
+        self.assertFalse(position_mgr.tp_price_matches("0.7671", 0.767))
+
+    def test_missing_tp_price_or_target_never_matches(self):
+        self.assertFalse(position_mgr.tp_price_matches(None, 0.767))
+        self.assertFalse(position_mgr.tp_price_matches("0.767", None))
+        status, _s, _ctx = self._reconcile(None)
+        self.assertEqual(status, "closed_other")
 
 
 if __name__ == "__main__":

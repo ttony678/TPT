@@ -25,6 +25,8 @@ Importers alias it (`import position as position_mgr`): `position` is
 the local name for a live position payload.
 """
 
+import math
+
 import checker as checker_runner  # lib/checker.py (aliased: `checker` is a path)
 import exit as exit_rules  # lib/exit.py (aliased: `exit` is a builtin)
 import placement  # lib/placement.py (partial-fill helpers for expire)
@@ -34,6 +36,29 @@ from report import fmt_num
 from setup import PT, SetupError
 
 CLOSE_LEVEL_TOL = 0.005  # 0.5% slippage tolerance for fill-vs-level matching
+# Identity tolerance for a pending TP order's price vs the setup target
+# (audit item 15). This is deliberately far tighter than the 0.5%
+# fill-classification tolerance: it absorbs decimal/binary
+# representation noise only (about 1e-9 relative), not a different
+# exchange tick or a genuinely different TP price.
+TP_PRICE_REL_TOL = 1e-9
+
+
+def tp_price_matches(tp_price, target):
+    """True when a pending TP order's price is the setup's target.
+
+    Missing values never match, as before. Present values compare
+    with TP_PRICE_REL_TOL so representation noise such as target
+    0.767 vs tpPrice "0.7670000001" still identifies the same TP,
+    while a genuinely different price (even one tick away on the
+    instruments traded here) does not. Unparseable present values
+    raise, preserving the previous fail-closed behavior: an
+    unreadable pending TP price is ambiguous state, not evidence
+    that reconciliation may proceed."""
+    if tp_price is None or target is None:
+        return False
+    return math.isclose(float(tp_price), float(target),
+                        rel_tol=TP_PRICE_REL_TOL, abs_tol=0.0)
 
 
 def classify_bitunix_close(setup, fill):
@@ -190,8 +215,7 @@ def reconcile_bitunix_close(ctx, setup, brk, checker_out):
     pending = brk.pending_tpsl(setup["symbol"])
     target = setup.get("target")
     tp_still_pending = any(
-        o.get("tpPrice") is not None and target is not None
-        and float(o.get("tpPrice")) == float(target)
+        tp_price_matches(o.get("tpPrice"), target)
         for o in pending)
     if tp_still_pending:
         raise SetupError(
@@ -319,7 +343,21 @@ def close(ctx, setup, new_status, close_price, checker_out,
                     realized = (float(close_price) - float(entry)) * float(qty)
                 else:
                     realized = (float(entry) - float(close_price)) * float(qty)
-    wl = "W" if (realized is not None and realized > 0) else "L"
+    # Classify on the recorded (2-decimal) realized P&L (audit item
+    # 11): positive is W, negative is L, and a result that rounds to
+    # exactly 0.00 is a scratch (S), including sub-half-cent results.
+    # Unknown realized P&L gets no marker, matching the publisher's
+    # empty outcome letter; it must never render as a loss.
+    realized_rounded = (round(realized, 2) + 0.0 if realized is not None
+                        else None)  # +0.0 normalizes -0.00 to 0.00
+    if realized_rounded is None:
+        wl = ""
+    elif realized_rounded > 0:
+        wl = "W"
+    elif realized_rounded < 0:
+        wl = "L"
+    else:
+        wl = "S"
     # Persist the closed fields in the setup dict (bug 4): the file is moved
     # to completed/ after this and the main loop saves the dict before
     # moving it, so the fields must be written here. Both venues, exactly
@@ -330,8 +368,7 @@ def close(ctx, setup, new_status, close_price, checker_out,
     # ("7212.00"), and the completed files carry a number.
     setup["close_price"] = (float(close_price) if close_price is not None
                             else None)
-    setup["realized_pnl"] = (round(realized, 2) if realized is not None
-                             else None)
+    setup["realized_pnl"] = realized_rounded
     setup["closed_at"] = ctx.now.astimezone(PT).isoformat()
     if reason is None:
         if new_status == "closed_tp":
@@ -347,8 +384,8 @@ def close(ctx, setup, new_status, close_price, checker_out,
             reason = ("Position closed at %s (not the TP or the exit)"
                       % fmt_num(close_price))
     setup["close_reason"] = reason
-    report.collect_exit(ctx, setup, close_price, realized, wl, checker_out,
-                        new_status)
+    report.collect_exit(ctx, setup, close_price, realized_rounded, wl,
+                        checker_out, new_status)
     # No event line: the closed block carries Entry / Close / Realized.
     # The main-chat one-liner is kept.
     ctx.main_notes.append("%s closed (%s)" % (sid, new_status))

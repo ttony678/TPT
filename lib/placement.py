@@ -67,6 +67,36 @@ def _created_before(other_created, other_id, own_created, own_id):
     return str(other_id or "") < str(own_id or "")
 
 
+def count_in_trade_transition(ctx, setup):
+    """Count one setup's transition into `in_trade` against the venue
+    cap, exactly once for this run (audit item 10).
+
+    The monitor baselines `ctx.in_trade_count` from setup files that
+    were already `in_trade` at run start, so a setup still carrying
+    that status is already counted and must not be counted again.
+    Watching/trigger-retry setups are not in the baseline; when one
+    becomes in-trade during the run, this increments the count. The
+    per-run set also makes repeated transition reports for the same
+    setup harmless (for example, fill detection followed by the
+    move_limit filled-order backstop). Returns True when this call
+    performed the increment."""
+    if setup.get("status") == "in_trade":
+        return False
+    counted = getattr(ctx, "cap_counted_setup_ids", None)
+    if counted is None:
+        counted = set()
+        try:
+            ctx.cap_counted_setup_ids = counted
+        except Exception:
+            counted = set()
+    key = (setup.get("venue"), setup.get("id") or id(setup))
+    if key in counted:
+        return False
+    counted.add(key)
+    ctx.in_trade_count[setup["venue"]] += 1
+    return True
+
+
 def _record_placed_claim(ctx, setup):
     """Record this run's placement claim on (venue, symbol, direction,
     size, id), so a duplicate setup processed later in the same run
@@ -444,7 +474,7 @@ def detect_fill(ctx, setup, oid, checker_out, label):
                       read_in_dry_run=True)
     fill = setup.get("entry_price")
     store.set_exit_watermark(setup, checker_out)
-    ctx.in_trade_count[venue] += 1
+    count_in_trade_transition(ctx, setup)
     # No event line: the fill renders as a LIVE block on this run
     # (added by the main loop from the status change). The main-chat
     # one-liner is kept.
@@ -691,6 +721,11 @@ def place(ctx, setup, checker_out, price=None):
     guard_status, current = run_entry_guards(
         ctx, setup, checker_out, check_market_close=market)
     if guard_status is not None:
+        if guard_status == "in_trade":
+            # Idempotency found this setup's existing order/position.
+            # It was watching at run start, so it was not in the cap
+            # baseline; count its slot now (audit item 10).
+            count_in_trade_transition(ctx, setup)
         return PlacementResult(False, guard_status, current=current)
     etype = store.entry_type(setup)
     brk = broker_for_setup(ctx, setup)
@@ -802,6 +837,10 @@ def move_limit(ctx, setup, price):
     #    order means place from scratch, with no cancel.
     state = old_order_state(ctx, setup, oid) if oid else "gone"
     if state == "filled":
+        # The order filled after fill detection (or this backstop was
+        # reached directly): the setup was watching at run start and
+        # was not in the cap baseline, so count it now (item 10).
+        count_in_trade_transition(ctx, setup)
         return PlacementResult(False, "in_trade")
     # 2. Account state BEFORE touching the live order.
     brk.ensure_account(ctx, setup)
@@ -824,6 +863,7 @@ def move_limit(ctx, setup, price):
                     "refusing to move the line limit (NEEDS AGENT)" % oid)
             remainder = float(size) - filled
             if remainder <= 0:
+                count_in_trade_transition(ctx, setup)
                 return PlacementResult(False, "in_trade")
             qty = remainder
             setup["filled_qty"] = filled

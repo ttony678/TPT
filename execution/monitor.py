@@ -175,6 +175,10 @@ class RunContext:
         self.dry_run_actions = []   # actions the script WOULD take (dry-run)
         self.log_lines = []         # run log lines
         self.in_trade_count = {"ibkr": 0, "bitunix": 0}
+        # Setup ids already counted as transitions into in_trade this
+        # run (audit item 10); baseline in-trade setups are counted by
+        # the pre-pass and are not added here.
+        self.cap_counted_setup_ids = set()
         self.checker_cache = {}     # setup path -> checker output (probe reuse)
         self.watching_count = 0
         self.in_trade_total = 0
@@ -472,25 +476,35 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
     # (status + "since" time); the detail stays in the run log. A paused
     # venue shows "paused" in the health line (intentional, not a failure).
     for venue, path in all_paths:
-        # Skip a venue that is down or blind: never treat "cannot fetch" as
-        # a close, a trigger, or a no-trigger (§4 run order). A paused
-        # venue is skipped silently (its positions are the user's, not the
-        # report's). An offline/expired/blind venue's IN-TRADE setups are still
-        # listed as LIVE (unverified) — the position exists, it just
-        # cannot be verified this run (Bug 3, Nov 26). Watching setups
-        # on a down/blind venue stay omitted (they are not positions).
+        # Skip a setup whose venue/timeframe is down or blind: never
+        # treat "cannot fetch" as a close, a trigger, or a no-trigger
+        # (§4 run order). Blindness is per timeframe (audit item 12):
+        # a stale 30m feed blocks 30m setups only, while fresh 1h
+        # setups on the same venue still process. Offline/expired/
+        # paused block the whole venue. A paused venue is skipped
+        # silently (its positions are the user's, not the report's).
+        # A blocked venue/timeframe's IN-TRADE setups are still listed
+        # as LIVE (unverified) — the position exists, it just cannot
+        # be verified this run (Bug 3, Nov 26). Blocked watching
+        # setups stay omitted (they are not positions).
         vs = ctx.venues.get(venue)
         if vs is not None and vs.status != "ok":
-            if vs.status in ("offline", "expired", "blind"):
-                try:
-                    _st = store.load_setup(path)
-                except (OSError, ValueError, SetupError):
-                    _st = {}
-                if _st.get("status") == "in_trade":
+            try:
+                _st = store.load_setup(path)
+            except (OSError, ValueError, SetupError):
+                _st = {}
+            if vs.blocks_timeframe(_st.get("timeframe")):
+                if vs.status in ("offline", "expired", "blind") \
+                        and _st.get("status") == "in_trade":
                     report.collect_unverified_live(ctx, _st, venue, path)
-            ctx.log("%s: skipped (venue %s %s)"
-                    % (os.path.basename(path), venue, vs.status))
-            continue
+                if vs.status == "blind" and vs.stale_timeframes:
+                    ctx.log("%s: skipped (venue %s blind; stale timeframe %s)"
+                            % (os.path.basename(path), venue,
+                               _st.get("timeframe") or "unknown"))
+                else:
+                    ctx.log("%s: skipped (venue %s %s)"
+                            % (os.path.basename(path), venue, vs.status))
+                continue
         try:
             setup = store.load_setup(path)
         except (OSError, ValueError, SetupError) as e:
