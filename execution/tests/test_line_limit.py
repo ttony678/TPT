@@ -16,8 +16,8 @@ only on a new bar: a 4h line adjusts at most once per 4h bar (every
 
 Checker (Bitunix check_setup.py):
   - reports `no_trigger` with `line_limit_price` (the ray value at
-    the current bar's open, rounded to 4 decimals) and still evaluates
-    the exit.
+    the current bar's open, rounded magnitude-aware: 4 decimals
+    at/above $0.01, more below it) and still evaluates the exit.
   - anchor_check verifies the `line_limit` line's anchors, same as a
     line trigger's. The 1d line rule does NOT apply (it is about
     close-based triggers being noise; a line-limit has no close
@@ -276,6 +276,49 @@ class TestCheckerLineLimit(unittest.TestCase):
                          "setup has both line and limit_price; never both")
 
 
+class TestMagnitudeAwareRounding(unittest.TestCase):
+    """Audit item 8: line-limit price rounding must keep precision on
+    sub-cent coins without changing any price at/above $0.01."""
+
+    def subcent_setup(self, price):
+        setup = line_limit_setup(symbol="SHIBUSDT",
+                                 chart_feed="BITUNIX:SHIBUSDT",
+                                 target=0.0003,
+                                 exit={"price": 0.0001, "timeframe": "1d"})
+        setup["line_limit"]["anchor1"] = {
+            "price": price, "time_utc": "2026-12-09 00:00"}
+        setup["line_limit"]["anchor2"] = {
+            "price": price, "time_utc": "2026-12-09 04:00"}
+        return setup
+
+    def test_subcent_line_value_keeps_precision(self):
+        # 0.00015 rounded to 4 decimals was 0.0002 (a 33% error) and
+        # anything below 0.00005 collapsed to 0.0. The flat sub-cent
+        # line now reports its actual value.
+        for price in (0.00015, 0.000123, 0.00005, 0.0000123):
+            out = run_checker(self.subcent_setup(price), std_patches())
+            self.assertEqual(out["status"], "no_trigger")
+            self.assertEqual(out.get("line_limit_price"), price)
+            self.assertGreater(out["line_limit_price"], 0)
+
+    def test_at_or_above_one_cent_rounds_exactly_as_before(self):
+        # The hard constraint: no behavior change at/above $0.01.
+        # These pin the historical round(value, 4) output.
+        round_price = BITUNIX.instrument.round_price
+        for value in (0.01, 0.78324, 0.78326, 0.123456, 1.23456,
+                      47000.123456, 47000.0):
+            self.assertEqual(round_price(value, 4), round(value, 4))
+
+    def test_rounding_rule_by_magnitude(self):
+        price_decimals = BITUNIX.instrument.price_decimals
+        self.assertEqual(price_decimals(47000.0, 4), 4)
+        self.assertEqual(price_decimals(0.01, 4), 4)
+        self.assertEqual(price_decimals(0.009, 4), 7)
+        self.assertEqual(price_decimals(0.00015, 4), 8)
+        self.assertEqual(price_decimals(0.000123, 4), 8)
+        self.assertEqual(price_decimals(0.00005, 4), 9)
+
+
 class TestCheckerLineLimitAnchorCheck(unittest.TestCase):
     def anchor_bars(self):
         # Bars whose OHLC matches the anchors to the cent: anchor1
@@ -298,6 +341,40 @@ class TestCheckerLineLimitAnchorCheck(unittest.TestCase):
         }
         out = run_checker(setup, patches, anchor_check=True)
         self.assertEqual(out["status"], "anchor_ok")
+
+    def test_anchor_check_subcent_correct_and_wrong(self):
+        # Audit item 8: sub-cent anchors. The old round-to-2-decimals
+        # comparison turned every sub-cent value into 0.0, so ANY
+        # anchor false-matched. A correct anchor still verifies; a
+        # wrong one (0.00016 against a 0.00015 bar) now refuses.
+        bars = [
+            {"open_utc": utc(2026, 12, 9, 4, 0), "open": 0.00015,
+             "high": 0.00015, "low": 0.00015, "close": 0.00015},
+            {"open_utc": utc(2026, 12, 9, 0, 0), "open": 0.00014,
+             "high": 0.00014, "low": 0.00014, "close": 0.00014},
+        ]
+        patches = {
+            "fetch_bars": lambda s, tf, src="spot", limit=10,
+            end_time_s=None: bars,
+            "last_price_for_source": lambda s, src: 0.0002,
+        }
+
+        def subcent(anchor2_price):
+            setup = line_limit_setup(symbol="SHIBUSDT",
+                                     chart_feed="BITUNIX:SHIBUSDT",
+                                     target=0.0003,
+                                     exit={"price": 0.0001,
+                                           "timeframe": "1d"})
+            setup["line_limit"]["anchor1"] = {
+                "price": 0.00014, "time_utc": "2026-12-09 00:00"}
+            setup["line_limit"]["anchor2"] = {
+                "price": anchor2_price, "time_utc": "2026-12-09 04:00"}
+            return setup
+
+        out = run_checker(subcent(0.00015), patches, anchor_check=True)
+        self.assertEqual(out["status"], "anchor_ok")
+        out = run_checker(subcent(0.00016), patches, anchor_check=True)
+        self.assertEqual(out["status"], "anchor_refused")
 
     def test_anchor_check_refuses_mismatched_anchor(self):
         setup = line_limit_setup()

@@ -26,6 +26,7 @@ import test_entry_refactor as ter  # noqa: E402  (shared setup/checker builders)
 
 monitor = load_monitor()
 import entry  # noqa: E402  (Dec 10 Entry abstraction; lib/ on sys.path via monitor)
+import exit as exit_rules  # noqa: E402  (lib/exit.py)
 import placement  # noqa: E402  (lib/placement.py)
 import setup as store  # noqa: E402  (lib/setup.py)
 
@@ -74,23 +75,35 @@ class PlaceTests(unittest.TestCase):
         self.assertIn("place_market", fb.names())
 
     def test_plain_limit_records_order_and_bracket_tp(self):
+        # Audit item 7: the bracket stop id is recorded exactly like
+        # the TP id, so evaluate_legs can find a filled stop leg.
         s = ter.limit_setup(venue="ibkr", symbol="MES", limit_price=7180.0,
-                            target=7400.0)
-        fb = FakeBroker("ibkr", place_result=("e-1", "tp-1"))
+                            target=7400.0, stop=7000.0)
+        fb = FakeBroker("ibkr", place_result=("e-1", "tp-1", "sl-1"))
         ctx = ctx_with(fb, setup=s)
         res = placement.place(ctx, s, ter.checker_out("no_trigger", 7200.0),
                               price=7180.0)
         self.assertTrue(res.placed)
         self.assertEqual(res.status, "watching")
-        self.assertEqual((s["order_id"], s["tp_order_id"]), ("e-1", "tp-1"))
+        self.assertEqual((s["order_id"], s["tp_order_id"],
+                          s["stop_order_id"]), ("e-1", "tp-1", "sl-1"))
+        self.assertEqual(res.stop_order_id, "sl-1")
         self.assertEqual(res.price, 7180.0)
+        # End to end: the recorded stop id is the one evaluate_legs
+        # reads, and a filled stop leg now closes the setup.
+        fb.order_details = {
+            "tp-1": {"status": "Submitted"},
+            "sl-1": {"status": "Filled", "average_price": "6995.0"}}
+        leg = exit_rules.evaluate_legs(ctx, s, fb)
+        self.assertEqual((leg.leg, leg.status, leg.price, leg.level),
+                         ("sl", "closed_other", "6995.0", 7000.0))
         self.assertIn("btc-long-limit limit order placed @ 7180.0",
                       ctx.main_notes)
         self.assertIn(("place_limit", "btc-long-limit", 7180.0, None), fb.calls)
 
     def test_line_limit_records_price_never_tp(self):
         s = ter.ll_setup()
-        fb = FakeBroker(place_result=("ll-1", "tp-ignored"))
+        fb = FakeBroker(place_result=("ll-1", "tp-ignored", "sl-ignored"))
         ctx = ctx_with(fb, setup=s)
         res = placement.place(
             ctx, s, ter.checker_out("no_trigger", 47500.0,
@@ -99,6 +112,7 @@ class PlaceTests(unittest.TestCase):
         self.assertEqual(s["order_id"], "ll-1")
         self.assertEqual(s["line_limit_price"], 47000.0)
         self.assertNotIn("tp_order_id", s)
+        self.assertNotIn("stop_order_id", s)
         self.assertIn("btc-long-ll line-limit order placed @ 47000.0",
                       ctx.main_notes)
 
@@ -643,7 +657,54 @@ class FillTests(unittest.TestCase):
         r = placement.PlacementResult(True, "watching", "o", None, 1.5, 2.0)
         self.assertEqual(r.as_dict(), {
             "placed": True, "status": "watching", "order_id": "o",
-            "tp_order_id": None, "price": 1.5, "current": 2.0})
+            "tp_order_id": None, "stop_order_id": None,
+            "price": 1.5, "current": 2.0})
+
+
+class NonPositiveLimitPriceTests(unittest.TestCase):
+    """Audit item 8: a non-positive limit price is refused with
+    SetupError (NEEDS AGENT) and no order is placed, on every limit
+    path: first placement, the line-limit move (the resting order is
+    left untouched, never cancelled), and the plain-limit re-place."""
+
+    def test_place_refuses_zero_and_negative(self):
+        for bad in (0.0, -0.0001):
+            s = ter.ll_setup()
+            fb = FakeBroker(place_result="ll-1")
+            ctx = ctx_with(fb, setup=s)
+            with self.assertRaises(store.SetupError) as cm:
+                placement.place(
+                    ctx, s, ter.checker_out("no_trigger", 47500.0,
+                                            line_limit_price=bad),
+                    price=bad)
+            self.assertIn("non-positive", str(cm.exception))
+            self.assertNotIn("place_limit", fb.names())
+            self.assertNotIn("order_id", s)
+            self.assertNotIn("line_limit_price", s)
+
+    def test_move_refuses_and_leaves_resting_order(self):
+        s = ter.ll_setup(order_id="ll-1", line_limit_price=0.0002)
+        fb = FakeBroker(place_result="ll-2")
+        ctx = ctx_with(fb, setup=s)
+        with self.assertRaises(store.SetupError) as cm:
+            placement.move_limit(ctx, s, 0.0)
+        self.assertIn("non-positive", str(cm.exception))
+        # The resting order is untouched: no cancel, no re-place, the
+        # recorded order id and price are unchanged.
+        self.assertEqual(fb.names(), [])
+        self.assertEqual((s["order_id"], s["line_limit_price"]),
+                         ("ll-1", 0.0002))
+
+    def test_replace_refuses_stored_non_positive(self):
+        s = ter.limit_setup(limit_price=0.0)
+        fb = FakeBroker(place_result="o-2")
+        ctx = ctx_with(fb, setup=s)
+        with self.assertRaises(store.SetupError) as cm:
+            placement.replace_limit(
+                ctx, s, ter.checker_out("no_trigger", 47500.0))
+        self.assertIn("non-positive", str(cm.exception))
+        self.assertNotIn("place_limit", fb.names())
+        self.assertNotIn("order_id", s)
 
 
 class BadSetupFileTest(unittest.TestCase):

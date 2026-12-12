@@ -268,8 +268,8 @@ class FakeBroker:
             raise RuntimeError(self.place_error)
         if ctx.dry_run:
             ctx.would(setup["id"], "place %s (fake broker)" % name)
-            return ("dry-run-entry", "dry-run-tp") if self.venue == "ibkr" \
-                else "dry-run-order"
+            return ("dry-run-entry", "dry-run-tp", "dry-run-stop") \
+                if self.venue == "ibkr" else "dry-run-order"
         return self.place_result
 
     def place_market(self, ctx, setup):

@@ -477,22 +477,65 @@ class IBKRBrokerTest(unittest.TestCase):
         })
 
     def test_place_market_and_limit_brackets(self):
+        # Audit item 7: the stop child id is captured from the POST
+        # response exactly like the TP child id.
         gw = self._conid_gw([{"order_id": "e1", "orderType": "MKT"},
                              {"order_id": "t1", "orderType": "LMT",
+                              "parentId": "mes-long-e1"},
+                             {"order_id": "s1", "orderType": "STP",
                               "parentId": "mes-long-e1"}])
         ctx = make_ctx(dry_run=False)
         b = ibkr_broker(gw)
-        self.assertEqual(b.place_market(ctx, ib_setup()), ("e1", "t1"))
+        self.assertEqual(b.place_market(ctx, ib_setup()), ("e1", "t1", "s1"))
         orders = gw.posts()[-1][2]["orders"]
         self.assertEqual([o["orderType"] for o in orders], ["MKT", "LMT", "STP"])
         self.assertEqual(orders[0]["tif"], "DAY")
         with self.assertRaises(TypeError):
             b.place_limit(ctx, ib_setup())
         gw.responses["/orders"] = [{"order_id": "e2", "orderType": "LMT"}]
-        b.place_limit(ctx, ib_setup(), 5990)
+        self.assertEqual(b.place_limit(ctx, ib_setup(), 5990),
+                         ("e2", None, None))
         entry = gw.posts()[-1][2]["orders"][0]
         self.assertEqual((entry["orderType"], entry["price"], entry["tif"]),
                          ("LMT", 5990, "GTC"))
+
+    def test_bracket_reread_fallback_captures_stop(self):
+        # Audit item 7: when the POST response carries no entry id,
+        # the account-orders re-read identifies BOTH bracket children
+        # by parentId (the read spells them Limit/Stop).
+        gw = FakeGateway({
+            "/iserver/account/orders": {"orders": [
+                {"orderId": 101, "conid": 555, "orderType": "Market",
+                 "side": "BUY", "status": "Submitted"},
+                {"orderId": 102, "conid": 555, "orderType": "Limit",
+                 "side": "SELL", "status": "Submitted", "parentId": 101},
+                {"orderId": 103, "conid": 555, "orderType": "Stop",
+                 "side": "SELL", "status": "Submitted", "parentId": 101},
+            ]},
+            "/iserver/accounts": ACCOUNTS,
+            "secdef/search": [{"symbol": "MES", "conid": 1, "sections": [
+                {"secType": "FUT", "exchange": "CME",
+                 "months": "DEC26;MAR27"}]}],
+            "secdef/info": [{"conid": 555, "multiplier": "5"}],
+            "/orders": [],
+            "order/status": {"status": "Cancelled"},
+        })
+        b = ibkr_broker(gw)
+        self.assertEqual(b.place_market(make_ctx(dry_run=False), ib_setup()),
+                         ("101", "102", "103"))
+
+    def test_bracket_without_stop_returns_none_stop(self):
+        # Audit item 7: a bracket with no stop declared posts no STP
+        # child and returns stop None (nothing breaks downstream).
+        gw = self._conid_gw([{"order_id": "e1", "orderType": "MKT"},
+                             {"order_id": "t1", "orderType": "LMT",
+                              "parentId": "mes-long-e1"}])
+        b = ibkr_broker(gw)
+        self.assertEqual(
+            b.place_market(make_ctx(dry_run=False), ib_setup(stop="none")),
+            ("e1", "t1", None))
+        orders = gw.posts()[-1][2]["orders"]
+        self.assertEqual([o["orderType"] for o in orders], ["MKT", "LMT"])
 
     def test_cancel_close_and_cancel_tpsl(self):
         gw = self._conid_gw({"order_id": "c9"})
@@ -501,10 +544,14 @@ class IBKRBrokerTest(unittest.TestCase):
         self.assertTrue(b.cancel_order(ctx, ib_setup(), "o1", "test"))
         self.assertIn(("DELETE", "/iserver/account/DU123/order/o1", None),
                       gw.calls)
-        b.cancel_tpsl(ctx, ib_setup())  # no tp_order_id: no-op
+        b.cancel_tpsl(ctx, ib_setup())  # no leg ids: no-op
         self.assertEqual(len([c for c in gw.calls if c[0] == "DELETE"]), 1)
-        b.cancel_tpsl(ctx, ib_setup(tp_order_id="tp7"))
+        # Both bracket children are cancelled (audit item 7: the stop
+        # id is recorded now, so it is not left resting past a close).
+        b.cancel_tpsl(ctx, ib_setup(tp_order_id="tp7", stop_order_id="sl7"))
         self.assertIn(("DELETE", "/iserver/account/DU123/order/tp7", None),
+                      gw.calls)
+        self.assertIn(("DELETE", "/iserver/account/DU123/order/sl7", None),
                       gw.calls)
         self.assertEqual(b.close_market(ctx, ib_setup(), None, None), "c9")
         order = gw.posts()[-1][2]["orders"][0]
@@ -515,7 +562,7 @@ class IBKRBrokerTest(unittest.TestCase):
         ctx = make_ctx(dry_run=True)
         b = ibkr_broker(gw)
         self.assertEqual(b.place_market(ctx, ib_setup()),
-                         ("dry-run-entry", "dry-run-tp"))
+                         ("dry-run-entry", "dry-run-tp", "dry-run-stop"))
         self.assertIsNone(b.cancel_order(ctx, ib_setup(), "o1", "x"))
         self.assertEqual(gw.posts(), [])
 

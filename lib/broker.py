@@ -109,6 +109,11 @@ class Broker:
         self.instrument = instrument
 
     # --- Orders ---
+    # Placement return shape: Bitunix returns the entry order id (its
+    # TP/SL ride on that order); IBKR returns (entry_order_id,
+    # tp_order_id, stop_order_id) because its bracket legs are separate
+    # child orders. Placement.split_entry_result normalizes both to the
+    # 3-tuple callers unpack.
     def place_market(self, ctx, setup):
         raise NotImplementedError
 
@@ -294,6 +299,7 @@ class BitunixBroker(Broker):
         TP/SL attached via tpPrice/slPrice. `qty` overrides the setup size
         (a line-limit move re-places the unfilled remainder only; Item 3);
         None means the full setup size."""
+        self.ops.require_positive_limit_price(price)
         symbol = setup["symbol"]
         direction = self.ops.direction_of(setup)
         q = setup.get("size") if qty is None else qty
@@ -590,14 +596,18 @@ class IBKRBroker(Broker):
 
     def _reread_bracket(self, conid, entry_order_type, entry_side):
         """Re-read live orders and match the bracket just placed (bug 3
-        fallback). Returns (entry_order_id, tp_order_id) or (None, None)."""
+        fallback). Returns (entry_order_id, tp_order_id, stop_order_id)
+        or (None, None, None). The account-orders read spells the child
+        types "Limit"/"Stop" (the POST used "LMT"/"STP"); both
+        spellings are accepted, identified by parentId = the entry id,
+        exactly as the TP child always was."""
         try:
             d = self.gateway("GET", "/iserver/account/orders")
         except RuntimeError:
-            return None, None
+            return None, None, None
         orders = d.get("orders") if isinstance(d, dict) else None
         if not isinstance(orders, list):
-            return None, None
+            return None, None, None
         want_type = "Market" if entry_order_type == "MKT" else "Limit"
         live = [o for o in orders
                 if isinstance(o, dict)
@@ -607,23 +617,32 @@ class IBKRBroker(Broker):
                 and (o.get("status") or "") not in ("Inactive", "Cancelled",
                                                     "Canceled")]
         if not live:
-            return None, None
+            return None, None, None
         entry = max(live, key=lambda o: o.get("orderId") or 0)
         entry_id = entry.get("orderId")
         tp_id = None
+        stop_id = None
         for o in orders:
-            if (isinstance(o, dict) and o.get("parentId") == entry_id
-                    and (o.get("orderType") or "") == "Limit"):
+            if not isinstance(o, dict) or o.get("parentId") != entry_id:
+                continue
+            otype = o.get("orderType") or ""
+            if otype in ("Limit", "LMT") and tp_id is None:
                 tp_id = o.get("orderId")
-                break
+            elif otype in ("Stop", "STP") and stop_id is None:
+                stop_id = o.get("orderId")
         return (str(entry_id) if entry_id is not None else None,
-                str(tp_id) if tp_id is not None else None)
+                str(tp_id) if tp_id is not None else None,
+                str(stop_id) if stop_id is not None else None)
 
     # --- orders ---
     def place_bracket(self, ctx, setup, entry_order_type, entry_price):
         """Bracket entry (§6): one POST of [entry, TP, stop]. Entry MKT DAY
         or LMT GTC at entry_price; TP LMT GTC and stop STP GTC as children
-        (parentId = entry cOID). Returns (entry_order_id, tp_order_id)."""
+        (parentId = entry cOID). Returns (entry_order_id, tp_order_id,
+        stop_order_id); a leg the setup does not declare (or the
+        response does not carry) comes back None."""
+        if entry_order_type == "LMT":
+            self.ops.require_positive_limit_price(entry_price)
         self._refuse_if_paused(ctx, "place a bracket")
         ops = self.ops
         symbol = setup["symbol"]
@@ -655,39 +674,46 @@ class IBKRBroker(Broker):
                    setup.get("target"), stop, conid, coid))
         if ctx.dry_run:
             ctx.would(setup["id"], desc)
-            return ("dry-run-entry", "dry-run-tp")
+            return ("dry-run-entry", "dry-run-tp", "dry-run-stop")
         resp = self.post_with_reply(
             "/iserver/account/%s/orders" % self.account_id(ctx),
             {"orders": orders})
-        entry_id, tp_id = None, None
+        entry_id, tp_id, stop_id = None, None, None
         if isinstance(resp, list):
             for o in resp:
+                if not isinstance(o, dict):
+                    continue
                 oid = o.get("order_id") or o.get("orderId")
                 if o.get("orderType") == entry_order_type and entry_id is None:
                     entry_id = oid
                 if o.get("orderType") == "LMT" and o.get("parentId") == coid:
                     tp_id = oid
+                if o.get("orderType") in ("STP", "Stop") \
+                        and o.get("parentId") == coid:
+                    stop_id = oid
         elif isinstance(resp, dict):
             entry_id = resp.get("order_id") or resp.get("orderId")
         if not entry_id:
-            entry_id, tp_id = self._reread_bracket(conid, entry_order_type,
-                                                    entry_side)
+            entry_id, tp_id, stop_id = self._reread_bracket(
+                conid, entry_order_type, entry_side)
         if not entry_id:
             raise RuntimeError("bracket POST returned no entry order id: %s"
                                % json.dumps(resp)[:300])
-        return (str(entry_id), str(tp_id) if tp_id else None)
+        return (str(entry_id), str(tp_id) if tp_id else None,
+                str(stop_id) if stop_id else None)
 
     def place_market(self, ctx, setup):
         """Market entry: a bracket with a MKT entry. Returns
-        (entry_order_id, tp_order_id) (the TP is a separate bracket
-        child on IBKR)."""
+        (entry_order_id, tp_order_id, stop_order_id) (the TP and stop
+        are separate bracket children on IBKR)."""
         return self.place_bracket(ctx, setup, "MKT", None)
 
     def place_limit(self, ctx, setup, price, qty=None):
         """Limit entry at `price` (REQUIRED): a bracket with a LMT entry.
-        Returns (entry_order_id, tp_order_id). `qty` is not supported
-        (the line-limit replacement that sizes a re-place is Bitunix
-        only); a non-None qty is refused."""
+        Returns (entry_order_id, tp_order_id, stop_order_id). `qty` is
+        not supported (the line-limit replacement that sizes a re-place
+        is Bitunix only); a non-None qty is refused."""
+        self.ops.require_positive_limit_price(price)
         if qty is not None:
             raise self.ops.SetupError(
                 "IBKR place_limit does not take an explicit qty "
@@ -744,12 +770,16 @@ class IBKRBroker(Broker):
         return True
 
     def cancel_tpsl(self, ctx, setup):
-        """Cancel the TP bracket child before a market close. No-op without
-        a tp_order_id."""
+        """Cancel the TP and stop bracket children before a market close
+        (audit item 7: the stop id is recorded now, so it is cancelled
+        too instead of being left resting past the close). No-op
+        without either id."""
         tp_id = setup.get("tp_order_id")
-        if not tp_id:
-            return
-        self.cancel_order(ctx, setup, tp_id, "TP cancel on exit")
+        if tp_id:
+            self.cancel_order(ctx, setup, tp_id, "TP cancel on exit")
+        stop_id = setup.get("stop_order_id")
+        if stop_id:
+            self.cancel_order(ctx, setup, stop_id, "stop cancel on exit")
 
     # --- fills ---
     def read_close_fill(self, ctx, setup, close_order_id, attempts=3):
