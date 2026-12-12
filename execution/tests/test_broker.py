@@ -36,7 +36,13 @@ def bx_setup(**kw):
     s = {"id": "btc-long-line", "venue": "bitunix", "symbol": "BTCUSDT",
          "direction": "long", "timeframe": "4h", "status": "watching",
          "target": 50000, "stop": 46000, "size": 0.02,
-         "line": {"timeframe": "4h"},
+         "category": "reps", "created": "2026-12-09T10:00:00-08:00",
+         "line": {"kind": "ray", "scale": "log",
+                  "anchor1": {"price": 47000.0,
+                              "time_utc": "2026-12-09 00:00"},
+                  "anchor2": {"price": 47000.0,
+                              "time_utc": "2026-12-09 04:00"},
+                  "log_slope_per_bar": 0.0},
          "exit": {"price": 46000, "timeframe": "1d"}}
     s.update(kw)
     return s
@@ -45,7 +51,8 @@ def bx_setup(**kw):
 def ib_setup(**kw):
     s = {"id": "mes-long", "venue": "ibkr", "symbol": "MES",
          "direction": "long", "timeframe": "30m", "status": "watching",
-         "target": 6100, "stop": 5950, "size": 1, "trigger_price": 6000}
+         "target": 6100, "stop": 5950, "size": 1, "trigger_price": 6000,
+         "category": "reps", "created": "2026-12-09T10:00:00-08:00"}
     s.update(kw)
     return s
 

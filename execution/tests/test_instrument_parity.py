@@ -311,7 +311,8 @@ class TestCheckerSubprocess(unittest.TestCase):
     def test_bitunix_checker_subprocess_json(self):
         code, out = self._run("bitunix", {
             "id": "sub-b", "symbol": "BTCUSDT", "venue": "bitunix",
-            "target": 1, "timeframe": "2h", "trigger_price": 1})
+            "target": 1, "timeframe": "2h", "trigger_price": 1,
+            "direction": "long"})
         self.assertEqual(code, 1)
         self.assertEqual(out["status"], "error")
         self.assertIn("trigger timeframe 2h not supported", out["reason"])
@@ -326,7 +327,8 @@ class TestCheckerSubprocess(unittest.TestCase):
     def test_ibkr_checker_subprocess_json(self):
         code, out = self._run("ibkr", {
             "id": "sub-i", "symbol": "MES", "venue": "ibkr", "target": 1,
-            "line": line(1.0, "2026-12-08 14:00"), "limit_price": 2})
+            "line": line(1.0, "2026-12-08 14:00"), "limit_price": 2,
+            "direction": "long"})
         self.assertEqual(code, 1)
         self.assertEqual(out["status"], "error")
         self.assertIn("never both", out["reason"])

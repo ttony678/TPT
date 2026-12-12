@@ -68,7 +68,7 @@ def write_setup(directory, sid, timeframe, **kw):
         "direction": "long", "timeframe": timeframe,
         "status": "watching", "target": 99000.0, "stop": "none",
         "exit": None, "size": 0.01, "size_unit": "BTC",
-        "created": "2026-12-10T09:00:00-08:00", "max_wait": "2 days",
+        "created": "2026-12-10T09:00:00-08:00", "max_wait": "2 days", "category": "reps",
         "trigger_price": 95000.0,
     }
     setup.update(kw)

@@ -40,9 +40,13 @@ def run_checker(setup_path, anchor_check=False, checker_mock=None):
     (testing only; callers pass ctx.checker_mock), returns the canned
     output for this setup id instead; the instrument still resolves
     first, so a mock cannot mask an unresolvable setup."""
-    # load_setup validates: a file that is not a JSON object raises
-    # SetupError (Item 1), never an AttributeError.
-    setup = load_setup(setup_path)
+    # Resolve the instrument from the raw file: full schema
+    # validation is load_setup's job on the trading path (the
+    # monitor loop and place.py validate before processing), and
+    # the checker subprocess validates direction/symbol/target
+    # itself. A file that is not a JSON object still raises
+    # SetupError here (Item 1), never an AttributeError.
+    setup = load_setup(setup_path, validate=False)
     checker = type(instrument.instrument_for(setup)).checker_path()
     if checker_mock is not None:
         sid = setup.get("id") or os.path.basename(setup_path)[:-5]

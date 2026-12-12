@@ -672,6 +672,31 @@ def err(reason, **extra):
     sys.exit(1)
 
 
+def _reject_json_constant(name):
+    raise ValueError("invalid JSON constant %s in setup file" % name)
+
+
+def load_setup_file(path):
+    """Load a setup file, rejecting NaN/Infinity literals at parse
+    (audit item 6). Raises ValueError on bad JSON or a non-object."""
+    with open(path, "r", encoding="utf-8") as f:
+        setup = json.load(f, parse_constant=_reject_json_constant)
+    if not isinstance(setup, dict):
+        raise ValueError("setup file is not a JSON object")
+    return setup
+
+
+def checked_direction(setup):
+    """The setup direction, lowercase; anything not long/short is an
+    error, never a default side (audit item 6). Returns None when
+    invalid, for callers that report via err()."""
+    direction = setup.get("direction")
+    if isinstance(direction, str) \
+            and direction.lower() in ("long", "short"):
+        return direction.lower()
+    return None
+
+
 def extract_anchors(line_cfg):
     """Anchor dict from a line config: anchor1/anchor2 keys, or an
     `anchors` dict/list. Returns {name: anchor}."""
@@ -697,8 +722,13 @@ def anchor_check(setup):
     timeframe, which may differ from the trigger timeframe. Each
     anchor result carries a `line` label ("entry" or "exit"). Prints
     the result JSON; exit 0 on ok, 1 on refusal."""
-    symbol = setup["symbol"]
+    symbol = setup.get("symbol")
     setup_id = setup.get("id")
+    if not isinstance(symbol, str) or not symbol:
+        out = {"status": "anchor_refused", "setup": setup_id,
+               "reason": "symbol is required, got %r" % (symbol,)}
+        print(json.dumps(out))
+        return 1
     bad = validate_category_review(setup)
     if bad is not None:
         out = {"status": "anchor_refused", "setup": setup_id,
@@ -921,16 +951,33 @@ def main():
     if args and args[0] == "--anchor-check":
         if len(args) != 2:
             err("usage: check_setup.py --anchor-check <setup.json>")
-        with open(args[1], "r", encoding="utf-8") as f:
-            setup = json.load(f)
+        try:
+            setup = load_setup_file(args[1])
+        except (OSError, ValueError) as e:
+            err("setup file unreadable: %s" % e)
         sys.exit(anchor_check(setup))
     if len(args) != 1:
         err("usage: check_setup.py <setup.json> [--anchor-check <setup.json>]")
-    with open(args[0], "r", encoding="utf-8") as f:
-        setup = json.load(f)
-    symbol = setup["symbol"]
-    direction = (setup.get("direction") or "long").lower()
-    target = setup["target"]
+    try:
+        setup = load_setup_file(args[0])
+    except (OSError, ValueError) as e:
+        err("setup file unreadable: %s" % e)
+    symbol = setup.get("symbol")
+    if not isinstance(symbol, str) or not symbol:
+        err("symbol is required, got %r" % (symbol,),
+            setup=setup.get("id"))
+    direction = checked_direction(setup)
+    if direction is None:
+        err("direction must be long|short, got %r"
+            % (setup.get("direction"),), setup=setup.get("id"))
+    # Missing target key is normal no-TP, not a crash (audit item 6).
+    target = setup.get("target")
+    if target is not None and (
+            not isinstance(target, (int, float))
+            or isinstance(target, bool)
+            or not math.isfinite(target) or target <= 0):
+        err("target must be a finite positive number, got %r"
+            % (target,), setup=setup.get("id"))
 
     bad = validate_category_review(setup)
     if bad is not None:

@@ -168,7 +168,7 @@ class TestLineWaitErrorGuard(unittest.TestCase):
             "target": None, "exit": None, "stop": "none",
             "size": 0.017, "size_unit": "BTC",
             "created": "2026-11-28T10:07:52-08:00",
-            "max_wait": "2 days",
+            "max_wait": "2 days", "category": "reps",
         }
         with open(os.path.join(bitunix_dir, "btc-short-test.json"),
                   "w", encoding="utf-8") as f:

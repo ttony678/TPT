@@ -96,7 +96,7 @@ def thesis_exit_too_tight(direction, exit_price, invalidation_level):
     names (an FVG top, a large-bodied-bar open, a wick-rejection
     cluster); it never invents a level from a formula. Returns True
     when the exit is tighter than the invalidation."""
-    direction = (direction or "long").lower()
+    direction = store.checked_direction(direction)
     if direction == "long":
         return float(exit_price) > float(invalidation_level)
     return float(exit_price) < float(invalidation_level)
@@ -769,10 +769,17 @@ def collect_unverified_live(ctx, st, venue, path):
     """Record an unverified LIVE entry for an in-trade setup on a venue
     that is offline / expired / blind this run (Bug 3, Nov 26): the
     position exists, it just cannot be verified. `st` is the setup dict
-    as read from `path`."""
+    as read from `path` (raw: it may fail validation, e.g. an invalid
+    direction; rendering must not crash or invent a side)."""
+    raw_direction = st.get("direction")
+    try:
+        exit_line = exit_text(st)
+    except store.SetupError:
+        exit_line = None
     ctx.live.append({
         "ticker": store.ticker_for(st),
-        "direction": (st.get("direction") or "long").upper(),
+        "direction": raw_direction.upper()
+        if isinstance(raw_direction, str) and raw_direction else "?",
         "venue": venue_label(venue),
         "setup_id": st.get("id") or os.path.basename(path)[:-5],
         "entry": st.get("entry_price"),
@@ -780,7 +787,7 @@ def collect_unverified_live(ctx, st, venue, path):
         "sl": store.stop_of(st),
         "unrealized": None, "unrealized_unit":
             realized_unit(venue),
-        "exit": exit_text(st),
+        "exit": exit_line,
         "now_price": None, "report_bar": None,
         "unverified": True,
         # The position's actual leverage/margin mode (the user

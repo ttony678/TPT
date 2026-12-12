@@ -139,12 +139,17 @@ def edit_setup(path, sets, unsets, now=None, dry_run=False,
 def _edit_setup_locked(path, sets, unsets, now, dry_run, venue_mock,
                        brokers, out, finish):
     """The edit itself. Runs only with the run lock held."""
+    # Load unvalidated: this CLI is the repair path for a file that
+    # fails schema validation (audit item 6). The edited result must
+    # validate before anything is saved or executed (below), so an
+    # invalid file can be fixed here but never traded or worsened.
     try:
-        setup = store.load_setup(path)
+        setup = store.load_setup(path, validate=False)
     except (OSError, ValueError, store.SetupError) as e:
         return finish(2, "error", "setup file unreadable: %s" % str(e)[:300])
     sid = setup.get("id") or os.path.basename(path)[:-5]
     setup["id"] = sid
+    pre_errors = store.validate_setup(setup)
     out["setup_id"] = sid
     out["status"] = setup.get("status")
     if setup.get("venue") not in instrument.KNOWN_VENUES:
@@ -162,8 +167,17 @@ def _edit_setup_locked(path, sets, unsets, now, dry_run, venue_mock,
 
     # Repair an existing write-ahead record first, and persist the
     # repair before validating the new edit: a refused edit must
-    # never lose a completed repair.
-    if setup.get("pending_op") is not None and not dry_run:
+    # never lose a completed repair. An invalid setup is not
+    # repaired (no venue execution on a file that fails validation,
+    # matching the monitor, which flags it and never trades it);
+    # fixing the file here unblocks repair on the next run/edit.
+    if pre_errors and setup.get("pending_op") is not None:
+        out["notes"].append(
+            "setup fails validation (%s); pending_op repair deferred "
+            "until the file is fixed"
+            % "; ".join(e["field"] for e in pre_errors))
+    if setup.get("pending_op") is not None and not dry_run \
+            and not pre_errors:
         try:
             override = edit_ops.repair_pending_op(ctx, setup)
         except (store.SetupError, RuntimeError, OSError) as e:
@@ -187,6 +201,25 @@ def _edit_setup_locked(path, sets, unsets, now, dry_run, venue_mock,
         return finish(1, "refused", str(e), ctx)
     out["changes"] = changes
     roots = {c["field"].split(".")[0] for c in changes}
+    # The edited result must pass schema validation (audit item 6):
+    # an edit may repair an invalid file, never leave one invalid
+    # or make a valid one invalid. Terminal decoration (review,
+    # images, note on a closed setup) is exempt: the record is
+    # history, nothing trades on it, and legacy closed files may
+    # predate required fields.
+    post_errors = store.validate_setup(new_setup)
+    terminal_decoration = (
+        setup.get("status") in store.TERMINAL_STATUSES
+        and roots <= edit_ops.TERMINAL_EDITABLE_FIELDS)
+    if post_errors and not terminal_decoration:
+        out["pending_op"] = setup.get("pending_op")
+        return finish(
+            1, "refused",
+            "edited setup would be invalid: %s; edit not applied"
+            % "; ".join("%s: %s" % (e["field"], e["error"])
+                        for e in post_errors), ctx)
+    if pre_errors and not post_errors:
+        out["notes"].append("edit repaired an invalid setup file")
     status = setup.get("status")
     venue = setup.get("venue")
     tpsl_changed = bool(roots & {"target", "stop"}) and (

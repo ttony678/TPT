@@ -98,7 +98,9 @@ def _count_in_trade(setup_path):
         if not name.endswith(".json"):
             continue
         try:
-            if store.load_setup(os.path.join(d, name)).get("status") \
+            # Cap baseline state scan: read raw, as the monitor does.
+            if store.load_setup(os.path.join(d, name),
+                                validate=False).get("status") \
                     == "in_trade":
                 n += 1
         except (OSError, ValueError, store.SetupError):
