@@ -136,7 +136,7 @@ class Broker:
     def positions(self, symbol=None):
         raise NotImplementedError
 
-    def find_position_for_entry(self, setup):
+    def find_position_for_entry(self, setup, qty=None):
         raise NotImplementedError
 
     def order_detail(self, order_id):
@@ -222,12 +222,14 @@ class BitunixBroker(Broker):
         return []
 
     # --- position matching ---
-    def position_matches(self, setup, p):
+    def position_matches(self, setup, p, qty=None):
         """True if position p matches this setup (side + qty). Fail
         closed on a missing/blank side (audit item 14): Bitunix
         pending-position rows carry `side` in normal operation, and
         matching on qty alone could attribute a position across
-        directions in hedge mode."""
+        directions in hedge mode. `qty` overrides the setup size (a
+        partial fill's position is smaller than the setup size; Batch
+        A item 5)."""
         if not isinstance(p, dict):
             return False
         direction = self.ops.direction_of(setup)
@@ -235,7 +237,7 @@ class BitunixBroker(Broker):
         pside = str(p.get("side") or "").upper()
         if pside != want_side:
             return False
-        size = setup.get("size")
+        size = setup.get("size") if qty is None else qty
         if size is not None and p.get("qty") is not None:
             try:
                 if abs(float(p["qty"]) - float(size)) > 1e-9:
@@ -244,16 +246,17 @@ class BitunixBroker(Broker):
                 return False
         return True
 
-    def find_position_for_entry(self, setup):
+    def find_position_for_entry(self, setup, qty=None):
         """The position an entry order just opened: pending positions for
         the symbol matched by side + qty (never positions[0]). None if zero
         or more than one match (ambiguous: do not guess) or the read
-        fails."""
+        fails. `qty` overrides the setup size for a partial fill."""
         try:
             positions = self.positions(setup["symbol"])
         except RuntimeError:
             return None
-        matches = [p for p in positions if self.position_matches(setup, p)]
+        matches = [p for p in positions
+                   if self.position_matches(setup, p, qty=qty)]
         if len(matches) == 1:
             return matches[0]
         return None
@@ -376,10 +379,29 @@ class BitunixBroker(Broker):
         return True
 
     def cancel_tpsl(self, ctx, setup):
-        """Cancel the pending TP/SL orders on an exit (a safety net: the TP
-        is bound to the position). Rows carry the id in `id` (the pending
-        list has no `orderId` field; `orderId` is kept as a fallback)."""
+        """Cancel the pending TP/SL orders bound to THIS setup's
+        position on an exit (a safety net: the TP is bound to the
+        position). Scoped by positionId, mirroring the edit path's
+        reconcile_tpsl (Batch A item 1): rows for other positions
+        (the opposite hedge leg) and unattributed rows (no
+        positionId) are never touched, because a symbol-wide cancel
+        strips the hedge leg's TP/stop and leaves it naked. Without
+        a recorded position_id the rows cannot be attributed, so
+        refuse (NEEDS AGENT) instead of cancelling symbol-wide.
+        Rows carry the id in `id` (the pending list has no `orderId`
+        field; `orderId` is kept as a fallback)."""
+        pid = setup.get("position_id")
+        if not pid:
+            raise self.ops.SetupError(
+                "cannot cancel TP/SL for %s: no position_id recorded; "
+                "refusing a symbol-wide cancel that could strip the "
+                "opposite hedge leg (NEEDS AGENT)" % setup.get("id"))
         for o in self.pending_tpsl(setup["symbol"]):
+            if not isinstance(o, dict) or not o:
+                continue
+            row_pid = o.get("positionId")
+            if row_pid is None or str(row_pid) != str(pid):
+                continue
             oid = o.get("id") or o.get("orderId")
             if oid:
                 self.cancel_tpsl_order(ctx, setup, oid)
@@ -579,7 +601,7 @@ class IBKRBroker(Broker):
         pos = Position.from_ibkr_ledger(led, symbol)
         return [pos] if pos.unrealized else []
 
-    def find_position_for_entry(self, setup):
+    def find_position_for_entry(self, setup, qty=None):
         """IBKR fills are read from the entry order status, not a position
         row (the ledger is venue-wide and cannot be attributed to a setup),
         so there is no position to match: always None."""

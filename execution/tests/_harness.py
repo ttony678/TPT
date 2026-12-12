@@ -301,17 +301,17 @@ class FakeBroker:
         return [Position.from_bitunix(p) if self.venue == "bitunix" else p
                 for p in self.positions_list]
 
-    def position_matches(self, setup, p):
+    def position_matches(self, setup, p, qty=None):
         return self._broker.BitunixBroker.position_matches(
             self._broker.BitunixBroker(self._store, signer=lambda *a, **k: {}),
-            setup, p)
+            setup, p, qty=qty)
 
-    def find_position_for_entry(self, setup):
+    def find_position_for_entry(self, setup, qty=None):
         self.calls.append(("find_position_for_entry", setup.get("id")))
         if self.venue != "bitunix":
             return None
         matches = [p for p in self.positions(setup.get("symbol"))
-                   if self.position_matches(setup, p)]
+                   if self.position_matches(setup, p, qty=qty)]
         return matches[0] if len(matches) == 1 else None
 
     def order_detail(self, order_id):

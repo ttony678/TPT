@@ -414,6 +414,17 @@ def ll_setup_file(**overrides):
     return setup
 
 
+def short_ll_setup_file(**overrides):
+    """A short BTC line-limit setup file dict (flat line 47000,
+    target below, exit above). Batch A: the short side had no
+    line-limit coverage in this file at all."""
+    setup = ll_setup_file(id="btc-short-ll", direction="short",
+                          target=44000,
+                          exit={"price": 48000, "timeframe": "1d"})
+    setup.update(overrides)
+    return setup
+
+
 def ll_checker_out(line_limit_price=47000.0, now_price=48000.0):
     return {"status": "no_trigger", "line_limit_price": line_limit_price,
             "now_price": now_price, "close": now_price,
@@ -705,6 +716,122 @@ class MonitorLineLimitTest(unittest.TestCase):
         self.assertNotIn(("btc-long-ll", "watching", "expired"), changed)
         self.assertTrue(os.path.exists(os.path.join(
             self.bitunix_dir, "btc-long-ll.json")))
+
+    # --- Short line-limit (Batch A: first short coverage here) ---
+
+    def test_short_placement_at_line_value(self):
+        self.write_setup(short_ll_setup_file())
+        self.checker_mock = {
+            "btc-short-ll": ll_checker_out(47000.0, 46000.0),
+            "btc-short-ll:anchor-check": {"status": "anchor_ok"},
+        }
+        self.venue_mock = dict(VENUE_ACCOUNT)
+        handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
+        actions = [a["action"] for a in handoff["dry_run_actions"]]
+        placed = [a for a in actions if a.startswith("place limit order")]
+        self.assertEqual(len(placed), 1)
+        self.assertIn("SELL 0.02 BTCUSDT", placed[0])
+        self.assertIn("@ 47000.0 GTC", placed[0])
+        report = handoff["report"] or ""
+        self.assertIn("**WAIT:** BTC short @47000", report)
+        self.assertIn("Limit: 47000", report)
+        self.assertIn("Exit: 1d close above 48000", report)
+
+    def test_short_move_when_line_moves(self):
+        # Bar roll: the line fell to 46900, the resting short limit
+        # moves down with it (cancel + re-place).
+        self.write_setup(short_ll_setup_file(order_id="ord-1",
+                                             line_limit_price=47000.0))
+        self.checker_mock = {
+            "btc-short-ll": ll_checker_out(46900.0, 46000.0),
+        }
+        self.venue_mock = dict(VENUE_ACCOUNT)
+        self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
+            "code": 0, "data": {"status": "NEW_", "qty": "0.02",
+                                "tradeQty": "0"}}
+        handoff = self.run_monitor(utc(2026, 12, 9, 18, 31))
+        actions = [a["action"] for a in handoff["dry_run_actions"]]
+        cancels = [a for a in actions if a.startswith("cancel order")]
+        self.assertEqual(len(cancels), 1)
+        self.assertIn("ord-1", cancels[0])
+        self.assertIn("re-place at 46900.0", cancels[0])
+        placed = [a for a in actions if a.startswith("place limit order")]
+        self.assertEqual(len(placed), 1)
+        self.assertIn("SELL 0.02 BTCUSDT", placed[0])
+        self.assertIn("@ 46900.0 GTC", placed[0])
+        report = handoff["report"] or ""
+        self.assertIn("**WAIT:** BTC short @46900", report)
+
+    def test_short_partial_fill_moves_remainder_only(self):
+        # Half filled (0.01 of 0.02), line moved: the re-place is
+        # the 0.01 remainder, never the full size again.
+        self.write_setup(short_ll_setup_file(order_id="ord-1",
+                                             line_limit_price=47000.0))
+        self.checker_mock = {
+            "btc-short-ll": ll_checker_out(46900.0, 46000.0),
+        }
+        self.venue_mock = dict(VENUE_ACCOUNT)
+        self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
+            "code": 0, "data": {"status": "PART_FILLED", "qty": "0.02",
+                                "tradeQty": "0.01"}}
+        handoff = self.run_monitor(utc(2026, 12, 9, 18, 31))
+        actions = [a["action"] for a in handoff["dry_run_actions"]]
+        placed = [a for a in actions if a.startswith("place limit order")]
+        self.assertEqual(len(placed), 1)
+        self.assertIn("SELL 0.01 BTCUSDT", placed[0])
+        self.assertIn("@ 46900.0 GTC", placed[0])
+
+    def test_short_move_past_target_closes(self):
+        # The line fell through the 44000 target: a fill at the new
+        # line value would already be past the TP, so the resting
+        # order is cancelled and the setup closes past-target.
+        self.write_setup(short_ll_setup_file(order_id="ord-1",
+                                             line_limit_price=47000.0))
+        self.checker_mock = {
+            "btc-short-ll": ll_checker_out(43900.0, 44500.0),
+        }
+        self.venue_mock = dict(VENUE_ACCOUNT)
+        self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
+            "code": 0, "data": {"status": "NEW_", "qty": "0.02",
+                                "tradeQty": "0"}}
+        handoff = self.run_monitor(utc(2026, 12, 9, 18, 31))
+        actions = [a["action"] for a in handoff["dry_run_actions"]]
+        cancels = [a for a in actions if a.startswith("cancel order")]
+        self.assertEqual(len(cancels), 1)
+        self.assertIn("ord-1", cancels[0])
+        self.assertEqual([a for a in actions
+                          if a.startswith("place limit order")], [])
+        report = handoff["report"] or ""
+        self.assertIn("**SKIP:** BTC short", report)
+        self.assertIn("Reason: TP exceeded", report)
+        changed = [(c["setup_id"], c["old_status"], c["new_status"])
+                   for c in handoff["setups_changed"]]
+        self.assertIn(("btc-short-ll", "watching", "closed_past_target"),
+                      changed)
+
+    def test_short_expiry_cancels_open_limit(self):
+        self.write_setup(short_ll_setup_file(
+            order_id="ord-1", line_limit_price=47000.0,
+            created="2026-12-06T10:00:00-08:00"))
+        self.checker_mock = {
+            "btc-short-ll": ll_checker_out(47000.0, 46000.0),
+        }
+        self.venue_mock = dict(VENUE_ACCOUNT)
+        self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
+            "code": 0, "data": {"status": "NEW_", "qty": "0.02",
+                                "tradeQty": "0"}}
+        handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
+        actions = [a["action"] for a in handoff["dry_run_actions"]]
+        cancels = [a for a in actions if a.startswith("cancel order")]
+        self.assertEqual(len(cancels), 1)
+        self.assertIn("ord-1", cancels[0])
+        self.assertIn("max_wait expiry", cancels[0])
+        report = handoff["report"] or ""
+        self.assertIn("**SKIP:** BTC short", report)
+        self.assertIn("Reason: Expired", report)
+        changed = [(c["setup_id"], c["old_status"], c["new_status"])
+                   for c in handoff["setups_changed"]]
+        self.assertIn(("btc-short-ll", "watching", "expired"), changed)
 
     def test_placement_guard_past_target(self):
         # Now price already at/beyond the target: close as

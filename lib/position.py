@@ -287,6 +287,10 @@ def evaluate_exit_bitunix(ctx, setup, checker_out, position):
         raise SetupError(str(incomplete))
     if exit_rules.evaluate_exit(ctx, setup, checker_out, position).hit:
         brk = ctx.broker_for(setup)
+        # Record the position identity the exit cancel scopes by
+        # (Batch A item 1) when adoption has not already.
+        if not setup.get("position_id") and position.get("positionId"):
+            setup["position_id"] = str(position["positionId"])
         brk.cancel_tpsl(ctx, setup)
         qty = position.get("qty") or setup.get("size")
         close_oid = brk.close_market(ctx, setup, position.get("positionId"), qty)
@@ -397,9 +401,19 @@ def expire(ctx, setup):
     setup: cancel a resting limit or line-limit order through the
     Broker, record the SKIP ("Expired"), and return "expired" (the
     orchestrator archives the setup). An in_trade position past max_wait
-    does not auto-close; max_wait ends the watch. A PARTIAL position
-    (Item 4) is never silently archived: when the resting order is
-    partially filled, the remainder is cancelled so it cannot fill
+    does not auto-close; max_wait ends the watch.
+
+    Fill detection comes first (Batch A item 3): expiry runs before
+    the Entry watch, so an order that filled just before max_wait
+    would otherwise be cancel-verified against a FILLED status every
+    run and wedge in watching with an open unmanaged position. A
+    filled order transitions to in_trade (fill recorded, exit
+    watermark seeded) through the shared fill detection; a
+    cancelled order with a partial fill does the same for the
+    filled part (item 5).
+
+    A PARTIAL position (Item 4) is never silently archived: when the
+    resting order is partially filled, the remainder is cancelled so it cannot fill
     further, the partial fill is recorded on the setup, the setup is
     flagged NEEDS AGENT (report ERROR + handoff), and it stays
     watching. The partial position is NOT auto-closed (an automatic
@@ -413,13 +427,41 @@ def expire(ctx, setup):
         # Bitunix has none and makes no call.
         brk.account_id(ctx)
         detail = brk.order_detail(setup["order_id"])
-        if placement.is_partial_fill(detail, setup):
+        status = detail.get("status") or ""
+        filled = (status.lower() == "filled"
+                  if setup["venue"] == "ibkr" else status == "FILLED")
+        cancelled = (status.lower() in ("cancelled", "canceled",
+                                         "rejected")
+                     if setup["venue"] == "ibkr"
+                     else status == "CANCELED")
+        label = "line-limit" if etype == "line_limit" else "limit"
+        if filled:
+            # The order filled before max_wait elapsed: the setup is
+            # in trade, not expired. Shared fill detection records
+            # the fill and seeds the exit watermark; the next run
+            # manages the position and evaluates the exit.
+            return placement.check_order_fill(
+                ctx, setup, setup["order_id"], label,
+                lambda: checker_runner.run_checker_cached(ctx, sid))
+        if cancelled:
+            total = placement.total_filled_qty(setup, detail)
+            if total is not None and total > 0:
+                # Cancelled after a partial fill: the filled part
+                # is a live position (Batch A item 5), not an
+                # expiry. Shared fill detection attributes it or
+                # flags NEEDS AGENT.
+                return placement.check_order_fill(
+                    ctx, setup, setup["order_id"], label,
+                    lambda: checker_runner.run_checker_cached(ctx, sid))
+        if placement.is_partial_fill(detail, setup) \
+                or placement.filled_qty_base(setup) > 0:
             # A live partial position exists: cancel the remainder so
             # it cannot fill further, then flag it and keep the setup
-            # visible. Do not archive, do not auto-close.
-            filled = placement.order_filled_qty(detail, setup["venue"])
-            if filled is not None:
-                setup["filled_qty"] = filled
+            # visible. Do not archive, do not auto-close. A prior
+            # partial (filled_qty_base) counts even when this order's
+            # own fill is unreadable: known exposure never expires
+            # silently.
+            placement.record_partial_fill(ctx, setup, detail)
             if placement.old_order_state(
                     ctx, setup, setup["order_id"]) == "live":
                 brk.cancel_order(ctx, setup, setup["order_id"],
