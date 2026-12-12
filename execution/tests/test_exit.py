@@ -217,6 +217,39 @@ class PositionActsOnExitTests(unittest.TestCase):
             self.assertEqual(position_mgr.manage(ctx, s), "closed_exit")
         self.assertEqual(spy.call_count, 1)
 
+    def test_incomplete_exit_evaluation_flags_and_keeps_watermark(self):
+        # Audit item 9(c), in-trade side: an incomplete exit walk
+        # raises SetupError (NEEDS AGENT in the handoff), closes
+        # nothing, and leaves the exit watermark untouched.
+        s = in_trade(watermarks={"1d": "2026-11-01T00:00:00Z"})
+        fb = FakeBroker(positions=[{"positionId": "pos-1", "qty": "0.02",
+                                    "side": "BUY", "leverage": 7}])
+        out = out_with(False, exit_evaluation_incomplete=(
+            "exit evaluation incomplete: exit watermark "
+            "2026-11-01T00:00:00Z is 501 30m bars behind newest "
+            "closed bar 2026-12-09T07:30:00Z; the 500-bar fetch "
+            "cannot reach the first unevaluated bar (NEEDS AGENT)"))
+        ctx = ctx_for(s, fb, out)
+        with self.assertRaises(position_mgr.SetupError) as cm:
+            position_mgr.manage(ctx, s)
+        self.assertIn("NEEDS AGENT", str(cm.exception))
+        self.assertEqual(s["watermarks"]["1d"], "2026-11-01T00:00:00Z")
+        self.assertNotIn("close_market", fb.names())
+        self.assertNotIn("cancel_tpsl", fb.names())
+
+    def test_side_less_position_is_not_adopted(self):
+        # Audit item 14(d): self-healing adoption must not adopt a
+        # position row with no side, even at the exact qty.
+        s = in_trade()
+        s.pop("position_id")
+        fb = FakeBroker(positions=[{"positionId": "pos-x", "qty": "0.02",
+                                    "avgOpenPrice": 47000.0}])
+        ctx = ctx_for(s, fb, out_with(False))
+        with self.assertRaises(position_mgr.SetupError) as cm:
+            position_mgr.manage(ctx, s)
+        self.assertIn("no position found", str(cm.exception))
+        self.assertNotIn("position_id", s)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

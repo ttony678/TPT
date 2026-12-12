@@ -220,14 +220,17 @@ class BitunixBroker(Broker):
 
     # --- position matching ---
     def position_matches(self, setup, p):
-        """True if position p matches this setup (side + qty). A position
-        with no `side` field is not filtered on side (match on qty only)."""
+        """True if position p matches this setup (side + qty). Fail
+        closed on a missing/blank side (audit item 14): Bitunix
+        pending-position rows carry `side` in normal operation, and
+        matching on qty alone could attribute a position across
+        directions in hedge mode."""
         if not isinstance(p, dict):
             return False
         direction = self.ops.direction_of(setup)
         want_side = "BUY" if direction == "long" else "SELL"
-        pside = p.get("side")
-        if pside is not None and (pside or "").upper() != want_side:
+        pside = str(p.get("side") or "").upper()
+        if pside != want_side:
             return False
         size = setup.get("size")
         if size is not None and p.get("qty") is not None:

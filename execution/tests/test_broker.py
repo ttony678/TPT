@@ -337,6 +337,30 @@ class BitunixBrokerTest(unittest.TestCase):
         b2 = bitunix_broker(self._positions_signer(rows + [dict(rows[2])]))
         self.assertIsNone(b2.find_position_for_entry(bx_setup()))
 
+    def test_position_matches_fails_closed_without_side(self):
+        # Audit item 14(a-c): a side-less row matches neither
+        # direction; the correct side still matches; the wrong side
+        # still does not.
+        b = bitunix_broker(self._positions_signer([]))
+        side_less = {"positionId": "x", "qty": "0.02"}
+        self.assertFalse(b.position_matches(bx_setup(), side_less))
+        self.assertFalse(b.position_matches(
+            bx_setup(direction="short"), side_less))
+        self.assertFalse(b.position_matches(
+            bx_setup(), {"positionId": "x", "qty": "0.02", "side": ""}))
+        self.assertTrue(b.position_matches(
+            bx_setup(), {"positionId": "x", "qty": "0.02",
+                         "side": "BUY"}))
+        self.assertTrue(b.position_matches(
+            bx_setup(direction="short"),
+            {"positionId": "x", "qty": "0.02", "side": "SELL"}))
+        self.assertFalse(b.position_matches(
+            bx_setup(), {"positionId": "x", "qty": "0.02",
+                         "side": "SELL"}))
+        # And the entry lookup therefore finds nothing to attribute.
+        b2 = bitunix_broker(self._positions_signer([side_less]))
+        self.assertIsNone(b2.find_position_for_entry(bx_setup()))
+
     def test_order_detail(self):
         b = bitunix_broker(lambda *a, **k: {"code": 0,
                                             "data": {"status": "FILLED"}})

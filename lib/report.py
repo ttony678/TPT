@@ -795,6 +795,12 @@ def collect_waiting(ctx, setup, venue, path):
     with no order yet, has no WAIT entry."""
     sid = setup["id"]
     etype = store.entry_type(setup)
+    if etype in ("line", "line_limit") and any(
+            e.get("setup_id") == sid for e in ctx.error_items):
+        # ERROR-never-also-in-WAIT for line entries (a line limit
+        # with a checker error reports ERROR, not WAIT). Other entry
+        # types keep their existing rendering.
+        return
     now_price = (ctx.checker_cache.get(path) or {}).get("now_price")
     base = {
         "ticker": store.ticker_for(setup),
@@ -811,8 +817,7 @@ def collect_waiting(ctx, setup, venue, path):
     elif etype == "price":
         entry = dict(base, limit=setup.get("trigger_price"),
                      wait_kind="price", trigger=trigger_text(setup))
-    elif etype == "line" and not any(e.get("setup_id") == sid
-                                     for e in ctx.error_items):
+    elif etype == "line":
         entry = dict(base, wait_kind="line",
                      trigger=setup.get("trigger") or skip_trigger_text(setup))
     else:
