@@ -150,6 +150,7 @@ class Above1hTriggerTests(unittest.TestCase):
         # 4h line with a 1h trigger, and a 1d exit, stay valid.
         errs = self.errors(ib_setup(
             timeframe="1h", line=flat_line(7200), line_timeframe="4h",
+            chart_feed="CME_MINI:MES1!",
             exit={"price": 7150, "timeframe": "1d"}))
         self.assertEqual(errs, [])
 

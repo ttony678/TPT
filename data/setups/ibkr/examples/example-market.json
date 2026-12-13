@@ -17,7 +17,7 @@
   "instrument_class": "cme_futures",
   "last_entry_attempt": null,
   "last_entry_error": null,
-  "max_wait": "48h",
+  "max_wait": "2 days",
   "note": "EXAMPLE SETUP - not a real trade. A market entry (no entry field): buy 1 MES long immediately on the user's word, target 7200, exit on a 30m close below 7050, no stop. Copy this file to data/setups/ibkr/ and edit the terms to make a real trade.",
   "size": 1,
   "size_unit": "contracts",

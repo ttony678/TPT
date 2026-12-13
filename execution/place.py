@@ -116,7 +116,7 @@ _count_in_trade = _count_cap_slots
 def place_setup(path, now=None, dry_run=False, checker_mock=None,
                 venue_mock=None, ignore_ibkr_file=None,
                 bitunix_defaults_file=None, brokers=None,
-                lock_dir=None, lock_timeout=None):
+                lock_dir=None, lock_timeout=None, lock_held=False):
     """Place one setup's limit order at creation. Returns (exit_code,
     result_dict). `brokers` (testing only) seeds ctx.brokers with fake
     Brokers, like the monitor's run-context injection. `lock_dir` /
@@ -129,7 +129,11 @@ def place_setup(path, now=None, dry_run=False, checker_mock=None,
     released on every exit path. On lock timeout or an uncreatable
     lockfile, nothing is placed, the setup file is untouched, and the
     result says placement was deferred to the monitor's retry path.
-    Placement never runs unlocked, dry-run included."""
+    Placement never runs unlocked, dry-run included. `lock_held`
+    is for the create CLI only: it already holds the same run lock
+    across validate/write/place, so placement must not re-acquire
+    (flock is not re-entrant across fds and would time out against
+    itself) or release the caller's lock."""
     now = now or dt.datetime.now(dt.timezone.utc)
     out = {"setup_id": None, "path": path, "dry_run": dry_run,
            "result": None, "status": None, "order_id": None, "price": None,
@@ -148,6 +152,10 @@ def place_setup(path, now=None, dry_run=False, checker_mock=None,
 
     timeout = LOCK_TIMEOUT_SECONDS if lock_timeout is None else lock_timeout
     lock_dir = lock_dir or monitor.DEFAULT_HIDDEN
+    if lock_held:
+        return _place_setup_locked(
+            path, now, dry_run, checker_mock, venue_mock,
+            ignore_ibkr_file, bitunix_defaults_file, brokers, out, finish)
     try:
         os.makedirs(lock_dir, exist_ok=True)
         lock_fd = runlock.acquire(

@@ -17,7 +17,7 @@
   "instrument_class": "cme_futures",
   "last_entry_attempt": null,
   "last_entry_error": null,
-  "max_wait": "48h",
+  "max_wait": "2 days",
   "note": "EXAMPLE SETUP - not a real trade. A price trigger: buy 1 MES long on a 1h close above 7100, target 7200, exit on a 30m close below 7000, no stop. Copy this file to data/setups/ibkr/ and edit the price to make a real trade.",
   "size": 1,
   "size_unit": "contracts",
