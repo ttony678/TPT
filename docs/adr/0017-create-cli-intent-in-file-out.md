@@ -65,3 +65,17 @@ for a field the pairing guard already re-verifies at placement.
   the edit CLI's field lists before creation will accept it, so
   schema growth is a deliberate code change, never a typo that
   silently rides along.
+
+## Update 2026-12-13: creation image ingest
+
+The creation-images tradeoff above is closed. The create CLI
+accepts repeatable `--image <path>` / `--image-label "<words>"`
+flag pairs (role `creation` only) and copies the bytes itself
+next to the setup file as `<setup-id>-creation-<short-label>.<ext>`,
+validating source, extension, size, and label before any write,
+refusing overwrites, and failing all-or-nothing with creation
+(images copy first, setup file last, copies removed on failure).
+Intent `images` still refuses: the file never records a screenshot
+the CLI did not copy. Entry/close/review images remain decoration
+on an existing setup; decorating a completed setup is still the
+only direct-write exception.

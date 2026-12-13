@@ -40,18 +40,29 @@ back the created setup: it stays watching and the monitor retries,
 exactly as the old write-then-place flow behaved, and the result
 reports both halves separately.
 
---dry-run / --validate-only validates and duplicate-checks and
-reports WOULD create/place, writing nothing and placing nothing.
-It does not simulate placement guards or venue state; that is a
-stated limitation, not a silent gap. Creation images are likewise
-not ingested here: an `images` field refuses loudly rather than
-recording a screenshot file this CLI did not copy.
+Creation screenshots (Tony's Dec 3 rule) ride flags, not intent:
+repeat --image <source-path> with a matching --image-label
+"<Tony's words>" per image (order pairs them; --image-role may be
+repeated too and must be "creation" at creation). The CLI copies
+the bytes itself next to the setup file as
+<setup-id>-creation-<short-label>.<ext> and records the images
+entries; an `images` field in intent still refuses loudly, so the
+file can never record a screenshot this CLI did not copy. Intent
+plus images validate all-or-nothing before any write; images copy
+first (exclusive create, never overwrite) and the setup file
+writes last, so a failure leaves neither a setup referencing a
+missing image nor orphan image files.
+
+--dry-run / --validate-only validates (image sources included)
+and duplicate-checks and reports WOULD create/place, writing and
+copying nothing. It does not simulate placement guards or venue
+state; that is a stated limitation, not a silent gap.
 
 Prints one JSON object: setup_id, path, result (created |
 would_create | refused | error), status, entry_type, saved,
 errors [{field, error}], reason, placement (the place.py result
 object, or a not_applicable / not_requested / would_place stub),
-notes. Exit code 0 when created (for a limit/line-limit setup:
+images (the recorded entries), notes. Exit code 0 when created (for a limit/line-limit setup:
 placed at creation, or placement not requested) or when a dry-run
 validates; 1 when refused before writing, or created but placement
 was not placed/refused (the setup exists and the monitor retries);
@@ -65,6 +76,8 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
+import stat
 import sys
 
 BIN_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -84,7 +97,8 @@ LOCK_TIMEOUT_SECONDS = 120.0
 
 # Intent fields: setup identity (except `created`, stamped here)
 # plus user-owned terms (except `review`, closed setups only, and
-# `images`, not ingested at creation). Derived from the edit CLI's
+# `images`, which arrive via --image flags so the CLI copies the
+# bytes itself). Derived from the edit CLI's
 # classification so the two CLIs can never drift on what a field is.
 INTENT_FIELDS = (
     (edit_ops.IDENTITY_FIELDS - {"created"})
@@ -104,6 +118,16 @@ _LINE_KEYS = {"kind", "scale", "anchor1", "anchor2",
               "log_slope_per_bar"}
 _ANCHOR_KEYS = {"price", "time_utc", "time_pt"}
 _EXIT_KEYS = {"price", "line", "timeframe"}
+
+# Creation image ingest (Dec 3 rule). Screenshots only: a chart
+# capture is png/jpg in practice; webp/gif accepted, anything else
+# refuses rather than filing an unrenderable attachment. The size
+# cap is generous for a screenshot and stops a stray video or
+# archive being copied into the trade record.
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+IMAGE_MAX_BYTES = 20 * 1024 * 1024
+IMAGE_LABEL_MAX_CHARS = 200
+IMAGE_SLUG_MAX_CHARS = 40
 
 
 def _anchor_status(value):
@@ -171,9 +195,10 @@ def _validate_intent(intent, now):
             err(key, "is runtime state stamped/written by the "
                 "system, never creation intent; remove it")
         elif key == "images":
-            err(key, "creation images are not ingested by this CLI "
-                "(limitation, ADR-0017); refusing to record a "
-                "screenshot file it did not copy")
+            err(key, "images arrive via --image/--image-label "
+                "flags so the CLI copies the bytes itself; "
+                "refusing to record a screenshot file from "
+                "intent alone")
         elif key == "review":
             err(key, "belongs on a closed setup only, never at "
                 "creation")
@@ -314,6 +339,143 @@ def _validate_intent(intent, now):
     return setup, []
 
 
+def _image_slug(label):
+    """Deterministic short-label slug for the destination filename:
+    lowercase ASCII alphanumerics joined by single hyphens, capped.
+    Tony's exact words stay in the entry's label; only the filename
+    is slugified. Empty when the label has no usable characters."""
+    slug = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
+    return slug[:IMAGE_SLUG_MAX_CHARS].strip("-")
+
+
+def _validate_images(images, sid, now):
+    """Validate creation image requests before any write. Each is
+    {"source", "role", "label"}; role defaults to "creation" and
+    only "creation" is accepted here (entry/close/review images
+    are decoration on an existing setup, never creation intent).
+    Returns (planned, errors): planned entries carry the schema
+    record plus source/destination filename, errors name every
+    bad image. Destination existence is checked under the lock in
+    create_setup; everything about the source is checked here."""
+    planned, errors, seen = [], [], set()
+    added_at = now.astimezone(store.PT).isoformat(timespec="seconds")
+    for i, image in enumerate(images or []):
+        field = "images[%d]" % i
+        if not isinstance(image, dict):
+            errors.append({"field": field, "error":
+                           "image request must be an object with "
+                           "source/role/label, got %r" % (image,)})
+            continue
+        source = image.get("source")
+        role = image.get("role") or "creation"
+        label = image.get("label")
+        ok = True
+        if role != "creation":
+            errors.append({"field": field + ".role", "error":
+                           "only role 'creation' is ingested at "
+                           "creation, got %r; entry/close/review "
+                           "images decorate an existing setup"
+                           % (role,)})
+            ok = False
+        if not isinstance(label, str) or not label.strip():
+            errors.append({"field": field + ".label", "error":
+                           "label is required (Tony's words for "
+                           "what the image shows, never invented)"})
+            ok = False
+        elif len(label) > IMAGE_LABEL_MAX_CHARS:
+            errors.append({"field": field + ".label", "error":
+                           "label is %d chars, cap is %d"
+                           % (len(label), IMAGE_LABEL_MAX_CHARS)})
+            ok = False
+        slug = _image_slug(label) if isinstance(label, str) else ""
+        if isinstance(label, str) and label.strip() and not slug:
+            errors.append({"field": field + ".label", "error":
+                           "label %r has no filename-usable "
+                           "characters" % (label,)})
+            ok = False
+        ext = ""
+        if not isinstance(source, str) or not source:
+            errors.append({"field": field + ".source", "error":
+                           "source path is required"})
+            ok = False
+        else:
+            ext = os.path.splitext(source)[1].lower()
+            if ext not in IMAGE_EXTENSIONS:
+                errors.append({"field": field + ".source", "error":
+                               "extension %r is not an image type "
+                               "the journal renders (%s)"
+                               % (ext or "(none)",
+                                  ", ".join(sorted(
+                                      IMAGE_EXTENSIONS)))})
+                ok = False
+            try:
+                st = os.stat(source)
+            except OSError as e:
+                errors.append({"field": field + ".source", "error":
+                               "source %s is not readable: %s"
+                               % (source, e)})
+                ok = False
+            else:
+                if not stat.S_ISREG(st.st_mode):
+                    errors.append({"field": field + ".source",
+                                   "error": "source %s is not a "
+                                            "regular file" % source})
+                    ok = False
+                elif st.st_size == 0:
+                    errors.append({"field": field + ".source",
+                                   "error": "source %s is empty"
+                                            % source})
+                    ok = False
+                elif st.st_size > IMAGE_MAX_BYTES:
+                    errors.append({"field": field + ".source",
+                                   "error": "source %s is %d bytes, "
+                                            "cap is %d"
+                                            % (source, st.st_size,
+                                               IMAGE_MAX_BYTES)})
+                    ok = False
+        if not ok or not isinstance(sid, str) or not sid:
+            continue
+        name = "%s-%s-%s%s" % (sid, role, slug, ext)
+        if len(name.encode("utf-8")) > 240:
+            errors.append({"field": field, "error":
+                           "destination filename %r is too long"
+                           % name})
+            continue
+        if name in seen:
+            errors.append({"field": field, "error":
+                           "two images map to the same destination "
+                           "filename %s; give them distinct labels"
+                           % name})
+            continue
+        seen.add(name)
+        planned.append({
+            "source": source,
+            "entry": {"file": name, "role": role,
+                      "label": label.strip(),
+                      "added_at": added_at}})
+    return planned, errors
+
+
+def _copy_image_exclusive(source, dest):
+    """Copy source to dest, refusing to overwrite: O_EXCL create,
+    so an existing destination (or a racer outside the lock) fails
+    loudly instead of clobbering a trade record image. A failed
+    copy removes its partial destination."""
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        with os.fdopen(fd, "wb") as out_f, open(source, "rb") as in_f:
+            shutil.copyfileobj(in_f, out_f)
+            out_f.flush()
+            os.fsync(out_f.fileno())
+    except BaseException:
+        try:
+            os.unlink(dest)
+        except OSError:
+            pass
+        raise
+
+
+
 def _duplicate_path(setups_root, sid):
     """The existing file carrying `sid` in either venue dir or its
     completed/ (Batch G semantics: identity is the recorded id,
@@ -344,11 +506,14 @@ def _duplicate_path(setups_root, sid):
 def create_setup(intent, now=None, dry_run=False, place=True,
                  checker_mock=None, venue_mock=None, brokers=None,
                  repo_root=None, lock_dir=None, lock_timeout=None,
-                 ignore_ibkr_file=None, bitunix_defaults_file=None):
-    """Create one setup from intent. Returns (exit_code, result).
-    `brokers` (testing only) seeds placement's fake Brokers, like
-    place_setup. The run lock covers duplicate scan, write, and
-    placement; released on every path."""
+                 ignore_ibkr_file=None, bitunix_defaults_file=None,
+                 images=None):
+    """Create one setup from intent, optionally ingesting creation
+    images ([{"source", "role", "label"}]; the CLI copies bytes).
+    Returns (exit_code, result). `brokers` (testing only) seeds
+    placement's fake Brokers, like place_setup. The run lock covers
+    duplicate scan, image copy, write, and placement; released on
+    every path."""
     now = now or dt.datetime.now(dt.timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=store.PT)
@@ -360,7 +525,7 @@ def create_setup(intent, now=None, dry_run=False, place=True,
     out = {"setup_id": None, "path": None, "dry_run": dry_run,
            "result": None, "status": None, "entry_type": None,
            "saved": False, "errors": [], "reason": None,
-           "placement": None, "notes": []}
+           "placement": None, "images": [], "notes": []}
 
     def finish(code, result, reason=None):
         out["result"] = result
@@ -371,13 +536,32 @@ def create_setup(intent, now=None, dry_run=False, place=True,
     setup, errors = _validate_intent(intent, now)
     if isinstance(intent, dict) and isinstance(intent.get("id"), str):
         out["setup_id"] = intent["id"]
+    # Images validate with intent, all-or-nothing, every bad field
+    # named in one refusal. The sid for destination names comes
+    # from intent even when other intent fields are invalid.
+    planned_images, image_errors = _validate_images(
+        images, out["setup_id"], now)
+    errors = errors + image_errors
     if errors:
         out["errors"] = errors
         return finish(
             1, "refused",
-            "invalid creation intent; nothing written: "
+            "invalid creation intent/images; nothing written: "
             + "; ".join("%s: %s" % (e["field"], e["error"])
                         for e in errors))
+    if planned_images:
+        setup["images"] = [p["entry"] for p in planned_images]
+        out["images"] = setup["images"]
+        # The stamped file, images included, must pass the same
+        # pure validator load uses before anything writes.
+        residual = store.validate_setup(setup)
+        if residual:
+            out["errors"] = residual
+            return finish(1, "refused",
+                          "stamped setup invalid; nothing written: "
+                          + "; ".join(
+                              "%s: %s" % (e["field"], e["error"])
+                              for e in residual))
     sid = setup["id"]
     venue = setup["venue"]
     out["setup_id"] = sid
@@ -414,6 +598,20 @@ def create_setup(intent, now=None, dry_run=False, place=True,
                          "neither places until resolved "
                          "(NEEDS AGENT)" % (sid, duplicate)}]
             return finish(1, "refused", out["errors"][0]["error"])
+        for planned in planned_images:
+            name = planned["entry"]["file"]
+            for directory in (os.path.dirname(path),
+                              os.path.join(os.path.dirname(path),
+                                           "completed")):
+                dest = os.path.join(directory, name)
+                if os.path.exists(dest):
+                    out["errors"] = [{
+                        "field": "images",
+                        "error": "image destination %s already "
+                                 "exists; refusing to overwrite "
+                                 "it" % dest}]
+                    return finish(1, "refused",
+                                  out["errors"][0]["error"])
         if dry_run:
             if placeable and place:
                 out["placement"] = {
@@ -435,7 +633,14 @@ def create_setup(intent, now=None, dry_run=False, place=True,
             out["notes"].append(
                 "WOULD create %s (status watching, created %s); "
                 "nothing written" % (path, setup["created"]))
+            for planned in planned_images:
+                out["notes"].append(
+                    "WOULD copy image %s -> %s"
+                    % (planned["source"], os.path.join(
+                        os.path.dirname(path),
+                        planned["entry"]["file"])))
             return finish(0, "would_create")
+        copied = []
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             if os.path.exists(path):
@@ -444,8 +649,23 @@ def create_setup(intent, now=None, dry_run=False, place=True,
                     "error": "setup file %s already exists; "
                              "refusing to overwrite it" % path}]
                 return finish(1, "refused", out["errors"][0]["error"])
+            # Images first, setup file last: the setup never
+            # references a missing image, and any failure removes
+            # the copies so no orphan image files remain. A crash
+            # between copy and setup write can still orphan an
+            # image; it references nothing and harms nothing.
+            for planned in planned_images:
+                dest = os.path.join(os.path.dirname(path),
+                                    planned["entry"]["file"])
+                _copy_image_exclusive(planned["source"], dest)
+                copied.append(dest)
             atomic.atomic_write_json(path, setup)
         except OSError as e:
+            for dest in copied:
+                try:
+                    os.unlink(dest)
+                except OSError:
+                    pass
             return finish(2, "error",
                           "setup file not written: %s" % str(e)[:300])
         out["saved"] = True
@@ -521,6 +741,21 @@ def main(argv=None):
                     dest="dry_run",
                     help="validate and duplicate-check; write and "
                          "place nothing")
+    ap.add_argument("--image", action="append", default=[],
+                    metavar="PATH",
+                    help="creation screenshot to copy next to the "
+                         "setup file; repeat per image, paired in "
+                         "order with --image-label")
+    ap.add_argument("--image-label", action="append", default=[],
+                    metavar="LABEL",
+                    help="Tony's words for the matching --image; "
+                         "one per --image, same order, never "
+                         "invented")
+    ap.add_argument("--image-role", action="append", default=[],
+                    metavar="ROLE",
+                    help="role for the matching --image; only "
+                         "'creation' at creation (default when "
+                         "omitted for all images)")
     ap.add_argument("--no-place", action="store_true",
                     help="create only; the monitor places a limit "
                          "entry on its next run")
@@ -569,15 +804,42 @@ def main(argv=None):
             "saved": False,
             "errors": [{"field": "input", "error": str(e)[:300]}],
             "reason": "creation intent unreadable: %s" % str(e)[:300],
-            "placement": None, "notes": []}, indent=2))
+            "placement": None, "images": [], "notes": []},
+            indent=2))
         return 2
+    # Flag pairing is part of the contract: labels pair with
+    # images in order, roles either omitted for all or paired.
+    # A mismatch refuses loudly; guessing which label belongs to
+    # which screenshot would mislabel Tony's record.
+    if len(args.image_label) != len(args.image) or (
+            args.image_role
+            and len(args.image_role) != len(args.image)):
+        print(json.dumps({
+            "setup_id": None, "path": None, "dry_run": args.dry_run,
+            "result": "refused", "status": None, "entry_type": None,
+            "saved": False,
+            "errors": [{"field": "images", "error":
+                        "--image (%d), --image-label (%d), and "
+                        "--image-role (%d) must pair up: one label "
+                        "per image, roles omitted or one per image"
+                        % (len(args.image), len(args.image_label),
+                           len(args.image_role))}],
+            "reason": "image flags do not pair up; nothing written",
+            "placement": None, "images": [], "notes": []}, indent=2))
+        return 1
+    images = [{"source": source,
+               "role": (args.image_role[i] if args.image_role
+                        else "creation"),
+               "label": args.image_label[i]}
+              for i, source in enumerate(args.image)]
     code, out = create_setup(
         intent, now=now, dry_run=args.dry_run,
         place=not args.no_place, checker_mock=checker_mock,
         venue_mock=venue_mock, repo_root=args.repo_root,
         lock_dir=args.lock_dir, lock_timeout=args.lock_timeout,
         ignore_ibkr_file=args.ignore_ibkr_file,
-        bitunix_defaults_file=args.bitunix_defaults_file)
+        bitunix_defaults_file=args.bitunix_defaults_file,
+        images=images)
     print(json.dumps(out, indent=2))
     return code
 
