@@ -44,11 +44,15 @@ def bitunix_price_setup(**overrides):
     return setup
 
 
-def bitunix_bars(newest_close=60000.0):
+def bitunix_bars(newest_close=60000.0, timeframe="30m"):
+    # Bars spaced at the requested timeframe (Batch G item 22:
+    # the checker refuses non-contiguous bars, so a fake that
+    # returns 30m bars for a 4h exit fetch is not a venue double).
+    step = {"30m": 30, "1h": 60, "4h": 240, "1d": 1440}[timeframe]
     base = dt.datetime(2026, 12, 3, 9, 0, tzinfo=dt.timezone.utc)
     bars = []
     for i, close in enumerate((newest_close, 60000.0, 60000.0)):
-        open_utc = base - dt.timedelta(minutes=30 * i)
+        open_utc = base - dt.timedelta(minutes=step * i)
         bars.append({"open_utc": open_utc, "open": close, "high": close,
                      "low": close, "close": close})
     return bars
@@ -56,7 +60,7 @@ def bitunix_bars(newest_close=60000.0):
 
 BITUNIX_PATCHES = {
     "spot_bars": lambda symbol, timeframe, limit=10,
-    end_time_s=None: bitunix_bars(),
+    end_time_s=None: bitunix_bars(timeframe=timeframe),
     "spot_last_price": lambda symbol: 60000.0,
 }
 

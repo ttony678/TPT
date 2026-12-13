@@ -93,10 +93,16 @@ def line_limit_setup(**overrides):
     return setup
 
 
-def bitunix_bars(close=48000.0):
-    """Three 4h bars, newest first (newest opens 2026-12-09 08:00 UTC)."""
-    base = dt.datetime(2026, 12, 9, 8, 0, tzinfo=dt.timezone.utc)
-    return [{"open_utc": base - dt.timedelta(hours=4 * i),
+def bitunix_bars(close=48000.0, timeframe="4h"):
+    """Three bars at `timeframe`, newest first (4h newest opens
+    2026-12-09 08:00 UTC; 1d newest opens 2026-12-08 00:00 UTC).
+    Timeframe-spaced because the checker refuses non-contiguous
+    bars (Batch G item 22)."""
+    step = {"30m": 0.5, "1h": 1, "4h": 4, "1d": 24}[timeframe]
+    base = (dt.datetime(2026, 12, 8, 0, 0, tzinfo=dt.timezone.utc)
+            if timeframe == "1d" else
+            dt.datetime(2026, 12, 9, 8, 0, tzinfo=dt.timezone.utc))
+    return [{"open_utc": base - dt.timedelta(hours=step * i),
              "open": close, "high": close + 100.0, "low": close - 100.0,
              "close": close} for i in range(3)]
 
@@ -120,7 +126,7 @@ def std_patches():
     # checker runs are deterministic; per-test patches override it.
     return {
         "fetch_bars": lambda s, tf, src="spot", limit=10, end_time_s=None:
-            bitunix_bars(),
+            bitunix_bars(timeframe=tf),
         "last_price_for_source": lambda s, src: 48050.0,
         "_utcnow": lambda: utc(2026, 12, 9, 18, 1),
     }
@@ -231,7 +237,7 @@ class TestCheckerLineLimit(unittest.TestCase):
         # long) -> exit_hit True, even though there is no trigger.
         patches = std_patches()
         patches["fetch_bars"] = lambda s, tf, src="spot", limit=10, \
-            end_time_s=None: bitunix_bars(close=45500.0)
+            end_time_s=None: bitunix_bars(close=45500.0, timeframe=tf)
         out = run_checker(line_limit_setup(), patches)
         self.assertEqual(out["status"], "no_trigger")
         self.assertTrue(out.get("exit_hit"))

@@ -32,6 +32,8 @@ import json
 import re
 import time
 
+import instrument as instrument_lib  # lib/instrument.py (conid resolver)
+
 
 class BrokerPausedError(RuntimeError):
     """Raised when an order would be placed on a paused venue (IBKR while
@@ -76,8 +78,9 @@ class Position(dict):
     it carries the unified attributes:
     symbol, venue, side ('long'/'short'), qty, entry_price, current_price,
     unrealized, leverage, margin_mode, position_id.
-    Bitunix: built from the get_pending_positions row. IBKR: built from the
-    ledger (venue-wide; IBKR has no per-setup position row)."""
+    Bitunix: built from the get_pending_positions row. IBKR: built from a
+    scoped portfolio position row (account/symbol/contract), never the
+    venue-wide ledger total (Batch G item 22)."""
 
     def __init__(self, raw=None, *, symbol=None, venue=None, side=None,
                  qty=None, entry_price=None, current_price=None,
@@ -124,6 +127,28 @@ class Position(dict):
         return cls(ledger, symbol=symbol, venue="ibkr",
                    unrealized=cls._num(ledger.get("unrealizedpnl")))
 
+    @classmethod
+    def from_ibkr_row(cls, row, symbol=None):
+        """A scoped IBKR portfolio position row (Batch G item 22):
+        one contract's position in one account, never the
+        venue-wide ledger total."""
+        row = row if isinstance(row, dict) else {}
+        qty = cls._num(row.get("position", row.get("qty")))
+        return cls(row, symbol=symbol or row.get("ticker")
+                   or row.get("symbol"), venue="ibkr",
+                   side=("long" if qty is not None and qty > 0
+                         else "short" if qty is not None and qty < 0
+                         else None),
+                   qty=abs(qty) if qty is not None else None,
+                   entry_price=cls._num(row.get("avgPrice",
+                                                row.get("avgCost"))),
+                   current_price=cls._num(row.get("mktPrice")),
+                   unrealized=cls._num(row.get(
+                       "unrealizedPnl", row.get("unrealizedpnl"))),
+                   position_id=(str(row["conid"])
+                                if row.get("conid") is not None
+                                else None))
+
 
 class Broker:
     """Execution operations for one venue. Subclasses implement them; the
@@ -160,7 +185,7 @@ class Broker:
         raise NotImplementedError
 
     # --- Positions ---
-    def positions(self, symbol=None):
+    def positions(self, symbol=None, ctx=None):
         raise NotImplementedError
 
     def find_position_for_entry(self, setup, qty=None):
@@ -222,7 +247,7 @@ class BitunixBroker(Broker):
                         params=params)
         return self._rows(d, "get_pending_positions")
 
-    def positions(self, symbol=None):
+    def positions(self, symbol=None, ctx=None):
         """Pending positions, as Position objects (raw rows preserved)."""
         return [Position.from_bitunix(p)
                 for p in self._positions_raw(symbol)]
@@ -795,98 +820,121 @@ class IBKRBroker(Broker):
         return d
 
     def positions(self, symbol=None, ctx=None):
-        """IBKR has no per-setup position row; the ledger gives a venue-wide
-        unrealized total. Returns one aggregate Position when the ledger
-        shows a non-zero unrealized P&L, else []."""
-        led = self.ledger(ctx)
-        pos = Position.from_ibkr_ledger(led, symbol)
-        return [pos] if pos.unrealized else []
+        """Scoped portfolio positions (Batch G item 22): this
+        account's rows for `symbol`, by ticker/contractDesc, with
+        signed quantity. The ledger is a venue-wide total and is
+        never returned as a position: attributing it to one setup
+        masked another position's P&L and filled bracket legs.
+        Rows for other accounts/symbols, and rows that cannot be
+        attributed to a symbol, are never claimed."""
+        account = self.account_id(ctx)
+        rows = self.gateway(
+            "GET", "/portfolio/%s/positions/0" % account)
+        if not isinstance(rows, list):
+            raise RuntimeError(
+                "portfolio positions returned unexpected shape: %r"
+                % (type(rows).__name__,))
+        out = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise RuntimeError(
+                    "portfolio positions row is not an object: %r"
+                    % (row,))
+            row_account = row.get("acctId", row.get("accountId"))
+            if row_account is not None \
+                    and str(row_account) != str(account):
+                continue
+            ticker = row.get("ticker") or row.get("symbol")
+            if not ticker and row.get("contractDesc"):
+                ticker = str(row["contractDesc"]).split()[0]
+            if not ticker:
+                continue
+            if symbol and str(ticker).upper() != str(symbol).upper():
+                continue
+            pos = Position.from_ibkr_row(row, symbol=ticker)
+            if pos.qty:
+                out.append(pos)
+        return out
 
     def find_position_for_entry(self, setup, qty=None):
-        """IBKR fills are read from the entry order status, not a position
-        row (the ledger is venue-wide and cannot be attributed to a setup),
-        so there is no position to match: always None."""
+        """IBKR fills are read from the entry order status; scoped
+        position attribution happens in Position.manage against
+        positions(symbol), so there is no entry match here."""
         return None
 
     # --- contract resolution ---
     def resolve_conid(self, ctx, symbol):
-        """(conid, multiplier) for the front-month CME future via secdef.
-        Cached on the context."""
-        cache = getattr(ctx, "_conid_cache", None)
-        if cache is None:
+        """(conid, multiplier) for the front-month CME future,
+        delegated to the instrument resolver (Batch G item 22):
+        one resolver only, first month with maturity >= today,
+        multiplier from contract data or refuse, never a silent
+        5.0 default. Cached on the context."""
+        cache = getattr(ctx, "_conid_cache", None) if ctx else None
+        if cache is None and ctx is not None:
             cache = ctx._conid_cache = {}
-        if symbol in cache:
+        if cache is not None and symbol in cache:
             return cache[symbol]
-        import urllib.parse
-        search = self.gateway("GET", "/iserver/secdef/search?symbol=%s"
-                              % urllib.parse.quote(symbol))
-        if not isinstance(search, list):
-            raise RuntimeError("secdef/search returned unexpected shape")
-        underlying, months = None, None
-        for entry in search:
-            if (entry.get("symbol") or "").upper() != symbol.upper():
-                continue
-            for sec in entry.get("sections") or []:
-                if sec.get("secType") == "FUT" and "CME" in (sec.get("exchange") or ""):
-                    underlying = entry.get("conid")
-                    months = (sec.get("months") or "").split(";")
-                    break
-            if underlying:
-                break
-        if not underlying or not months:
-            raise RuntimeError("no CME FUT found for symbol %s" % symbol)
-        front = None
-        for month in months:
-            month = month.strip()
-            if month:
-                front = month
-                break
-        if not front:
-            raise RuntimeError("no front month found for symbol %s" % symbol)
-        info = self.gateway(
-            "GET", "/iserver/secdef/info?conid=%s&secType=FUT&month=%s&exchange=CME"
-            % (underlying, front))
-        if not isinstance(info, list) or not info:
-            raise RuntimeError("secdef/info returned no contract for %s %s"
-                               % (symbol, front))
-        conid = info[0].get("conid")
-        mult = info[0].get("multiplier")
-        if not conid:
-            raise RuntimeError("secdef/info returned no conid for %s %s"
-                               % (symbol, front))
-        cache[symbol] = (conid, float(mult) if mult else 5.0)
-        return cache[symbol]
+        resolved = instrument_lib.resolve_front_month(
+            symbol, get=lambda path: self.gateway("GET", path))
+        if cache is not None:
+            cache[symbol] = resolved
+        return resolved
 
-    def _reread_bracket(self, conid, entry_order_type, entry_side):
-        """Re-read live orders and match the bracket just placed (bug 3
-        fallback). Returns (entry_order_id, tp_order_id, stop_order_id)
-        or (None, None, None). The account-orders read spells the child
-        types "Limit"/"Stop" (the POST used "LMT"/"STP"); both
-        spellings are accepted, identified by parentId = the entry id,
-        exactly as the TP child always was."""
+    def _account_orders(self):
+        """Live account orders list, or None when unreadable."""
         try:
             d = self.gateway("GET", "/iserver/account/orders")
         except RuntimeError:
-            return None, None, None
+            return None
         orders = d.get("orders") if isinstance(d, dict) else None
-        if not isinstance(orders, list):
+        return orders if isinstance(orders, list) else None
+
+    def _reread_bracket(self, conid, entry_order_type, entry_side,
+                        coid=None):
+        """Re-read live orders and match the bracket just placed
+        (bug 3 fallback; Batch G item 22 scoping). Returns
+        (entry_order_id, tp_order_id, stop_order_id) or
+        (None, None, None). Attribution is scoped: a candidate
+        whose cOID is ours wins; when candidates carry cOIDs and
+        none is ours, another setup's bracket is never adopted;
+        with no cOID information only a unique live candidate on
+        this conid/type/side is adopted (never "newest wins",
+        which could steal a sibling's bracket). Children match
+        by parentId = the entry id."""
+        orders = self._account_orders()
+        if orders is None:
             return None, None, None
         want_type = "Market" if entry_order_type == "MKT" else "Limit"
         live = [o for o in orders
                 if isinstance(o, dict)
-                and o.get("conid") == conid
+                and str(o.get("conid")) == str(conid)
                 and (o.get("orderType") or "") == want_type
                 and (o.get("side") or "").upper() == entry_side
-                and (o.get("status") or "") not in ("Inactive", "Cancelled",
+                and (o.get("status") or "") not in ("Inactive",
+                                                    "Cancelled",
                                                     "Canceled")]
         if not live:
             return None, None, None
-        entry = max(live, key=lambda o: o.get("orderId") or 0)
+        entry = None
+        if coid is not None:
+            ours = [o for o in live
+                    if o.get("cOID") == coid or o.get("cOid") == coid]
+            if len(ours) == 1:
+                entry = ours[0]
+            elif len(ours) > 1:
+                return None, None, None
+            elif any(o.get("cOID") or o.get("cOid") for o in live):
+                return None, None, None
+        if entry is None:
+            if len(live) != 1:
+                return None, None, None
+            entry = live[0]
         entry_id = entry.get("orderId")
         tp_id = None
         stop_id = None
         for o in orders:
-            if not isinstance(o, dict) or o.get("parentId") != entry_id:
+            if not isinstance(o, dict) \
+                    or str(o.get("parentId")) != str(entry_id):
                 continue
             otype = o.get("orderType") or ""
             if otype in ("Limit", "LMT") and tp_id is None:
@@ -896,6 +944,95 @@ class IBKRBroker(Broker):
         return (str(entry_id) if entry_id is not None else None,
                 str(tp_id) if tp_id is not None else None,
                 str(stop_id) if stop_id is not None else None)
+
+    def missing_bracket_legs(self, setup):
+        """Declared bracket legs with no recorded order id."""
+        missing = []
+        if setup.get("target") is not None \
+                and not setup.get("tp_order_id"):
+            missing.append("tp")
+        if self.ops.stop_of(setup) is not None \
+                and not setup.get("stop_order_id"):
+            missing.append("stop")
+        return missing
+
+    def adopt_bracket_legs(self, ctx, setup):
+        """Adopt declared TP/stop legs whose ids were never
+        recorded (Batch G item 22): a unique live child order of
+        this setup's entry (parentId = entry order id, or the
+        deterministic setup cOID), matching leg type, closing
+        side, declared price, quantity, and conid. Anything
+        ambiguous or mismatched is not adopted; the caller flags
+        NEEDS AGENT. Returns True when no declared leg is
+        missing afterwards."""
+        missing = self.missing_bracket_legs(setup)
+        if not missing:
+            setup.pop("bracket_legs_missing", None)
+            return True
+        entry_id = setup.get("order_id")
+        if not entry_id:
+            setup["bracket_legs_missing"] = missing
+            return False
+        orders = self._account_orders()
+        if orders is None:
+            setup["bracket_legs_missing"] = missing
+            return False
+        try:
+            conid, _mult = self.resolve_conid(ctx, setup["symbol"])
+        except Exception:
+            conid = None
+        direction = self.ops.direction_of(setup)
+        close_side = self.ops.closing_side(direction)
+        coid_re = re.compile(r"^%s-e\d+$" % re.escape(
+            str(setup.get("id"))))
+        declared = {"tp": (setup.get("target"), ("Limit", "LMT"),
+                           "tp_order_id"),
+                    "stop": (self.ops.stop_of(setup),
+                             ("Stop", "STP"), "stop_order_id")}
+        for leg in list(missing):
+            price, types, field = declared[leg]
+            candidates = []
+            for o in orders:
+                if not isinstance(o, dict):
+                    continue
+                parent = o.get("parentId")
+                if str(parent) != str(entry_id) and not (
+                        isinstance(parent, str)
+                        and coid_re.match(parent)):
+                    continue
+                if (o.get("orderType") or "") not in types:
+                    continue
+                if (o.get("side") or "").upper() != close_side:
+                    continue
+                if (o.get("status") or "") in ("Inactive",
+                                                "Cancelled",
+                                                "Canceled"):
+                    continue
+                if conid is not None and o.get("conid") is not None \
+                        and str(o.get("conid")) != str(conid):
+                    continue
+                try:
+                    if float(o.get("price")) != float(price):
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                qty = o.get("quantity", o.get("totalSize"))
+                if qty is not None:
+                    try:
+                        if float(qty) != float(setup.get("size", 1)):
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                if o.get("orderId") is not None:
+                    candidates.append(o)
+            if len(candidates) == 1:
+                setup[field] = str(candidates[0]["orderId"])
+        missing = self.missing_bracket_legs(setup)
+        if missing:
+            setup["bracket_legs_missing"] = missing
+            return False
+        setup.pop("bracket_legs_missing", None)
+        return True
 
     # --- orders ---
     def place_bracket(self, ctx, setup, entry_order_type, entry_price):
@@ -956,9 +1093,23 @@ class IBKRBroker(Broker):
                     stop_id = oid
         elif isinstance(resp, dict):
             entry_id = resp.get("order_id") or resp.get("orderId")
-        if not entry_id:
-            entry_id, tp_id, stop_id = self._reread_bracket(
-                conid, entry_order_type, entry_side)
+        # Reread not only when the entry id is missing but also
+        # when a declared leg is (Batch G item 22): a bracket leg
+        # the response did not carry is adopted from account
+        # orders, scoped by our cOID, never orphaned silently.
+        # A leg still missing afterwards returns None and the
+        # placement layer records the entry and flags NEEDS
+        # AGENT, so no retry places a second bracket.
+        if not entry_id or (setup.get("target") is not None
+                            and not tp_id) \
+                or (stop is not None and not stop_id):
+            r_entry, r_tp, r_stop = self._reread_bracket(
+                conid, entry_order_type, entry_side, coid=coid)
+            if not entry_id:
+                entry_id, tp_id, stop_id = r_entry, r_tp, r_stop
+            else:
+                tp_id = tp_id or r_tp
+                stop_id = stop_id or r_stop
         if not entry_id:
             raise RuntimeError("bracket POST returned no entry order id: %s"
                                % json.dumps(resp)[:300])
@@ -1037,10 +1188,20 @@ class IBKRBroker(Broker):
         return True
 
     def cancel_tpsl(self, ctx, setup):
-        """Cancel the TP and stop bracket children before a market close
-        (audit item 7: the stop id is recorded now, so it is cancelled
-        too instead of being left resting past the close). No-op
-        without either id."""
+        """Cancel the TP and stop bracket children before a market
+        close (audit item 7). A declared leg with no recorded id
+        is adopted first; still missing refuses the close
+        (Batch G item 22) instead of leaving a possible orphan
+        leg resting past it. Dry-run never refuses."""
+        if self.missing_bracket_legs(setup) and not ctx.dry_run:
+            self.adopt_bracket_legs(ctx, setup)
+            missing = self.missing_bracket_legs(setup)
+            if missing:
+                raise self.ops.SetupError(
+                    "declared bracket leg(s) %s have no recorded "
+                    "order id and could not be adopted; refusing "
+                    "to close under a possible orphan leg "
+                    "(NEEDS AGENT)" % ", ".join(missing))
         tp_id = setup.get("tp_order_id")
         if tp_id:
             self.cancel_order(ctx, setup, tp_id, "TP cancel on exit")

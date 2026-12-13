@@ -148,9 +148,18 @@ def make_ctx(now=None, dry_run=True, **overrides):
 
 def ctx_for(setup, broker, now, path="x.json", dry_run=False, **kw):
     """make_ctx at `now` with `broker` installed for the setup's venue,
-    the setup path registered, and an empty checker cache."""
+    the setup path registered, and an empty checker cache. The
+    default path lives in its own temp dir (Batch G item 23): a
+    bare "x.json" resolves into the cwd, where suite residue
+    files are now conservatively treated as unreadable siblings
+    by the lockout scan."""
     ctx = make_ctx(now=now, dry_run=dry_run, **kw)
     ctx.brokers[setup["venue"]] = broker
+    if path == "x.json":
+        path = os.path.join(tempfile.mkdtemp(prefix="ctx-for-"),
+                            "x.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(setup, f)
     ctx.setup_paths = {setup["id"]: path}
     ctx.checker_cache = {}
     return ctx
@@ -347,7 +356,7 @@ class FakeBroker:
             return "dry-run-close"
         return "fake-close"
 
-    def positions(self, symbol=None):
+    def positions(self, symbol=None, ctx=None):
         self.calls.append(("positions", symbol))
         Position = self._broker.Position
         rows = []
@@ -359,9 +368,38 @@ class FakeBroker:
                 # omit it get the queried symbol, as the venue's
                 # symbol-filtered read would return.
                 p = dict(p, symbol=symbol)
-            rows.append(Position.from_bitunix(p)
-                        if self.venue == "bitunix" else p)
+            if self.venue == "ibkr" and isinstance(p, dict):
+                # Scoped IBKR rows (Batch G item 22), filtered to
+                # the queried symbol like the real Broker.
+                ticker = p.get("ticker") or p.get("symbol") or symbol
+                if symbol and str(ticker).upper() != str(symbol).upper():
+                    continue
+                rows.append(Position.from_ibkr_row(
+                    dict(p, ticker=ticker), symbol=symbol))
+            else:
+                rows.append(Position.from_bitunix(p)
+                            if self.venue == "bitunix" else p)
         return rows
+
+    def missing_bracket_legs(self, setup):
+        missing = []
+        if setup.get("target") is not None \
+                and not setup.get("tp_order_id"):
+            missing.append("tp")
+        stop = setup.get("stop")
+        if stop not in (None, "none") \
+                and not setup.get("stop_order_id"):
+            missing.append("stop")
+        return missing
+
+    def adopt_bracket_legs(self, ctx, setup):
+        self.calls.append(("adopt_bracket_legs", setup.get("id")))
+        for leg, field in (("tp", "tp_order_id"),
+                           ("stop", "stop_order_id")):
+            oid = getattr(self, "bracket_legs", {}).get(leg)
+            if oid and not setup.get(field):
+                setup[field] = oid
+        return not self.missing_bracket_legs(setup)
 
     def position_matches(self, setup, p, qty=None):
         return self._broker.BitunixBroker.position_matches(

@@ -121,6 +121,60 @@ def classify_bitunix_close(setup, fill):
             "Position closed at %s (not the TP or the SL)" % fmt_num(fill))
 
 
+def _missing_bracket_legs(setup):
+    missing = []
+    if setup.get("target") is not None and not setup.get("tp_order_id"):
+        missing.append("tp")
+    if store.stop_of(setup) is not None \
+            and not setup.get("stop_order_id"):
+        missing.append("stop")
+    return missing
+
+
+def _adopt_missing_bracket_legs(ctx, setup, brk):
+    """Adopt declared IBKR bracket legs with no recorded id
+    (Batch G item 22); returns the legs still missing."""
+    if not _missing_bracket_legs(setup):
+        setup.pop("bracket_legs_missing", None)
+        return []
+    adopt = getattr(brk, "adopt_bracket_legs", None)
+    if adopt is not None and not ctx.dry_run:
+        try:
+            adopt(ctx, setup)
+        except Exception:
+            pass
+    missing = _missing_bracket_legs(setup)
+    if missing:
+        setup["bracket_legs_missing"] = missing
+    else:
+        setup.pop("bracket_legs_missing", None)
+    return missing
+
+
+def _ibkr_sibling_in_trade(ctx, setup):
+    """Other IBKR setups in trade, from the run's setup paths.
+    The ledger total is attributable to this setup by elimination
+    only when there are none (Batch G item 22)."""
+    paths = getattr(ctx, "setup_paths", None) or {}
+    seen = set()
+    count = 0
+    for path in paths.values():
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            other = store.load_setup(path, validate=False)
+        except Exception:
+            continue
+        if other.get("id") == setup.get("id") \
+                and path == paths.get(setup.get("id")):
+            continue
+        if other.get("venue") == "ibkr" \
+                and other.get("status") == "in_trade":
+            count += 1
+    return count
+
+
 def manage(ctx, setup):
     """In-trade setup (§4 IBKR in_trade check, §5 exit): confirm the position
     is open, evaluate the exit, detect a TP fill. Returns the new status
@@ -143,22 +197,96 @@ def manage(ctx, setup):
     # 1. Is the position still open?
     if venue == "ibkr":
         ctx.ibkr_account()
+        # Bracket legs first, scoped by their own order ids
+        # (Batch G item 22): a filled TP/stop closes this setup
+        # even when the venue-wide ledger is non-zero because
+        # another position is open. Missing leg ids are adopted
+        # by parentId or flagged, never orphaned silently.
+        missing_legs = _adopt_missing_bracket_legs(ctx, setup, brk)
+        if missing_legs:
+            ctx.error(sid, "bracket leg missing",
+                      "declared bracket leg(s) %s have no recorded "
+                      "order id and could not be adopted; leg may "
+                      "rest orphaned (NEEDS AGENT)"
+                      % ", ".join(missing_legs))
+        leg = exit_rules.evaluate_legs(ctx, setup, brk)
+        if leg.hit:
+            return close(ctx, setup, leg.status, leg.price, checker_out)
         ledger = brk.ledger(ctx)
         try:
-            pnl = float(ledger.get("unrealizedpnl") or 0)
+            ledger_pnl = float(ledger.get("unrealizedpnl") or 0)
         except (TypeError, ValueError):
             raise SetupError("ledger returned an unrecognized unrealizedpnl: %r"
                              % (ledger.get("unrealizedpnl"),))
-        if pnl == 0:
-            # Breakeven guard (§4): 0.0 alone does not prove flat. Confirm an
-            # exit order filled (Exit reads the TP leg, then the stop)
-            # before concluding flat.
-            leg = exit_rules.evaluate_legs(ctx, setup, brk)
-            if leg.hit:
-                return close(ctx, setup, leg.status, leg.price, checker_out)
-            # Neither exit filled: treat as still open (breakeven guard).
+        # Scoped attribution: this account's position row for
+        # this symbol/contract, checked against direction and
+        # quantity. The ledger total alone attributes nothing
+        # when another IBKR setup is in trade.
+        try:
+            scoped = brk.positions(setup["symbol"], ctx=ctx)
+        except TypeError:
+            scoped = brk.positions(setup["symbol"])
+        except RuntimeError as e:
+            raise SetupError(
+                "could not read scoped IBKR positions for %s: %s; "
+                "ledger total cannot be attributed (NEEDS AGENT)"
+                % (setup["symbol"], e))
+        pnl = ledger_pnl
+        attribution_ambiguous = False
+        if len(scoped) == 1:
+            row = scoped[0]
+            want_qty = setup.get("filled_qty") or setup.get("size")
+            row_qty = getattr(row, "qty", None)
+            if row_qty is None and isinstance(row, dict):
+                try:
+                    row_qty = abs(float(row.get(
+                        "position", row.get("qty"))))
+                except (TypeError, ValueError):
+                    row_qty = None
+            row_side = getattr(row, "side", None)
+            qty_ok = True
+            if want_qty is not None and row_qty is not None:
+                try:
+                    qty_ok = abs(float(row_qty)
+                                 - float(want_qty)) <= 1e-9
+                except (TypeError, ValueError):
+                    qty_ok = False
+            side_ok = row_side in (None, store.direction_of(setup))
+            if qty_ok and side_ok:
+                row_pnl = getattr(row, "unrealized", None)
+                pnl = row_pnl if row_pnl is not None else ledger_pnl
+            else:
+                attribution_ambiguous = True
+                pnl = None
+                ctx.error(
+                    sid, "IBKR position attribution",
+                    "scoped %s position (side %s, qty %s) does not "
+                    "match this setup (%s, qty %s); ledger total "
+                    "not attributed, exit close blocked "
+                    "(NEEDS AGENT)"
+                    % (setup["symbol"], row_side, row_qty,
+                       store.direction_of(setup), want_qty))
+        elif len(scoped) > 1:
+            attribution_ambiguous = True
+            pnl = None
+            ctx.error(sid, "IBKR position attribution",
+                      "%d scoped %s positions; cannot attribute "
+                      "one to this setup, exit close blocked "
+                      "(NEEDS AGENT)" % (len(scoped), setup["symbol"]))
+        elif ledger_pnl == 0:
+            # Breakeven guard (§4): 0.0 alone does not prove flat,
+            # and no exit leg filled above, so still open.
             ctx.log("%s: ledger flat (unrealizedpnl 0.0) but no exit filled; "
                     "treating as still open (breakeven guard)" % sid)
+        elif _ibkr_sibling_in_trade(ctx, setup):
+            attribution_ambiguous = True
+            pnl = None
+            ctx.error(sid, "IBKR position attribution",
+                      "ledger unrealizedpnl %s is venue-wide and "
+                      "another IBKR setup is in trade, with no "
+                      "scoped %s position row; not attributed, "
+                      "exit close blocked (NEEDS AGENT)"
+                      % (ledger_pnl, setup["symbol"]))
         # Correct an unverified entry_price from the entry order's actual
         # fill (bug 1 follow-up): the entry recorded the guard price because
         # the order was not yet Filled when it was read at entry time.
@@ -177,7 +305,8 @@ def manage(ctx, setup):
         # Open: exit evaluation needs the checker.
         if checker_error is not None:
             raise SetupError("checker error: %s" % checker_error)
-        return evaluate_exit_ibkr(ctx, setup, checker_out, pnl)
+        return evaluate_exit_ibkr(ctx, setup, checker_out, pnl,
+                                  attribution_ambiguous)
     # Bitunix: position gone = closed. Check the position first.
     positions = brk.positions(setup["symbol"])
     mine = store.find_by_position_id(positions, setup.get("position_id"))
@@ -273,14 +402,34 @@ def reconcile_bitunix_close(ctx, setup, brk, checker_out):
                  realized=realized, reason=reason)
 
 
-def evaluate_exit_ibkr(ctx, setup, checker_out, pnl):
+def evaluate_exit_ibkr(ctx, setup, checker_out, pnl,
+                       attribution_ambiguous=False):
     """IBKR in-trade: ask Exit whether the exit fired (§4). On a hit,
     cancel the TP and close at market -> closed_exit. Otherwise advance
-    the exit watermark and collect for the report."""
+    the exit watermark and collect for the report. An incomplete
+    exit walk flags NEEDS AGENT and never advances the watermark
+    or closes on a partial window (Batch G item 22, mirroring
+    Bitunix); ambiguous position attribution or a missing bracket
+    leg blocks the close, never the evaluation."""
     sid = setup["id"]
+    incomplete = checker_out.get("exit_evaluation_incomplete")
+    if incomplete:
+        raise SetupError(str(incomplete))
     if exit_rules.evaluate_exit(ctx, setup, checker_out).hit:
+        if attribution_ambiguous:
+            raise SetupError(
+                "exit hit but IBKR position attribution is "
+                "ambiguous; refusing to close a possibly wrong "
+                "position (NEEDS AGENT)")
         ctx.ibkr_account()
         brk = ctx.broker_for(setup)
+        missing = _adopt_missing_bracket_legs(ctx, setup, brk)
+        if missing and not ctx.dry_run:
+            raise SetupError(
+                "exit hit but declared bracket leg(s) %s have no "
+                "recorded order id and could not be adopted; "
+                "refusing to close under a possible orphan leg "
+                "(NEEDS AGENT)" % ", ".join(missing))
         brk.cancel_tpsl(ctx, setup)
         close_oid = brk.close_market(ctx, setup, None, None)
         if ctx.dry_run:

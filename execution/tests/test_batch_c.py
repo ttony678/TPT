@@ -65,8 +65,9 @@ class Item7RepairDoesNotBlockProtectionTests(unittest.TestCase):
         out = ter.checker_out("no_trigger", 89.0)
         out["exit_hit"] = True
         out["exit_close"] = 89.0
-        ctx.checker_cache["x.json"] = out
-        status = monitor.process_setup(ctx, s, "x.json")
+        ctx.checker_cache[ctx.setup_paths[s["id"]]] = out
+        status = monitor.process_setup(
+            ctx, s, ctx.setup_paths[s["id"]])
         self.assertEqual(status, "closed_exit")
         self.assertIn("close_market", broker.names())
         self.assertTrue(any("NEEDS AGENT" in line
@@ -85,8 +86,9 @@ class Item7RepairDoesNotBlockProtectionTests(unittest.TestCase):
         ctx = ctx_for(s, broker, NOW)
         out = ter.checker_out("no_trigger", 110.0)
         out["exit_hit"] = False
-        ctx.checker_cache["x.json"] = out
-        status = monitor.process_setup(ctx, s, "x.json")
+        ctx.checker_cache[ctx.setup_paths[s["id"]]] = out
+        status = monitor.process_setup(
+            ctx, s, ctx.setup_paths[s["id"]])
         self.assertEqual(status, "closed_tp")
         self.assertTrue(any("NEEDS AGENT" in line
                             for line in ctx.log_lines))
@@ -106,8 +108,9 @@ class Item7RepairDoesNotBlockProtectionTests(unittest.TestCase):
         ctx = ctx_for(s, broker, NOW)
         out = ter.checker_out("no_trigger", 97.0)
         out["exit_hit"] = False
-        ctx.checker_cache["x.json"] = out
-        status = monitor.process_setup(ctx, s, "x.json")
+        ctx.checker_cache[ctx.setup_paths[s["id"]]] = out
+        status = monitor.process_setup(
+            ctx, s, ctx.setup_paths[s["id"]])
         # The fill is recorded and the position managed this run,
         # not re-detected as a watching fill next run.
         self.assertEqual(status, "in_trade")
@@ -417,8 +420,9 @@ class Item9CapCountsRestingTests(unittest.TestCase):
         ctx.in_trade_count["bitunix"] = 10
         ctx.cap_counted_setup_ids = {("bitunix", s["id"])}
         out = ter.checker_out("no_trigger", 47000.0)
-        ctx.checker_cache["x.json"] = out
-        status = monitor.process_setup(ctx, s, "x.json")
+        ctx.checker_cache[ctx.setup_paths[s["id"]]] = out
+        status = monitor.process_setup(
+            ctx, s, ctx.setup_paths[s["id"]])
         self.assertEqual(status, "in_trade")
         self.assertEqual(ctx.in_trade_count["bitunix"], 10)
 
@@ -431,7 +435,8 @@ class Item9CapCountsRestingTests(unittest.TestCase):
         ctx = ctx_for(s, broker, NOW)
         ctx.in_trade_count["bitunix"] = 10
         ctx.cap_counted_setup_ids = {("bitunix", s["id"])}
-        status = monitor.process_setup(ctx, s, "x.json")
+        status = monitor.process_setup(
+            ctx, s, ctx.setup_paths[s["id"]])
         self.assertEqual(status, "expired")
         self.assertIn("cancel_order", broker.names())
         self.assertEqual(ctx.in_trade_count["bitunix"], 9)

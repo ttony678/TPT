@@ -66,6 +66,19 @@ class TriggerEntry(Entry):
         sid = setup["id"]
         status = setup.get("status")
         cstatus = checker_out.get("status")
+        if store.entry_type(setup) == "market" \
+                and cstatus in ("no_trigger", "trigger"):
+            # Market entry (Batch G item 23): no trigger condition
+            # to wait for, so the monitor places deterministically
+            # on the first run that can evaluate it, through the
+            # same guards as a fired trigger (idempotency, pairing
+            # for a line exit, placement guard, lockout, cap,
+            # account state). A setup created while the monitor
+            # was blind/down, or whose creation placement was
+            # skipped, no longer waits forever for a trigger that
+            # does not exist; max_wait expiry still runs first in
+            # process_setup, and blindness still defers placement.
+            return self.place(ctx, setup, checker_out)
         if cstatus == "no_trigger":
             if status == "trigger_retry":
                 # The trigger event passed: reset the retry count so the
@@ -269,8 +282,9 @@ class LineLimitEntry(Entry):
 ENTRY_CLASSES = {
     "line": TriggerEntry,
     "price": TriggerEntry,
-    # "market" keeps today's behavior: it routes through the checker to
-    # the market path, where the guard raises SetupError.
+    # "market": no trigger condition; TriggerEntry places it
+    # deterministically on the first evaluating monitor run
+    # (Batch G item 23), through the same guards as a trigger.
     "market": TriggerEntry,
     "limit": PlainLimitEntry,
     "line_limit": LineLimitEntry,

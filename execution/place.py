@@ -104,7 +104,9 @@ def _count_cap_slots(setup_path):
                     os.path.join(d, name), validate=False)):
                 n += 1
         except (OSError, ValueError, store.SetupError):
-            continue
+            # Unparseable sibling conservatively occupies a slot
+            # (Batch G item 23), as in the monitor baseline.
+            n += 1
     return n
 
 
@@ -199,11 +201,51 @@ def _place_setup_locked(path, now, dry_run, checker_mock, venue_mock,
         return finish(1, "refused", "status is %r; only a watching setup is "
                       "placed at creation" % (setup.get("status"),))
     if etype not in CREATION_ENTRY_TYPES:
-        return finish(1, "refused", "entry type %r places when its trigger "
-                      "fires (the monitor), not at creation" % (etype,))
+        return finish(1, "refused", "entry type %r places in the "
+                      "monitor (trigger entries when the trigger "
+                      "fires; market entries on the first evaluating "
+                      "run), not at creation" % (etype,))
     if setup.get("order_id"):
         return finish(1, "refused", "setup already has order %s; the monitor "
                       "watches it" % setup["order_id"])
+    # Duplicate setup id (Batch G item 23): another active file in
+    # either venue dir, or an archived completed/ file, carrying
+    # this id means neither places until resolved.
+    _own_dir = os.path.dirname(os.path.abspath(path))
+    _dirs = [_own_dir]
+    # Venue dirs sit at <root>/<venue>/setups (or <root>/<venue>);
+    # scan both shapes from the parent and grandparent roots.
+    for _base in (os.path.dirname(_own_dir),
+                  os.path.dirname(os.path.dirname(_own_dir))):
+        for _v in ("bitunix", "ibkr"):
+            for _cand in (os.path.join(_base, _v),
+                          os.path.join(_base, _v, "setups")):
+                if os.path.isdir(_cand) and _cand not in _dirs:
+                    _dirs.append(_cand)
+    for _d in _dirs:
+        for _sub in ("", "completed"):
+            _scan = os.path.join(_d, _sub) if _sub else _d
+            try:
+                _names = sorted(os.listdir(_scan))
+            except OSError:
+                continue
+            for _name in _names:
+                if not _name.endswith(".json"):
+                    continue
+                _p = os.path.join(_scan, _name)
+                if os.path.abspath(_p) == os.path.abspath(path):
+                    continue
+                try:
+                    _other_id = store.load_setup(
+                        _p, validate=False).get("id")
+                except (OSError, ValueError, store.SetupError):
+                    _other_id = _name[:-5]
+                if _other_id == sid:
+                    return finish(
+                        1, "refused",
+                        "duplicate setup id %s also in %s; neither "
+                        "places until resolved (NEEDS AGENT)"
+                        % (sid, _p))
     flag_path = ignore_ibkr_file or monitor.IGNORE_IBKR_FLAG
     ibkr_paused = os.path.exists(flag_path)
     if venue == "ibkr" and ibkr_paused:

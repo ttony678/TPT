@@ -154,10 +154,11 @@ class FindDuplicateTest(unittest.TestCase):
             placement.find_duplicate_setup(self.ctx, self.own),
             "xrp-short-b")
 
-    def test_never_claims_against_itself(self):
+    def test_own_file_no_claim_copy_id_blocks(self):
         # Own file only, plus own same-run claim: no claimant. A
-        # second file carrying the setup's own id (even with an
-        # order id) is itself, never a claimant against itself.
+        # second file carrying the setup's own id is a duplicate
+        # id (Batch G item 23): it blocks placement, neither
+        # file places until resolved.
         self.ctx.placed_claims = {
             ("bitunix", "XRPUSDT", "short", 64, "xrp-short-a")}
         self.assertIsNone(placement.find_duplicate_setup(self.ctx,
@@ -165,15 +166,19 @@ class FindDuplicateTest(unittest.TestCase):
         copy_path = os.path.join(self.tmp.name, "xrp-short-a-copy.json")
         with open(copy_path, "w", encoding="utf-8") as f:
             json.dump(xrp_short("xrp-short-a", order_id="ord-a"), f)
-        self.assertIsNone(placement.find_duplicate_setup(self.ctx,
-                                                         self.own))
+        self.assertEqual(placement.find_duplicate_setup(self.ctx,
+                                                        self.own),
+                         "xrp-short-a")
 
-    def test_unreadable_sibling_skipped(self):
+    def test_unreadable_sibling_blocks(self):
+        # Batch G item 23: an unparseable sibling cannot be proven
+        # to be a different slot, so it conservatively blocks.
         with open(os.path.join(self.tmp.name, "xrp-short-bad.json"),
                   "w", encoding="utf-8") as f:
             f.write("{not json")
-        self.assertIsNone(placement.find_duplicate_setup(self.ctx,
-                                                         self.own))
+        self.assertEqual(placement.find_duplicate_setup(self.ctx,
+                                                        self.own),
+                         "xrp-short-bad")
 
     def test_unknown_own_path_allowed(self):
         # No setup path on the context: the check cannot run, so the

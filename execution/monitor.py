@@ -78,6 +78,7 @@ bin/place.py runs Placement at setup creation (W3).
 """
 
 import argparse
+import copy
 import datetime as dt
 import json
 import os
@@ -568,18 +569,109 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
     log_path = os.path.join(hidden, log_name)
 
     setup_files = discover_setups(setup_dir)
+    # File-truth pre-scan (Batch G item 23), before connectivity:
+    # duplicate setup ids (same or different venue dirs, or an id
+    # already archived in completed/) flag NEEDS AGENT and neither
+    # file processes or places; a terminal setup still at the top
+    # level is half-archived and self-heals into completed/,
+    # never overwriting an existing completed file (both places
+    # present flags loudly and leaves both untouched).
+    all_paths = []
+    for venue in ("ibkr", "bitunix"):
+        for path in setup_files.get(venue) or []:
+            all_paths.append((venue, path))
+    all_paths.sort(key=lambda vp: os.path.basename(vp[1]))
+
+    def _raw(path):
+        try:
+            return store.load_setup(path, validate=False)
+        except (OSError, ValueError, SetupError):
+            return None
+
+    def _sid_of(path, raw):
+        return (raw or {}).get("id") or os.path.basename(path)[:-5]
+
+    _id_paths = {}
+    for _venue, _path in all_paths:
+        _id_paths.setdefault(_sid_of(_path, _raw(_path)),
+                             []).append(_path)
+    _completed_ids = set()
+    for _venue, _path in all_paths:
+        _cdir = os.path.join(os.path.dirname(_path), "completed")
+        try:
+            _names = sorted(os.listdir(_cdir))
+        except OSError:
+            continue
+        for _name in _names:
+            if _name.endswith(".json"):
+                _cpath = os.path.join(_cdir, _name)
+                _completed_ids.add(_sid_of(_cpath, _raw(_cpath)))
+    blocked_paths = set()
+    archived_paths = set()
+    for venue, path in all_paths:
+        raw = _raw(path)
+        sid = _sid_of(path, raw)
+        if len(_id_paths.get(sid) or []) > 1:
+            ctx.error(sid, "duplicate setup id",
+                      "setup id %s appears in %d active files "
+                      "(%s); neither places until resolved "
+                      "(NEEDS AGENT)"
+                      % (sid, len(_id_paths[sid]),
+                         ", ".join(os.path.basename(x)
+                                   for x in _id_paths[sid])))
+            blocked_paths.add(path)
+            continue
+        if raw is not None and raw.get("status") \
+                in store.TERMINAL_STATUSES:
+            dest = os.path.join(os.path.dirname(path), "completed",
+                                os.path.basename(path))
+            if os.path.exists(dest):
+                ctx.error(sid, "half-archived setup",
+                          "terminal setup %s exists both at %s and "
+                          "%s; refusing to overwrite either "
+                          "(NEEDS AGENT)" % (sid, path, dest))
+                blocked_paths.add(path)
+                continue
+            if dry_run:
+                ctx.would(sid, "move terminal setup to completed/ "
+                          "as %s (archive reconciliation)"
+                          % raw.get("status"))
+                store.move_setup_images(path, raw, dry_run, ctx, sid)
+            else:
+                try:
+                    moved = store.move_to_completed(path, dry_run)
+                except (SetupError, OSError) as e:
+                    ctx.error(sid, "archive reconciliation failed",
+                              str(e)[:300])
+                    blocked_paths.add(path)
+                    continue
+                ctx.log("%s: terminal setup archived to %s "
+                        "(reconciliation)" % (sid, moved))
+                store.move_setup_images(path, raw, dry_run, ctx, sid)
+            archived_paths.add(path)
+            blocked_paths.add(path)
+            continue
+        if sid in _completed_ids:
+            ctx.error(sid, "duplicate setup id",
+                      "setup id %s is already archived in "
+                      "completed/ and active again at %s; not "
+                      "placing until resolved (NEEDS AGENT)"
+                      % (sid, path))
+            blocked_paths.add(path)
     for venue, files in setup_files.items():
         for path in files:
-            try:
-                sid = store.load_setup(path, validate=False).get("id") or os.path.basename(path)[:-5]
-            except (OSError, ValueError, SetupError):
-                sid = os.path.basename(path)[:-5]
-            ctx.setup_paths[sid] = path
+            if path in blocked_paths:
+                continue
+            sid = _sid_of(path, _raw(path))
+            ctx.setup_paths.setdefault(sid, path)
+    active_setup_files = {
+        venue: [p for p in files if p not in blocked_paths]
+        for venue, files in setup_files.items()}
 
     # 1. Connectivity first.
     try:
         ctx.venues = health.check_connectivity(
-            now, setup_files, force_down=force_down,
+            now, active_setup_files, force_down=force_down,
             force_expired=force_expired,
             checker_cache=ctx.checker_cache, ibkr_paused=ctx.ibkr_paused,
             venue_client=ctx.venue, checker_mock=ctx.checker_mock)
@@ -595,12 +687,8 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
             (" since %s" % vs.since.isoformat()) if vs.since else ""))
         ctx.log("Connectivity: %s %s (%s)" % (vs.name, vs.status, vs.detail))
 
-    # 2. Setup loop, alphabetical by id across both venues.
-    all_paths = []
-    for venue in ("ibkr", "bitunix"):
-        for path in setup_files.get(venue) or []:
-            all_paths.append((venue, path))
-    all_paths.sort(key=lambda vp: os.path.basename(vp[1]))
+    # 2. Setup loop, alphabetical by id across both venues
+    # (all_paths from the file-truth pre-scan above).
     # Cap baseline: count setups already holding a cap slot at run
     # start, per venue (Batch C item 9: in trade, or a placed
     # resting entry order, or partial exposure). Entries and limit
@@ -616,12 +704,20 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         # venue's positions are the user's responsibility, not the monitor's.
         if venue == "ibkr" and ctx.ibkr_paused:
             continue
+        if path in archived_paths:
+            continue
         try:
             # Cap/heartbeat baseline is a state scan: an invalid
             # in-trade setup still holds its cap slot. Read raw;
             # the setup loop validates and flags it.
             raw = store.load_setup(path, validate=False)
         except (OSError, ValueError, SetupError):
+            # Unparseable sibling (Batch G item 23): identity not
+            # determinable, so it conservatively occupies a cap
+            # slot on its venue instead of being skipped.
+            ctx.in_trade_count[venue] += 1
+            ctx.cap_counted_setup_ids.add(
+                (venue, os.path.basename(path)[:-5]))
             continue
         st = raw.get("status")
         if placement.cap_counted(raw):
@@ -637,6 +733,8 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
     # (status + "since" time); the detail stays in the run log. A paused
     # venue shows "paused" in the health line (intentional, not a failure).
     for venue, path in all_paths:
+        if path in blocked_paths:
+            continue
         # Skip bar evaluation for a setup whose venue/timeframe is
         # down or blind: never treat "cannot fetch" as a close, a
         # trigger, or a no-trigger (§4 run order). Blindness is per
@@ -710,9 +808,12 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         sid = setup.get("id") or os.path.basename(path)[:-5]
         setup["id"] = sid
         old_status = setup.get("status")
-        had_pending_op = setup.get("pending_op") is not None
-        had_placement_intent = \
-            setup.get("placement_intent") is not None
+        # Snapshot for persistence (Batch G item 23): any mutation
+        # process_setup made persists, same-status included
+        # (order_id, entry_attempts, bracket legs), whether or not
+        # the setup carries a watermarks key. The old save
+        # condition enumerated keys and silently dropped the rest.
+        before_setup = copy.deepcopy(setup)
         try:
             new_status = process_setup(ctx, setup, path, blind=blind)
         except (SetupError, instrument.InstrumentError) as e:
@@ -774,28 +875,22 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
                 # as closed_other but its completed file still said
                 # in_trade).
                 store.save_setup(path, setup, dry_run)
-                dest = store.move_to_completed(path, dry_run)
-                ctx.log("%s: moved to %s" % (sid, dest))
-                store.move_setup_images(path, setup, dry_run, ctx, sid)
-        elif new_status != old_status or setup.get("watermarks") is not None \
-                or setup.get("filled_qty") is not None \
-                or setup.get("order_checked_at") is not None \
-                or setup.get("checker_error_streak") is not None \
-                or had_pending_op \
-                or had_placement_intent \
-                or setup.get("placement_intent") is not None:
-            # A partial fill is tracked on the setup (filled_qty,
-            # Item 3) even when the status does not change, so the
-            # file must be saved for it to persist. Same for the
-            # line-limit checker-error streak (Item 13): the count
-            # (and its reset to 0) must survive to the next run.
-            # A repaired/cleared pending_op (and the target/stop it
-            # confirmed) must persist even when the status is
-            # unchanged and no watermark moved. Same for a
-            # placement intent created or cleared this run
-            # (Batch D): the write-ahead record and its clearing
-            # must reach the file.
-            # Persist watermark/status changes (not in dry-run).
+                try:
+                    dest = store.move_to_completed(path, dry_run)
+                except (SetupError, OSError) as e:
+                    # Never clobber an existing completed file
+                    # (Batch G item 23): the terminal file stays
+                    # at the top level, flagged, and the next
+                    # run's archive reconciliation flags it again
+                    # until resolved.
+                    ctx.error(sid, "archive failed", str(e)[:300])
+                else:
+                    ctx.log("%s: moved to %s" % (sid, dest))
+                    store.move_setup_images(path, setup, dry_run,
+                                            ctx, sid)
+        elif setup != before_setup:
+            # Persist every mutation, same-status included
+            # (Batch G item 23; see before_setup above).
             if not dry_run:
                 store.save_setup(path, setup, dry_run)
 
