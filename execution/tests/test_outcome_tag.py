@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Tests for the closed-trade outcome tag percent (Dec 13, 2026).
+"""Tests for the closed-trade outcome tag (Dec 13, 2026).
 
-Tony picked Option 1: the W/L/S tag gains the direction-adjusted
-percentage price move inside the tag, e.g. `BTC short (W +1.2%)`,
-`LTC long (L -1.0%)`. Raw price move entry -> close, never the
-leveraged/margin return; two significant digits; exact zero is the
-unsigned 0.0%; missing/invalid recorded prices render the letter
-alone, never an invented percentage.
+Tony picked Option 1: the W/L/S tag carries the direction-adjusted
+percentage price move, e.g. `BTC short (W +1.2%)`, `LTC long
+(L -1.0%)`. Later Dec 13 the letter itself became price-based:
+entry vs exit decides regardless of fees/net, scratch within
++/-0.10% inclusive. Raw price move, never the leveraged/margin
+return; two significant digits; exact zero is the unsigned 0.0%;
+missing/invalid recorded prices render no tag at all, never a
+net-based fallback.
 
 lib/report.py carries the monitor copy of the formatter;
 journal/lib.py carries the published/journal copy (the core must
@@ -60,7 +62,7 @@ VECTORS = (
 def exit_entry(**kw):
     e = {"ticker": "BTC", "direction": "SHORT", "venue": "Bitunix",
          "setup_id": "btc-short", "entry": 100.0, "close": 98.8,
-         "realized": 12.0, "wl": "W", "realized_unit": "USDT",
+         "realized": 12.0, "realized_unit": "USDT",
          "report_bar": None, "basis": None, "status": "closed_tp",
          "review": None}
     e.update(kw)
@@ -75,15 +77,44 @@ class PctMoveVectorTests(unittest.TestCase):
                 self.assertEqual(
                     report.pct_move(direction, entry, close), want)
 
-    def test_outcome_tag(self):
-        self.assertEqual(report.outcome_tag("W", "short", 100, 98.8),
-                         "W +1.2%")
-        self.assertEqual(report.outcome_tag("L", "long", 100, 99),
-                         "L -1.0%")
-        self.assertEqual(report.outcome_tag("S", "long", 100, 100),
-                         "S 0.0%")
-        self.assertEqual(report.outcome_tag("W", "long", None, None), "W")
-        self.assertEqual(report.outcome_tag("", "long", 100, 101.2), "")
+    def test_classification_vectors(self):
+        for (direction, entry, close), word, tag in (
+    # Price-based classification (Tony, Dec 13, 2026): entry vs
+    # exit decides, scratch within +/-0.10% inclusive, fees/net
+    # never classify. IDENTICAL vectors pin the other copy.
+    (("long", 100, 101.2), "win", "W +1.2%"),
+    (("long", 100, 99), "loss", "L -1.0%"),
+    (("short", 100, 98.8), "win", "W +1.2%"),
+    (("short", 100, 101), "loss", "L -1.0%"),
+    (("long", 100, 100.1), "scratch", "S +0.10%"),   # boundary incl.
+    (("long", 100, 99.9), "scratch", "S -0.10%"),    # boundary incl.
+    (("short", 100, 99.9), "scratch", "S +0.10%"),
+    (("short", 100, 100.1), "scratch", "S -0.10%"),
+    (("long", 100, 100.09), "scratch", "S +0.090%"),  # just inside
+    (("long", 100, 99.91), "scratch", "S -0.090%"),
+    (("long", 100, 100.11), "win", "W +0.11%"),       # just outside
+    (("long", 100, 99.89), "loss", "L -0.11%"),
+    (("long", 1000, 1000.56), "scratch", "S +0.056%"),
+    (("long", 1000, 999.44), "scratch", "S -0.056%"),
+    (("long", 100, 100), "scratch", "S 0.0%"),
+    (("long", None, 101), None, ""),     # no net fallback
+    (("long", 100, None), None, ""),
+    (("long", 0, 101), None, ""),
+    (("up", 100, 101), None, ""),
+            ):
+            with self.subTest(direction=direction, entry=entry,
+                              close=close):
+                self.assertEqual(
+                    report.outcome(direction, entry, close), word)
+                self.assertEqual(
+                    report.outcome_tag(direction, entry, close), tag)
+
+    def test_letter_percent_sign_never_disagree_outside_scratch(self):
+        # (L +x) and (W -x) are impossible by construction.
+        for close_x100 in range(9000, 11001, 7):
+            tag = report.outcome_tag("long", 100, close_x100 / 100)
+            self.assertFalse(tag.startswith("L +"), tag)
+            self.assertFalse(tag.startswith("W -"), tag)
 
 
 class MonitorRenderTests(unittest.TestCase):
@@ -103,27 +134,35 @@ class MonitorRenderTests(unittest.TestCase):
     def test_long_loss(self):
         rendered = self._render(exit_entry(
             ticker="LTC", direction="LONG", entry=100.0, close=99.0,
-            realized=-10.0, wl="L"))
+            realized=-10.0))
         self.assertIn("**EXIT:** LTC long (L -1.0%)", rendered)
         self.assertIn("**LTC long closed (L -1.0%) — Bitunix**", rendered)
 
     def test_scratch_zero_unsigned(self):
         rendered = self._render(exit_entry(
             direction="LONG", entry=100.0, close=100.0,
-            realized=0.0, wl="S"))
+            realized=0.0))
         self.assertIn("(S 0.0%)", rendered)
         self.assertNotIn("+0.0%", rendered)
         self.assertNotIn("-0.0%", rendered)
 
-    def test_missing_prices_letter_alone(self):
+    def test_missing_prices_no_tag_no_net_fallback(self):
+        # Realized is positive here; without prices there is still
+        # no letter. Net never classifies.
         rendered = self._render(exit_entry(entry=None, close=None))
-        self.assertIn("**EXIT:** BTC short (W)\n", rendered)
-        self.assertIn("**BTC short closed (W) — Bitunix**", rendered)
-
-    def test_unknown_realized_no_tag(self):
-        rendered = self._render(exit_entry(wl="", realized=None))
         self.assertIn("**EXIT:** BTC short\n", rendered)
         self.assertIn("**BTC short closed — Bitunix**", rendered)
+
+    def test_unknown_realized_still_classifies_by_price(self):
+        rendered = self._render(exit_entry(realized=None))
+        self.assertIn("**EXIT:** BTC short (W +1.2%)", rendered)
+
+    def test_fees_never_flip_the_letter(self):
+        # Price up 1.2%, net negative after fees: still W.
+        rendered = self._render(exit_entry(
+            direction="LONG", entry=100.0, close=101.2, realized=-3.2))
+        self.assertIn("**EXIT:** BTC long (W +1.2%)", rendered)
+        self.assertIn("Realized: -3.20 USDT", rendered)
 
 
 if __name__ == "__main__":

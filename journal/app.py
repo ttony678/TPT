@@ -38,16 +38,14 @@ class Journal:
     """Per-request data access. Fresh reads every request, so a new sync
     is visible without restarting the server."""
 
-    def __init__(self, data_dir, scratch_band):
+    def __init__(self, data_dir):
         self.data_dir = data_dir
         self.setups_dir = os.path.join(data_dir, "setups")
         self.outbox_db = os.path.join(data_dir, "outbox.db")
-        self.scratch_band = scratch_band
 
     def load(self):
         defaults, defaults_mtime = store.load_defaults(self.data_dir)
-        trades = store.load_setups(self.setups_dir, defaults, defaults_mtime,
-                                   scratch_band=self.scratch_band)
+        trades = store.load_setups(self.setups_dir, defaults, defaults_mtime)
         messages = store.load_messages(self.outbox_db)
         synced = store.load_synced(self.data_dir)
         return {
@@ -167,7 +165,7 @@ def make_handler(journal):
             if path == "/stats":
                 data = j.load()
                 self._page("Trading journal - Stats", "stats",
-                           render.view_stats(data["trades"], j.scratch_band))
+                           render.view_stats(data["trades"]))
                 return
             if path.startswith("/images/"):
                 filename = unquote(path[len("/images/"):])
@@ -185,12 +183,11 @@ def make_handler(journal):
     return Handler
 
 
-def serve(data_dir=None, host=None, port=None, scratch_band=None):
+def serve(data_dir=None, host=None, port=None):
     data_dir = data_dir or config.DATA_DIR
     host = host if host is not None else config.HOST
     port = port if port is not None else config.PORT
-    scratch_band = scratch_band if scratch_band is not None else config.SCRATCH_BAND_USD
-    journal = Journal(data_dir, scratch_band)
+    journal = Journal(data_dir)
     handler = make_handler(journal)
     server = ThreadingHTTPServer((host, port), handler)
     server.journal = journal
@@ -207,10 +204,8 @@ def main(argv=None):
     ap.add_argument("--data-dir", default=None)
     ap.add_argument("--host", default=None)
     ap.add_argument("--port", type=int, default=None)
-    ap.add_argument("--scratch-band", type=float, default=None)
     args = ap.parse_args(argv)
-    serve(data_dir=args.data_dir, host=args.host, port=args.port,
-          scratch_band=args.scratch_band)
+    serve(data_dir=args.data_dir, host=args.host, port=args.port)
     return 0
 
 

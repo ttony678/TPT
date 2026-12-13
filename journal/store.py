@@ -20,8 +20,7 @@ def load_defaults(data_dir):
     return lib.load_bitunix_defaults(path)
 
 
-def load_setups(setups_dir, defaults=None, defaults_mtime=None,
-                scratch_band=lib.DEFAULT_SCRATCH_BAND_USD):
+def load_setups(setups_dir, defaults=None, defaults_mtime=None):
     """All Bitunix setup files (active + completed) as trade dicts,
     newest first. Each dict carries the setup's own fields plus computed
     ones: margin, is_test, outcome, base symbol, created/closed times.
@@ -43,7 +42,13 @@ def load_setups(setups_dir, defaults=None, defaults_mtime=None,
             s = dict(s)
             s["_margin"] = lib.margin_usd(s, defaults, defaults_mtime)
             s["_is_test"] = lib.is_test_trade(s, defaults, defaults_mtime)
-            s["_outcome"] = lib.outcome(s.get("realized_pnl"), scratch_band)
+            # Price-based outcome (entry vs exit, scratch within
+            # +/-0.10%); only a position that actually closed can
+            # have one. Net realized P&L never classifies.
+            s["_outcome"] = (
+                lib.outcome(s.get("direction"), s.get("entry_price"),
+                            s.get("close_price"))
+                if s.get("status") in lib.CLOSED_WITH_POSITION else None)
             s["_base"] = lib.base_symbol(s.get("symbol"))
             s["_created_dt"] = lib.parse_iso(s.get("created"))
             s["_closed_dt"] = lib.parse_iso(s.get("closed_at"))

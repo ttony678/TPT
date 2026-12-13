@@ -73,7 +73,7 @@ def main():
 
         # Start the app on a scratch port.
         from http.server import ThreadingHTTPServer
-        journal = app_mod.Journal(data_dir, lib.DEFAULT_SCRATCH_BAND_USD)
+        journal = app_mod.Journal(data_dir)
         handler = app_mod.make_handler(journal)
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         server.journal = journal
@@ -141,7 +141,7 @@ def main():
             check("stats total pnl", "-8.87" in stats)
             check("stats win rate", "25% (1 of 4)" in stats)
             check("stats uncategorized", "Uncategorized" in stats)
-            check("stats scratch band", "$1.00" in stats)
+            check("stats scratch band", "0.10%" in stats)
             check("stats review breakdown", "Review breakdown" in stats)
 
             st, img = fetch(port, "/images/xag-short-20261202-review-4h-fvg.jpg")

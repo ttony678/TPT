@@ -81,7 +81,7 @@ def check(testcase, key, value):
 def _exit(**kw):
     e = {"ticker": "BTC", "direction": "LONG", "venue": "Bitunix",
          "setup_id": "btc-long", "entry": 90000.0, "close": 91234.5,
-         "realized": 12.345, "wl": "W", "realized_unit": "USDT",
+         "realized": 12.345, "realized_unit": "USDT",
          "report_bar": None, "basis": None, "status": "closed_tp",
          "review": None}
     e.update(kw)
@@ -118,13 +118,13 @@ def _skip(**kw):
 
 BLOCK_CASES = {
     "block_exit_win": (_exit(), "exit"),
-    # Audit item 11: unknown realized P&L carries no outcome marker
-    # (this golden legitimately changed from "(L)"), and a rounded-
-    # zero close renders as scratch "(S)".
+    # Price-based outcome (Dec 13): missing close price carries no
+    # marker (no net fallback), and an entry==close trade renders
+    # as scratch "(S 0.0%)".
     "block_exit_no_realized": (
-        _exit(wl="", realized=None, close=None), "exit"),
+        _exit(realized=None, close=None), "exit"),
     "block_exit_scratch": (
-        _exit(wl="S", realized=0.0, close=90000.0), "exit"),
+        _exit(realized=0.0, close=90000.0), "exit"),
     "block_live_leverage": (_live(), "live"),
     "block_live_plain_unverified": (
         _live(leverage=None, now_price=None, unrealized=None, exit=None,
@@ -172,7 +172,7 @@ def report_cases():
             live=[_live(unverified=True, now_price=None, unrealized=None)]),
         "report_mixed": dict(
             venues=_venues(ibkr="paused"),
-            exits=[_exit(), _exit(ticker="SOLUSDT", wl="L", realized=-3.2)],
+            exits=[_exit(), _exit(ticker="SOLUSDT", realized=-3.2)],
             live=[_live(), _live(ticker="BTC", unverified=True)],
             waiting=[_wait(),
                      _wait(ticker="BTC", direction="SHORT", wait_kind="line",

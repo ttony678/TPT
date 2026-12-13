@@ -291,7 +291,6 @@ def closed_entry(**overrides):
         "ticker": "BTC", "direction": "short", "venue": "Bitunix",
         "setup_id": "btc-short-20261129", "entry": 60130.6,
         "close": 59512.4, "realized": -0.85, "realized_unit": "USDT",
-        "wl": "L",
     }
     entry.update(overrides)
     return entry
@@ -362,9 +361,9 @@ class RenderReviewTests(unittest.TestCase):
     def test_closed_block_with_review_has_no_review_line(self):
         block = report.render_block(closed_entry(
             review={"direction": "right", "exit": "too_tight"}), "exit")
-        # Tag percent is the price move (short 60130.6 -> 59512.4 is
-        # +1.0%); the letter is the fixture's wl, unchanged.
-        self.assertIn("**BTC short closed (L +1.0%) — Bitunix**", block)
+        # Price-based tag (short 60130.6 -> 59512.4 is +1.0%): W
+        # even though net realized is -0.85 after fees.
+        self.assertIn("**BTC short closed (W +1.0%) — Bitunix**", block)
         self.assertIn("Realized: -0.85 USDT", block)
         self.assertNotIn("Review:", block)
         self.assertNotIn("too tight", block)

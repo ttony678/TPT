@@ -610,22 +610,29 @@ def view_msg_detail(m):
     return h
 
 
-def view_stats(trades, scratch_band=lib.DEFAULT_SCRATCH_BAND_USD):
-    """Stats tab: category cards, review breakdown, P&L by trade."""
+def view_stats(trades):
+    """Stats tab: category cards, review breakdown, P&L by trade.
+
+    Win/loss/scratch counts are price-based (entry vs exit, scratch
+    within +/-0.10%; see journal/lib.py outcome). Total/average P&L
+    remain net realized, over the classified trades that record it.
+    """
     shown = [t for t in trades if not t.get("_is_test")]
-    done = [t for t in shown if t.get("realized_pnl") is not None]
+    done = [t for t in shown if t.get("_outcome") is not None]
     hidden_n = len(trades) - len(shown)
 
-    def card(name, setups, with_pnl, dim=False):
-        w = sum(1 for t in with_pnl if t["_outcome"] == "win")
-        l = sum(1 for t in with_pnl if t["_outcome"] == "loss")
-        s = sum(1 for t in with_pnl if t["_outcome"] == "scratch")
-        n = len(with_pnl)
-        tot = sum(t["realized_pnl"] for t in with_pnl)
-        avg = tot / n if n else 0
+    def card(name, setups, classified, dim=False):
+        w = sum(1 for t in classified if t["_outcome"] == "win")
+        l = sum(1 for t in classified if t["_outcome"] == "loss")
+        s = sum(1 for t in classified if t["_outcome"] == "scratch")
+        n = len(classified)
+        pnls = [t["realized_pnl"] for t in classified
+                if t.get("realized_pnl") is not None]
+        tot = sum(pnls)
+        avg = tot / len(pnls) if pnls else 0
         wr = ("%d%% (%d of %d)" % (round(w / n * 100), w, n)) if n else "no data (0 of 0)"
         return ('<div class="sc%s"><h3>%s</h3>'
-                '<div class="n">n = %d trades with realized P&amp;L (%d setups)</div>'
+                '<div class="n">n = %d classified trades (%d setups)</div>'
                 '<div class="kv"><span>Trades</span><span>%d</span>'
                 '<span>Wins</span><span>%d</span><span>Losses</span><span>%d</span>'
                 '<span>Scratches</span><span>%d</span>'
@@ -633,16 +640,19 @@ def view_stats(trades, scratch_band=lib.DEFAULT_SCRATCH_BAND_USD):
                 '<span>Total P&amp;L</span><span class="%s">%s</span>'
                 '<span>Average P&amp;L</span><span class="%s">%s</span></div></div>') % (
                     " dim" if dim else "", esc(name), n, setups, n, w, l, s, wr,
-                    pcls(tot) if n else "", lib.money(tot) if n else "--",
-                    pcls(avg) if n else "", lib.money(avg) if n else "--")
+                    pcls(tot) if pnls else "",
+                    lib.money(tot) if pnls else "--",
+                    pcls(avg) if pnls else "",
+                    lib.money(avg) if pnls else "--")
 
     def cat_trades(cat):
         return [t for t in done if (t.get("category") or None) == cat]
 
     h = ('<div class="note" style="margin-top:0">Small samples: n is shown on '
          'every card and is not enough to read a pattern. Test trades (%d hidden '
-         'setups) are excluded. Trades with no realized P&amp;L (%d: never '
-         'entered or unrecorded) are excluded from win rate.</div>') % (
+         'setups) are excluded. Trades with no price outcome (%d: never '
+         'entered, still open, or missing entry/close prices) are '
+         'excluded from win rate.</div>') % (
              hidden_n, len(shown) - len(done))
     h += '<div class="cards">'
     h += card("Thesis", len([t for t in shown if t.get("category") == "thesis"]),
@@ -652,12 +662,12 @@ def view_stats(trades, scratch_band=lib.DEFAULT_SCRATCH_BAND_USD):
     h += card("Uncategorized", len([t for t in shown if not t.get("category")]),
               cat_trades(None))
     h += '</div>'
-    h += ('<div class="note"><b>Outcome rule:</b> win = realized P&amp;L above '
-          '+$%.2f, loss = below -$%.2f, scratch = |realized P&amp;L| at or below '
-          'the scratch threshold. <b>Scratch threshold: $%.2f</b> (default). It '
-          'is a setting the user can change, not a fixed number. P&amp;L is the '
-          'monitor\'s recorded realized P&amp;L as-is. Fees are not in the '
-          'journal.</div>') % (scratch_band, scratch_band, scratch_band)
+    h += ('<div class="note"><b>Outcome rule:</b> price-based, entry vs '
+          'exit. Win = direction-adjusted price move above +0.10%, loss = '
+          'below -0.10%, scratch = within &plusmn;0.10%. Fees and net '
+          'realized P&amp;L never decide the outcome; total and average '
+          'P&amp;L above are the monitor\'s recorded net realized P&amp;L '
+          'as-is.</div>')
 
     reviewed = [t for t in shown if t.get("review")]
     dir_right = sum(1 for t in reviewed if t["review"].get("direction") == "right")
