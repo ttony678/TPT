@@ -362,7 +362,9 @@ class RenderReviewTests(unittest.TestCase):
     def test_closed_block_with_review_has_no_review_line(self):
         block = report.render_block(closed_entry(
             review={"direction": "right", "exit": "too_tight"}), "exit")
-        self.assertIn("**BTC short closed (L) — Bitunix**", block)
+        # Tag percent is the price move (short 60130.6 -> 59512.4 is
+        # +1.0%); the letter is the fixture's wl, unchanged.
+        self.assertIn("**BTC short closed (L +1.0%) — Bitunix**", block)
         self.assertIn("Realized: -0.85 USDT", block)
         self.assertNotIn("Review:", block)
         self.assertNotIn("too tight", block)

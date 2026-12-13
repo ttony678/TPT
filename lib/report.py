@@ -56,6 +56,75 @@ def fmt_distance(distance):
     return "%+.6g" % distance
 
 
+def pct_move(direction, entry_price, close_price):
+    """Direction-adjusted price move entry -> close, as a signed
+    percentage string: "+1.2%", "-0.34%", "+12%", "+0.056%", "0.0%".
+    A short exiting lower is positive; a loss is always negative.
+    This is the raw price move, never the leveraged/margin return.
+
+    Two significant digits (standard half-up rounding, trailing zeros
+    kept: 1.0%, 0.10%); 10% and up carry no decimals. Exactly zero
+    renders unsigned "0.0%", never "+0.0%" or "-0.0%".
+
+    Returns None when the move cannot be known from the recorded
+    prices: missing, non-numeric, non-finite, or non-positive entry
+    or close price, or an unknown direction. Callers then render
+    the outcome letter alone; a percentage is never invented.
+
+    NOTE: journal/lib.py carries an identical copy for the published
+    messages and journal headlines. The trading core must not import
+    the journal package (the journal/outbox layer is a removable
+    add-on) and the journal is standalone, so the two copies are
+    pinned by identical test vectors in
+    execution/tests/test_outcome_tag.py and journal/tests/test_lib.py.
+    Change both or neither.
+    """
+    from decimal import Decimal, ROUND_HALF_UP
+    import math
+    d = (direction or "").lower()
+    if d not in ("long", "short"):
+        return None
+    if isinstance(entry_price, bool) or isinstance(close_price, bool):
+        return None
+    try:
+        entry = float(entry_price)
+        close = float(close_price)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(entry) and math.isfinite(close)):
+        return None
+    if entry <= 0 or close <= 0:
+        return None
+    pct = (close - entry) / entry * 100.0
+    if d == "short":
+        pct = -pct
+    if pct == 0:
+        return "0.0%"
+    dec = Decimal(str(pct))
+    # Quantize to two significant digits; rounding can bump the
+    # magnitude (9.96 -> 10.0), so re-quantize at the new magnitude
+    # (10.0 -> 10) to keep exactly two significant digits.
+    rounded = dec.quantize(Decimal(1).scaleb(dec.adjusted() - 1),
+                           rounding=ROUND_HALF_UP)
+    if rounded.adjusted() != dec.adjusted():
+        rounded = rounded.quantize(
+            Decimal(1).scaleb(rounded.adjusted() - 1),
+            rounding=ROUND_HALF_UP)
+    sign = "+" if rounded > 0 else "-"
+    return "%s%s%%" % (sign, format(abs(rounded), "f"))
+
+
+def outcome_tag(letter, direction, entry_price, close_price):
+    """The closed-trade tag inside the parentheses: "W +1.2%",
+    "L -1.0%", "S 0.0%". The letter alone ("W") when the percentage
+    cannot be known from the recorded prices; "" when there is no
+    letter (unknown realized P&L carries no tag at all)."""
+    if not letter:
+        return ""
+    pct = pct_move(direction, entry_price, close_price)
+    return letter if pct is None else "%s %s" % (letter, pct)
+
+
 def _direction_label(setup):
     """Report direction label: LONG/SHORT, or '?' when missing or
     invalid. Never invent a side (Batch H P2: collectors
@@ -467,7 +536,9 @@ def render_block(entry, kind):
     direction = entry["direction"].lower()
     lines = []
     if kind == "exit":
-        marker = " (%s)" % entry["wl"] if entry.get("wl") else ""
+        _tag = outcome_tag(entry.get("wl"), direction,
+                           entry.get("entry"), entry.get("close"))
+        marker = " (%s)" % _tag if _tag else ""
         lines.append("**%s %s closed%s — %s**"
                      % (ticker, direction, marker, venue))
         lines.append("Entry: %s" % fmt_num(entry.get("entry")))
@@ -589,7 +660,9 @@ def render_report(ctx):
     state_lines = []
     if ctx.exits:
         def _exit_item(e):
-            marker = " (%s)" % e["wl"] if e.get("wl") else ""
+            _tag = outcome_tag(e.get("wl"), e["direction"],
+                               e.get("entry"), e.get("close"))
+            marker = " (%s)" % _tag if _tag else ""
             return "%s %s%s" % (e["ticker"], e["direction"].lower(), marker)
         state_lines.append("**EXIT:** " + ", ".join(
             _exit_item(e) for e in ctx.exits))

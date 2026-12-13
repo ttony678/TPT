@@ -122,11 +122,12 @@ def main():
         # Idempotent: a second backfill inserts nothing.
         ins2, _ = watcher.backfill(outbox2, setups, channels=[], dry_run=False)
         check("backfill idempotent", ins2, 0)
-        # The xag exit body has no P&L and the headline has (L).
+        # The xag exit body has no P&L; the headline tag is (L -3.1%):
+        # short 44.57 -> 45.96 is a -3.1% direction-adjusted move.
         xag_exit = [m for m in msgs if m["setup_id"] == "xag-short-20261202"
                     and m["kind"] == "exit"][0]
         check("xag exit body headline", xag_exit["body"].splitlines()[0],
-              "XAG short closed (L)")
+              "XAG short closed (L -3.1%)")
         check("xag exit body no pnl", "31.11" not in xag_exit["body"], True)
         check("xag exit reason", xag_exit["reason"],
               "Exit condition - 1d close over 45")
