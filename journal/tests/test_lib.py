@@ -41,16 +41,40 @@ def main():
     check("price None", lib.format_price(None), "")
     check("price str", lib.format_price("0.1480"), "0.148")
 
-    # outcome
-    check("outcome win", lib.outcome(67.81), "win")
-    check("outcome loss", lib.outcome(-31.11), "loss")
-    check("outcome scratch +", lib.outcome(0.06), "scratch")
-    check("outcome scratch -", lib.outcome(-0.23), "scratch")
-    check("outcome zero", lib.outcome(0.0), "scratch")
-    check("outcome None", lib.outcome(None), None)
-    check("outcome letter W", lib.outcome_letter(67.81), "W")
-    check("outcome letter L", lib.outcome_letter(-31.11), "L")
-    check("outcome letter S", lib.outcome_letter(0.06), "S")
+    # outcome: price-based (Tony, Dec 13, 2026). IDENTICAL vectors
+    # pin the monitor copy in execution/tests/test_outcome_tag.py.
+    for (direction, entry, close), word, tag in (
+    # Price-based classification (Tony, Dec 13, 2026): entry vs
+    # exit decides, scratch within +/-0.10% inclusive, fees/net
+    # never classify. IDENTICAL vectors pin the other copy.
+    (("long", 100, 101.2), "win", "W +1.2%"),
+    (("long", 100, 99), "loss", "L -1.0%"),
+    (("short", 100, 98.8), "win", "W +1.2%"),
+    (("short", 100, 101), "loss", "L -1.0%"),
+    (("long", 100, 100.1), "scratch", "S +0.10%"),   # boundary incl.
+    (("long", 100, 99.9), "scratch", "S -0.10%"),    # boundary incl.
+    (("short", 100, 99.9), "scratch", "S +0.10%"),
+    (("short", 100, 100.1), "scratch", "S -0.10%"),
+    (("long", 100, 100.09), "scratch", "S +0.090%"),  # just inside
+    (("long", 100, 99.91), "scratch", "S -0.090%"),
+    (("long", 100, 100.11), "win", "W +0.11%"),       # just outside
+    (("long", 100, 99.89), "loss", "L -0.11%"),
+    (("long", 1000, 1000.56), "scratch", "S +0.056%"),
+    (("long", 1000, 999.44), "scratch", "S -0.056%"),
+    (("long", 100, 100), "scratch", "S 0.0%"),
+    (("long", None, 101), None, ""),     # no net fallback
+    (("long", 100, None), None, ""),
+    (("long", 0, 101), None, ""),
+    (("up", 100, 101), None, ""),
+            ):
+        check("outcome %s %s->%s" % (direction, entry, close),
+              lib.outcome(direction, entry, close), word)
+        check("tag %s %s->%s" % (direction, entry, close),
+              lib.outcome_tag(direction, entry, close), tag)
+    check("outcome letter W", lib.outcome_letter("long", 100, 101), "W")
+    check("outcome letter L", lib.outcome_letter("long", 100, 99), "L")
+    check("outcome letter S", lib.outcome_letter("long", 100, 100.05), "S")
+    check("outcome letter none", lib.outcome_letter("long", None, 99), "")
 
     # pct_move / outcome_tag (Dec 13): direction-adjusted price move,
     # two significant digits, sign always shown except exact zero.
@@ -83,11 +107,6 @@ def main():
             (None, 100, 101, None)):
         check("pct_move %s %s->%s" % (direction, entry, close),
               lib.pct_move(direction, entry, close), want)
-    check("tag win", lib.outcome_tag("W", "short", 100, 98.8), "W +1.2%")
-    check("tag loss", lib.outcome_tag("L", "long", 100, 99), "L -1.0%")
-    check("tag scratch", lib.outcome_tag("S", "long", 100, 100), "S 0.0%")
-    check("tag no prices", lib.outcome_tag("W", "long", None, None), "W")
-    check("tag no letter", lib.outcome_tag("", "long", 100, 101.2), "")
     # Published headline carries the tag (synthetic setups).
     for setup, want in (
             ({"symbol": "BTCUSDT", "direction": "short",
@@ -99,12 +118,18 @@ def main():
             ({"symbol": "ETHUSDT", "direction": "long",
               "realized_pnl": 0.5, "entry_price": 100, "close_price": 100,
               "status": "closed_other"}, "ETH long closed (S 0.0%)"),
+            # No prices: no tag, even with positive net (no fallback).
             ({"symbol": "ETHUSDT", "direction": "long",
               "realized_pnl": 50, "entry_price": None, "close_price": 101,
-              "status": "closed_tp"}, "ETH long closed (W)"),
+              "status": "closed_tp"}, "ETH long closed"),
+            # No net: price still classifies.
             ({"symbol": "ETHUSDT", "direction": "long",
               "realized_pnl": None, "entry_price": 100, "close_price": 101,
-              "status": "closed_tp"}, "ETH long closed")):
+              "status": "closed_tp"}, "ETH long closed (W +1.0%)"),
+            # Fees flip net negative, price up: still W.
+            ({"symbol": "ETHUSDT", "direction": "long",
+              "realized_pnl": -3.2, "entry_price": 100, "close_price": 101.2,
+              "status": "closed_tp"}, "ETH long closed (W +1.2%)")):
         check("exit headline %s" % want, lib.build_exit_body(setup)[0], want)
 
     # The real setup files: margin and the test-trade rule.

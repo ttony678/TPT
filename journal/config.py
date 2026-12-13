@@ -17,10 +17,6 @@ OUTBOX_DB = os.path.join(DATA_DIR, "outbox.db")
 DEFAULTS_FILE = os.path.join(DATA_DIR, "bitunix-defaults.json")
 SYNCED_FILE = os.path.join(DATA_DIR, "synced.json")
 
-# Scratch band (USD) for the outcome rule. A setting, not a hardcoded
-# number; the outbox jobs read the same value from their own config.
-SCRATCH_BAND_USD = float(os.environ.get("TPT_SCRATCH_BAND_USD", "1.0"))
-
 # Server bind address and port.
 HOST = os.environ.get("TPT_JOURNAL_HOST", "127.0.0.1")
 PORT = int(os.environ.get("TPT_JOURNAL_PORT", "8080"))

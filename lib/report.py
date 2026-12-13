@@ -18,6 +18,7 @@ pre-split output.
 import datetime as dt
 import os
 import re
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
 from instrument import (CMEInstrument, CryptoInstrument,
@@ -56,20 +57,76 @@ def fmt_distance(distance):
     return "%+.6g" % distance
 
 
+# Scratch band for the price-based outcome rule (Tony, Dec 13, 2026):
+# a direction-adjusted price move within +/-0.10% (inclusive) is a
+# scratch; beyond it, entry vs exit decides W/L regardless of fees
+# or net realized P&L, which stay separate fields.
+SCRATCH_BAND_PCT = Decimal("0.10")
+
+
+def _pct_value(direction, entry_price, close_price):
+    """Direction-adjusted price move entry -> close as a Decimal
+    percentage, or None when it cannot be known from the recorded
+    prices: missing, non-numeric, non-finite, or non-positive entry
+    or close price, or an unknown direction. Decimal arithmetic on
+    the recorded values keeps the +/-0.10% scratch boundary exact
+    (100 -> 100.1 is exactly +0.10%, a scratch, never float noise
+    just past the band)."""
+    d = (direction or "").lower() if isinstance(direction, str) else ""
+    if d not in ("long", "short"):
+        return None
+    if isinstance(entry_price, bool) or isinstance(close_price, bool):
+        return None
+    try:
+        entry = Decimal(str(entry_price))
+        close = Decimal(str(close_price))
+    except InvalidOperation:
+        return None
+    if not (entry.is_finite() and close.is_finite()):
+        return None
+    if entry <= 0 or close <= 0:
+        return None
+    pct = (close - entry) / entry * 100
+    return -pct if d == "short" else pct
+
+
+def outcome(direction, entry_price, close_price):
+    """win / loss / scratch / None (move cannot be known).
+
+    Price-based only (Tony, Dec 13, 2026): direction-adjusted move
+    above +0.10% is a win, below -0.10% a loss, within the inclusive
+    +/-0.10% band a scratch. Fees and net realized P&L never decide
+    the letter; missing/invalid prices give None, never a silent
+    fallback to net classification.
+    """
+    pct = _pct_value(direction, entry_price, close_price)
+    if pct is None:
+        return None
+    if pct > SCRATCH_BAND_PCT:
+        return "win"
+    if pct < -SCRATCH_BAND_PCT:
+        return "loss"
+    return "scratch"
+
+
+def outcome_letter(direction, entry_price, close_price):
+    """Headline letter: W win, L loss, S scratch, "" when unknown."""
+    o = outcome(direction, entry_price, close_price)
+    return {"win": "W", "loss": "L", "scratch": "S"}.get(o, "")
+
+
 def pct_move(direction, entry_price, close_price):
     """Direction-adjusted price move entry -> close, as a signed
     percentage string: "+1.2%", "-0.34%", "+12%", "+0.056%", "0.0%".
-    A short exiting lower is positive; a loss is always negative.
-    This is the raw price move, never the leveraged/margin return.
+    A short exiting lower is positive. This is the raw price move,
+    never the leveraged/margin return.
 
     Two significant digits (standard half-up rounding, trailing zeros
     kept: 1.0%, 0.10%); 10% and up carry no decimals. Exactly zero
     renders unsigned "0.0%", never "+0.0%" or "-0.0%".
 
     Returns None when the move cannot be known from the recorded
-    prices: missing, non-numeric, non-finite, or non-positive entry
-    or close price, or an unknown direction. Callers then render
-    the outcome letter alone; a percentage is never invented.
+    prices (see _pct_value); a percentage is never invented.
 
     NOTE: journal/lib.py carries an identical copy for the published
     messages and journal headlines. The trading core must not import
@@ -79,28 +136,11 @@ def pct_move(direction, entry_price, close_price):
     execution/tests/test_outcome_tag.py and journal/tests/test_lib.py.
     Change both or neither.
     """
-    from decimal import Decimal, ROUND_HALF_UP
-    import math
-    d = (direction or "").lower()
-    if d not in ("long", "short"):
+    dec = _pct_value(direction, entry_price, close_price)
+    if dec is None:
         return None
-    if isinstance(entry_price, bool) or isinstance(close_price, bool):
-        return None
-    try:
-        entry = float(entry_price)
-        close = float(close_price)
-    except (TypeError, ValueError):
-        return None
-    if not (math.isfinite(entry) and math.isfinite(close)):
-        return None
-    if entry <= 0 or close <= 0:
-        return None
-    pct = (close - entry) / entry * 100.0
-    if d == "short":
-        pct = -pct
-    if pct == 0:
+    if dec == 0:
         return "0.0%"
-    dec = Decimal(str(pct))
     # Quantize to two significant digits; rounding can bump the
     # magnitude (9.96 -> 10.0), so re-quantize at the new magnitude
     # (10.0 -> 10) to keep exactly two significant digits.
@@ -114,16 +154,17 @@ def pct_move(direction, entry_price, close_price):
     return "%s%s%%" % (sign, format(abs(rounded), "f"))
 
 
-def outcome_tag(letter, direction, entry_price, close_price):
+def outcome_tag(direction, entry_price, close_price):
     """The closed-trade tag inside the parentheses: "W +1.2%",
-    "L -1.0%", "S 0.0%". The letter alone ("W") when the percentage
-    cannot be known from the recorded prices; "" when there is no
-    letter (unknown realized P&L carries no tag at all)."""
+    "L -1.0%", "S +0.056%". Letter and percent both derive from the
+    same price move, so they can disagree in sign only inside the
+    scratch band; (L +x) and (W -x) are impossible. "" when the
+    move cannot be known: no letter, never a net-based fallback."""
+    letter = outcome_letter(direction, entry_price, close_price)
     if not letter:
         return ""
-    pct = pct_move(direction, entry_price, close_price)
-    return letter if pct is None else "%s %s" % (letter, pct)
-
+    return "%s %s" % (letter, pct_move(direction, entry_price,
+                                       close_price))
 
 def _direction_label(setup):
     """Report direction label: LONG/SHORT, or '?' when missing or
@@ -536,8 +577,8 @@ def render_block(entry, kind):
     direction = entry["direction"].lower()
     lines = []
     if kind == "exit":
-        _tag = outcome_tag(entry.get("wl"), direction,
-                           entry.get("entry"), entry.get("close"))
+        _tag = outcome_tag(direction, entry.get("entry"),
+                           entry.get("close"))
         marker = " (%s)" % _tag if _tag else ""
         lines.append("**%s %s closed%s — %s**"
                      % (ticker, direction, marker, venue))
@@ -660,8 +701,8 @@ def render_report(ctx):
     state_lines = []
     if ctx.exits:
         def _exit_item(e):
-            _tag = outcome_tag(e.get("wl"), e["direction"],
-                               e.get("entry"), e.get("close"))
+            _tag = outcome_tag(e["direction"], e.get("entry"),
+                               e.get("close"))
             marker = " (%s)" % _tag if _tag else ""
             return "%s %s%s" % (e["ticker"], e["direction"].lower(), marker)
         state_lines.append("**EXIT:** " + ", ".join(
@@ -824,7 +865,7 @@ def collect_live(ctx, setup, venue, checker_out, unrealized, position=None):
     ctx.live.append(entry)
 
 
-def collect_exit(ctx, setup, close_price, realized, wl, checker_out,
+def collect_exit(ctx, setup, close_price, realized, checker_out,
                  new_status):
     """Record an EXIT entry (a setup closed this run) for the report."""
     venue = setup["venue"]
@@ -834,7 +875,7 @@ def collect_exit(ctx, setup, close_price, realized, wl, checker_out,
         "venue": venue_label(venue),
         "setup_id": setup["id"], "entry": setup.get("entry_price"),
         "close": close_price,
-        "realized": realized, "wl": wl,
+        "realized": realized,
         "realized_unit": realized_unit(venue),
         "report_bar": checker_out.get("report_bar"),
         "basis": checker_out.get("basis"),

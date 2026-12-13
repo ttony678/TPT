@@ -584,21 +584,13 @@ def close(ctx, setup, new_status, close_price, checker_out,
                     realized = (float(entry) - float(close_price)) * float(qty)
     if realized is not None and not ctx.dry_run:
         store.require_finite_realized(realized)
-    # Classify on the recorded (2-decimal) realized P&L (audit item
-    # 11): positive is W, negative is L, and a result that rounds to
-    # exactly 0.00 is a scratch (S), including sub-half-cent results.
-    # Unknown realized P&L gets no marker, matching the publisher's
-    # empty outcome letter; it must never render as a loss.
+    # No W/L/S classification here: the letter is price-based
+    # (Tony, Dec 13, 2026; entry vs exit, scratch within +/-0.10%),
+    # derived at render time in lib/report.py from the recorded
+    # entry/close prices. Net realized P&L below is recorded as its
+    # own field and never decides the letter.
     realized_rounded = (round(realized, 2) + 0.0 if realized is not None
                         else None)  # +0.0 normalizes -0.00 to 0.00
-    if realized_rounded is None:
-        wl = ""
-    elif realized_rounded > 0:
-        wl = "W"
-    elif realized_rounded < 0:
-        wl = "L"
-    else:
-        wl = "S"
     # Persist the closed fields in the setup dict (bug 4): the file is moved
     # to completed/ after this and the main loop saves the dict before
     # moving it, so the fields must be written here. Both venues, exactly
@@ -625,7 +617,7 @@ def close(ctx, setup, new_status, close_price, checker_out,
             reason = ("Position closed at %s (not the TP or the exit)"
                       % fmt_num(close_price))
     setup["close_reason"] = reason
-    report.collect_exit(ctx, setup, close_price, realized_rounded, wl,
+    report.collect_exit(ctx, setup, close_price, realized_rounded,
                         checker_out, new_status)
     # No event line: the closed block carries Entry / Close / Realized.
     # The main-chat one-liner is kept.

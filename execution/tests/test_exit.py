@@ -148,7 +148,7 @@ class PositionActsOnExitTests(unittest.TestCase):
         self.assertEqual(s["close_price"], 7300.0)
         self.assertEqual(s["realized_pnl"], 500.0)
         self.assertEqual(s["close_reason"], "TP 7300 filled at 7300.0")
-        self.assertEqual(ctx.exits[0]["wl"], "W")
+        self.assertIn("(W +1.4%)", report.render_report(ctx))
 
     def test_ibkr_flat_ledger_nothing_filled_stays_open(self):
         s = in_trade(venue="ibkr", symbol="MES", tp_order_id="tp-1")
@@ -254,10 +254,10 @@ class PositionActsOnExitTests(unittest.TestCase):
 
 
 class CloseOutcomeMarkerTests(unittest.TestCase):
-    """Audit item 11: the monitor EXIT marker is W/L/S by the sign
-    of the recorded (2-decimal) realized P&L; unknown realized P&L
-    carries no marker, matching the publisher's empty outcome
-    letter, and never renders as a loss."""
+    """Price-based W/L/S (Tony, Dec 13, 2026): entry vs exit
+    decides regardless of fees/net; scratch within +/-0.10%
+    inclusive. Net realized is recorded unchanged and never
+    classifies; missing prices carry no marker, no net fallback."""
 
     def _close(self, realized, **kw):
         s = in_trade(**kw)
@@ -268,37 +268,35 @@ class CloseOutcomeMarkerTests(unittest.TestCase):
         self.assertEqual(status, "closed_other")
         return ctx, s
 
-    def test_scratch_win_loss_markers(self):
-        for realized, marker in ((0.0, "S"), (0.004, "S"), (-0.004, "S"),
-                                 (0.01, "W"), (12.34, "W"),
-                                 (-0.01, "L"), (-12.34, "L")):
-            with self.subTest(realized=realized):
-                ctx, s = self._close(realized)
-                self.assertEqual(ctx.exits[0]["wl"], marker)
+    def test_markers_follow_price_not_net(self):
+        # Entry 47000 (fixture). Net deliberately disagrees with
+        # price in the W and L rows: fees never flip the letter.
+        for close_price, realized, tag in (
+                (47000.0, 12.34, "S 0.0%"),
+                (47047.0, -12.34, "S +0.10%"),   # boundary inclusive
+                (46953.0, 12.34, "S -0.10%"),
+                (47564.0, -3.20, "W +1.2%"),
+                (46530.0, 3.20, "L -1.0%")):
+            with self.subTest(close_price=close_price):
+                ctx, s = self._close(realized, close_price=close_price)
                 self.assertEqual(s["realized_pnl"], round(realized, 2))
                 block = report.render_block(ctx.exits[0], "exit")
-                # Entry == close (47000) in this fixture, so the tag
-                # percent is the unsigned 0.0% whatever the letter.
-                self.assertIn("closed (%s 0.0%%) —" % marker, block)
+                self.assertIn("closed (%s) —" % tag, block)
                 rendered = report.render_report(ctx)
-                self.assertIn("**EXIT:** BTC long (%s 0.0%%)" % marker,
-                              rendered)
+                self.assertIn("**EXIT:** BTC long (%s)" % tag, rendered)
 
-    def test_unknown_realized_has_no_marker(self):
-        # Unknown realized (no entry price to compute from, no
-        # venue figure) carries no marker. The fill itself must
-        # still be a real price: Batch H refuses recording a
-        # close with close_price None outside dry-run.
-        ctx, s = self._close(None, entry_price=None,
+    def test_missing_entry_price_has_no_marker(self):
+        # No entry price: no letter even though net is known.
+        # The fill itself must still be a real price: Batch H
+        # refuses recording a close with close_price None outside
+        # dry-run.
+        ctx, s = self._close(-5.0, entry_price=None,
                              close_price=47000.0)
-        self.assertEqual(ctx.exits[0]["wl"], "")
-        self.assertIsNone(s["realized_pnl"])
+        self.assertEqual(s["realized_pnl"], -5.0)
         block = report.render_block(ctx.exits[0], "exit")
         self.assertIn("**BTC long closed — Bitunix**", block)
-        self.assertNotIn("(L)", block)
         rendered = report.render_report(ctx)
         self.assertIn("**EXIT:** BTC long\n", rendered)
-        self.assertNotIn("BTC long (L)", rendered)
 
 
 class TpPriceReconciliationTests(unittest.TestCase):

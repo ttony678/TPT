@@ -47,7 +47,3 @@ TELEGRAM_CHAT_ID = os.environ.get("TPT_TELEGRAM_CHAT_ID", "")
 # the hostname and deploy pipeline are settled; override with env.
 JOURNAL_HOST = os.environ.get("TPT_JOURNAL_HOST", "hobby-vm")
 JOURNAL_DATA_DIR = os.environ.get("TPT_JOURNAL_DATA_DIR", "/opt/journal/data")
-
-# Scratch band (USD) for the outcome rule. A setting, not a hardcoded
-# number; the journal app reads the same value from its own config.
-SCRATCH_BAND_USD = float(os.environ.get("TPT_SCRATCH_BAND_USD", "1.0"))

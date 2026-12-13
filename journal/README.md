@@ -18,7 +18,7 @@ login, no secrets, no write endpoints. Standard library only.
   rules never drift between the two deployments.
 - `store.py` — loads the synced setup files, the outbox mirror, and the
   sync metadata. Read-only.
-- `config.py` — data dir, scratch band, host/port, staleness. Env-overridable.
+- `config.py` — data dir, host/port, staleness. Env-overridable.
 - `tests/test_journal.py` — renders the real setup files and a real
   backfilled outbox through the actual HTTP server.
 - `tests/test_lib.py` — the trade helpers, including the margin rule
@@ -36,8 +36,10 @@ login, no secrets, no write endpoints. Standard library only.
 
 - Test trades (margin under $10, the "at or around $20" tolerance) are
   hidden from Trades and excluded from Stats.
-- Scratch is |realized P&L| at or below the scratch band (default $1.00),
-  a setting, not a hardcoded number.
+- Outcome is price-based: entry vs exit, scratch within ±0.10%
+  direction-adjusted price move. Fees and net realized P&L never
+  decide win/loss/scratch (Stats counts included); they stay
+  separate fields.
 - Size and P&L stay visible here (Realized line, Stats, trade detail)
   but never go out in published messages.
 - Unentered setups show as "Never entered". Bitunix only, no IBKR in v1.
