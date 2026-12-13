@@ -1014,6 +1014,17 @@ def _repair_entry_move(ctx, setup, op):
         return "watching"
     if result.status in store.TERMINAL_STATUSES \
             or result.status == "in_trade":
+        if result.status == "in_trade" \
+                and setup.get("venue") == "bitunix" \
+                and setup.get("position_id"):
+            # Fully filled across orders during the move (the
+            # remainder completed the size): the position carries
+            # the old TP/SL, so converge it to the file's levels
+            # before clearing, exactly like the filled-first
+            # branch above. Failure raises with pending_op in
+            # place for the next run (Dec 13, 2026).
+            desired = tpsl_levels(setup)
+            reconcile_tpsl(ctx, setup, desired[0], desired[1])
         setup.pop("pending_op", None)
         return result.status
     # Retryable failure counted by Placement; pending_op stays so the

@@ -796,22 +796,30 @@ def check_idempotency(ctx, setup):
 
 def old_order_state(ctx, setup, oid):
     """State of the setup's own order before a replacement: "live"
-    (resting on the exchange), "filled" (the order filled, or a
-    position exists for this setup), or "gone" (cancelled, rejected,
-    or otherwise not on the exchange). The replacement's idempotency
-    is this read, not run_entry_guards' check: on a move the old
-    order existing is expected, a filled one means the setup is
-    in_trade, and a gone one means place from scratch. A read error
-    propagates (fail closed): guessing "gone" on a transport failure
-    would risk a second live order. Statuses mirror
-    check_order_fill (a fill is FILLED / filled; a partial fill is
-    still live)."""
+    (resting on the exchange), "filled" (the order filled), or
+    "gone" (cancelled, rejected, or otherwise not on the exchange).
+    The replacement's idempotency is this read, not
+    run_entry_guards' check: on a move the old order existing is
+    expected, a filled one means the setup is in_trade, and a gone
+    one means place from scratch. A read error propagates (fail
+    closed): guessing "gone" on a transport failure would risk a
+    second live order. Statuses mirror check_order_fill (a fill is
+    FILLED / filled; a partial fill is still live).
+
+    The ORDER DETAIL decides, never position existence alone
+    (Dec 13, 2026): a visible Bitunix position beside a live order
+    is a partial fill whose remainder still rests, so it reads
+    "live" and the caller moves the remainder and converges the
+    filled part's TP/SL. Reading it "filled" abandoned the
+    remainder under the old TP/SL and silently lost edited levels.
+    A visible position whose quantity cannot be reconciled with
+    the order accounting (filled_qty_base + tradeQty) is ambiguous
+    and raises NEEDS AGENT instead of guessing a remainder. IBKR
+    is unchanged: no position shortcut ever applied there, and a
+    partiallyfilled bracket entry still reads "live" (edit repair
+    refuses IBKR entry moves before reaching a move)."""
     venue = setup["venue"]
     brk = broker_for_setup(ctx, setup)
-    pid = setup.get("position_id")
-    if venue == "bitunix" and pid and store.find_by_position_id(
-            brk.positions(setup["symbol"]), pid) is not None:
-        return "filled"
     detail = brk.order_detail(oid)
     status = (detail.get("status") or "")
     if venue == "ibkr":
@@ -823,9 +831,57 @@ def old_order_state(ctx, setup, oid):
         return "gone"
     if status == "FILLED":
         return "filled"
+    pid = setup.get("position_id")
+    position = None
+    if pid:
+        position = store.find_by_position_id(
+            brk.positions(setup["symbol"]), pid)
     if status in ("NEW_", "PART_FILLED"):
+        if position is not None:
+            _require_partial_quantity(setup, oid, detail, position)
         return "live"
+    if status in ("CANCELED", "CANCELLED", "REJECTED"):
+        # Gone, partial position or not: the caller sizes any
+        # from-scratch placement to the remainder, and expiry has
+        # nothing resting to cancel.
+        return "gone"
+    if position is not None:
+        raise SetupError(
+            "order %s status %r is unrecognized but a position "
+            "exists for this setup; refusing to guess filled vs "
+            "partial (NEEDS AGENT)" % (oid, status))
     return "gone"
+
+
+def _require_partial_quantity(setup, oid, detail, position):
+    """A visible position beside a live order must reconcile with
+    the order accounting before any remainder is sized from it:
+    total filled (filled_qty_base + this order's tradeQty) must be
+    determinable, positive, no more than this order's qty on this
+    order, and equal to the position's qty. Anything else is
+    ambiguous (stale records, a fill between the two reads, a
+    manual partial close) and wedges NEEDS AGENT; the caller
+    leaves pending_op / the resting order exactly as they are."""
+    total = total_filled_qty(setup, detail)
+    current = order_filled_qty(detail, setup.get("venue"))
+    try:
+        order_qty = float(detail.get("qty"))
+    except (TypeError, ValueError):
+        order_qty = None
+    try:
+        position_qty = float(position.get("qty"))
+    except (TypeError, ValueError):
+        position_qty = None
+    if total is None or total <= 0 or current is None \
+            or current < 0 \
+            or (order_qty is not None and current > order_qty + 1e-9) \
+            or position_qty is None \
+            or abs(position_qty - total) > 1e-9:
+        raise SetupError(
+            "cannot determine filled quantity for order %s: a "
+            "position exists but tradeQty/filled_qty_base do not "
+            "reconcile with it; refusing to guess the remainder "
+            "(NEEDS AGENT)" % oid)
 
 
 def order_filled_qty(detail, venue):
