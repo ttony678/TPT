@@ -96,7 +96,45 @@ def insert_message(conn, kind, setup_id, ticker, direction, venue,
 
     Returns the message id, or None when the (setup_id, kind) row already
     exists (dedup: a re-run never double-inserts).
+
+    NULL setup_id (Batch H P2): SQLite UNIQUE treats NULLs as
+    distinct, so an entry/exit row with setup_id NULL would bypass
+    dedup entirely and double-publish on every re-run. Only a
+    digest may carry NULL setup_id, and a digest is deduped by PT
+    date inside a BEGIN IMMEDIATE transaction, so two overlapping
+    digest runs cannot both pass the exists-check and insert.
+    Anything else fails loudly instead of inserting undedupable.
     """
+    if kind == "digest":
+        if setup_id is not None:
+            raise ValueError(
+                "digest message must carry setup_id None, got %r"
+                % (setup_id,))
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if digest_exists_for_date(conn, str(created_at)[:10]):
+                conn.commit()
+                return None
+            return _insert_message_row(
+                conn, kind, setup_id, ticker, direction, venue,
+                entry_price, close_price, realized_pnl, created_at,
+                reason, body, channels)
+        except Exception:
+            conn.rollback()
+            raise
+    if not setup_id:
+        raise ValueError(
+            "%s message with setup_id %r would bypass (setup_id, "
+            "kind) dedup; refusing to insert" % (kind, setup_id))
+    return _insert_message_row(
+        conn, kind, setup_id, ticker, direction, venue,
+        entry_price, close_price, realized_pnl, created_at,
+        reason, body, channels)
+
+
+def _insert_message_row(conn, kind, setup_id, ticker, direction, venue,
+                        entry_price, close_price, realized_pnl,
+                        created_at, reason, body, channels):
     cur = conn.execute(
         "INSERT OR IGNORE INTO messages "
         "(kind, setup_id, ticker, direction, venue, entry_price, "
@@ -224,6 +262,10 @@ def digest_exists_for_date(conn, pt_date):
 
 
 def message_exists(conn, setup_id, kind):
+    if not setup_id:
+        raise ValueError("message_exists needs a setup_id; NULL "
+                         "never matches in SQL and would silently "
+                         "report no duplicate")
     """True when an entry/exit row already exists for this setup."""
     row = conn.execute(
         "SELECT COUNT(*) AS n FROM messages WHERE setup_id = ? AND kind = ?",

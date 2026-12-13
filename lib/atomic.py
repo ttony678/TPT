@@ -30,6 +30,18 @@ import stat
 import tempfile
 
 
+def _temp_prefix(path):
+    """Temp-file prefix naming the target, truncated so a long
+    basename cannot push the temp name past the filesystem's
+    255-byte component limit (Batch H P2: a setup id near the
+    limit made mkstemp fail with ENAMETOOLONG, so the state file
+    could not be saved at all). mkstemp appends 8 random chars
+    plus our ".tmp" suffix; 100 prefix bytes leaves ample room
+    while keeping orphaned temps attributable to their target."""
+    name = os.path.basename(path).encode("utf-8", "surrogateescape")
+    return (b"." + name[:98] + b".").decode("utf-8", "ignore")
+
+
 def _target_mode(path, default=0o644):
     try:
         return stat.S_IMODE(os.stat(path).st_mode)
@@ -48,8 +60,7 @@ def atomic_write(path, write_fn, default_mode=0o644):
     directory = os.path.dirname(os.path.abspath(path))
     mode = _target_mode(path, default_mode)
     fd, tmp = tempfile.mkstemp(
-        dir=directory, prefix=".%s." % os.path.basename(path),
-        suffix=".tmp")
+        dir=directory, prefix=_temp_prefix(path), suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             write_fn(f)

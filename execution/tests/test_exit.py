@@ -282,7 +282,12 @@ class CloseOutcomeMarkerTests(unittest.TestCase):
                 self.assertIn("**EXIT:** BTC long (%s)" % marker, rendered)
 
     def test_unknown_realized_has_no_marker(self):
-        ctx, s = self._close(None, entry_price=None, close_price=None)
+        # Unknown realized (no entry price to compute from, no
+        # venue figure) carries no marker. The fill itself must
+        # still be a real price: Batch H refuses recording a
+        # close with close_price None outside dry-run.
+        ctx, s = self._close(None, entry_price=None,
+                             close_price=47000.0)
         self.assertEqual(ctx.exits[0]["wl"], "")
         self.assertIsNone(s["realized_pnl"])
         block = report.render_block(ctx.exits[0], "exit")

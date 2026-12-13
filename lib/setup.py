@@ -22,13 +22,17 @@ import json
 import math
 import os
 import re
+from zoneinfo import ZoneInfo
 
 import atomic
 
-PT = dt.timezone(dt.timedelta(hours=-8), "PST")  # America/Los_Angeles, standard
-# Note: PT here is PST (UTC-8). Runs in Nov–Mar are PST; the skill's times are
-# stated in PT and the cron is anchored to America/Los_Angeles. For the
-# heartbeat and the DOWN "since" display, PST is correct in winter.
+# Real Pacific time (Batch H P2): fixed PST (UTC-8) made the
+# 20:01 heartbeat fire at 21:01 PDT, bar-window labels an hour
+# off all summer, and naive timestamps parse an hour late in
+# PDT. ZoneInfo matches the checkers' PT (lib/checker_common.py)
+# and the cron's America/Los_Angeles anchor. Winter behavior is
+# byte-identical (PST), so report goldens do not change.
+PT = ZoneInfo("America/Los_Angeles")
 
 
 # --- Errors ----------------------------------------------------------------
@@ -73,6 +77,46 @@ def require_positive_limit_price(price):
             "refusing to place a limit at a non-positive price %r "
             "(NEEDS AGENT)" % (price,))
     return value
+
+
+def require_positive_fill(value, what="close"):
+    """Refuse a non-positive or non-finite close fill (Batch H P2).
+
+    Every fill source used to check only `is not None` + float()
+    parse, so a history closePrice of 0/negative/NaN overrode a
+    good avgPrice and was recorded, classified (NaN realized
+    rendered as scratch), and archived as truth. A fill is a real
+    price: finite and positive, or the close is NOT recorded and
+    the setup flags NEEDS AGENT for reconciliation. Returns the
+    fill as a float."""
+    try:
+        fill = float(value)
+    except (TypeError, ValueError):
+        raise SetupError(
+            "%s fill %r is not a number; close NOT recorded "
+            "(NEEDS AGENT)" % (what, value))
+    if not math.isfinite(fill) or fill <= 0:
+        raise SetupError(
+            "%s fill %r is non-positive/non-finite; close NOT "
+            "recorded (NEEDS AGENT)" % (what, value))
+    return fill
+
+
+def require_finite_realized(value, what="close"):
+    """Refuse a non-finite realized P&L (Batch H P2): inf/NaN from
+    the venue must never be recorded or classified. Zero is a
+    legitimate scratch and passes."""
+    try:
+        realized = float(value)
+    except (TypeError, ValueError):
+        raise SetupError(
+            "%s realized P&L %r is not a number; close NOT "
+            "recorded (NEEDS AGENT)" % (what, value))
+    if not math.isfinite(realized):
+        raise SetupError(
+            "%s realized P&L %r is non-finite; close NOT recorded "
+            "(NEEDS AGENT)" % (what, value))
+    return realized
 
 
 # --- Statuses --------------------------------------------------------------

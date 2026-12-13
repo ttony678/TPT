@@ -139,6 +139,11 @@ def run(outbox_db, setups_dir, channels, digest_time, dry_run=False,
         print(body)
         return True
     msg_id = db.insert_message(conn, channels=channels, **msg)
+    if msg_id is None:
+        # Lost the dedup race to an overlapping digest run; the
+        # digest exists exactly once, which is the invariant.
+        print("digest already exists for %s, skipping" % pt_date)
+        return False
     print("INSERTED digest %s (id %s): %s" % (pt_date, msg_id, names))
     return True
 
