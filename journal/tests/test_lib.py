@@ -52,6 +52,61 @@ def main():
     check("outcome letter L", lib.outcome_letter(-31.11), "L")
     check("outcome letter S", lib.outcome_letter(0.06), "S")
 
+    # pct_move / outcome_tag (Dec 13): direction-adjusted price move,
+    # two significant digits, sign always shown except exact zero.
+    # IDENTICAL vectors pin the monitor copy in
+    # execution/tests/test_outcome_tag.py; change both or neither.
+    for direction, entry, close, want in (
+            ("long", 100, 101.2, "+1.2%"),      # long win
+            ("long", 100, 99, "-1.0%"),         # long loss
+            ("short", 100, 98.8, "+1.2%"),      # short win (exits lower)
+            ("short", 100, 101, "-1.0%"),       # short loss
+            ("long", 100, 100, "0.0%"),         # scratch, unsigned zero
+            ("short", 100, 100, "0.0%"),
+            ("long", 1000, 1000.56, "+0.056%"),  # sub-0.1% sig figs
+            ("long", 100, 99.66, "-0.34%"),
+            ("long", 100, 100.1, "+0.10%"),     # trailing zero kept
+            ("long", 100, 112, "+12%"),         # >= 10%, no decimals
+            ("long", 100, 220, "+120%"),        # >= 100%, no decimals
+            ("long", 100, 109.96, "+10%"),      # rounds up a magnitude
+            ("long", 100, 100.996, "+1.0%"),
+            ("long", 100, 101.25, "+1.3%"),     # half-up rounding
+            ("LONG", 90000, 91234.5, "+1.4%"),  # monitor passes upper
+            ("long", None, 101, None),          # missing entry
+            ("long", 100, None, None),          # missing close
+            ("long", 0, 101, None),             # zero entry
+            ("long", -5, 101, None),            # invalid entry
+            ("long", 100, 0, None),             # invalid close
+            ("long", float("nan"), 101, None),
+            ("long", 100, float("inf"), None),
+            ("up", 100, 101, None),             # unknown direction
+            (None, 100, 101, None)):
+        check("pct_move %s %s->%s" % (direction, entry, close),
+              lib.pct_move(direction, entry, close), want)
+    check("tag win", lib.outcome_tag("W", "short", 100, 98.8), "W +1.2%")
+    check("tag loss", lib.outcome_tag("L", "long", 100, 99), "L -1.0%")
+    check("tag scratch", lib.outcome_tag("S", "long", 100, 100), "S 0.0%")
+    check("tag no prices", lib.outcome_tag("W", "long", None, None), "W")
+    check("tag no letter", lib.outcome_tag("", "long", 100, 101.2), "")
+    # Published headline carries the tag (synthetic setups).
+    for setup, want in (
+            ({"symbol": "BTCUSDT", "direction": "short",
+              "realized_pnl": 50, "entry_price": 100, "close_price": 98.8,
+              "status": "closed_tp"}, "BTC short closed (W +1.2%)"),
+            ({"symbol": "LTCUSDT", "direction": "long",
+              "realized_pnl": -50, "entry_price": 100, "close_price": 99,
+              "status": "closed_other"}, "LTC long closed (L -1.0%)"),
+            ({"symbol": "ETHUSDT", "direction": "long",
+              "realized_pnl": 0.5, "entry_price": 100, "close_price": 100,
+              "status": "closed_other"}, "ETH long closed (S 0.0%)"),
+            ({"symbol": "ETHUSDT", "direction": "long",
+              "realized_pnl": 50, "entry_price": None, "close_price": 101,
+              "status": "closed_tp"}, "ETH long closed (W)"),
+            ({"symbol": "ETHUSDT", "direction": "long",
+              "realized_pnl": None, "entry_price": 100, "close_price": 101,
+              "status": "closed_tp"}, "ETH long closed")):
+        check("exit headline %s" % want, lib.build_exit_body(setup)[0], want)
+
     # The real setup files: margin and the test-trade rule.
     setups_dir = os.path.expanduser(
         "~/workspace/custom-connectors/custom.bitunix/setups/completed")
@@ -91,8 +146,8 @@ def main():
     check("xag entry reason", lib.entry_reason(xag),
           "Market short on the user's word, 1d close above 45 exits")
     check("xag exit body has no pnl", "31.11" not in "\n".join(lib.build_exit_body(xag)), True)
-    check("xag exit body headline", lib.build_exit_body(xag)[0], "XAG short closed (L)")
-    check("xrp exit body headline", lib.build_exit_body(xrp)[0], "XRP short closed (W)")
+    check("xag exit body headline", lib.build_exit_body(xag)[0], "XAG short closed (L -3.1%)")
+    check("xrp exit body headline", lib.build_exit_body(xrp)[0], "XRP short closed (W +6.9%)")
     check("xag entry body headline", lib.build_entry_body(xag)[0], "XAG short opened")
     check("xag entry body no size", "22" not in "\n".join(lib.build_entry_body(xag)), True)
     check("digest body headline", lib.build_digest_body([xag])[0], "Holding at 8:00 PM PT")

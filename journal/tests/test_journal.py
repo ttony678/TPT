@@ -115,8 +115,8 @@ def main():
 
             st, msgs = fetch(port, "/messages")
             check("messages 200", st, 200)
-            check("messages shows XAG exit", "XAG short closed (L)" in msgs)
-            check("messages shows XRP exit", "XRP short closed (W)" in msgs)
+            check("messages shows XAG exit", "XAG short closed (L -3.1%)" in msgs)
+            check("messages shows XRP exit", "XRP short closed (W +6.9%)" in msgs)
             check("messages reason line", "Exit condition" in msgs)
             check("messages realized line", "Realized" in msgs and "-$31.11" in msgs)
             check("messages published text", "Entry: 44.57" in msgs)
@@ -132,7 +132,7 @@ def main():
                         and m["kind"] == "exit"][0]
             st, md = fetch(port, "/message/%d" % xag_exit["id"])
             check("msg detail 200", st, 200)
-            check("msg detail body", "XAG short closed (L)" in md)
+            check("msg detail body", "XAG short closed (L -3.1%)" in md)
             check("msg detail delivery", "Delivery" in md)
             check("msg detail no schema", "Outbox schema" not in md)
 

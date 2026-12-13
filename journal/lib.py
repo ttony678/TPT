@@ -103,6 +103,74 @@ def outcome_letter(realized_pnl, scratch_band=DEFAULT_SCRATCH_BAND_USD):
     return {"win": "W", "loss": "L", "scratch": "S"}.get(o, "")
 
 
+def pct_move(direction, entry_price, close_price):
+    """Direction-adjusted price move entry -> close, as a signed
+    percentage string: "+1.2%", "-0.34%", "+12%", "+0.056%", "0.0%".
+    A short exiting lower is positive; a loss is always negative.
+    This is the raw price move, never the leveraged/margin return.
+
+    Two significant digits (standard half-up rounding, trailing zeros
+    kept: 1.0%, 0.10%); 10% and up carry no decimals. Exactly zero
+    renders unsigned "0.0%", never "+0.0%" or "-0.0%".
+
+    Returns None when the move cannot be known from the recorded
+    prices: missing, non-numeric, non-finite, or non-positive entry
+    or close price, or an unknown direction. Callers then render
+    the outcome letter alone; a percentage is never invented.
+
+    NOTE: lib/report.py carries an identical copy for the monitor
+    report. The trading core must not import the journal package
+    (the journal/outbox layer is a removable add-on) and the journal
+    is standalone, so the two copies are pinned by identical test
+    vectors in journal/tests/test_lib.py and
+    execution/tests/test_outcome_tag.py. Change both or neither.
+    """
+    from decimal import Decimal, ROUND_HALF_UP
+    import math
+    d = (direction or "").lower()
+    if d not in ("long", "short"):
+        return None
+    if isinstance(entry_price, bool) or isinstance(close_price, bool):
+        return None
+    try:
+        entry = float(entry_price)
+        close = float(close_price)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(entry) and math.isfinite(close)):
+        return None
+    if entry <= 0 or close <= 0:
+        return None
+    pct = (close - entry) / entry * 100.0
+    if d == "short":
+        pct = -pct
+    if pct == 0:
+        return "0.0%"
+    dec = Decimal(str(pct))
+    # Quantize to two significant digits; rounding can bump the
+    # magnitude (9.96 -> 10.0), so re-quantize at the new magnitude
+    # (10.0 -> 10) to keep exactly two significant digits.
+    rounded = dec.quantize(Decimal(1).scaleb(dec.adjusted() - 1),
+                           rounding=ROUND_HALF_UP)
+    if rounded.adjusted() != dec.adjusted():
+        rounded = rounded.quantize(
+            Decimal(1).scaleb(rounded.adjusted() - 1),
+            rounding=ROUND_HALF_UP)
+    sign = "+" if rounded > 0 else "-"
+    return "%s%s%%" % (sign, format(abs(rounded), "f"))
+
+
+def outcome_tag(letter, direction, entry_price, close_price):
+    """The closed-trade tag inside the parentheses: "W +1.2%",
+    "L -1.0%", "S 0.0%". The letter alone ("W") when the percentage
+    cannot be known from the recorded prices; "" when there is no
+    letter (unknown realized P&L carries no tag at all)."""
+    if not letter:
+        return ""
+    pct = pct_move(direction, entry_price, close_price)
+    return letter if pct is None else "%s %s" % (letter, pct)
+
+
 def _parse_created(setup):
     """Parse a setup's created timestamp to an aware datetime, or None."""
     raw = setup.get("created")
@@ -334,14 +402,16 @@ def build_entry_body(setup):
 
 def build_exit_body(setup):
     """Published exit text, as a list of lines. No size and no realized
-    P&L go out; the headline carries only the outcome letter (W/L/S).
-    No venue line."""
+    P&L go out; the headline carries the outcome tag: the letter
+    (W/L/S) plus the direction-adjusted percentage move, e.g.
+    "BTC short closed (W +1.2%)". No venue line."""
     sym = base_symbol(setup.get("symbol"))
     direction = (setup.get("direction") or "").lower()
-    letter = outcome_letter(setup.get("realized_pnl"))
+    tag = outcome_tag(outcome_letter(setup.get("realized_pnl")), direction,
+                      setup.get("entry_price"), setup.get("close_price"))
     head = "%s %s closed" % (sym, direction)
-    if letter:
-        head += " (%s)" % letter
+    if tag:
+        head += " (%s)" % tag
     lines = [head, "",
              "Entry: %s" % format_price(setup.get("entry_price")),
              "Close: %s" % format_price(setup.get("close_price")),

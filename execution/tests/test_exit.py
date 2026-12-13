@@ -277,9 +277,12 @@ class CloseOutcomeMarkerTests(unittest.TestCase):
                 self.assertEqual(ctx.exits[0]["wl"], marker)
                 self.assertEqual(s["realized_pnl"], round(realized, 2))
                 block = report.render_block(ctx.exits[0], "exit")
-                self.assertIn("closed (%s) —" % marker, block)
+                # Entry == close (47000) in this fixture, so the tag
+                # percent is the unsigned 0.0% whatever the letter.
+                self.assertIn("closed (%s 0.0%%) —" % marker, block)
                 rendered = report.render_report(ctx)
-                self.assertIn("**EXIT:** BTC long (%s)" % marker, rendered)
+                self.assertIn("**EXIT:** BTC long (%s 0.0%%)" % marker,
+                              rendered)
 
     def test_unknown_realized_has_no_marker(self):
         # Unknown realized (no entry price to compute from, no
