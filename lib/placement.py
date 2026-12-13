@@ -1075,11 +1075,15 @@ def record_fill(ctx, setup, venue, entry_id, guard_price,
 
 def _parse_venue_time(value):
     """A venue timestamp as aware UTC, or None. Accepts epoch
-    milliseconds/seconds (Bitunix ctime-style) and ISO strings.
-    Opportunistic only: no caller depends on the venue sending one."""
-    if value is None:
+    milliseconds/seconds as numbers or numeric strings (Bitunix
+    sends ctime/mtime as millisecond strings, live-verified
+    Dec 13, 2026) and ISO strings. Opportunistic only: no caller
+    depends on the venue sending one."""
+    if value is None or isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    if isinstance(value, (int, float)):
         secs = value / 1000.0 if value > 1e11 else float(value)
         try:
             return dt.datetime.fromtimestamp(secs, dt.timezone.utc)
@@ -1092,14 +1096,35 @@ def _parse_venue_time(value):
 
 
 def order_fill_time(detail):
-    """The fill/update time from an order detail when the venue
-    reports one (ctime/updateTime), else None."""
+    """The fill time from an order detail, else None.
+
+    Live-verified Dec 13, 2026 (LTC test step 5): Bitunix order
+    detail carries only `ctime` (placement) and `mtime` (last
+    modification); there is no dedicated fill-time field. For a
+    filled limit, `mtime` was the fill moment (within 260ms of
+    the position's ctime). `ctime` is placement, never fill, so
+    it is not a candidate: seeding from it would walk pre-entry
+    bars. A cancelled/rejected order's `mtime` is the cancel
+    time, not the fill, so it is refused here and seeding falls
+    back to the last-unfilled-check bound. A candidate earlier
+    than the order's own creation is inconsistent and refused."""
     if not isinstance(detail, dict):
         return None
-    for key in ("updateTime", "ctime", "createTime", "filled_at"):
+    status = str(detail.get("status") or "").upper()
+    if status in ("CANCELED", "CANCELLED", "REJECTED"):
+        return None
+    created = None
+    for key in ("ctime", "createTime"):
+        created = _parse_venue_time(detail.get(key))
+        if created is not None:
+            break
+    for key in ("mtime", "updateTime", "filled_at"):
         parsed = _parse_venue_time(detail.get(key))
-        if parsed is not None:
-            return parsed
+        if parsed is None:
+            continue
+        if created is not None and parsed < created:
+            return None
+        return parsed
     return None
 
 
@@ -1110,18 +1135,42 @@ def seed_exit_watermark_for_fill(ctx, setup, checker_out=None,
     The seed sits on the newest exit bar that had closed by the
     fill bound, so the exit walk covers every bar closing after
     the fill and no pre-entry bar. The bound is the venue fill
-    time when reported, else `order_checked_at` (the last run the
-    order was seen unfilled, so the fill is after it), else the
-    detection-time checker output. A checker-error fill therefore
-    still seeds from the bound instead of seeding nothing. An
-    existing seed (a partial fill seeded earlier) is kept: moving
-    it forward at full-fill detection would skip exit bars crossed
-    while the partial rested. Returns the stamp or None."""
+    time when reported (`mtime`, live-verified Dec 13, 2026;
+    see order_fill_time), else `order_checked_at` (the last run
+    the order was seen unfilled, so the fill is after it), else
+    the detection-time checker output. A reported fill time is
+    adopted only when consistent: not after detection (`ctx.now`)
+    and not before the last unfilled check. An inconsistent one
+    is discarded loudly in the log and the bound falls back, so
+    a venue timestamp change can never seed the watermark past
+    the fill (skipping exit bars) or before it (walking
+    pre-entry bars). A checker-error fill therefore still seeds
+    from the bound instead of seeding nothing. An existing seed
+    (a partial fill seeded earlier) is kept: moving it forward
+    at full-fill detection would skip exit bars crossed while
+    the partial rested, and it never moves backward. Returns
+    the stamp or None."""
     existing = store.exit_watermark(setup)
     if existing:
         return existing
-    bound = fill_time or _parse_venue_time(
-        setup.get("order_checked_at"))
+    checked = _parse_venue_time(setup.get("order_checked_at"))
+    bound = fill_time
+    now = getattr(ctx, "now", None)
+    if bound is not None and now is not None \
+            and bound > now:
+        ctx.log("%s: venue fill time %s is after detection; "
+                "discarding it and seeding from the last "
+                "unfilled check" % (setup.get("id"), bound))
+        bound = None
+    if bound is not None and checked is not None \
+            and bound < checked:
+        ctx.log("%s: venue fill time %s is before the last "
+                "unfilled check %s; discarding it and seeding "
+                "from that check"
+                % (setup.get("id"), bound, checked))
+        bound = None
+    if bound is None:
+        bound = checked
     if bound is not None:
         try:
             inst = instrument.instrument_for(setup)

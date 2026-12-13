@@ -394,9 +394,9 @@ class BitunixBroker(Broker):
 
     def history_positions(self, symbol):
         """Closed positions for a symbol (the reconcile source): each with
-        positionId, closePrice, realizedPNL (venue-reported; whether
-        it is net of fee/funding is unverified, Batch H P2, so no
-        caller may claim net). Unexpected shape raises, never []
+        positionId, closePrice, realizedPNL (venue-reported, net
+        of fees and funding: gross - fee + funding, live-verified
+        Dec 13, 2026). Unexpected shape raises, never []
         (Batch F item 19). Pagination is likewise unverified: this
         sends one request with no page parameters (param names are
         not documented in the repo, never guessed), so a response
@@ -690,7 +690,8 @@ class BitunixBroker(Broker):
     def read_close_fill(self, ctx, setup, close_order_id):
         """The fill for a monitor-placed market close: the close order's
         avgPrice (fast), overridden by the history position's closePrice and
-        venue-reported realizedPNL (net/gross unverified, Batch H).
+        venue-reported realizedPNL (net of fees/funding, live-verified
+        Dec 13, 2026).
         Returns (fill, realized_or_None). Never the spot close.
 
         Fail loud (Batch H P2): the final fill must be finite and

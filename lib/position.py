@@ -541,7 +541,8 @@ def close(ctx, setup, new_status, close_price, checker_out,
     """Record a close: compute realized P&L, add the EXIT entry for the
     report, and return the new status (the caller moves the file).
     `realized` is the venue-reported realized (Bitunix history
-    realizedPNL, net/gross unverified); when provided it is used
+    realizedPNL, net of fees/funding, live-verified Dec 13,
+    2026); when provided it is used
     as-is, otherwise realized is computed from fill minus entry.
     `reason` is an explicit close reason (naming the level that
     fired and the fill); when omitted it is generated from the
