@@ -686,10 +686,11 @@ def manage_partial(ctx, setup):
     # TP/SL, then close the filled quantity.
     oid = setup.get("order_id")
     if oid:
-        # The order itself, not old_order_state: that reads a
-        # partial position's existence as "filled". A resting
-        # remainder (NEW_ / PART_FILLED) cancels; a filled or
-        # gone order has nothing to cancel.
+        # The order itself, not old_order_state: this path only
+        # needs resting-or-not, without old_order_state's partial
+        # quantity reconciliation wedging the exit close. A
+        # resting remainder (NEW_ / PART_FILLED) cancels; a filled
+        # or gone order has nothing to cancel.
         detail = brk.order_detail(oid)
         if (detail.get("status") or "") in ("NEW_", "PART_FILLED"):
             brk.cancel_order(ctx, setup, oid,
