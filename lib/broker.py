@@ -43,10 +43,16 @@ class BrokerPausedError(RuntimeError):
 
 
 class DuplicateClientOrderError(RuntimeError):
-    """Bitunix rejected a placement because the clientId already
-    exists (error 30042, documented, not yet live-verified): the
-    order was already placed, so the caller reconciles by clientId
-    and adopts it instead of placing again (Batch D)."""
+    """Bitunix rejected a placement with error 30042 (documented
+    duplicate-clientId rejection). Live evidence Dec 13, 2026
+    (LTC test step 3): post-fill the venue does NOT deduplicate
+    clientId -- re-placing identical terms with the same clientId
+    created a real second order, no 30042. Whether a resting
+    duplicate is rejected is untested. This signal is therefore
+    defense in depth only, never relied on: query-before-retry
+    adoption is the guard. If it ever fires, the caller
+    reconciles by clientId and adopts, or wedges NEEDS AGENT;
+    it never places again under a fresh clientId."""
 
     code = 30042
 
@@ -301,16 +307,21 @@ class BitunixBroker(Broker):
         shapes were guesses with no live evidence and are no longer
         accepted; anything but the proven shape raises. Still
         unverified: get_order_detail by clientId (the filled /
-        cancelled fallback below) and its not-found error shape.
-        Pending is queried first (a resting replacement), then
-        order detail (a filled or cancelled one). Any divergence
-        fails loud: an unexpected shape, a total that does not
-        match the rows, a row without the queried clientId, more
-        than one distinct order for the clientId, or a query error
-        that does not read as not-found raises RuntimeError, and
-        the caller flags NEEDS AGENT and places nothing. Only a
-        successful empty pending read plus a not-found detail read
-        returns None."""
+        cancelled fallback below) and its not-found error shape,
+        so the fallback is strict: only an explicit not-found
+        error reads as absent, an empty success payload raises
+        (it proves nothing), and a detail row must carry the
+        queried clientId exactly. Pending is queried first (a
+        resting replacement), then order detail (a filled or
+        cancelled one). The venue does not deduplicate clientId
+        (live Dec 13 post-fill), so this query is the only guard
+        before a re-place: None requires definitive not-found
+        from BOTH reads. Any divergence fails loud: an
+        unexpected shape, a total that does not match the rows,
+        a row without the queried clientId, more than one
+        distinct order for the clientId, or a query error that
+        does not read as not-found raises RuntimeError, and the
+        caller flags NEEDS AGENT and places nothing."""
         d = self.signer("GET", "/api/v1/futures/trade/get_pending_orders",
                         params={"symbol": symbol, "clientId": client_id})
         data = d.get("data") if isinstance(d, dict) else None
@@ -360,15 +371,18 @@ class BitunixBroker(Broker):
         if isinstance(data, dict) and (data.get("orderId")
                                        or data.get("id")):
             row_client = data.get("clientId")
-            if row_client is not None \
-                    and str(row_client) != str(client_id):
+            if row_client is None \
+                    or str(row_client) != str(client_id):
                 raise RuntimeError(
                     "get_order_detail by clientId %s returned "
                     "clientId %r; ambiguous attribution "
                     "(NEEDS AGENT)" % (client_id, row_client))
             return data
-        if data in (None, {}, []):
-            return None
+        # An empty success payload is not definitive not-found:
+        # the detail-by-clientId shape is unverified, and reading
+        # absence into it could re-place over a filled order the
+        # venue does not deduplicate. Only the explicit
+        # not-found error above returns None.
         raise RuntimeError(
             "get_order_detail by clientId returned unexpected "
             "shape: %s" % json.dumps(d)[:200])

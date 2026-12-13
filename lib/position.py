@@ -752,6 +752,12 @@ def expire(ctx, setup):
     if placement.placement_intent(setup) is not None \
             and not ctx.dry_run:
         adopted = placement.reconcile_placement_intent(ctx, setup)
+        if adopted is not None \
+                and getattr(adopted, "filled", False):
+            # Filled adoption (order or position): in trade, the
+            # fill is recorded; expiry never archives it.
+            placement.count_cap_transition(ctx, setup)
+            return "in_trade"
         if adopted is not None and etype not in ("limit",
                                                  "line_limit"):
             return placement.check_order_fill(

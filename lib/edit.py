@@ -917,9 +917,13 @@ def _repair_entry_move(ctx, setup, op):
         adopted = placement.reconcile_placement_intent(ctx, setup)
         if adopted is not None \
                 and intent_kind in ("move_limit", "replace_limit"):
-            fill_status = placement.check_order_fill(
-                ctx, setup, adopted, label,
-                lambda: checker_runner.run_checker_cached(ctx, sid))
+            if getattr(adopted, "position", False):
+                fill_status = "in_trade"
+            else:
+                fill_status = placement.check_order_fill(
+                    ctx, setup, adopted, label,
+                    lambda: checker_runner.run_checker_cached(
+                        ctx, sid))
             if fill_status == "watching":
                 setup.pop("pending_op", None)
                 ctx.log("%s: pending entry move done; replacement "

@@ -344,18 +344,29 @@ def broker_for_setup(ctx, setup):
 #             the setup file BEFORE the venue call (Bitunix only;
 #             dry-run persists and sends nothing)
 #   success:  record order_id, clear the intent
-#   duplicate (venue error 30042): the order already exists;
-#             query by clientId and adopt it
+#   duplicate (venue error 30042): defense in depth only. Live
+#             evidence Dec 13, 2026 (LTC test step 3): post-fill
+#             the venue does NOT deduplicate clientId; re-placing
+#             identical terms created a real second order. The
+#             resting case is untested. Nothing may rely on a
+#             duplicate rejection; if one ever fires, query and
+#             adopt, or wedge -- never re-place fresh.
 #   definitive rejection (venue error code, not 30042): no order
 #             was created; clear the intent, count the failure
 #   ambiguous failure (timeout, lost response, crash): the intent
 #             stays; the next attempt reconciles by clientId
 #             before placing anything, and exhaustion never
 #             archives the setup while the intent is unresolved
-#   reconcile: found -> adopt order_id, clear intent; definitively
-#             not found -> place with the same clientId (the venue
-#             deduplicates if the query missed it); query failure
-#             or ambiguous attribution -> NEEDS AGENT, no placement
+#   reconcile: query-before-retry is the ONLY guard against a
+#             double order. Found resting -> adopt order_id;
+#             found filled -> adopt and record the fill; order
+#             definitively absent from BOTH pending and detail
+#             reads -> position check (an attributable position
+#             adopts or wedges), then place with the same
+#             clientId; any query failure, empty-but-unproven
+#             shape, or ambiguous attribution -> NEEDS AGENT,
+#             intent stays, nothing placed. A wedged setup is
+#             acceptable; a double order is not.
 #
 # client_id is deterministic: sanitized setup id + a persisted
 # monotonic placement_seq, within the venue's reported 64-char cap.
@@ -474,13 +485,23 @@ def _adopted_row_matches(setup, intent, row):
 
 def reconcile_placement_intent(ctx, setup):
     """Converge a leftover placement intent against the venue
-    before any new placement (Batch D). Returns the adopted
-    order_id (recorded on the setup, intent cleared) when the
-    order exists, or None when the venue definitively has no
-    order for the clientId (safe to place with the same
-    clientId). Raises SetupError (NEEDS AGENT, intent left in
-    place, nothing placed) when the query fails or attribution
-    is ambiguous. No intent / dry-run / non-Bitunix: None."""
+    before any new placement (Batch D, hardened Dec 13 after the
+    LTC test proved the venue does not deduplicate clientId
+    post-fill). Query-before-retry is the only guard against a
+    double order, so re-placing requires definitive not-found
+    from BOTH the pending-orders query and order detail by
+    clientId (order_by_client_id enforces that), plus a position
+    check for a fill neither read can see.
+
+    Returns an AdoptedIntent (the adopted order_id as a str, with
+    .filled set when the order already filled and the fill was
+    recorded here; .position set when a position was adopted
+    with no order id), or None when the venue definitively has
+    no order and no attributable position (safe to place with
+    the same clientId). Raises SetupError (NEEDS AGENT, intent
+    left in place, nothing placed) on any query failure or
+    ambiguous attribution. No intent / dry-run / non-Bitunix:
+    None."""
     intent = placement_intent(setup)
     if intent is None or ctx.dry_run \
             or setup.get("venue") != "bitunix":
@@ -502,7 +523,7 @@ def reconcile_placement_intent(ctx, setup):
             "placing (NEEDS AGENT)"
             % (intent["client_id"], str(e)[:200]))
     if row is None:
-        return None
+        return _adopt_intent_position(ctx, setup, intent, brk)
     oid = row.get("orderId") or row.get("id")
     if not oid or not _adopted_row_matches(setup, intent, row):
         raise SetupError(
@@ -511,10 +532,175 @@ def reconcile_placement_intent(ctx, setup):
             % (intent["client_id"], row))
     setup["order_id"] = str(oid)
     _clear_placement_intent(setup)
+    filled = _record_adopted_fill(ctx, setup, intent, row)
     ctx.log("%s: adopted order %s by clientId %s (placement "
-            "intent reconciled)"
-            % (setup["id"], oid, intent["client_id"]))
-    return str(oid)
+            "intent reconciled%s)"
+            % (setup["id"], oid, intent["client_id"],
+               ", already filled" if filled else ""))
+    return AdoptedIntent(str(oid), filled=filled)
+
+
+class AdoptedIntent(str):
+    """The adopted order_id from reconcile_placement_intent, as a
+    plain str for existing callers, carrying what was adopted:
+    filled (the fill is already recorded; transition in_trade,
+    never treat as resting) and position (a position adopted
+    with no order id; the value is the positionId and must not
+    be recorded as order_id or fill-checked as an order)."""
+
+    def __new__(cls, value, filled=False, position=False):
+        obj = super().__new__(cls, value)
+        obj.filled = filled
+        obj.position = position
+        return obj
+
+
+def _record_adopted_fill(ctx, setup, intent, row):
+    """Record the fill state of an adopted order. Returns True
+    when fully filled: fill price, positionId, accumulated
+    filled_qty, and exit watermark seeded from the fill bound,
+    exactly like detect_fill, so callers transition in_trade
+    instead of treating a filled order as resting. A partial
+    fill records the partial position (exit-managed while the
+    remainder rests) and returns False."""
+    status = str(row.get("status") or "").upper()
+    total = total_filled_qty(setup, row)
+    want = intent.get("qty")
+    if want is None:
+        want = setup.get("size")
+    fully = status == "FILLED"
+    if not fully and total is not None and want is not None:
+        try:
+            fully = total - filled_qty_base(setup) \
+                >= float(want) - 1e-9
+        except (TypeError, ValueError):
+            fully = False
+    if fully:
+        if total is not None:
+            setup["filled_qty"] = total
+        guard_price = intent.get("price")
+        if guard_price is None:
+            guard_price = setup.get("limit_price") \
+                or setup.get("line_limit_price")
+        record_fill(ctx, setup, setup["venue"],
+                    setup.get("order_id"), guard_price,
+                    read_in_dry_run=True,
+                    filled_qty=total if total else want)
+        seeded = seed_exit_watermark_for_fill(
+            ctx, setup, None, fill_time=order_fill_time(row))
+        if seeded is None and (setup.get("exit") or {}):
+            ctx.error(setup["id"], "exit watermark unseeded",
+                      "adopted filled order with no exit watermark "
+                      "seed; exit walk is unbounded (NEEDS AGENT)")
+        return True
+    if total is not None and total > filled_qty_base(setup):
+        _record_partial_position(ctx, setup, row)
+    return False
+
+
+def _adopt_intent_position(ctx, setup, intent, brk):
+    """Position check after definitive order not-found: a fill
+    neither query can see (eventual consistency, a detail
+    not-found false negative) still opened a position, and
+    re-placing would double it -- the venue does not
+    deduplicate. Exactness criteria for adoption, all required:
+    symbol, side, and qty exactly the intent's, a positionId,
+    and avgOpenPrice exactly the intent price when the intent
+    has one (a limit fills at its price; a market intent has no
+    price, so qty+side+uniqueness is the whole attribution).
+    Unique exact candidate with no recorded position_id: adopt
+    it (fill recorded, watermark seeded). Anything else that
+    could be this intent's fill -- multiple exact candidates, a
+    same-qty position at a different price, a known partial
+    position grown past its recorded base -- wedges NEEDS
+    AGENT with the intent in place. An unrelated same-side
+    position of a different quantity is not this intent's fill
+    (hedge mode keeps positions separate) and does not block.
+    Returns AdoptedIntent(position=True) or None (safe to
+    place)."""
+    try:
+        positions = brk.positions(setup["symbol"])
+    except (RuntimeError, SetupError) as e:
+        raise SetupError(
+            "could not check positions for placement intent %s: "
+            "%s; not placing (NEEDS AGENT)"
+            % (intent["client_id"], str(e)[:200]))
+    want_qty = intent.get("qty")
+    if want_qty is None:
+        want_qty = setup.get("size")
+    want_side = "BUY" if store.direction_of(setup) == "long" \
+        else "SELL"
+    base = filled_qty_base(setup)
+    exact, ambiguous = [], []
+    for p in positions:
+        if not isinstance(p, dict) or not p.get("positionId"):
+            continue
+        if p.get("symbol") != setup.get("symbol") \
+                or str(p.get("side") or "").upper() != want_side:
+            continue
+        try:
+            qty = float(p.get("qty"))
+        except (TypeError, ValueError):
+            ambiguous.append(p)
+            continue
+        if setup.get("position_id") and \
+                str(p["positionId"]) == str(setup["position_id"]):
+            # The known partial position. Unchanged at its base:
+            # the remainder intent has not filled into it. Grown
+            # past the base: the remainder may have filled and
+            # blended, which cannot be attributed exactly.
+            if qty > base + 1e-9:
+                ambiguous.append(p)
+            continue
+        if want_qty is None or abs(qty - float(want_qty)) > 1e-9:
+            continue
+        price = intent.get("price")
+        if price is not None:
+            try:
+                avg = float(p.get("avgOpenPrice"))
+            except (TypeError, ValueError):
+                ambiguous.append(p)
+                continue
+            if abs(avg - float(price)) > 1e-9:
+                ambiguous.append(p)
+                continue
+        exact.append(p)
+    if ambiguous or len(exact) > 1:
+        raise SetupError(
+            "placement intent %s: order not found by clientId "
+            "but %d position(s) could be its fill and attribution "
+            "is not exact; not placing (NEEDS AGENT)"
+            % (intent["client_id"], len(ambiguous) + len(exact)))
+    if not exact:
+        return None
+    if setup.get("position_id"):
+        raise SetupError(
+            "placement intent %s: exact position %s exists beside "
+            "the recorded position %s; attribution ambiguous, "
+            "not placing (NEEDS AGENT)"
+            % (intent["client_id"], exact[0]["positionId"],
+               setup["position_id"]))
+    p = exact[0]
+    setup["position_id"] = str(p["positionId"])
+    if p.get("avgOpenPrice") is not None:
+        setup["entry_price"] = float(p["avgOpenPrice"])
+        setup.pop("entry_price_unverified", None)
+    if p.get("leverage") is not None:
+        setup["position_leverage"] = p.get("leverage")
+    if p.get("marginMode") is not None:
+        setup["position_margin_mode"] = p.get("marginMode")
+    setup["filled_qty"] = base + float(want_qty)
+    seeded = seed_exit_watermark_for_fill(ctx, setup, None)
+    if seeded is None and (setup.get("exit") or {}):
+        ctx.error(setup["id"], "exit watermark unseeded",
+                  "adopted position with no exit watermark seed; "
+                  "exit walk is unbounded (NEEDS AGENT)")
+    _clear_placement_intent(setup)
+    ctx.log("%s: adopted position %s for placement intent %s "
+            "(order not found by clientId; position exact)"
+            % (setup["id"], p["positionId"], intent["client_id"]))
+    return AdoptedIntent(str(p["positionId"]), filled=True,
+                         position=True)
 
 
 def _placement_failure_definitive(err):
@@ -1407,11 +1593,21 @@ def place(ctx, setup, checker_out, price=None):
         if adopted is not None:
             _record_placed_claim(ctx, setup)
             setup["entry_attempts"] = 0
-            if intent_kind == "market":
-                guard_price = checker_out.get("close") \
-                    or checker_out.get("now_price")
-                record_fill(ctx, setup, venue, adopted, guard_price)
-                return PlacementResult(True, "in_trade", adopted)
+            if getattr(adopted, "filled", False) \
+                    or intent_kind == "market":
+                # Already filled (reconcile recorded the fill) or
+                # a market order, which fills on placement: the
+                # setup is in trade, never resting.
+                if not getattr(adopted, "filled", False):
+                    guard_price = checker_out.get("close") \
+                        or checker_out.get("now_price")
+                    record_fill(ctx, setup, venue, adopted,
+                                guard_price)
+                count_cap_transition(ctx, setup)
+                return PlacementResult(
+                    True, "in_trade",
+                    None if getattr(adopted, "position", False)
+                    else adopted)
             if store.entry_type(setup) == "line_limit" \
                     and intent_price is not None:
                 setup["line_limit_price"] = intent_price
@@ -1453,7 +1649,9 @@ def place(ctx, setup, checker_out, price=None):
     # Batch D: write-ahead placement intent, persisted before the
     # venue call (Bitunix only; dry-run and IBKR get None). A
     # leftover intent reconciled not-found above is reused, so a
-    # retry carries the same clientId and the venue deduplicates.
+    # retry carries the same clientId; the venue does not
+    # deduplicate it (live Dec 13), so the reconcile above is
+    # the only guard and it required definitive not-found.
     intent = None
     qty = None
     if not market:
@@ -1487,6 +1685,13 @@ def place(ctx, setup, checker_out, price=None):
             raise SetupError(
                 "duplicate clientId %s but no order found by "
                 "clientId; not placing (NEEDS AGENT)" % client_id)
+        if getattr(adopted, "filled", False):
+            setup["entry_attempts"] = 0
+            count_cap_transition(ctx, setup)
+            return PlacementResult(
+                True, "in_trade",
+                None if getattr(adopted, "position", False)
+                else adopted)
         entry_id, tp_id, stop_id = adopted, None, None
     except (RuntimeError, SetupError) as e:
         if intent is not None \
@@ -1599,6 +1804,16 @@ def move_limit(ctx, setup, price, label="line-limit",
     if intent is not None and not ctx.dry_run:
         intent_kind, intent_price = intent.get("kind"), intent.get("price")
         adopted = reconcile_placement_intent(ctx, setup)
+        if adopted is not None \
+                and getattr(adopted, "filled", False):
+            # The replacement (or entry) filled fast: adopt as
+            # in_trade, never place a second replacement.
+            setup["entry_attempts"] = 0
+            count_cap_transition(ctx, setup)
+            return PlacementResult(
+                True, "in_trade",
+                None if getattr(adopted, "position", False)
+                else adopted)
         if adopted is not None and intent_kind == "move_limit":
             if stored_price_field and intent_price is not None:
                 setup[stored_price_field] = intent_price
@@ -1753,6 +1968,13 @@ def move_limit(ctx, setup, price, label="line-limit",
             raise SetupError(
                 "duplicate clientId %s but no order found by "
                 "clientId; not placing (NEEDS AGENT)" % client_id)
+        if getattr(adopted, "filled", False):
+            setup["entry_attempts"] = 0
+            count_cap_transition(ctx, setup)
+            return PlacementResult(
+                True, "in_trade",
+                None if getattr(adopted, "position", False)
+                else adopted)
         entry_id, tp_id, stop_id = adopted, None, None
     except (RuntimeError, SetupError) as e:
         # The old order is gone; order_id clears so the next run
@@ -1830,6 +2052,11 @@ def replace_limit(ctx, setup, checker_out):
             _record_placed_claim(ctx, setup)
             setup["entry_attempts"] = 0
             count_cap_transition(ctx, setup)
+            if getattr(adopted, "filled", False):
+                return PlacementResult(
+                    True, "in_trade",
+                    None if getattr(adopted, "position", False)
+                    else adopted, price=intent_price, current=price)
             ctx.main_notes.append(
                 "%s limit order %s adopted by clientId (placement "
                 "intent reconciled)" % (sid, adopted))
@@ -1900,6 +2127,13 @@ def replace_limit(ctx, setup, checker_out):
             raise SetupError(
                 "duplicate clientId %s but no order found by "
                 "clientId; not placing (NEEDS AGENT)" % client_id)
+        if getattr(adopted, "filled", False):
+            setup["entry_attempts"] = 0
+            count_cap_transition(ctx, setup)
+            return PlacementResult(
+                True, "in_trade",
+                None if getattr(adopted, "position", False)
+                else adopted)
         entry_id, tp_id, stop_id = adopted, None, None
     except (RuntimeError, SetupError) as e:
         if intent is not None \
@@ -2098,6 +2332,11 @@ def check_order_fill(ctx, setup, oid, label, checker_out):
         if placement_intent(setup) is not None and not ctx.dry_run:
             adopted = reconcile_placement_intent(ctx, setup)
             if adopted is not None:
+                if getattr(adopted, "position", False):
+                    # Position adopted with no order id: fill
+                    # already recorded, nothing to fill-check.
+                    count_cap_transition(ctx, setup)
+                    return "in_trade"
                 return check_order_fill(ctx, setup, adopted, label,
                                         checker_out)
         partial_status = _cancelled_partial_status(
