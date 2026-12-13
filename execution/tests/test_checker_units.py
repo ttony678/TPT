@@ -166,7 +166,7 @@ class TestEvaluateEntry(unittest.TestCase):
         cfg = BITUNIX.validate(base_setup(trigger_price=47500.0))
         out, ctx = BITUNIX.evaluate_entry(
             cfg, bars_for([48000.0, 47000.0, 46500.0]), 48050.0,
-            utc(2026, 12, 9, 18, 1))
+            utc(2026, 12, 9, 19, 1))
         self.assertEqual(out["status"], "trigger")
         self.assertEqual(out["trigger_price"], 47500.0)
         self.assertEqual(out["gap"], 500.0)
@@ -177,14 +177,14 @@ class TestEvaluateEntry(unittest.TestCase):
         cfg = BITUNIX.validate(base_setup(trigger_price=47500.0))
         out, _ctx = BITUNIX.evaluate_entry(
             cfg, bars_for([47000.0, 47000.0, 47000.0]), 47050.0,
-            utc(2026, 12, 9, 18, 1))
+            utc(2026, 12, 9, 19, 1))
         self.assertEqual(out["status"], "no_trigger")
 
     def test_line_trigger_coupled_flat_line(self):
         cfg = BITUNIX.validate(base_setup(line=flat_line()))
         out, _ctx = BITUNIX.evaluate_entry(
             cfg, bars_for([48000.0, 47000.0, 47000.0]), 48050.0,
-            utc(2026, 12, 9, 18, 1))
+            utc(2026, 12, 9, 19, 1))
         self.assertEqual(out["status"], "trigger")
         self.assertEqual(out["line"], 47000.0)
         self.assertEqual(out["gap"], 1000.0)
@@ -199,7 +199,7 @@ class TestEvaluateEntry(unittest.TestCase):
             created="2026-12-09T17:30:00+00:00"))
         out, _ctx = BITUNIX.evaluate_entry(
             cfg, bars_for([47000.0, 47000.0, 48000.0]), 47050.0,
-            utc(2026, 12, 9, 18, 1))
+            utc(2026, 12, 9, 19, 1))
         self.assertEqual(out["status"], "trigger")
         self.assertEqual(out["closed_bar_utc"], "2026-12-09 16:00")
         self.assertEqual(out["close"], 48000.0)
@@ -208,7 +208,7 @@ class TestEvaluateEntry(unittest.TestCase):
         cfg = BITUNIX.validate(base_setup())
         out, _ctx = BITUNIX.evaluate_entry(
             cfg, bars_for([48000.0, 48000.0, 48000.0]), 48050.0,
-            utc(2026, 12, 9, 18, 1))
+            utc(2026, 12, 9, 19, 1))
         self.assertEqual(out["status"], "no_trigger")
         self.assertEqual(out["note"], "no line; market-entry setup")
 
@@ -216,9 +216,11 @@ class TestEvaluateEntry(unittest.TestCase):
         cfg = BITUNIX.validate(base_setup(
             timeframe="4h", line_timeframe="4h",
             line_limit=flat_line()))
+        bars = [{"open_utc": utc(2026, 12, 9, 12 - 4 * i),
+                 "open": 48000.0, "high": 48010.0, "low": 47990.0,
+                 "close": 48000.0} for i in range(3)]
         out, _ctx = BITUNIX.evaluate_entry(
-            cfg, bars_for([48000.0, 48000.0, 48000.0]), 48050.0,
-            utc(2026, 12, 9, 18, 1))
+            cfg, bars, 48050.0, utc(2026, 12, 9, 18, 1))
         self.assertEqual(out["status"], "no_trigger")
         self.assertEqual(out["line_limit_price"], 47000.0)
         self.assertIn("line-limit", out["note"])
@@ -227,7 +229,7 @@ class TestEvaluateEntry(unittest.TestCase):
         cfg = BITUNIX.validate(base_setup(trigger_price=47500.0))
         out, _ctx = BITUNIX.evaluate_entry(
             cfg, bars_for([48000.0, 47000.0, 46500.0]), 48050.0,
-            utc(2026, 12, 9, 18, 1))
+            utc(2026, 12, 9, 19, 1))
         for key in ("status", "setup", "price_source", "timeframe",
                     "closed_bar_utc", "close", "now_price", "bar", "bars",
                     "watermark"):

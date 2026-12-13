@@ -161,7 +161,7 @@ class SubprocessTests(CliCase):
         before = self.read(path)
         code, out = self.cli(path, limit_checker(s))
         self.assertEqual((code, out["result"]), (1, "refused"))
-        self.assertIn("places when its trigger fires", out["reason"])
+        self.assertIn("places in the monitor", out["reason"])
         self.assertEqual(self.read(path), before)
 
     def test_refuses_setup_with_order(self):

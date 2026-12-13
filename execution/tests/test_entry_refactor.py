@@ -537,9 +537,13 @@ class TestLineMathRouting(unittest.TestCase):
         bars = [{"open_utc": base - dt.timedelta(hours=4 * i),
                  "open": 48000.0, "high": 48100.0, "low": 47900.0,
                  "close": 48000.0} for i in range(3)]
+        daily = [{"open_utc": dt.datetime(2026, 12, 8, tzinfo=dt.timezone.utc)
+                  - dt.timedelta(days=i),
+                  "open": 48000.0, "high": 48100.0, "low": 47900.0,
+                  "close": 48000.0} for i in range(3)]
         patches = {
             "fetch_bars": lambda s, tf, src="spot", limit=10,
-            end_time_s=None: bars,
+            end_time_s=None: daily if tf == "1d" else bars,
             "last_price_for_source": lambda s, src: 48050.0,
             "_utcnow": lambda: utc(2026, 12, 9, 18, 1),
         }

@@ -769,6 +769,33 @@ def first_triggering_candidate(candidates, direction, target, level,
                            bars))
 
 
+def _closed_contiguous_bars(bars, tf_secs, setup_id, now=None):
+    """Closed bars only, contiguous and newest-first (Batch G
+    item 22). Line math counts bars, so a gap, duplicate, or
+    out-of-order bar treated as consecutive silently shifts the
+    line; that is a checker error (NEEDS AGENT), never an
+    evaluation. A forming newest bar (its close is still in the
+    future) is dropped, never evaluated as closed."""
+    bars = list(bars)
+    if now is not None:
+        while bars and bars[0]["open_utc"] + dt.timedelta(
+                seconds=tf_secs) > now:
+            bars.pop(0)
+    if not bars:
+        raise CheckerError("no closed bars returned", setup_id)
+    for newer, older in zip(bars, bars[1:]):
+        step = (newer["open_utc"] - older["open_utc"]).total_seconds()
+        if step != tf_secs:
+            raise CheckerError(
+                "bars are not contiguous: %s follows %s by %gs, "
+                "expected %ds (gap, duplicate, or out-of-order "
+                "bar; refusing to evaluate as consecutive)"
+                % (newer["open_utc"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   older["open_utc"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   step, tf_secs), setup_id)
+    return bars
+
+
 def evaluate_entry(config, bars, now_price, now):
     """Evaluate the entry on the trigger bars (newest first). Returns
     (out, entry_ctx): `out` is the entry part of the checker output
@@ -783,6 +810,8 @@ def evaluate_entry(config, bars, now_price, now):
     gets in quickly on a close); this unit evaluates the CURRENT
     single entry type only, so a future pipeline can extend it into
     sequential stages without rewriting the trigger math."""
+    bars = _closed_contiguous_bars(bars, config.tf_secs,
+                                   config.setup_id, now)
     last = bars[0]
     last_closed_start, close = last["open_utc"], last["close"]
     # Close instant for the report Bar line (the trigger bar's close;
@@ -947,7 +976,7 @@ def _parse_exit_watermark(stored, setup_id):
     return stored_dt
 
 
-def evaluate_exit(config, bars, last_closed_start, close):
+def evaluate_exit(config, bars, last_closed_start, close, now=None):
     """Evaluate the exit (price level or line, on the exit timeframe).
     Returns (exit_fields, exit_close_dt): `exit_fields` is the exit
     part of the checker output (exit_timeframe, exit_bar_utc,
@@ -969,11 +998,13 @@ def evaluate_exit(config, bars, last_closed_start, close):
     exit_secs = INTERVALS[config.exit_tf][1]
     fields = {"exit_timeframe": config.exit_tf}
     if config.exit_tf == config.timeframe:
-        exit_close = close
-        exit_bar = last_closed_start
-        exit_bars = bars
+        exit_bars = _closed_contiguous_bars(bars, exit_secs,
+                                            config.setup_id, now)
+        exit_bar, exit_close = exit_bars[0]["open_utc"], exit_bars[0]["close"]
     else:
-        exit_bars = _fetch_exit_bars(config, DEFAULT_BAR_LIMIT)
+        exit_bars = _closed_contiguous_bars(
+            _fetch_exit_bars(config, DEFAULT_BAR_LIMIT), exit_secs,
+            config.setup_id, now)
         exit_bar, exit_close = exit_bars[0]["open_utc"], exit_bars[0]["close"]
     # Watermark for the exit timeframe, plus missed bars to walk.
     # Audit item 9: the normal 10-bar fetch silently truncated the
@@ -993,7 +1024,9 @@ def evaluate_exit(config, bars, last_closed_start, close):
         if gap_bars > DEFAULT_BAR_LIMIT:
             fetch_limit = min(MAX_BAR_LIMIT, gap_bars + 1)
             initial_exit_bar = exit_bar
-            exit_bars = _fetch_exit_bars(config, fetch_limit)
+            exit_bars = _closed_contiguous_bars(
+                _fetch_exit_bars(config, fetch_limit), exit_secs,
+                config.setup_id, now)
             exit_bar = exit_bars[0]["open_utc"]
             exit_close = exit_bars[0]["close"]
             fields["exit_fetch_limit"] = fetch_limit
@@ -1021,6 +1054,13 @@ def evaluate_exit(config, bars, last_closed_start, close):
                     % (stored, gap_bars, config.exit_tf,
                        exit_bar.strftime("%Y-%m-%dT%H:%M:%SZ"),
                        fetch_limit))
+    if stored_dt is not None and stored_dt > exit_bar:
+        fields["exit_evaluation_incomplete"] = (
+            "exit evaluation incomplete: exit watermark %s is "
+            "ahead of newest closed bar %s; refusing to advance "
+            "it backward or evaluate a partial window "
+            "(NEEDS AGENT)"
+            % (stored, exit_bar.strftime("%Y-%m-%dT%H:%M:%SZ")))
     fields["exit_bar_utc"] = exit_bar.strftime("%Y-%m-%d %H:%M")
     fields["exit_close"] = exit_close
     # Exit bar's close instant for the report Bar line.
@@ -1120,17 +1160,27 @@ def main():
             raise CheckerError(
                 "no closed %s bars returned" % config.bar_source,
                 config.setup_id)
+        # now_price is display / placement-guard input, not a
+        # gate on exit evaluation (Batch G item 22): its failure
+        # reports now_price None and the close-based trigger and
+        # exit still evaluate on closed bars. Placement re-reads
+        # the current price before placing.
+        now_price = None
+        now_price_error = None
         try:
             now_price = last_price_for_source(config.symbol,
                                               config.bar_source)
         except Exception as e:
-            raise CheckerError(
+            now_price_error = (
                 "bitunix %s last_price unreachable: %s"
-                % (config.bar_source, e), config.setup_id)
-        out, entry_ctx = evaluate_entry(config, bars, now_price, _utcnow())
+                % (config.bar_source, e))
+        now = _utcnow()
+        out, entry_ctx = evaluate_entry(config, bars, now_price, now)
+        if now_price_error is not None:
+            out["now_price_error"] = now_price_error
         exit_fields, exit_close_dt = evaluate_exit(
             config, bars, entry_ctx["last_closed_start"],
-            entry_ctx["close"])
+            entry_ctx["close"], now=now)
         # Merge the exit watermark into the trigger watermark
         # base_output already set; the other exit fields join the out
         # dict as-is.

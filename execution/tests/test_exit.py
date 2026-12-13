@@ -193,7 +193,8 @@ class PositionActsOnExitTests(unittest.TestCase):
 
     def test_ibkr_exit_leg_closes_at_the_close_fill(self):
         s = in_trade(venue="ibkr", symbol="MES", entry_price=7200.0,
-                     exit={"price": 7150, "timeframe": "1h"}, size=2)
+                     exit={"price": 7150, "timeframe": "1h"}, size=2,
+                     tp_order_id="tp-1")
         fb = IBKRFake(ledger={"unrealizedpnl": -40.0},
                       close_fill=("7149.5", None))
         ctx = ctx_for(s, fb, out_with(True))

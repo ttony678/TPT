@@ -192,12 +192,22 @@ def save_setup(path, setup, dry_run):
 
 
 def move_to_completed(path, dry_run):
-    """Move a setup file to the venue's completed/ dir, unless dry-run."""
+    """Move a setup file to the venue's completed/ dir, unless dry-run.
+
+    Never clobbers an existing completed file (Batch G item 23):
+    os.rename would silently overwrite the archived record on
+    POSIX. A destination that already exists is half-archived /
+    duplicate-identity state: raise SetupError so the caller flags
+    NEEDS AGENT and leaves both files exactly where they are."""
     if dry_run:
         return None
     dest_dir = os.path.join(os.path.dirname(path), "completed")
     os.makedirs(dest_dir, exist_ok=True)
     dest = os.path.join(dest_dir, os.path.basename(path))
+    if os.path.exists(dest):
+        raise SetupError(
+            "completed file %s already exists; refusing to "
+            "overwrite it archiving %s (NEEDS AGENT)" % (dest, path))
     os.rename(path, dest)
     return dest
 
@@ -233,7 +243,14 @@ def move_setup_images(path, setup, dry_run, ctx, sid):
             continue
         dest_dir = os.path.join(os.path.dirname(path), "completed")
         os.makedirs(dest_dir, exist_ok=True)
-        os.rename(src, os.path.join(dest_dir, name))
+        dest = os.path.join(dest_dir, name)
+        if os.path.exists(dest):
+            ctx.error(sid, "image archive conflict",
+                      "completed image %s already exists; refusing "
+                      "to overwrite it, source left in place "
+                      "(NEEDS AGENT)" % dest)
+            continue
+        os.rename(src, dest)
         ctx.log("%s: moved image %s to completed/" % (sid, name))
 
 
@@ -411,6 +428,23 @@ def validate_setup(setup):
             and setup.get("venue") != "bitunix":
         err("line_limit", "entry is Bitunix only; setup venue is %r"
             % (setup.get("venue"),))
+    # Above-1h close triggers are Bitunix-only (ADR-0005), enforced
+    # at load, not only in the creation flow (Batch G item 22): a
+    # hand-written or legacy IBKR 4h/1d/1w line/price trigger flags
+    # NEEDS AGENT and never trades, however it got there. The rule
+    # is the TRIGGER timeframe only: a line timeframe above 1h with
+    # a 30m/1h trigger is fine, and exit timeframes are not
+    # restricted (an IBKR 1d exit is allowed; ADR-0005 is about
+    # entry triggers). Market/limit entries have no close trigger.
+    if setup.get("venue") != "bitunix" \
+            and isinstance(timeframe, str) \
+            and timeframe.lower() in ("4h", "1d", "1w") \
+            and (setup.get("line") is not None
+                 or setup.get("trigger_price") is not None):
+        err("timeframe",
+            "above-1h close triggers are Bitunix-only (ADR-0005); "
+            "%s trigger on venue %r refused, use 30m or 1h"
+            % (timeframe.lower(), setup.get("venue")))
     for field in ("line", "line_limit"):
         if setup.get(field) is not None:
             validate_line(setup[field], field)
@@ -591,12 +625,16 @@ def set_exit_watermark(setup, checker_out):
     the walk when it comes back (the checker widens the exit fetch
     past its normal 10 bars to cover the gap, capped at 500; an
     uncoverable gap flags NEEDS AGENT and never advances)."""
-    exit_tf = ((setup.get("exit") or {}).get("timeframe")
-               or setup.get("timeframe") or "30m").lower()
     # The checker reports the exit bar's open in exit_bar_utc, or the
     # newest closed bar on the exit timeframe in the watermark block.
     wm = checker_out.get("watermark") or {}
     exit_wm = wm.get("exit") or {}
+    # One timeframe key, the checker's own when it reports one
+    # (Batch G item 22: checker and monitor defaults diverged,
+    # 1h vs 30m, when timeframe was absent; both now default 1h
+    # through exit_timeframe, and a reported key always wins).
+    exit_tf = (exit_wm.get("timeframe")
+               or exit_timeframe(setup)).lower()
     newest = exit_wm.get("newest_open_utc")
     if not newest:
         newest = checker_out.get("exit_bar_utc")
@@ -617,7 +655,8 @@ def advance_watermark(setup, checker_out):
     wm = checker_out.get("watermark") or {}
     trig = wm.get("trigger") or {}
     newest = trig.get("newest_open_utc")
-    tf = (setup.get("timeframe") or "1h").lower()
+    tf = (trig.get("timeframe")
+          or setup.get("timeframe") or "1h").lower()
     if newest:
         setup.setdefault("watermarks", {})[tf] = newest
 
@@ -625,7 +664,7 @@ def advance_watermark(setup, checker_out):
 def exit_timeframe(setup):
     """The exit timeframe key watermarks are stored under."""
     return ((setup.get("exit") or {}).get("timeframe")
-            or setup.get("timeframe") or "30m").lower()
+            or setup.get("timeframe") or "1h").lower()
 
 
 def exit_watermark(setup):

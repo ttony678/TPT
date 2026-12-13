@@ -549,13 +549,29 @@ class IBKRBrokerTest(unittest.TestCase):
         self.assertEqual(ibkr_broker(gw2).read_close_fill(
             make_ctx(), ib_setup(), "c1"), (6010.25, None))
 
-    def test_positions_from_ledger(self):
+    def test_positions_scoped_not_ledger(self):
+        # Batch G item 22: positions are scoped portfolio rows
+        # (account/symbol/contract), never the venue-wide ledger
+        # total. Other-account and other-symbol rows are not
+        # claimed.
         gw = FakeGateway({"/iserver/accounts": ACCOUNTS,
-                          "/ledger": {"unrealizedpnl": "12.5"}})
+                          "/positions/0": [
+                              {"acctId": "DU123", "ticker": "MES",
+                               "conid": 555, "position": 1,
+                               "avgPrice": 6000, "mktPrice": 6010,
+                               "unrealizedPnl": "12.5"},
+                              {"acctId": "OTHER", "ticker": "MES",
+                               "conid": 555, "position": 3,
+                               "unrealizedPnl": "99"},
+                              {"acctId": "DU123", "ticker": "MNQ",
+                               "conid": 777, "position": 2,
+                               "unrealizedPnl": "50"},
+                          ]})
         (p,) = ibkr_broker(gw).positions("MES", ctx=make_ctx())
-        self.assertEqual((p.venue, p.unrealized), ("ibkr", 12.5))
+        self.assertEqual((p.venue, p.unrealized, p.qty, p.side),
+                         ("ibkr", 12.5, 1.0, "long"))
         gw0 = FakeGateway({"/iserver/accounts": ACCOUNTS,
-                           "/ledger": {"unrealizedpnl": 0}})
+                           "/positions/0": []})
         self.assertEqual(ibkr_broker(gw0).positions(ctx=make_ctx()), [])
         self.assertIsNone(ibkr_broker(gw).find_position_for_entry(ib_setup()))
 
@@ -564,7 +580,8 @@ class IBKRBrokerTest(unittest.TestCase):
             "/iserver/accounts": ACCOUNTS,
             "secdef/search": [{"symbol": "MES", "conid": 1, "sections": [
                 {"secType": "FUT", "exchange": "CME", "months": "DEC26;MAR27"}]}],
-            "secdef/info": [{"conid": 555, "multiplier": "5"}],
+            "secdef/info": [{"conid": 555, "multiplier": "5",
+                              "maturityDate": "20991218"}],
             "/orders": post_resp,
             "order/status": {"status": "Cancelled"},
         })
@@ -609,7 +626,8 @@ class IBKRBrokerTest(unittest.TestCase):
             "secdef/search": [{"symbol": "MES", "conid": 1, "sections": [
                 {"secType": "FUT", "exchange": "CME",
                  "months": "DEC26;MAR27"}]}],
-            "secdef/info": [{"conid": 555, "multiplier": "5"}],
+            "secdef/info": [{"conid": 555, "multiplier": "5",
+                              "maturityDate": "20991218"}],
             "/orders": [],
             "order/status": {"status": "Cancelled"},
         })
@@ -637,7 +655,10 @@ class IBKRBrokerTest(unittest.TestCase):
         self.assertTrue(b.cancel_order(ctx, ib_setup(), "o1", "test"))
         self.assertIn(("DELETE", "/iserver/account/DU123/order/o1", None),
                       gw.calls)
-        b.cancel_tpsl(ctx, ib_setup())  # no leg ids: no-op
+        # Declared legs with no recorded ids and none adoptable:
+        # refuse, never close under a possible orphan (Batch G).
+        with self.assertRaises(store.SetupError):
+            b.cancel_tpsl(ctx, ib_setup())
         self.assertEqual(len([c for c in gw.calls if c[0] == "DELETE"]), 1)
         # Both bracket children are cancelled (audit item 7: the stop
         # id is recorded now, so it is not left resting past a close).

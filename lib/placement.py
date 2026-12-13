@@ -71,9 +71,13 @@ def cap_counted(setup):
     status = setup.get("status")
     if status == "in_trade":
         return True
-    if status not in ("watching", "trigger_retry"):
+    if status in store.TERMINAL_STATUSES:
         return False
-    if setup.get("order_id"):
+    # Watching/trigger-retry, and conservatively any unknown or
+    # missing status (Batch G item 23): a sibling that fails
+    # validation still occupies its slot when its exposure is
+    # determinable (a resting order, a position, a partial fill).
+    if setup.get("order_id") or setup.get("position_id"):
         return True
     try:
         return float(setup.get("filled_qty") or 0) > 0
@@ -193,10 +197,11 @@ def find_duplicate_setup(ctx, setup):
     the first resolves). Same-run placements are covered by
     ctx.placed_claims (the claim tuple still carries qty; the check
     ignores it). The setup never claims against itself: its own
-    same-run claim, its own file, and any file carrying its own id
-    are all excluded, so replace_limit re-placing its own order and
-    the line-limit move keep working. Unreadable sibling files are
-    skipped; a setup whose own path is unknown cannot be checked
+    same-run claim and its own file are excluded, so replace_limit
+    re-placing its own order and the line-limit move keep working.
+    A second file with the same
+    id, and an unparseable sibling, both block placement (Batch G
+    item 23); a setup whose own path is unknown cannot be checked
     against sibling files and is allowed (the check is a guard, not
     a gate), though same-run claims still apply."""
     sid = setup.get("id")
@@ -214,7 +219,9 @@ def find_duplicate_setup(ctx, setup):
     # 2. Sibling setup files in the same venue dir.
     paths = getattr(ctx, "setup_paths", None) or {}
     own_path = paths.get(sid) if isinstance(paths, dict) else None
-    if not own_path:
+    if not own_path or not os.path.isfile(own_path):
+        # No real own file: the sibling dir cannot be identified
+        # (a guard, not a gate; same-run claims above still apply).
         return None
     own_dir = os.path.dirname(os.path.abspath(own_path))
     try:
@@ -234,20 +241,43 @@ def find_duplicate_setup(ctx, setup):
             # itself is flagged by the setup loop, never traded).
             other = store.load_setup(path, validate=False)
         except (OSError, ValueError, SetupError):
-            continue
+            # Unparseable sibling (Batch G item 23): its identity
+            # is not determinable, so it conservatively blocks
+            # this placement instead of being skipped. The run
+            # loop flags the file itself NEEDS AGENT; resolving
+            # or removing it unblocks entry.
+            return name[:-5]
         if other.get("id") == sid:
-            continue  # itself, never a claimant against itself
-        if other.get("venue") != venue or other.get("symbol") != symbol:
+            # A second file carrying this setup's id is duplicate
+            # identity, not itself (Batch G item 23): neither
+            # file may place until resolved.
+            return sid
+        # Identity determinable in part still claims
+        # conservatively: a missing/invalid venue, symbol, or
+        # direction cannot prove this sibling is a different
+        # slot, so it is treated as possibly this slot. A known
+        # different venue/symbol/direction, or a known terminal
+        # status, frees it.
+        if other.get("venue") not in (None, venue):
             continue
-        if other.get("status") not in ("watching", "trigger_retry",
-                                       "in_trade"):
+        if other.get("symbol") not in (None, symbol):
+            continue
+        if other.get("status") in store.TERMINAL_STATUSES:
             continue
         try:
-            if store.direction_of(other) != direction:
-                continue
+            other_direction = store.direction_of(other)
         except (KeyError, ValueError, TypeError, SetupError):
+            other_direction = None
+        if other_direction not in (None, direction):
             continue
         if other.get("order_id") or other.get("position_id"):
+            return other.get("id") or name[:-5]
+        if other.get("status") not in ("watching", "trigger_retry",
+                                       "in_trade"):
+            # Unknown status with no order: possibly live.
+            return other.get("id") or name[:-5]
+        if other_direction is None or other.get("symbol") is None \
+                or other.get("venue") is None:
             return other.get("id") or name[:-5]
         if _created_before(other.get("created"), other.get("id"),
                            own_created, sid):
@@ -255,9 +285,13 @@ def find_duplicate_setup(ctx, setup):
     return None
 
 
-def same_direction_skip_reason(dup):
+def same_direction_skip_reason(dup, setup=None):
     """The SKIP reason for the same-direction lockout: plain that
-    adds are not supported yet, naming the live claimant."""
+    adds are not supported yet, naming the live claimant. A dup
+    equal to the setup's own id is duplicate identity instead."""
+    if setup is not None and dup == setup.get("id"):
+        return ("Duplicate setup id %s in another file; neither "
+                "places until resolved" % dup)
     return "Same-direction setup %s live; adds not supported yet" % dup
 
 
@@ -268,11 +302,20 @@ def _refuse_same_direction(ctx, setup, dup, current):
     setup stays watching, so it can place once the claimant
     resolves (closes, expires, or fails) -- like a cap skip."""
     sid = setup["id"]
-    report.collect_skip(ctx, setup, same_direction_skip_reason(dup),
-                        current)
-    ctx.main_notes.append(
-        "%s same-direction setup %s live; adds not supported yet; "
-        "not placing" % (sid, dup))
+    reason = same_direction_skip_reason(dup, setup)
+    report.collect_skip(ctx, setup, reason, current)
+    if dup == sid:
+        ctx.main_notes.append(
+            "%s duplicate setup id in another file; neither "
+            "places until resolved (NEEDS AGENT)" % sid)
+        ctx.error(sid, "duplicate setup id",
+                  "setup id %s appears in another active file; "
+                  "neither places until resolved (NEEDS AGENT)"
+                  % sid)
+    else:
+        ctx.main_notes.append(
+            "%s same-direction setup %s live; adds not supported "
+            "yet; not placing" % (sid, dup))
     try:
         direction = store.direction_of(setup)
     except (KeyError, ValueError, TypeError, SetupError):
@@ -1034,6 +1077,19 @@ def run_entry_guards(ctx, setup, checker_out, check_market_close=False,
     passed to record_placement_failure), never a quiet divergence."""
     venue = setup["venue"]
     sid = setup["id"]
+    # 0. Above-1h close triggers are Bitunix-only (ADR-0005),
+    # enforced here as defense in depth behind load validation
+    # (Batch G item 22): however the file got here, it never
+    # trades. Exit timeframes are not restricted.
+    if venue != "bitunix" \
+            and str(setup.get("timeframe") or "").lower() \
+            in ("4h", "1d", "1w") \
+            and (setup.get("line") is not None
+                 or setup.get("trigger_price") is not None):
+        raise SetupError(
+            "above-1h close trigger (%s) on %s refused: "
+            "Bitunix-only (ADR-0005), use 30m or 1h (NEEDS AGENT)"
+            % (setup.get("timeframe"), venue))
     # 1. Idempotency first.
     if check_idempotency(ctx, setup):
         ctx.log("%s: order/position already exists (idempotency); treating "
@@ -1251,6 +1307,60 @@ class PlacementResult:
         return "PlacementResult(%r)" % (self.as_dict(),)
 
 
+def _record_bracket_legs(ctx, setup, tp_id, stop_id):
+    """Record IBKR bracket leg ids from a placement, adopting or
+    flagging a declared leg the placement did not return (Batch G
+    item 22). Stale ids from a replaced order are cleared first:
+    a leg id must belong to the current entry order. A leg still
+    missing after adoption flags NEEDS AGENT and is recorded in
+    bracket_legs_missing; the entry itself is recorded, so no
+    retry can place a second bracket under it."""
+    if setup.get("venue") != "ibkr":
+        if tp_id:
+            setup["tp_order_id"] = tp_id
+        if stop_id:
+            setup["stop_order_id"] = stop_id
+        return
+    setup.pop("tp_order_id", None)
+    setup.pop("stop_order_id", None)
+    if tp_id:
+        setup["tp_order_id"] = tp_id
+    if stop_id:
+        setup["stop_order_id"] = stop_id
+    missing = []
+    if setup.get("target") is not None and not tp_id:
+        missing.append("tp")
+    if store.stop_of(setup) is not None and not stop_id:
+        missing.append("stop")
+    if not missing or ctx.dry_run:
+        if not missing:
+            setup.pop("bracket_legs_missing", None)
+        return
+    brk = broker_for_setup(ctx, setup)
+    adopt = getattr(brk, "adopt_bracket_legs", None)
+    if adopt is not None:
+        try:
+            adopt(ctx, setup)
+        except Exception:
+            pass
+    missing = []
+    if setup.get("target") is not None \
+            and not setup.get("tp_order_id"):
+        missing.append("tp")
+    if store.stop_of(setup) is not None \
+            and not setup.get("stop_order_id"):
+        missing.append("stop")
+    if missing:
+        setup["bracket_legs_missing"] = missing
+        ctx.error(setup["id"], "bracket leg missing",
+                  "declared bracket leg(s) %s placed with entry "
+                  "order %s but no leg id could be adopted; leg "
+                  "may rest orphaned (NEEDS AGENT)"
+                  % (", ".join(missing), setup.get("order_id")))
+    else:
+        setup.pop("bracket_legs_missing", None)
+
+
 def place(ctx, setup, checker_out, price=None):
     """Place one entry order for the setup, guarded (§4 entry flow).
 
@@ -1330,7 +1440,7 @@ def place(ctx, setup, checker_out, price=None):
         # A limit entry must never reach the market path: stop loudly.
         # (The message keeps its pre-split wording, "do_entry", so the
         # NEEDS AGENT text in the run log and handoff is unchanged.)
-        if etype not in ("line", "price"):
+        if etype not in ("line", "price", "market"):
             raise SetupError("do_entry saw entry type %r; limit entries "
                              "route to the limit flows" % etype)
         label, retry_status, fail_current = "entry", "trigger_retry", current
@@ -1400,10 +1510,9 @@ def place(ctx, setup, checker_out, price=None):
         stop_id = None
         setup["line_limit_price"] = price
     else:
-        if tp_id:
-            setup["tp_order_id"] = tp_id
-        if stop_id:
-            setup["stop_order_id"] = stop_id
+        _record_bracket_legs(ctx, setup, tp_id, stop_id)
+        tp_id = setup.get("tp_order_id")
+        stop_id = setup.get("stop_order_id")
     if market:
         guard_price = checker_out.get("close") or checker_out.get("now_price")
         record_fill(ctx, setup, venue, entry_id, guard_price)
@@ -1667,10 +1776,7 @@ def move_limit(ctx, setup, price, label="line-limit",
     setup["order_id"] = entry_id
     # Bracket leg ids (IBKR) are recorded, never discarded
     # (Batch F item 18); Bitunix returns None for both.
-    if tp_id:
-        setup["tp_order_id"] = tp_id
-    if stop_id:
-        setup["stop_order_id"] = stop_id
+    _record_bracket_legs(ctx, setup, tp_id, stop_id)
     if stored_price_field:
         setup[stored_price_field] = price
     setup["entry_attempts"] = 0
@@ -1806,10 +1912,9 @@ def replace_limit(ctx, setup, checker_out):
         return PlacementResult(False, status)
     _clear_placement_intent(setup)
     setup["order_id"] = entry_id
-    if tp_id:
-        setup["tp_order_id"] = tp_id
-    if stop_id:
-        setup["stop_order_id"] = stop_id
+    _record_bracket_legs(ctx, setup, tp_id, stop_id)
+    tp_id = setup.get("tp_order_id")
+    stop_id = setup.get("stop_order_id")
     # This run's placement claims the (venue, symbol, direction,
     # size) slot (Item 6).
     _record_placed_claim(ctx, setup)

@@ -425,6 +425,61 @@ def aggregate_4h(bars_1h):
     return [buckets[s] for s in sorted(buckets)]
 
 
+def _bucket_end_et(bucket):
+    """When a 4h bucket's window ends: start + expected bars
+    (the 14:00 ET bucket holds 3 bars and ends 17:00 ET)."""
+    return bucket["start_et"] + dt.timedelta(
+        hours=four_h_expected_bars(bucket["start_et"]))
+
+
+def _bucket_complete(bucket, now):
+    return (bucket["count"]
+            == four_h_expected_bars(bucket["start_et"])
+            and _bucket_end_et(bucket) <= now.astimezone(ET))
+
+
+def _latest_complete_4h(bars_4h, now, setup_id, label):
+    """Latest closed 4h bucket (Batch G item 22): its window has
+    elapsed AND it holds every expected 1h bar. An elapsed but
+    short bucket is truncated data, never a closed bar: checker
+    error (NEEDS AGENT) rather than evaluating the partial close
+    or silently falling back to the previous bucket."""
+    elapsed = [bk for bk in bars_4h
+               if _bucket_end_et(bk) <= now.astimezone(ET)]
+    if not elapsed:
+        err("no closed 4h bar in gateway history (%s)" % label,
+            setup=setup_id)
+    bucket = elapsed[-1]
+    if not _bucket_complete(bucket, now):
+        err("incomplete 4h bucket %s: %d of %d expected 1h bars "
+            "after its window elapsed; refusing to evaluate it "
+            "as closed (NEEDS AGENT)"
+            % (bucket["start_et"].strftime("%Y-%m-%d %H:%M %Z"),
+               bucket["count"],
+               four_h_expected_bars(bucket["start_et"])),
+            setup=setup_id)
+    return bucket
+
+
+def _require_increasing(bars, label, setup_id):
+    """Fetched series must be oldest-first with no duplicates
+    (Batch G item 22); line math counts bars, so a duplicate or
+    out-of-order bar silently shifts the line. CME halt/weekend
+    gaps are legitimate and not checked."""
+    prev = None
+    for b in bars:
+        ts = b["open_ts"]
+        if prev is not None and ts <= prev:
+            err("%s bars are not strictly increasing (duplicate "
+                "or out-of-order bar at %s); refusing to "
+                "evaluate (NEEDS AGENT)"
+                % (label, dt.datetime.fromtimestamp(
+                    ts, tz=dt.timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ")), setup=setup_id)
+        prev = ts
+    return bars
+
+
 def resolve_report_bar_mes(close_utc):
     """Most significant timeframe whose bar closes at close_utc (MES,
     ET session grid). Returns (timeframe, open_utc, close_utc).
@@ -477,8 +532,7 @@ def bar_identity_4h(bucket, now):
     start_utc = bucket["start_et"].astimezone(dt.timezone.utc)
     window, label = pt_window(start_utc, 4 * 3600)
     expected = four_h_expected_bars(bucket["start_et"])
-    end_et = bucket["start_et"] + dt.timedelta(hours=4)
-    window_elapsed = end_et <= now.astimezone(ET)
+    window_elapsed = _bucket_end_et(bucket) <= now.astimezone(ET)
     complete = bucket["count"] == expected and window_elapsed
     return {
         "timeframe": "4h",
@@ -711,6 +765,10 @@ def anchor_check(setup):
         start = four_h_bucket_start(a_et)
         for bk in buckets_4h:
             if bk["start_et"] == start:
+                if bk["count"] != four_h_expected_bars(start):
+                    # Partial bucket OHLC is not the anchor bar
+                    # (Batch G item 22); refuse the pairing.
+                    return (None, None)
                 return ({"open": bk["open"], "high": bk["high"],
                          "low": bk["low"], "close": bk["close"]},
                         start.astimezone(dt.timezone.utc))
@@ -875,6 +933,7 @@ def main():
 
     if not bars_1h:
         err("no closed 1h bars in gateway history", setup=setup.get("id"))
+    _require_increasing(bars_1h, "1h", setup.get("id"))
 
     now = dt.datetime.now(dt.timezone.utc)
     out = {
@@ -1006,13 +1065,9 @@ def main():
             out["evaluated_on_settlement"] = evaluated_on_settlement
         else:  # 4h
             bars_4h = aggregate_4h(bars_1h)
-            closed_4h = [(s, bk) for (s, bk) in
-                         [(bk["start_et"], bk) for bk in bars_4h]
-                         if s + dt.timedelta(hours=4) <= now.astimezone(ET)]
-            if not closed_4h:
-                err("no closed 4h bar in gateway history (trigger)",
-                    setup=setup.get("id"))
-            bucket_start, bucket = closed_4h[-1]
+            bucket = _latest_complete_4h(bars_4h, now,
+                                         setup.get("id"), "trigger")
+            bucket_start = bucket["start_et"]
             last_closed_start = bucket_start.astimezone(dt.timezone.utc)
             closed_bar = {"open_ts": int(last_closed_start.timestamp()),
                           "close": bucket["close"]}
@@ -1144,13 +1199,9 @@ def main():
         elif timeframe == "4h":
             bars_4h = aggregate_4h(bars_1h)
             trigger_bars = bars_4h
-            closed_4h = [(s, bk) for (s, bk) in
-                         [(bk["start_et"], bk) for bk in bars_4h]
-                         if s + dt.timedelta(hours=4) <= now.astimezone(ET)]
-            if not closed_4h:
-                err("no closed 4h bar in gateway history (trigger)",
-                    setup=setup.get("id"))
-            bucket_start, bucket = closed_4h[-1]
+            bucket = _latest_complete_4h(bars_4h, now,
+                                         setup.get("id"), "trigger")
+            bucket_start = bucket["start_et"]
             last_closed_start = bucket_start.astimezone(dt.timezone.utc)
             closed_bar = {"open_ts": int(last_closed_start.timestamp()),
                           "close": bucket["close"]}
@@ -1276,13 +1327,19 @@ def main():
 
     # --- Exit evaluation (price level or line, on the exit timeframe) ---
     # `exit` has EITHER a `price` (existing) OR a `line` (new). Never both.
+    # Exit timeframes are NOT restricted by ADR-0005 (that rule is
+    # entry close triggers only): 30m/1h/4h/1d all evaluate; 1w is
+    # not built and errors loudly. The exit walk must cover every
+    # bar after the stored watermark (Batch G item 22): the series
+    # is widened with the covering fetch when the watermark is
+    # older than the normal window, and when coverage still cannot
+    # be proven the output carries exit_evaluation_incomplete so
+    # the monitor flags NEEDS AGENT and never advances the
+    # watermark past skipped bars or closes on a partial window.
     if exit_cfg.get("price") is not None and exit_cfg.get("line") is not None:
         err("exit has both price and line; never both", setup=setup.get("id"))
     if exit_cfg.get("price") is not None or exit_cfg.get("line") is not None:
         out["exit_timeframe"] = exit_tf
-        # For a line exit, parse the anchor now so each branch can
-        # fetch a bar history covering it (same bar-index counting as
-        # the trigger). exit_bars / exit_is_4h are set per branch.
         exit_is_line = exit_cfg.get("line") is not None
         exit_a2_time = None
         if exit_is_line:
@@ -1290,130 +1347,205 @@ def main():
                 exit_cfg["line"]["anchor2"]["time_utc"], "%Y-%m-%d %H:%M")
             exit_a2_time = exit_a2_time.replace(
                 tzinfo=dt.timezone.utc).timestamp()
+        stored_raw = (setup.get("watermarks") or {}).get(exit_tf)
+        stored_dt = None
+        exit_incomplete = None
+        if stored_raw:
+            try:
+                stored_dt = dt.datetime.fromisoformat(
+                    str(stored_raw).replace("Z", "+00:00"))
+                if stored_dt.tzinfo is None:
+                    stored_dt = stored_dt.replace(
+                        tzinfo=dt.timezone.utc)
+            except ValueError:
+                exit_incomplete = (
+                    "exit evaluation incomplete: unparseable exit "
+                    "watermark %r; refusing to advance it "
+                    "(NEEDS AGENT)" % (stored_raw,))
         exit_bars = None
         exit_series = bars_1h
         exit_is_4h = False
-        if exit_tf == "1h":
-            # Last closed 1h bar, taken from the data (not computed by
-            # clock): the 17:00-18:00 ET halt leaves a gap, so a
-            # clock-computed open may not exist in the history.
-            exit_bar = bars_1h[-1]
-            last_closed_start = dt.datetime.fromtimestamp(
-                exit_bar["open_ts"], tz=dt.timezone.utc)
-            last_closed_ts = int(last_closed_start.timestamp())
-            out["exit_bar_utc"] = last_closed_start.strftime("%Y-%m-%d %H:%M")
-            out["exit_close"] = exit_bar["close"]
-            out["exit_bar"] = bar_identity_1h(exit_bar, "1h")
-            last_closed_open = last_closed_start
-            exit_close_dt = last_closed_start + dt.timedelta(hours=1)
-            if exit_is_line:
-                exit_bars = covering_1h(conid, exit_a2_time, bars_1h)
-            wm = watermark_status(setup, "1h", last_closed_start)
-            missed = []
-            if wm["stored"]:
-                stored_dt = dt.datetime.fromisoformat(wm["stored"].replace("Z", "+00:00"))
-                missed = [{"open_utc": dt.datetime.fromtimestamp(
-                    b["open_ts"], tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "close": b["close"]}
-                    for b in bars_1h
-                    if dt.datetime.fromtimestamp(b["open_ts"], tz=dt.timezone.utc) > stored_dt]
+        series_opens = []
+        newest_open = None
+
+        def _cover(series, cover_fn, label):
+            """Widen `series` to reach the stored watermark; a
+            fetch that cannot reach it marks the walk incomplete
+            instead of silently truncating it."""
+            nonlocal exit_incomplete
+            if stored_dt is None or not series:
+                return series
+            first_ts = series[0]["open_ts"]
+            if first_ts <= stored_dt.timestamp():
+                return series
+            try:
+                return cover_fn(conid, stored_dt.timestamp(), series)
+            except Exception as e:
+                exit_incomplete = (
+                    "exit evaluation incomplete: exit watermark "
+                    "%s is older than the fetched %s history and "
+                    "the covering fetch failed (%s); refusing to "
+                    "evaluate a partial window (NEEDS AGENT)"
+                    % (stored_raw, label, e))
+                return series
+
+        if exit_tf in ("1h", "30m", "1d"):
+            if exit_tf == "1h":
+                base_bars = bars_1h
+                cover_fn = covering_1h
+                bar_secs = 3600
+            elif exit_tf == "30m":
+                try:
+                    base_bars, _np30 = fetch_30m_bars(conid)
+                except Exception as e:
+                    err("ibkr gateway 30m history unreachable: %s" % e,
+                        setup=setup.get("id"))
+                cover_fn = covering_30m
+                bar_secs = 1800
             else:
-                missed = [{"open_utc": last_closed_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                try:
+                    base_bars, _np1d, _forming = fetch_1d_bars(
+                        conid, period="1y")
+                except Exception as e:
+                    err("ibkr gateway 1d history unreachable: %s" % e,
+                        setup=setup.get("id"))
+                cover_fn = covering_1d
+                bar_secs = None
+            if not base_bars:
+                err("no closed %s bars in gateway history (exit)"
+                    % exit_tf, setup=setup.get("id"))
+            _require_increasing(base_bars, exit_tf, setup.get("id"))
+            exit_series = base_bars
+            series = base_bars
+            if exit_is_line:
+                series = cover_fn(conid, exit_a2_time, base_bars)
+                exit_bars = series
+            series = _cover(series, cover_fn, exit_tf)
+            if exit_is_line:
+                exit_bars = series
+            _require_increasing(series, exit_tf, setup.get("id"))
+            exit_bar = base_bars[-1]
+            newest_open = dt.datetime.fromtimestamp(
+                exit_bar["open_ts"], tz=dt.timezone.utc)
+            out["exit_bar_utc"] = newest_open.strftime("%Y-%m-%d %H:%M")
+            out["exit_close"] = exit_bar["close"]
+            if exit_tf == "1h":
+                out["exit_bar"] = bar_identity_1h(exit_bar, "1h")
+                exit_close_dt = newest_open + dt.timedelta(hours=1)
+            elif exit_tf == "30m":
+                out["exit_bar"] = bar_identity_30m(exit_bar)
+                exit_close_dt = newest_open + dt.timedelta(minutes=30)
+            else:
+                out["exit_bar"] = bar_identity_1d(exit_bar)
+                exit_close_dt = _GRID.session_close_after_open(
+                    newest_open)
+            last_closed_open = newest_open
+            series_opens = [dt.datetime.fromtimestamp(
+                b["open_ts"], tz=dt.timezone.utc) for b in series]
+            if stored_dt is not None:
+                missed = [{"open_utc": o.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                           "close": b["close"]}
+                          for b, o in zip(series, series_opens)
+                          if stored_dt < o <= newest_open]
+            else:
+                missed = [{"open_utc": newest_open.strftime(
+                               "%Y-%m-%dT%H:%M:%SZ"),
                            "close": exit_bar["close"]}]
         elif exit_tf == "4h":
-            bars_4h = aggregate_4h(bars_1h)
-            exit_series = bars_4h
-            # Last closed 4h bucket: the most recent bucket whose end
-            # (start + 4h) is <= now. The forming bucket is excluded.
-            closed_4h = [(s, c) for (s, c) in
-                         [(bk["start_et"], bk) for bk in bars_4h]
-                         if s + dt.timedelta(hours=4) <= now.astimezone(ET)]
-            if not closed_4h:
+            base_buckets = aggregate_4h(bars_1h)
+            elapsed = [bk for bk in base_buckets
+                       if _bucket_end_et(bk) <= now.astimezone(ET)]
+            complete_elapsed = [bk for bk in elapsed
+                                if _bucket_complete(bk, now)]
+            if not complete_elapsed:
                 err("no closed 4h bar in gateway history (exit)",
                     setup=setup.get("id"))
-            bucket_start, bucket = closed_4h[-1]
-            exit_close = bucket["close"]
-            out["exit_bar_et"] = bucket_start.strftime("%Y-%m-%d %H:%M %Z")
-            out["exit_bar_utc"] = bucket_start.astimezone(dt.timezone.utc).strftime("%Y-%m-%d %H:%M")
-            out["exit_close"] = exit_close
-            out["exit_bar"] = bar_identity_4h(bucket, now)
-            last_closed_open = bucket_start.astimezone(dt.timezone.utc)
-            exit_close_dt = last_closed_open + dt.timedelta(
-                hours=bucket["count"])
+            bucket = complete_elapsed[-1]
+            bucket_start = bucket["start_et"]
+            newest_open = bucket_start.astimezone(dt.timezone.utc)
+            if elapsed and elapsed[-1] is not bucket:
+                bad = elapsed[-1]
+                exit_incomplete = (
+                    "exit evaluation incomplete: 4h bucket %s "
+                    "holds %d of %d expected 1h bars after its "
+                    "window elapsed; refusing to evaluate it as "
+                    "closed or advance past it (NEEDS AGENT)"
+                    % (bad["start_et"].strftime("%Y-%m-%d %H:%M %Z"),
+                       bad["count"],
+                       four_h_expected_bars(bad["start_et"])))
+            series_1h = bars_1h
             if exit_is_line:
-                exit_bars = aggregate_4h(
-                    covering_1h(conid, exit_a2_time, bars_1h))
+                series_1h = covering_1h(conid, exit_a2_time, bars_1h)
+            series_1h = _cover(series_1h, covering_1h, "4h")
+            _require_increasing(series_1h, "1h", setup.get("id"))
+            buckets = aggregate_4h(series_1h)
+            exit_series = buckets
+            if exit_is_line:
+                exit_bars = buckets
                 exit_is_4h = True
-            wm = watermark_status(setup, "4h", bucket_start.astimezone(dt.timezone.utc))
-            missed = []
-            if wm["stored"]:
-                stored_dt = dt.datetime.fromisoformat(wm["stored"].replace("Z", "+00:00"))
-                missed = [{"open_utc": bk["start_et"].astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            out["exit_bar_et"] = bucket_start.strftime(
+                "%Y-%m-%d %H:%M %Z")
+            out["exit_bar_utc"] = newest_open.strftime("%Y-%m-%d %H:%M")
+            out["exit_close"] = bucket["close"]
+            out["exit_bar"] = bar_identity_4h(bucket, now)
+            last_closed_open = newest_open
+            exit_close_dt = newest_open + dt.timedelta(
+                hours=four_h_expected_bars(bucket_start))
+            series_opens = [bk["start_et"].astimezone(dt.timezone.utc)
+                            for bk in buckets]
+            if stored_dt is not None:
+                # Only complete elapsed buckets are evaluated;
+                # the forming bucket never enters missed.
+                missed = [{"open_utc": o.strftime("%Y-%m-%dT%H:%M:%SZ"),
                            "close": bk["close"]}
-                          for bk in bars_4h
-                          if bk["start_et"].astimezone(dt.timezone.utc) > stored_dt]
+                          for bk, o in zip(buckets, series_opens)
+                          if stored_dt < o <= newest_open
+                          and _bucket_complete(bk, now)]
+                for bk, o in zip(buckets, series_opens):
+                    if stored_dt < o and _bucket_end_et(bk) \
+                            <= now.astimezone(ET) \
+                            and not _bucket_complete(bk, now):
+                        exit_incomplete = exit_incomplete or (
+                            "exit evaluation incomplete: 4h bucket "
+                            "%s in the exit walk holds %d of %d "
+                            "expected 1h bars; refusing to advance "
+                            "past it (NEEDS AGENT)"
+                            % (bk["start_et"].strftime(
+                                   "%Y-%m-%d %H:%M %Z"), bk["count"],
+                               four_h_expected_bars(bk["start_et"])))
             else:
-                missed = [{"open_utc": bucket_start.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                           "close": exit_close}]
-        elif exit_tf == "30m":
-            # Last closed 30m bar, taken from the data (not computed by
-            # clock): the 17:00-18:00 ET halt leaves a 90-min gap, so a
-            # clock-computed open may not exist in the history.
-            try:
-                bars_30m, _np30 = fetch_30m_bars(conid)
-            except Exception as e:
-                err("ibkr gateway 30m history unreachable: %s" % e,
-                    setup=setup.get("id"))
-            if not bars_30m:
-                err("no closed 30m bars in gateway history (exit)",
-                    setup=setup.get("id"))
-            exit_series = bars_30m
-            exit_bar = bars_30m[-1]
-            last_closed_start = dt.datetime.fromtimestamp(
-                exit_bar["open_ts"], tz=dt.timezone.utc)
-            out["exit_bar_utc"] = last_closed_start.strftime("%Y-%m-%d %H:%M")
-            out["exit_close"] = exit_bar["close"]
-            out["exit_bar"] = bar_identity_30m(exit_bar)
-            last_closed_open = last_closed_start
-            exit_close_dt = last_closed_start + dt.timedelta(minutes=30)
-            if exit_is_line:
-                exit_bars = covering_30m(conid, exit_a2_time, bars_30m)
-            wm = watermark_status(setup, "30m", last_closed_start)
-            missed = []
-            if wm["stored"]:
-                stored_dt = dt.datetime.fromisoformat(wm["stored"].replace("Z", "+00:00"))
-                missed = [{"open_utc": dt.datetime.fromtimestamp(
-                    b["open_ts"], tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "close": b["close"]}
-                    for b in bars_30m
-                    if dt.datetime.fromtimestamp(b["open_ts"], tz=dt.timezone.utc) > stored_dt]
-            else:
-                missed = [{"open_utc": last_closed_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                           "close": exit_bar["close"]}]
+                missed = [{"open_utc": newest_open.strftime(
+                               "%Y-%m-%dT%H:%M:%SZ"),
+                           "close": bucket["close"]}]
         else:
-            err("exit timeframe %s not supported yet (30m, 1h, 4h)" % exit_tf,
-                setup=setup.get("id"))
+            err("exit timeframe %s not supported yet (30m, 1h, 4h, 1d)"
+                % exit_tf, setup=setup.get("id"))
+        wm = watermark_status(setup, exit_tf, newest_open)
+        if stored_dt is not None and exit_incomplete is None:
+            if stored_dt > newest_open:
+                exit_incomplete = (
+                    "exit evaluation incomplete: exit watermark "
+                    "%s is ahead of newest closed %s bar %s; "
+                    "refusing to advance it backward "
+                    "(NEEDS AGENT)"
+                    % (stored_raw, exit_tf,
+                       newest_open.strftime("%Y-%m-%dT%H:%M:%SZ")))
+            elif stored_dt not in series_opens:
+                exit_incomplete = (
+                    "exit evaluation incomplete: exit watermark "
+                    "%s is not in the fetched %s history; the "
+                    "exit walk would skip bars (NEEDS AGENT)"
+                    % (stored_raw, exit_tf))
+        if exit_incomplete is not None:
+            out["exit_evaluation_incomplete"] = exit_incomplete
         out.setdefault("watermark", {})["exit"] = wm
         out["missed_bars"] = missed
-        # Exit fires only on a newly evaluated bar: walk the missed
-        # bars in order. A bar that closed before the position existed
-        # is never in missed (the watermark is seeded at entry), so it
-        # cannot trigger the exit. An empty missed list means nothing
-        # new to evaluate, so no exit.
         if exit_cfg.get("price") is not None:
             exit_level = level_lib.FixedPriceLevel(
                 float(exit_cfg["price"]))
             level_bars = exit_series
         else:
-            # Line exit: the same line math as the trigger, per bar of
-            # the EXIT timeframe. Bar-index counting, same as the
-            # trigger: count the bars that actually printed from the
-            # anchor to each bar's open. Never timestamp hours.
             exit_line_cfg = exit_cfg["line"]
-            a2 = exit_line_cfg["anchor2"]
-            a2_time = dt.datetime.strptime(a2["time_utc"], "%Y-%m-%d %H:%M")
-            a2_time = a2_time.replace(tzinfo=dt.timezone.utc).timestamp()
-            slope = exit_line_cfg["log_slope_per_bar"]
             exit_level = level_lib.TrendLineLevel.counted(
                 exit_line_cfg,
                 count_4h_between if exit_is_4h else count_bars_between)

@@ -205,9 +205,11 @@ class TestBitunixTriggerParity(unittest.TestCase):
         cfg = BITUNIX.validate(bitunix_setup(
             timeframe="4h", line_timeframe="4h",
             line_limit=line_cfg(slope=0.01)))
+        bars = [{"open_utc": utc(2026, 12, 9, 12 - 4 * i),
+                 "open": 48000.0, "high": 48010.0, "low": 47990.0,
+                 "close": 48000.0} for i in range(3)]
         out, _ctx = BITUNIX.evaluate_entry(
-            cfg, bitunix_bars([48000.0, 48000.0, 48000.0]), 48000.0,
-            utc(2026, 12, 9, 18, 1))
+            cfg, bars, 48000.0, utc(2026, 12, 9, 18, 1))
         # Forming 4h bar opens 16:00 UTC, three 4h bars after the
         # 04:00 anchor: 47000 * exp(0.03), rounded to 4 decimals.
         self.assertEqual(out["line_limit_price"],

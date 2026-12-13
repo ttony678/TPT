@@ -300,9 +300,30 @@ def resolve_front_month(symbol, get=gateway_get, today=None):
         if not isinstance(info, list) or not info:
             continue
         c = info[0]
+        if not isinstance(c, dict):
+            continue
         mat = str(c.get("maturityDate") or "")
         if mat and mat >= today:
-            return int(c["conid"]), float(c.get("multiplier") or 0)
+            # The one conid/multiplier resolver (Batch G item 22):
+            # the Broker delegates here instead of picking the
+            # first listed month. Multiplier comes from contract
+            # data or refuses; never a silent 5.0 / 0 default,
+            # which would misstate every realized P&L.
+            conid = c.get("conid")
+            if conid is None or conid == "":
+                raise RuntimeError(
+                    "secdef/info returned no conid for %s %s"
+                    % (symbol, month))
+            try:
+                multiplier = float(c.get("multiplier"))
+            except (TypeError, ValueError):
+                multiplier = 0.0
+            if not math.isfinite(multiplier) or multiplier <= 0:
+                raise RuntimeError(
+                    "secdef/info returned no usable multiplier "
+                    "for %s %s (got %r); refusing to assume one"
+                    % (symbol, month, c.get("multiplier")))
+            return int(conid), multiplier
     raise RuntimeError("no front-month future found for %s (months %s)" % (symbol, months))
 
 
@@ -312,6 +333,24 @@ def _history_rows(get, conid, period, bar):
     rows = d.get("data") or []
     if not rows:
         raise RuntimeError("gateway history returned no bars")
+    # Order is load-bearing (Batch G item 22): line math counts
+    # bars in series order and "newest" is the last row. A
+    # duplicate or out-of-order timestamp is never silently
+    # treated as consecutive bars. (Gaps across the halt/weekend
+    # are legitimate on CME and are not checked here.)
+    stamps = []
+    for b in rows:
+        try:
+            stamps.append(int(b["t"]))
+        except (TypeError, ValueError, KeyError):
+            raise RuntimeError(
+                "gateway history bar has no usable timestamp: %r"
+                % (b,))
+    if any(b <= a for a, b in zip(stamps, stamps[1:])):
+        raise RuntimeError(
+            "gateway history bars are not strictly increasing "
+            "(duplicate or out-of-order timestamps); refusing to "
+            "evaluate them as consecutive bars")
     return rows
 
 
