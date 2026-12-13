@@ -470,6 +470,35 @@ def discover_setups(setup_dir):
 LOCK_WAIT_SECONDS = 120.0
 
 
+def _persist_checker_streak(ctx, path, before, setup, dry_run):
+    """Persist a checker_error_streak change made before an
+    exception stopped the setup (Batch H P2).
+
+    The normal path persists every mutation via the snapshot
+    comparison (Batch G), but the exception path `continue`s
+    before saving, so a streak incremented in _checker_error
+    and then lost to a fill-detection failure reset to the
+    on-disk value every run and escalation at 3 never fired.
+    Narrow on purpose: re-read the file and write back ONLY
+    the streak, so no other partial mutation from the failed
+    processing is persisted. Failure to persist is loud."""
+    if dry_run:
+        return
+    streak = setup.get("checker_error_streak")
+    if streak == before.get("checker_error_streak"):
+        return
+    sid = setup.get("id")
+    try:
+        on_disk = store.load_setup(path, validate=False)
+        on_disk["checker_error_streak"] = streak
+        store.save_setup(path, on_disk, dry_run)
+    except (OSError, ValueError, SetupError) as e:
+        ctx.error(sid, "checker streak not persisted",
+                  "checker_error_streak %r could not be saved "
+                  "(%s); escalation may reset (NEEDS AGENT)"
+                  % (streak, e))
+
+
 def _acquire_run_lock(hidden, dry_run=False, timeout=None):
     """Acquire the run lock on <hidden>/monitor.lock, waiting up to
     LOCK_WAIT_SECONDS. Returns the fd, or None when the lock is
@@ -822,12 +851,16 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
             # checker failure did before dispatch moved to the
             # instrument.
             ctx.error(sid, "setup stopped", str(e)[:300])
+            _persist_checker_streak(ctx, path, before_setup, setup,
+                                    dry_run)
             continue
         except (RuntimeError, OSError, ValueError, KeyError) as e:
             # Any unexpected API response or unrecognized state: stop the
             # setup, change nothing, flag it. Never guess.
             ctx.error(sid, "setup stopped (unexpected error)",
                       "%s: %s" % (type(e).__name__, str(e)[:300]))
+            _persist_checker_streak(ctx, path, before_setup, setup,
+                                    dry_run)
             continue
         # Record the outcome and persist the setup file (unless dry-run).
         if new_status != old_status:
@@ -856,13 +889,18 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         # blocked watching setup always was; a blind in-trade setup
         # still lists LIVE (unverified). Lifecycle transitions
         # (entered, terminal) report normally.
-        if new_status == "watching" and not blind:
-            report.collect_waiting(ctx, setup, venue, path)
-        if new_status == "in_trade" and old_status != "in_trade":
-            report.collect_entered(ctx, setup, venue, path)
-        elif blind and new_status == "in_trade" \
-                and old_status == "in_trade":
-            report.collect_unverified_live(ctx, setup, venue, path)
+        try:
+            if new_status == "watching" and not blind:
+                report.collect_waiting(ctx, setup, venue, path)
+            if new_status == "in_trade" and old_status != "in_trade":
+                report.collect_entered(ctx, setup, venue, path)
+            elif blind and new_status == "in_trade" \
+                    and old_status == "in_trade":
+                report.collect_unverified_live(ctx, setup, venue, path)
+        except store.SetupError as e:
+            # A collector refusing corrupt state must not kill
+            # the run or skip persisting this setup's mutations.
+            ctx.error(sid, "report entry failed", str(e)[:300])
         # Terminal: move the file to completed/ (after reporting).
         if new_status in store.TERMINAL_STATUSES and new_status != old_status:
             if dry_run:

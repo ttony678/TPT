@@ -91,7 +91,9 @@ class TestLiveHeader(unittest.TestCase):
         self.assertEqual(lines[0], "**XRPUSDT long — Bitunix, 50x**")
         self.assertEqual(lines[1], "Entry: 0.9449")
         self.assertEqual(lines[2], "Current: 0.9596")
-        self.assertEqual(lines[3], "TP: 0.98 (+0.0)")
+        # Batch H P2: a sub-$0.05 distance no longer rounds to
+        # the misleading (+0.0); significant digits render.
+        self.assertEqual(lines[3], "TP: 0.98 (+0.0204)")
         self.assertEqual(lines[4], "Exit: 30m close below 0.90")
         self.assertEqual(lines[5], "Unrealized: +3.75 (USDT)")
 

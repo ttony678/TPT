@@ -44,26 +44,71 @@ def signed_distance(current, level):
     return level - current
 
 
+def fmt_distance(distance):
+    """Signed-distance parenthetical. One decimal is the frozen
+    format and stays for every distance it can represent; only
+    a distance that would round to a misleading (+0.0)/(-0.0)
+    (sub-$0.05, XRP-class TP gaps) keeps significant digits
+    instead (Batch H P2). Golden-pinned distances are
+    unchanged."""
+    if abs(distance) >= 0.05:
+        return "%+.1f" % distance
+    return "%+.6g" % distance
+
+
+def _direction_label(setup):
+    """Report direction label: LONG/SHORT, or '?' when missing or
+    invalid. Never invent a side (Batch H P2: collectors
+    defaulted a missing direction to long, and direction:null
+    crashed collect_live on None.upper())."""
+    raw = setup.get("direction")
+    if isinstance(raw, str) and raw.lower() in ("long", "short"):
+        return raw.upper()
+    return "?"
+
+
+def _safe_trigger_text(setup):
+    """skip_trigger_text, or '?' when it cannot be derived
+    (invalid direction/entry fields): collecting a report
+    entry must never crash the run or invent trigger wording."""
+    try:
+        return skip_trigger_text(setup)
+    except store.SetupError:
+        return "?"
+
+
 def trigger_text(setup):
     """The Trigger line for a waiting price-entry block (§4 Details):
     '{timeframe} close {above/below} {trigger_price}' (mirrors exit_text)."""
     direction = store.direction_of(setup)
     word = "above" if direction == "long" else "below"
-    return "%s close %s %s" % (setup.get("timeframe", "?"), word,
-                               fmt_num(setup.get("trigger_price")))
+    if not setup.get("timeframe") \
+            or setup.get("trigger_price") is None:
+        # "? close above ?" masks corrupt state; raise and let
+        # the collector/monitor flag it (Batch H).
+        raise store.SetupError(
+            "trigger text needs timeframe and trigger_price, got "
+            "%r / %r" % (setup.get("timeframe"),
+                         setup.get("trigger_price")))
+    return "%s close %s %s" % (setup["timeframe"], word,
+                               fmt_num(setup["trigger_price"]))
 
 
 def exit_text(setup):
-    """The Exit line for a waiting block (§4 Details)."""
+    """The Exit line for a waiting block (§4 Details). A missing
+    exit timeframe means the setup timeframe (exit_timeframe's
+    rule), never a rendered '?' that hides which bars fire it."""
     ex = setup.get("exit") or {}
     if ex.get("price") is not None:
         direction = store.direction_of(setup)
         word = "below" if direction == "long" else "above"
-        return "%s close %s %s" % (ex.get("timeframe", "?"), word, ex["price"])
+        return "%s close %s %s" % (store.exit_timeframe(setup),
+                                   word, ex["price"])
     if ex.get("line") is not None:
         direction = store.direction_of(setup)
         word = "below" if direction == "long" else "above"
-        return "%s close %s the line" % (ex.get("timeframe", "?"), word)
+        return "%s close %s the line" % (store.exit_timeframe(setup),
+                                         word)
     return None
 
 
@@ -78,9 +123,13 @@ def skip_trigger_text(setup):
     if etype == "line":
         direction = store.direction_of(setup)
         word = "above" if direction == "long" else "below"
-        return "%s close %s the line" % (setup.get("timeframe", "?"), word)
+        if not setup.get("timeframe"):
+            raise store.SetupError("trigger text needs a timeframe")
+        return "%s close %s the line" % (setup["timeframe"], word)
     if etype == "line_limit":
-        return "%s limit on the line" % setup.get("timeframe", "?")
+        if not setup.get("timeframe"):
+            raise store.SetupError("trigger text needs a timeframe")
+        return "%s limit on the line" % setup["timeframe"]
     return "Market entry"
 
 
@@ -276,10 +325,11 @@ def format_bar_window(open_utc, close_utc, timeframe):
     "11/29-12/6, 4PM". (For a CME 1w the open time differs from the
     close time, 3 PM vs 2 PM PT, and the open time is dropped; the
     close time is the one that matters.) No " PT" suffix here;
-    run_bar_line appends it. Not delegated to checker_common:
-    this module's PT is lib/setup.py's fixed PST while the
-    checkers use ZoneInfo America/Los_Angeles, so merging the
-    two would shift windows during PDT."""
+    run_bar_line appends it. PT is ZoneInfo America/Los_Angeles
+    (Batch H), the same as the checkers, so PDT windows read
+    correct Pacific time; the format still differs from
+    checker_common's (day abbreviations dropped here), so the
+    two formatters stay separate on format, not timezone."""
     o = open_utc.astimezone(PT)
     c = close_utc.astimezone(PT)
     if timeframe == "1w":
@@ -446,13 +496,15 @@ def render_block(entry, kind):
         if now is not None:
             lines.append("Current: %s" % fmt_num(now))
         if entry.get("tp") is not None and now is not None:
-            lines.append("TP: %s (%+.1f)"
-                         % (fmt_num(entry["tp"]), signed_distance(now, entry["tp"])))
+            lines.append("TP: %s (%s)"
+                         % (fmt_num(entry["tp"]),
+                            fmt_distance(signed_distance(now, entry["tp"]))))
         elif entry.get("tp") is not None:
             lines.append("TP: %s" % fmt_num(entry["tp"]))
         if entry.get("sl") is not None and now is not None:
-            lines.append("SL: %s (%+.1f)"
-                         % (fmt_num(entry["sl"]), signed_distance(now, entry["sl"])))
+            lines.append("SL: %s (%s)"
+                         % (fmt_num(entry["sl"]),
+                            fmt_distance(signed_distance(now, entry["sl"]))))
         elif entry.get("sl") is not None:
             lines.append("SL: %s" % fmt_num(entry["sl"]))
         # Exit line (Nov 26): the close-based exit condition, the
@@ -555,8 +607,11 @@ def render_report(ctx):
             if w.get("wait_kind") == "line":
                 return "%s %s — %s" % (w["ticker"],
                                        w["direction"].lower(), w["trigger"])
+            # @price raw as before; a missing limit renders @?,
+            # never @None (Batch H P2).
+            limit = w.get("limit")
             return "%s %s @%s" % (w["ticker"], w["direction"].lower(),
-                                  w["limit"])
+                                  "?" if limit is None else limit)
         state_lines.append("**WAIT:** " + ", ".join(_wait_item(w)
                                                     for w in ctx.waiting))
     if ctx.skipped:
@@ -625,10 +680,10 @@ def collect_error(ctx, setup, reason, current=None):
     venue = setup["venue"]
     ctx.error_items.append({
         "ticker": store.ticker_for(setup),
-        "direction": (setup.get("direction") or "long").upper(),
+        "direction": _direction_label(setup),
         "venue": venue_label(venue),
         "setup_id": setup["id"],
-        "trigger": skip_trigger_text(setup),
+        "trigger": _safe_trigger_text(setup),
         "target": setup.get("target"),
         "current": current,
         "reason": reason,
@@ -647,10 +702,10 @@ def collect_skip(ctx, setup, reason, current=None):
     venue = setup["venue"]
     ctx.skipped.append({
         "ticker": store.ticker_for(setup),
-        "direction": (setup.get("direction") or "long").upper(),
+        "direction": _direction_label(setup),
         "venue": venue_label(venue),
         "setup_id": setup["id"],
-        "trigger": skip_trigger_text(setup),
+        "trigger": _safe_trigger_text(setup),
         "target": setup.get("target"),
         "current": current,
         "reason": reason,
@@ -670,7 +725,7 @@ def collect_live(ctx, setup, venue, checker_out, unrealized, position=None):
     not ok this run."""
     entry = {
         "ticker": store.ticker_for(setup),
-        "direction": setup.get("direction", "long").upper(),
+        "direction": _direction_label(setup),
         "venue": venue_label(venue), "setup_id": setup["id"],
         "entry": setup.get("entry_price"), "tp": setup.get("target"),
         "sl": store.stop_of(setup),
@@ -721,15 +776,13 @@ def collect_unverified_live(ctx, st, venue, path):
     position exists, it just cannot be verified. `st` is the setup dict
     as read from `path` (raw: it may fail validation, e.g. an invalid
     direction; rendering must not crash or invent a side)."""
-    raw_direction = st.get("direction")
     try:
         exit_line = exit_text(st)
     except store.SetupError:
         exit_line = None
     ctx.live.append({
         "ticker": store.ticker_for(st),
-        "direction": raw_direction.upper()
-        if isinstance(raw_direction, str) and raw_direction else "?",
+        "direction": _direction_label(st),
         "venue": venue_label(venue),
         "setup_id": st.get("id") or os.path.basename(path)[:-5],
         "entry": st.get("entry_price"),
@@ -763,13 +816,17 @@ def collect_waiting(ctx, setup, venue, path):
     if etype in ("line", "line_limit") and any(
             e.get("setup_id") == sid for e in ctx.error_items):
         # ERROR-never-also-in-WAIT for line entries (a line limit
-        # with a checker error reports ERROR, not WAIT). Other entry
-        # types keep their existing rendering.
+        # with a checker error reports ERROR, not WAIT). Other
+        # entry types keep their existing rendering: extending
+        # the invariant to price/limit changes the golden-pinned
+        # report (a market-close manual-entry setup renders in
+        # both WAIT and ERROR), and the report format changes
+        # only on the owner's word (Batch H: stopped, flagged).
         return
     now_price = (ctx.checker_cache.get(path) or {}).get("now_price")
     base = {
         "ticker": store.ticker_for(setup),
-        "direction": (setup.get("direction") or "long").upper(),
+        "direction": _direction_label(setup),
         "venue": venue_label(venue),
         "setup_id": sid,
     }
@@ -786,6 +843,14 @@ def collect_waiting(ctx, setup, venue, path):
         entry = dict(base, wait_kind="line",
                      trigger=setup.get("trigger") or skip_trigger_text(setup))
     else:
+        return
+    if entry.get("wait_kind") != "line" \
+            and entry.get("limit") is None:
+        # Resting order with no recorded price is corrupt
+        # runtime state: flag it, never render "@None".
+        collect_error(ctx, setup,
+                      "resting order with no recorded limit price "
+                      "(NEEDS AGENT)", now_price)
         return
     entry.update({
         "tp": setup.get("target"),
@@ -805,7 +870,7 @@ def collect_entered(ctx, setup, venue, path):
     (dry-run, or the fill could not be read) the plain header renders."""
     ctx.live.append({
         "ticker": store.ticker_for(setup),
-        "direction": (setup.get("direction") or "long").upper(),
+        "direction": _direction_label(setup),
         "venue": venue_label(venue),
         "setup_id": setup["id"],
         "entry": setup.get("entry_price"),

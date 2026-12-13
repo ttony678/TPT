@@ -35,7 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 from journal import lib
-from lib import atomic
+from lib import atomic, runlock
 from outbox import config
 
 
@@ -76,6 +76,39 @@ def count_setups(setups_dir):
 
 def sync(setups_dir, outbox_db, host, data_dir, dry_run=False, dest=None,
          defaults_file=None):
+    """Sync under an exclusive lock (Batch H P2): two overlapping
+    syncs rsync --delete into the same staging dir and host dir,
+    so interleaved runs could mirror a half-assembled stage or
+    delete each other's files. The second sync fails loudly
+    instead of interleaving; the next scheduled sync (30m)
+    recovers. Lock file sits beside the staging dir."""
+    if dry_run:
+        # Dry-run writes nothing; it must not block on (or
+        # block) a real sync.
+        return _sync_locked(setups_dir, outbox_db, host, data_dir,
+                            dry_run=True, dest=dest,
+                            defaults_file=defaults_file)
+    stage = dest or os.path.join(ROOT, "data", "journal")
+    lock_dir = os.path.dirname(os.path.abspath(stage))
+    os.makedirs(lock_dir, exist_ok=True)
+    lock_name = ".%s.sync.lock" % os.path.basename(
+        os.path.abspath(stage))
+    fd = runlock.acquire(lock_dir, timeout=0.0, filename=lock_name)
+    if fd is None:
+        raise RuntimeError(
+            "another outbox sync is already running (lock %s); "
+            "refusing to interleave, next scheduled sync recovers"
+            % os.path.join(lock_dir, lock_name))
+    try:
+        return _sync_locked(setups_dir, outbox_db, host, data_dir,
+                            dry_run=dry_run, dest=dest,
+                            defaults_file=defaults_file)
+    finally:
+        runlock.release(fd)
+
+
+def _sync_locked(setups_dir, outbox_db, host, data_dir, dry_run=False,
+                 dest=None, defaults_file=None):
     """Sync to the journal host (host:data_dir) or a local dest dir.
     Returns the sync metadata dict.
 
@@ -108,17 +141,19 @@ def sync(setups_dir, outbox_db, host, data_dir, dry_run=False, dest=None,
         print("no defaults file, skipping")
 
     # 2. Outbox .db via the backup API, then copy into the stage.
-    tmp = None
     if os.path.exists(outbox_db):
-        fd, tmp = tempfile.mkstemp(prefix="outbox-", suffix=".db")
-        os.close(fd)
-        if not dry_run:
-            backup_sqlite(outbox_db, tmp)
-        if not dry_run:
-            atomic.atomic_copy_file(tmp, db_stage)
-        print("copy %s -> %s" % (tmp, db_stage))
-        if tmp and not dry_run:
-            os.unlink(tmp)
+        if dry_run:
+            print("copy %s -> %s" % (outbox_db, db_stage))
+        else:
+            fd, tmp = tempfile.mkstemp(prefix="outbox-", suffix=".db")
+            os.close(fd)
+            try:
+                backup_sqlite(outbox_db, tmp)
+                atomic.atomic_copy_file(tmp, db_stage)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            print("copy %s -> %s" % (tmp, db_stage))
     else:
         print("no outbox db at %s, skipping" % outbox_db)
 

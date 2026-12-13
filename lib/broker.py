@@ -331,8 +331,17 @@ class BitunixBroker(Broker):
 
     def history_positions(self, symbol):
         """Closed positions for a symbol (the reconcile source): each with
-        positionId, closePrice, realizedPNL (net, includes fee/funding).
-        Unexpected shape raises, never [] (Batch F item 19)."""
+        positionId, closePrice, realizedPNL (venue-reported; whether
+        it is net of fee/funding is unverified, Batch H P2, so no
+        caller may claim net). Unexpected shape raises, never []
+        (Batch F item 19). Pagination is likewise unverified: this
+        sends one request with no page parameters (param names are
+        not documented in the repo, never guessed), so a response
+        carrying a total/count larger than the returned list is
+        truncated and raises instead of silently returning a
+        partial page a close may have aged off. Duplicate rows for
+        one positionId with differing closePrice/realizedPNL are
+        ambiguous and raise; identical duplicates pass."""
         d = self.signer("GET",
                         "/api/v1/futures/position/get_history_positions",
                         params={"symbol": symbol})
@@ -343,6 +352,31 @@ class BitunixBroker(Broker):
             raise RuntimeError(
                 "get_history_positions returned unexpected shape: %s"
                 % json.dumps(d)[:200])
+        for field in ("total", "count", "totalCount", "total_count"):
+            total = data.get(field)
+            if isinstance(total, (int, float)) \
+                    and not isinstance(total, bool) \
+                    and total > len(lst):
+                raise RuntimeError(
+                    "get_history_positions truncated: %d of %s rows "
+                    "returned for %s; the close may be off-page and "
+                    "pagination parameters are unverified "
+                    "(NEEDS AGENT)" % (len(lst), total, symbol))
+        seen = {}
+        for row in lst:
+            pid = row.get("positionId")
+            if pid is None or pid == "":
+                continue
+            key = str(pid)
+            signature = (row.get("closePrice"),
+                         row.get("realizedPNL"))
+            if key in seen and seen[key] != signature:
+                raise RuntimeError(
+                    "get_history_positions has duplicate rows for "
+                    "position %s with differing closePrice/"
+                    "realizedPNL %r vs %r; ambiguous close "
+                    "(NEEDS AGENT)" % (key, seen[key], signature))
+            seen[key] = signature
         return lst
 
     # --- position matching ---
@@ -595,8 +629,18 @@ class BitunixBroker(Broker):
     def read_close_fill(self, ctx, setup, close_order_id):
         """The fill for a monitor-placed market close: the close order's
         avgPrice (fast), overridden by the history position's closePrice and
-        net realizedPNL. Returns (fill, realized_or_None). Raises SetupError
-        if neither is available. Never the spot close."""
+        venue-reported realizedPNL (net/gross unverified, Batch H).
+        Returns (fill, realized_or_None). Never the spot close.
+
+        Fail loud (Batch H P2): the final fill must be finite and
+        positive and realized finite, or SetupError and the close
+        is not recorded (next run reconciles from history, the
+        position being gone). With a recorded position_id, a
+        history miss/error/missing field also raises instead of
+        silently falling back to a computed gross realized in the
+        same field the reconcile path fills with venue-reported
+        P&L. Without a position_id there is no history row to
+        find, so the avgPrice fill stands with realized None."""
         fill = None
         try:
             detail = self.order_detail(close_order_id)
@@ -609,19 +653,37 @@ class BitunixBroker(Broker):
         if setup.get("position_id"):
             try:
                 hist = self.history_positions(setup["symbol"])
-                rec = self.ops.find_by_position_id(hist, setup.get("position_id"))
-                if rec is not None:
-                    if rec.get("closePrice") is not None:
-                        fill = float(rec["closePrice"])
-                    if rec.get("realizedPNL") is not None:
-                        realized = round(float(rec["realizedPNL"]), 2)
-            except (RuntimeError, ValueError, TypeError):
-                pass
+            except RuntimeError as e:
+                raise self.ops.SetupError(
+                    "could not read history for close order %s "
+                    "(%s); close NOT recorded, will reconcile from "
+                    "history next run (NEEDS AGENT)"
+                    % (close_order_id, e))
+            rec = self.ops.find_by_position_id(
+                hist, setup.get("position_id"))
+            if rec is None:
+                raise self.ops.SetupError(
+                    "position %s not in history yet (%d rows "
+                    "returned; a truncated page is possible, "
+                    "pagination unverified); close NOT recorded, "
+                    "will reconcile next run (NEEDS AGENT)"
+                    % (setup.get("position_id"), len(hist)))
+            if rec.get("closePrice") is None \
+                    or rec.get("realizedPNL") is None:
+                raise self.ops.SetupError(
+                    "history record for position %s has no "
+                    "closePrice/realizedPNL: %s; close NOT "
+                    "recorded (NEEDS AGENT)"
+                    % (setup.get("position_id"), rec))
+            fill = self.ops.require_positive_fill(
+                rec["closePrice"], "history close")
+            realized = round(self.ops.require_finite_realized(
+                rec["realizedPNL"], "history close"), 2)
         if fill is None:
             raise self.ops.SetupError(
                 "could not read the fill for close order %s; "
                 "will reconcile from history next run" % close_order_id)
-        return fill, realized
+        return self.ops.require_positive_fill(fill, "close"), realized
 
     # --- account ---
     def ensure_account(self, ctx, setup):
@@ -1222,7 +1284,14 @@ class IBKRBroker(Broker):
     def read_close_fill(self, ctx, setup, close_order_id, attempts=3):
         """The close order's average_price, retried briefly (attempts=3).
         Returns (fill, None) — IBKR realized is computed from the fill.
-        Raises SetupError if it never reads FILLED. Never the spot close."""
+        Raises SetupError if it never reads FILLED with a finite
+        positive price (Batch H P2: a zero average_price may be a
+        settling placeholder, so it retries within the attempts,
+        then fails loud). Never the spot close. The error names
+        the double-close hazard: the order FILLED, the position
+        is likely flat, and re-firing the exit next run could
+        place an opposite close; there is no persisted close
+        intent on IBKR (limitation, paused/paper)."""
         last = None
         for _ in range(attempts):
             try:
@@ -1234,14 +1303,22 @@ class IBKRBroker(Broker):
             if (st.get("status") or "").lower() == "filled":
                 avg = st.get("average_price")
                 if avg is not None:
-                    return float(avg), None
-                last = "FILLED but no average_price"
+                    try:
+                        return self.ops.require_positive_fill(
+                            avg, "IBKR close"), None
+                    except self.ops.SetupError:
+                        last = ("FILLED at unreadable average_price "
+                                "%r" % (avg,))
+                else:
+                    last = "FILLED but no average_price"
             else:
                 last = "status %s" % (st.get("status") or st.get("order_status"))
             self.sleep(1)
         raise self.ops.SetupError(
             "could not read the fill for close order %s (%s); "
-            "will reconcile next run" % (close_order_id, last))
+            "the close may have FILLED and the position may be "
+            "flat: do NOT re-close blindly (NEEDS AGENT)"
+            % (close_order_id, last))
 
 
 # --- Factory -----------------------------------------------------------------

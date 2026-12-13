@@ -1007,6 +1007,181 @@ def _repair_entry_move(ctx, setup, op):
     return result.status
 
 
+def validate_pending_op(op, setup=None):
+    """Validate a pending_op payload's shape (Batch H P2).
+
+    Only `kind` used to be checked; the payload was trusted, so
+    a malformed record (hand-written, torn, or from a future
+    schema) could crash repair with a bare TypeError/KeyError,
+    silently drop fields (`also` not a dict iterated as keys),
+    or converge the venue to garbage levels (tpsl `to` target
+    "abc" / -5 / NaN). The record is write-ahead intent for a
+    venue operation: anything this code did not write exactly
+    is ambiguous state. Raise SetupError naming the bad field;
+    the caller leaves pending_op in place and flags NEEDS
+    AGENT. Returns op unchanged when valid."""
+    def bad(field, why):
+        raise SetupError(
+            "malformed pending_op: %s %s; record left in place "
+            "(NEEDS AGENT)" % (field, why))
+
+    if not isinstance(op, dict):
+        bad("pending_op", "must be an object, got %r" % (op,))
+    kind = op.get("kind")
+    if kind not in ("tpsl", "move_limit", "replace_entry"):
+        bad("kind", "unrecognized %r" % (kind,))
+    allowed = {"kind", "from", "to", "recorded_at"}
+    if kind == "tpsl":
+        allowed |= {"also", "also_unset"}
+    unknown = set(op) - allowed
+    if unknown:
+        bad(", ".join(sorted(unknown)), "unknown field(s)")
+    if "recorded_at" in op and not isinstance(op["recorded_at"], str):
+        bad("recorded_at", "must be a string, got %r"
+            % (op["recorded_at"],))
+
+    def fragment(field, required):
+        frag = op.get(field)
+        if frag is None:
+            if required:
+                bad(field, "is required")
+            return
+        if not isinstance(frag, dict):
+            bad(field, "must be an object, got %r" % (frag,))
+        extra = set(frag) - {"target", "stop"}
+        if extra:
+            bad("%s.%s" % (field, ", ".join(sorted(extra))),
+                "unknown field(s)")
+        target = frag.get("target")
+        if target is not None and not (_is_number(target)
+                                       and target > 0):
+            bad(field + ".target",
+                "must be a finite positive number or null, got %r"
+                % (target,))
+        stop = frag.get("stop")
+        if stop not in (None, "none") and not (
+                _is_number(stop) and stop > 0):
+            bad(field + ".stop",
+                "must be a finite positive number, null, or "
+                "'none', got %r" % (stop,))
+
+    if kind in ("tpsl", "replace_entry"):
+        fragment("to", required=True)
+        fragment("from", required=False)
+    else:  # move_limit: from/to are limit prices
+        to = op.get("to")
+        if not (_is_number(to) and to > 0):
+            bad("to", "must be a finite positive limit price, "
+                "got %r" % (to,))
+        frm = op.get("from")
+        if frm is not None and not (_is_number(frm) and frm > 0):
+            bad("from", "must be a finite positive limit price "
+                "or null, got %r" % (frm,))
+    also = op.get("also")
+    if also is not None:
+        if not isinstance(also, dict):
+            bad("also", "must be an object, got %r" % (also,))
+        # Combined-edit fields the edit CLI writes: editable
+        # roots other than target/stop, plus seeded watermarks.
+        # Anything else (identity, monitor-owned, unknown) in a
+        # record repair would apply blindly is refused.
+        permitted = (EDITABLE_FIELDS - {"target", "stop"}) \
+            | {"watermarks"}
+        extra = set(also) - permitted
+        if extra:
+            bad("also.%s" % ", ".join(sorted(extra)),
+                "field(s) repair must never apply")
+    also_unset = op.get("also_unset")
+    if also_unset is not None:
+        if not isinstance(also_unset, list) or not all(
+                isinstance(f, str) for f in also_unset):
+            bad("also_unset", "must be a list of field names, "
+                "got %r" % (also_unset,))
+        extra = set(also_unset) - UNSETTABLE_FIELDS
+        if extra:
+            bad("also_unset", "field(s) %s are not unsettable"
+                % ", ".join(sorted(extra)))
+        if not set(also_unset) <= set(also or {}):
+            bad("also_unset", "names field(s) absent from also")
+    if also:
+        # Values are applied verbatim by repair, so shape-check
+        # each one exactly as the edit CLI would have.
+        for key, value in also.items():
+            if key == "watermarks":
+                if value is not None and (
+                        not isinstance(value, dict) or any(
+                            not isinstance(v, str)
+                            for v in value.values())):
+                    bad("also.watermarks",
+                        "must map timeframes to stamps, got %r"
+                        % (value,))
+            else:
+                try:
+                    _validate_value(key, value, setup or {})
+                except EditRefused as e:
+                    bad("also." + key, str(e))
+    if setup is not None:
+        # The record must describe THIS file's state: a tpsl
+        # whose `from` is not the file's current levels, a
+        # replace_entry whose `to` is not already in the file,
+        # or a move_limit to a price the file does not carry
+        # is ambiguous intent, never converged blindly.
+        def norm(frag):
+            # Producer fragments omit absent levels; stop "none"
+            # and a missing stop are the same state.
+            return {k: v for k, v in (frag or {}).items()
+                    if v is not None
+                    and not (k == "stop" and v == "none")}
+        fragment = norm({k: setup[k] for k in ("target", "stop")
+                         if k in setup})
+        if kind == "tpsl" and op.get("from") is not None \
+                and norm(op["from"]) != fragment:
+            bad("from", "%r does not match the file's target/stop %r"
+                % (op["from"], fragment))
+        if kind == "replace_entry" and norm(op["to"]) != fragment:
+            bad("to", "%r does not match the file's target/stop %r"
+                % (op["to"], fragment))
+        if kind == "move_limit" \
+                and op["to"] != setup.get("limit_price"):
+            bad("to", "%r does not match the file's limit_price %r"
+                % (op["to"], setup.get("limit_price")))
+        candidate = dict(setup)
+        if kind in ("tpsl", "replace_entry"):
+            for key in ("target", "stop"):
+                if key in op["to"]:
+                    if op["to"][key] is None:
+                        candidate.pop(key, None)
+                    else:
+                        candidate[key] = op["to"][key]
+        for key, value in (also or {}).items():
+            candidate[key] = value
+        for key in also_unset or []:
+            candidate.pop(key, None)
+        candidate.pop("pending_op", None)
+        # Only errors the record itself introduces refuse it;
+        # a setup already invalid for other fields is flagged
+        # by load validation, and repair must not wedge on it.
+        def err_set(d):
+            return {(e.get("field"), e.get("error"))
+                    for e in store.validate_setup(d)}
+        new_errors = err_set(candidate) - err_set(
+            {k: v for k, v in setup.items()
+             if k != "pending_op"})
+        if new_errors:
+            bad("pending_op", "applying it would leave an invalid "
+                "setup: %s" % "; ".join(
+                    "%s: %s" % e for e in sorted(
+                        new_errors, key=lambda e: str(e[0]))))
+        if store.present_entry_types(candidate) != \
+                store.present_entry_types(setup):
+            bad("pending_op", "applying it would switch the entry type")
+        try:
+            _validate_target_stop_side(setup, candidate)
+        except EditRefused as e:
+            bad("pending_op", str(e))
+    return op
+
+
 def repair_pending_op(ctx, setup):
     """Converge a setup's pending_op write-ahead record before normal
     processing. Returns a status override when normal processing
@@ -1018,10 +1193,7 @@ def repair_pending_op(ctx, setup):
     op = setup.get("pending_op")
     if op is None:
         return None
-    if not isinstance(op, dict) or op.get("kind") not in (
-            "tpsl", "move_limit", "replace_entry"):
-        raise SetupError("unrecognized pending_op %r (NEEDS AGENT)"
-                         % (op,))
+    validate_pending_op(op, setup)
     if op["kind"] == "tpsl":
         return _repair_tpsl(ctx, setup, op)
     return _repair_entry_move(ctx, setup, op)

@@ -61,6 +61,44 @@ def tp_price_matches(tp_price, target):
                         rel_tol=TP_PRICE_REL_TOL, abs_tol=0.0)
 
 
+def _cancel_then_close(ctx, setup, brk, position_id, qty,
+                       remainder_cancelled=False):
+    """Exit-close sequence: cancel TP/SL, then close at market.
+
+    The order is intentional and must not flip (IBKR TP/stop are
+    not OCA-linked to a separate market close; closing first
+    could let a leg fill and open the opposite position). The
+    hazard is the window between: if the close fails after the
+    cancel, the position sits UNPROTECTED, and the generic
+    venue error never said so (Batch H P2). No auto-re-arm: a
+    close that errored may still have filled (lost response),
+    so re-placing TP/SL races a possibly-gone position, and
+    IBKR cannot re-arm at all. Fail loud with the phase and
+    the stripped levels named; the un-advanced exit watermark
+    retries the close on the next evaluating run, and until
+    then the position has no TP/SL (documented limitation)."""
+    prefix = ("remainder already cancelled; "
+              if remainder_cancelled else "")
+    try:
+        brk.cancel_tpsl(ctx, setup)
+    except Exception as e:
+        raise SetupError(
+            "exit hit; %sTP/SL cancel failed partway, some legs "
+            "may already be stripped and the close was NOT "
+            "attempted; position protection unknown (NEEDS "
+            "AGENT): %s" % (prefix, e))
+    try:
+        return brk.close_market(ctx, setup, position_id, qty)
+    except Exception as e:
+        raise SetupError(
+            "exit close FAILED after TP/SL cancelled (%starget "
+            "%s, stop %s stripped); position may be UNPROTECTED "
+            "and the close is unconfirmed (it may still have "
+            "filled); re-arm or close manually (NEEDS AGENT): %s"
+            % (prefix, fmt_num(setup.get("target")),
+               fmt_num(store.stop_of(setup)), e))
+
+
 def classify_bitunix_close(setup, fill):
     """What fired, from the exchange fill vs the TP/SL levels. Returns
     (new_status, reason). A TP/SL fill is a mark-price fill and can run
@@ -388,15 +426,18 @@ def reconcile_bitunix_close(ctx, setup, brk, checker_out):
     rec = store.find_by_position_id(hist, setup.get("position_id"))
     if rec is None:
         raise SetupError(
-            "position %s gone but not in history; cannot reconcile "
-            "the close (will retry next run)" % setup.get("position_id"))
-    try:
-        fill = float(rec["closePrice"])
-        realized = round(float(rec["realizedPNL"]), 2)
-    except (TypeError, ValueError, KeyError) as e:
-        raise SetupError("history record for position %s has no "
-                         "closePrice/realizedPNL: %s"
-                         % (setup.get("position_id"), e))
+            "position %s gone but not in history (%d rows "
+            "returned; a truncated page is possible, pagination "
+            "unverified); cannot reconcile the close (will retry "
+            "next run, NEEDS AGENT if it persists)"
+            % (setup.get("position_id"), len(hist)))
+    # Validate before classify/record (Batch H P2): a zero,
+    # negative, or NaN closePrice/realizedPNL is not a close
+    # record; raising keeps the setup in_trade for retry.
+    fill = store.require_positive_fill(
+        rec.get("closePrice"), "history close")
+    realized = round(store.require_finite_realized(
+        rec.get("realizedPNL"), "history close"), 2)
     new_status, reason = classify_bitunix_close(setup, fill)
     return close(ctx, setup, new_status, fill, checker_out,
                  realized=realized, reason=reason)
@@ -430,8 +471,7 @@ def evaluate_exit_ibkr(ctx, setup, checker_out, pnl,
                 "recorded order id and could not be adopted; "
                 "refusing to close under a possible orphan leg "
                 "(NEEDS AGENT)" % ", ".join(missing))
-        brk.cancel_tpsl(ctx, setup)
-        close_oid = brk.close_market(ctx, setup, None, None)
+        close_oid = _cancel_then_close(ctx, setup, brk, None, None)
         if ctx.dry_run:
             # No real order was placed; the checker close is the dry-run
             # placeholder, not a fill. The fill read is skipped.
@@ -469,9 +509,9 @@ def evaluate_exit_bitunix(ctx, setup, checker_out, position):
         # (Batch A item 1) when adoption has not already.
         if not setup.get("position_id") and position.get("positionId"):
             setup["position_id"] = str(position["positionId"])
-        brk.cancel_tpsl(ctx, setup)
         qty = position.get("qty") or setup.get("size")
-        close_oid = brk.close_market(ctx, setup, position.get("positionId"), qty)
+        close_oid = _cancel_then_close(
+            ctx, setup, brk, position.get("positionId"), qty)
         if ctx.dry_run:
             # No real order was placed; the checker close is the dry-run
             # placeholder, not a fill. The fill read is skipped.
@@ -500,15 +540,31 @@ def close(ctx, setup, new_status, close_price, checker_out,
           realized=None, reason=None):
     """Record a close: compute realized P&L, add the EXIT entry for the
     report, and return the new status (the caller moves the file).
-    `realized` is the exchange net realized (Bitunix history realizedPNL,
-    includes fee); when provided it is used as-is, otherwise realized is
-    computed from fill minus entry. `reason` is an explicit close reason
-    (naming the level that fired and the fill); when omitted it is
-    generated from the status as before."""
+    `realized` is the venue-reported realized (Bitunix history
+    realizedPNL, net/gross unverified); when provided it is used
+    as-is, otherwise realized is computed from fill minus entry.
+    `reason` is an explicit close reason (naming the level that
+    fired and the fill); when omitted it is generated from the
+    status as before.
+
+    The funnel validates (Batch H P2): a non-dry-run close with
+    a missing/non-positive/non-finite fill, or non-finite
+    realized, raises SetupError and records nothing, instead of
+    archiving a terminal record with close_price 0/None or a
+    NaN realized rendered as scratch. Dry-run placeholders may
+    legitimately be None and are never persisted."""
     sid = setup["id"]
     venue = setup["venue"]
     direction = store.direction_of(setup)
     entry = setup.get("entry_price")
+    if not ctx.dry_run:
+        # Validate without reassigning: callers pass fills as
+        # venue strings ("7300.0") and the close reason renders
+        # that representation; setup["close_price"] is floated
+        # below either way.
+        store.require_positive_fill(close_price)
+        if realized is not None:
+            store.require_finite_realized(realized)
     if realized is None:
         if entry is not None and close_price is not None:
             if venue == "ibkr":
@@ -525,6 +581,8 @@ def close(ctx, setup, new_status, close_price, checker_out,
                     realized = (float(close_price) - float(entry)) * float(qty)
                 else:
                     realized = (float(entry) - float(close_price)) * float(qty)
+    if realized is not None and not ctx.dry_run:
+        store.require_finite_realized(realized)
     # Classify on the recorded (2-decimal) realized P&L (audit item
     # 11): positive is W, negative is L, and a result that rounds to
     # exactly 0.00 is a scratch (S), including sub-half-cent results.
@@ -644,10 +702,10 @@ def manage_partial(ctx, setup):
             brk.cancel_order(ctx, setup, oid,
                              "exit hit on partial position; "
                              "cancelling remainder")
-    brk.cancel_tpsl(ctx, setup)
     qty = mine.get("qty") or setup.get("filled_qty")
-    close_oid = brk.close_market(ctx, setup,
-                                 mine.get("positionId"), qty)
+    close_oid = _cancel_then_close(
+        ctx, setup, brk, mine.get("positionId"), qty,
+        remainder_cancelled=bool(oid))
     if ctx.dry_run:
         close_price = checker_out.get("exit_close") \
             or checker_out.get("close")

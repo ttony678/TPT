@@ -246,15 +246,52 @@ def _edit_setup_locked(path, sets, unsets, now, dry_run, venue_mock,
     # edit, exactly like in_trade (Batch F item 18).
     partial = edit_ops._partially_filled(setup)
     if dry_run:
+        # Preview must match apply, or refuse what it cannot
+        # model (Batch H P2). An existing pending_op is repaired
+        # before the edit on the real path, and the repair can
+        # change status/levels or fail; a dry-run that skipped
+        # it silently previewed an edit against state that will
+        # not exist. Refuse the preview instead.
+        if setup.get("pending_op") is not None and not pre_errors:
+            out["pending_op"] = setup.get("pending_op")
+            return finish(
+                1, "refused",
+                "dry-run cannot preview: an existing pending_op "
+                "would be repaired first and may change the "
+                "setup; run without --dry-run or let the monitor "
+                "converge it, then preview", ctx)
+        if setup.get("pending_op") is not None and pre_errors:
+            out["notes"].append(
+                "pending_op repair deferred until the file "
+                "validates, as on the real path")
+        # Mirror the real branches exactly: in-trade (or partial
+        # with no resting remainder) TP/SL move executes now;
+        # a resting order (partial included) records pending_op
+        # for the monitor; neither is a plain file edit.
         if tpsl_changed and venue == "bitunix" and (
-                status == "in_trade" or partial):
+                status == "in_trade"
+                or (partial and not setup.get("order_id"))):
+            if not setup.get("position_id"):
+                return finish(
+                    1, "refused",
+                    "setup is in_trade with no position_id "
+                    "recorded; cannot attribute resting TP/SL "
+                    "orders, edit not applied (NEEDS AGENT)", ctx)
             desired = edit_ops.tpsl_levels(new_setup)
             ctx.would(sid, "move TP/SL to target %s stop %s "
-                           "(pending_op, cancel, place, verify)"
+                           "(pending_op, cancel, place, verify; "
+                           "refused if the position is gone)"
                       % desired)
-        elif (tpsl_changed or limit_changed) and setup.get("order_id"):
-            ctx.would(sid, "record pending_op; monitor re-places the "
-                           "resting entry order next run")
+        elif setup.get("order_id") and status in (
+                "watching", "trigger_retry") and limit_changed:
+            ctx.would(sid, "record pending_op move_limit to %s; "
+                           "monitor moves the resting order next "
+                           "run" % new_setup.get("limit_price"))
+        elif setup.get("order_id") and status in (
+                "watching", "trigger_retry") and tpsl_changed:
+            ctx.would(sid, "record pending_op replace_entry; "
+                           "monitor re-places the resting entry "
+                           "order with the new TP/SL next run")
         out["notes"].append("dry-run: nothing written, no venue calls")
         return finish(0, "edited", None, ctx)
 
