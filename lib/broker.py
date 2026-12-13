@@ -239,6 +239,35 @@ class BitunixBroker(Broker):
                                % (what, json.dumps(d)[:200]))
         return data
 
+    @staticmethod
+    def _check_total(data, rows, what, fields=("total",)):
+        """Cross-check a list response's reported total against the
+        rows actually returned; any mismatch raises (truncation or
+        inconsistency is never silently partial). The venue reports
+        totals as strings (live Dec 13: data.total "1"), so numeric
+        strings parse; a present-but-unparseable total is itself an
+        unexpected shape and raises. Absent total: nothing to check
+        (the caller already validated the row list shape)."""
+        for field in fields:
+            if field not in data or data[field] is None:
+                continue
+            raw = data[field]
+            total = None
+            if isinstance(raw, bool):
+                total = None
+            elif isinstance(raw, int):
+                total = raw
+            elif isinstance(raw, float) and raw.is_integer():
+                total = int(raw)
+            elif isinstance(raw, str) and raw.strip().isdigit():
+                total = int(raw.strip())
+            if total is None or total != len(rows):
+                raise RuntimeError(
+                    "%s total %r does not match %d returned rows; "
+                    "truncated or inconsistent page, refusing to "
+                    "reconcile from a partial read (NEEDS AGENT)"
+                    % (what, raw, len(rows)))
+
     def _positions_raw(self, symbol=None):
         params = {}
         if symbol:
@@ -264,35 +293,43 @@ class BitunixBroker(Broker):
     def order_by_client_id(self, symbol, client_id):
         """The order placed with this clientId, or None when the
         venue definitively has none (Batch D reconciliation).
-        Documented venue behavior, not yet live-verified:
-        get_pending_orders accepts a clientId query parameter and
-        get_order_detail accepts orderId or clientId. Pending is
-        queried first (a resting replacement), then order detail
-        (a filled or cancelled one). Any divergence fails loud:
-        an unexpected shape, more than one distinct order for the
-        clientId, or a query error that does not read as
-        not-found raises RuntimeError, and the caller flags NEEDS
-        AGENT and places nothing. Only a successful empty pending
-        read plus a not-found detail read returns None."""
+        Live-verified Dec 13, 2026 (LTC test steps 1-2): place_order
+        accepts clientId, and get_pending_orders with a clientId
+        query returns exactly the resting order under
+        data.orderList with data.total as a string, clientId echoed
+        in the row. The earlier data.list / data.orders / bare-list
+        shapes were guesses with no live evidence and are no longer
+        accepted; anything but the proven shape raises. Still
+        unverified: get_order_detail by clientId (the filled /
+        cancelled fallback below) and its not-found error shape.
+        Pending is queried first (a resting replacement), then
+        order detail (a filled or cancelled one). Any divergence
+        fails loud: an unexpected shape, a total that does not
+        match the rows, a row without the queried clientId, more
+        than one distinct order for the clientId, or a query error
+        that does not read as not-found raises RuntimeError, and
+        the caller flags NEEDS AGENT and places nothing. Only a
+        successful empty pending read plus a not-found detail read
+        returns None."""
         d = self.signer("GET", "/api/v1/futures/trade/get_pending_orders",
                         params={"symbol": symbol, "clientId": client_id})
         data = d.get("data") if isinstance(d, dict) else None
-        if isinstance(data, dict):
-            rows = data.get("list") or data.get("orders")
-        else:
-            rows = data
-        if not isinstance(rows, list):
+        rows = data.get("orderList") if isinstance(data, dict) else None
+        if not isinstance(rows, list) \
+                or not all(isinstance(r, dict) for r in rows):
             raise RuntimeError(
                 "get_pending_orders returned unexpected shape: %s"
                 % json.dumps(d)[:200])
+        self._check_total(data, rows, "get_pending_orders")
         matches = []
         for row in rows:
-            if not isinstance(row, dict):
-                continue
             row_client = row.get("clientId")
-            if row_client is not None \
-                    and str(row_client) != str(client_id):
-                continue
+            if row_client is None \
+                    or str(row_client) != str(client_id):
+                raise RuntimeError(
+                    "get_pending_orders by clientId %s returned a "
+                    "row with clientId %r; ambiguous attribution "
+                    "(NEEDS AGENT)" % (client_id, row_client))
             matches.append(row)
         order_ids = {str(r.get("orderId") or r.get("id"))
                      for r in matches if r.get("orderId") or r.get("id")}
@@ -300,6 +337,11 @@ class BitunixBroker(Broker):
             raise RuntimeError(
                 "clientId %s matches multiple pending orders %s; "
                 "ambiguous" % (client_id, sorted(order_ids)))
+        if matches and not order_ids:
+            raise RuntimeError(
+                "get_pending_orders by clientId %s returned a row "
+                "with no orderId; cannot adopt (NEEDS AGENT)"
+                % client_id)
         if matches:
             return matches[0]
         try:
@@ -317,6 +359,13 @@ class BitunixBroker(Broker):
         data = d.get("data") if isinstance(d, dict) else None
         if isinstance(data, dict) and (data.get("orderId")
                                        or data.get("id")):
+            row_client = data.get("clientId")
+            if row_client is not None \
+                    and str(row_client) != str(client_id):
+                raise RuntimeError(
+                    "get_order_detail by clientId %s returned "
+                    "clientId %r; ambiguous attribution "
+                    "(NEEDS AGENT)" % (client_id, row_client))
             return data
         if data in (None, {}, []):
             return None
@@ -339,7 +388,12 @@ class BitunixBroker(Broker):
         not documented in the repo, never guessed), so a response
         carrying a total/count larger than the returned list is
         truncated and raises instead of silently returning a
-        partial page a close may have aged off. Duplicate rows for
+        partial page a close may have aged off. Totals may arrive
+        as strings (the venue's house shape, live Dec 13 on
+        get_pending_orders: data.total "1"); _check_total parses
+        numeric strings and raises on any mismatch, where the
+        earlier int-only check silently passed a string total.
+        Duplicate rows for
         one positionId with differing closePrice/realizedPNL are
         ambiguous and raise; identical duplicates pass."""
         d = self.signer("GET",
@@ -352,16 +406,9 @@ class BitunixBroker(Broker):
             raise RuntimeError(
                 "get_history_positions returned unexpected shape: %s"
                 % json.dumps(d)[:200])
-        for field in ("total", "count", "totalCount", "total_count"):
-            total = data.get(field)
-            if isinstance(total, (int, float)) \
-                    and not isinstance(total, bool) \
-                    and total > len(lst):
-                raise RuntimeError(
-                    "get_history_positions truncated: %d of %s rows "
-                    "returned for %s; the close may be off-page and "
-                    "pagination parameters are unverified "
-                    "(NEEDS AGENT)" % (len(lst), total, symbol))
+        self._check_total(
+            data, lst, "get_history_positions",
+            fields=("total", "count", "totalCount", "total_count"))
         seen = {}
         for row in lst:
             pid = row.get("positionId")

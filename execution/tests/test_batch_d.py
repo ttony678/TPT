@@ -8,8 +8,10 @@ answers get_pending_orders / get_order_detail by clientId, and can
 lose a placement response after accepting the order. The real
 BitunixBroker and placement paths run against it. All exchange
 calls are faked; nothing leaves the process, no live state is
-touched. The venue behaviors simulated here are documented, not
-yet live-verified; divergence in production fails stop.
+touched. clientId acceptance and query-by-clientId (rows under
+data.orderList, data.total a string) are live-verified Dec 13,
+2026; duplicate rejection and detail-by-clientId are documented,
+not yet live-verified; divergence in production fails stop.
 
 Run: python3 execution/tests/test_batch_d.py
 """
@@ -74,7 +76,10 @@ class VenueSigner:
             cid = (params or {}).get("clientId")
             if cid:
                 rows = [r for r in rows if r.get("clientId") == cid]
-            return {"code": 0, "data": rows}
+            # Live shape (Dec 13, LTC test): rows under
+            # data.orderList, data.total as a string.
+            return {"code": 0, "data": {"total": str(len(rows)),
+                                        "orderList": rows}}
         if "get_order_detail" in path:
             params = params or {}
             row = None

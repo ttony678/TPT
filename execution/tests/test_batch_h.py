@@ -61,8 +61,10 @@ def history_signer(rows, extra=None, avg="46010"):
             data_out = {"positionList": rows}
             data_out.update(extra or {})
             return {"code": 0, "data": data_out}
-        if "get_pending_orders" in path:
+        if "tpsl/get_pending_orders" in path:
             return {"code": 0, "data": []}
+        if "trade/get_pending_orders" in path:
+            return {"code": 0, "data": {"total": "0", "orderList": []}}
         return {"code": 0, "data": {}}
     return signer
 
