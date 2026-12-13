@@ -15,13 +15,18 @@ added_at}}: the entry is the exact record appended to the setup's
 file. Validation checks everything about the source (regular file,
 extension the journal renders, non-empty, size cap), the label
 (Tony's words, required, filename-usable), and the role, before any
-write. Copying is exclusive-create (never overwrites a trade-record
-image) and all-or-nothing: a failed copy removes the copies this
-call already made. A crash between copy and the caller's setup-file
+write. Dedup is by destination name, recorded entry (file or
+role+label), and content hash (sha256 of the source bytes, computed
+at attach time and never stored): identical bytes under a new label
+refuse, in one batch and against recorded images. Copying is
+exclusive-create (never overwrites a trade-record image) and
+all-or-nothing: a failed copy removes the copies this call already
+made. A crash between copy and the caller's setup-file
 save can still orphan an image file; it references nothing and
 harms nothing (stated residual, ADR-0017).
 """
 
+import hashlib
 import os
 import re
 import shutil
@@ -60,6 +65,17 @@ def image_slug(label):
     is slugified. Empty when the label has no usable characters."""
     slug = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
     return slug[:IMAGE_SLUG_MAX_CHARS].strip("-")
+
+
+def _sha256_file(path):
+    """sha256 hex digest of a file, streamed in bounded chunks.
+    Callers only hash files already size-capped (source) or checked
+    against the cap (recorded), so this never reads unbounded."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def validate_image(source, label, role, setup_id, now,
@@ -131,7 +147,16 @@ def validate_image(source, label, role, setup_id, now,
     if len(name.encode("utf-8")) > 240:
         raise ImageRefused([("", "destination filename %r is too "
                                  "long" % name)])
-    return {"source": source,
+    # Hash only after every cheaper check passed, so validation
+    # order and error naming are unchanged; the digest lives on
+    # the plan for dedup and is never stored in the setup file.
+    try:
+        digest = _sha256_file(source)
+    except OSError as e:
+        raise ImageRefused([(".source",
+                             "source %s is not readable: %s"
+                             % (source, e))])
+    return {"source": source, "sha256": digest,
             "entry": {"file": name, "role": role,
                       "label": label.strip(),
                       "added_at": now.astimezone(store.PT).isoformat(
@@ -154,8 +179,40 @@ def _same_record(entry, other):
             and image_slug(label) == image_slug(entry["label"]))
 
 
+def _existing_content_match(plan, existing, existing_dir, cache):
+    """The recorded entry whose file beside the setup has bytes
+    identical to `plan`, else None. A recorded file that is
+    missing, unreadable, not a regular file, or over the size cap
+    (so it cannot equal a capped source) is skipped, never a
+    crash: name/record dedup still applies to it, content dedup
+    cannot (stated limitation). Digests cache per path for the
+    batch; nothing is stored in the setup file."""
+    if not existing or not existing_dir:
+        return None
+    for other in existing:
+        if not isinstance(other, dict):
+            continue
+        fname = other.get("file")
+        if not isinstance(fname, str) or not fname:
+            continue
+        path = os.path.join(existing_dir, os.path.basename(fname))
+        if path not in cache:
+            try:
+                st = os.stat(path)
+                cache[path] = (_sha256_file(path)
+                               if stat.S_ISREG(st.st_mode)
+                               and st.st_size <= IMAGE_MAX_BYTES
+                               else None)
+            except OSError:
+                cache[path] = None
+        if cache[path] is not None and cache[path] == plan["sha256"]:
+            return other
+    return None
+
+
 def validate_images(images, setup_id, now, allowed_roles=ROLES,
-                    default_role=None, existing=None):
+                    default_role=None, existing=None,
+                    existing_dir=None):
     """Validate a batch of image requests ([{"source", "role",
     "label"}]) before any write. Returns (planned, errors):
     planned is the plans that validated, errors names every bad
@@ -163,9 +220,14 @@ def validate_images(images, setup_id, now, allowed_roles=ROLES,
     mapping to one destination filename refuse. When `existing`
     (the setup's recorded entries) is given, a plan that duplicates
     a recorded image, or an earlier plan in the same batch by
-    role+label, also refuses: never double-record. Creation passes
-    existing=None (no record yet) and default_role="creation"."""
+    role+label, also refuses: never double-record. Identical
+    content (sha256) refuses too, within the batch at both doors
+    and, when `existing_dir` names where recorded files sit beside
+    the setup (edit door), against recorded images. Creation
+    passes existing=None (no record yet) and
+    default_role="creation"."""
     planned, errors, seen = [], [], set()
+    seen_hashes, existing_hashes = {}, {}
     for i, image in enumerate(images or []):
         field = "images[%d]" % i
         if not isinstance(image, dict):
@@ -200,7 +262,28 @@ def validate_images(images, setup_id, now, allowed_roles=ROLES,
                            % (name, plan["entry"]["role"],
                               plan["entry"]["label"])})
             continue
+        earlier = seen_hashes.get(plan["sha256"])
+        if earlier is not None:
+            errors.append({"field": field, "error":
+                           "image %s has identical content to %s "
+                           "(role %s, label %r) in this batch; "
+                           "refusing to double-record it"
+                           % (name, earlier["file"],
+                              earlier["role"], earlier["label"])})
+            continue
+        recorded = _existing_content_match(
+            plan, existing, existing_dir, existing_hashes)
+        if recorded is not None:
+            errors.append({"field": field, "error":
+                           "image %s has identical content to "
+                           "recorded image %s (role %s, label %r); "
+                           "refusing to double-record it"
+                           % (name, recorded.get("file"),
+                              recorded.get("role"),
+                              recorded.get("label"))})
+            continue
         seen.add(name)
+        seen_hashes[plan["sha256"]] = plan["entry"]
         planned.append(plan)
     return planned, errors
 

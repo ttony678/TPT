@@ -147,7 +147,8 @@ class HappyPathTests(ImageCase):
         setup = intent("line")
         code, out = self.create(setup, images=[
             {"source": self.source(), "label": "the line"},
-            {"source": self.source("b.png"), "label": "second"}])
+            {"source": self.source("b.png", PNG + b"2"),
+             "label": "second"}])
         self.assertEqual(code, 0, out)
         saved = store.load_setup(out["path"])
         # One listed image vanishes before archive; the other must
@@ -188,6 +189,15 @@ class RefusalTests(ImageCase):
         self.assertIn(field, [e["field"] for e in out["errors"]], out)
         self.assert_nothing_written(setup)
         return out
+
+    def test_same_bytes_within_batch_refused(self):
+        # Identical content under distinct labels is a
+        # double-record (sha256 dedup), refused at creation too.
+        out = self.assert_refused(
+            [{"source": self.source("a.png"), "label": "one"},
+             {"source": self.source("b.png"), "label": "two"}],
+            "images[1]")
+        self.assertIn("identical content", out["reason"])
 
     def test_missing_source(self):
         self.assert_refused(
@@ -297,7 +307,8 @@ class FailureCleanupTests(ImageCase):
                                flaky):
             code, out = self.create(setup, images=[
                 {"source": self.source("a.png"), "label": "one"},
-                {"source": self.source("b.png"), "label": "two"}])
+                {"source": self.source("b.png", PNG + b"2"),
+                 "label": "two"}])
         self.assertEqual((code, out["result"]), (2, "error"), out)
         self.assert_nothing_written(setup)
 

@@ -90,7 +90,8 @@ class SharedModuleTests(ImageEditCase):
 
     def test_copy_images_all_or_nothing_and_never_overwrites(self):
         plans, errors = image_ingest.validate_images(
-            [self.img("a.png", "one"), self.img("b.png", "two")],
+            [self.img("a.png", "one"),
+             self.img("b.png", "two", data=PNG + b"2")],
             "btc-x", NOW, existing=[])
         self.assertEqual(errors, [])
         dest_dir = os.path.join(self.dir, "dest")
@@ -121,7 +122,7 @@ class HappyPathTests(ImageEditCase):
         self.write(ter.limit_setup(images=[existing]))
         code, out = self.edit(images=[
             self.img("a.png", "creation again", "creation"),
-            self.img("b.png", "entry fill", "entry"),
+            self.img("b.png", "entry fill", "entry", PNG + b"entry"),
             self.img("c.jpg", "close out", "close", b"\xff\xd8jpg"),
             self.img("d.webp", "review notes", "review", b"webp")])
         self.assertEqual((code, out["result"]), (0, "edited"), out)
@@ -175,7 +176,7 @@ class HappyPathTests(ImageEditCase):
         code, out = self.edit(
             [("target", 120.0)], dry_run=True,
             images=[self.img("a.png", "one"),
-                    self.img("b.png", "two", "close")])
+                    self.img("b.png", "two", "close", PNG + b"2")])
         self.assertEqual((code, out["result"]), (0, "edited"), out)
         self.assertEqual(len(out["images"]), 2)
         self.assertEqual(
@@ -214,7 +215,8 @@ class HappyPathTests(ImageEditCase):
     def test_ingested_images_archive_with_setup(self):
         self.write(ter.limit_setup())
         code, out = self.edit(images=[
-            self.img("a.png", "one"), self.img("b.png", "two", "close")])
+            self.img("a.png", "one"),
+            self.img("b.png", "two", "close", PNG + b"2")])
         self.assertEqual(code, 0, out)
         saved = self.read()
 
@@ -390,12 +392,83 @@ class AtomicityTests(ImageEditCase):
             code, out = self.edit(
                 [("note", "x")],
                 images=[self.img("a.png", "one"),
-                        self.img("b.png", "two", "close")])
+                        self.img("b.png", "two", "close",
+                                 PNG + b"2")])
         self.assertEqual((code, out["result"]), (2, "error"), out)
         self.assertEqual(self.bytes(), before)
         self.assertEqual(
             [n for n in os.listdir(self.dir) if n.endswith(".png")],
             [])
+
+
+class ContentHashTests(ImageEditCase):
+    """Identical bytes under a new label refuse (sha256 dedup),
+    in one batch and against recorded images; a recorded file
+    that is missing or unreadable is skipped, never a crash."""
+
+    def recorded(self, data=PNG, write_file=True):
+        existing = {"file": "btc-long-limit-entry-the-line.png",
+                    "role": "entry", "label": "the line",
+                    "added_at": "2026-12-09T10:00:00-08:00"}
+        before = self.write(ter.limit_setup(images=[existing]))
+        if write_file:
+            with open(os.path.join(self.dir, existing["file"]),
+                      "wb") as f:
+                f.write(data)
+        return existing, before
+
+    def test_same_bytes_different_label_vs_recorded_refused(self):
+        existing, before = self.recorded()
+        code, out = self.edit(images=[
+            self.img("again.png", "a new name", "review")])
+        self.assertEqual((code, out["result"]), (1, "refused"), out)
+        self.assertEqual(out["images"], [])
+        self.assertEqual(self.bytes(), before)
+        self.assertIn("identical content", out["reason"])
+        self.assertIn(existing["file"], out["reason"])
+        # Only the recorded file sits beside the setup.
+        self.assertEqual(
+            [n for n in os.listdir(self.dir) if n.endswith(".png")],
+            [existing["file"]])
+
+    def test_same_bytes_within_batch_refused(self):
+        before = self.write(ter.limit_setup())
+        code, out = self.edit(images=[
+            self.img("a.png", "one", "entry"),
+            self.img("b.png", "two", "close")])
+        self.assertEqual((code, out["result"]), (1, "refused"), out)
+        self.assertIn("identical content", out["reason"])
+        self.assertIn("in this batch", out["reason"])
+        self.assertEqual(self.bytes(), before)
+        self.assertEqual(
+            [n for n in os.listdir(self.dir) if n.endswith(".png")],
+            [])
+
+    def test_missing_recorded_file_does_not_block_attach(self):
+        _existing, _before = self.recorded(write_file=False)
+        code, out = self.edit(images=[
+            self.img("new.png", "a new name", "review")])
+        self.assertEqual(code, 0, out)
+        self.assertTrue(os.path.exists(self.dest(out["images"][0])))
+        self.assertEqual(len(self.read()["images"]), 2)
+
+    def test_unreadable_recorded_file_does_not_block_attach(self):
+        # A directory where the recorded file should be: stat
+        # succeeds, hashing is skipped, attach proceeds.
+        existing, _before = self.recorded(write_file=False)
+        os.makedirs(os.path.join(self.dir, existing["file"]))
+        code, out = self.edit(images=[
+            self.img("new.png", "a new name", "review")])
+        self.assertEqual(code, 0, out)
+        self.assertTrue(os.path.exists(self.dest(out["images"][0])))
+
+    def test_distinct_bytes_attach_fine_beside_recorded(self):
+        self.recorded()
+        code, out = self.edit(images=[
+            self.img("new.png", "a new name", "review",
+                     PNG + b"different")])
+        self.assertEqual(code, 0, out)
+        self.assertTrue(os.path.exists(self.dest(out["images"][0])))
 
 
 class CliTests(ImageEditCase):
@@ -416,7 +489,8 @@ class CliTests(ImageEditCase):
     def test_cli_multiple_images_subprocess(self):
         self.live_path()
         self.write(ter.limit_setup())
-        a, b = self.source("a.png"), self.source("b.png")
+        a = self.source("a.png")
+        b = self.source("b.png", PNG + b"b")
         proc = self.run_cli(
             "--image", a, "--image-label", "entry shot",
             "--image-role", "entry",

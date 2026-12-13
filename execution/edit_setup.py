@@ -243,7 +243,8 @@ def _edit_setup_locked(path, sets, unsets, images, now, dry_run,
                 "entries); refusing to append to it (NEEDS AGENT)"
                 % (setup.get("images"),), ctx)
         planned_images, image_errors = image_ingest.validate_images(
-            images, sid, now, existing=existing)
+            images, sid, now, existing=existing,
+            existing_dir=dest_dir)
         counterpart = (os.path.dirname(dest_dir)
                        if os.path.basename(dest_dir) == "completed"
                        else os.path.join(dest_dir, "completed"))
