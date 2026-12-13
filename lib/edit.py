@@ -105,8 +105,8 @@ UNSETTABLE_FIELDS = {
 PRE_PLACEMENT_ONLY_FIELDS = {"size", "size_unit", "leverage", "margin_mode"}
 
 # On a terminal setup the record is history: only decoration fields
-# may change (the same fields the skill allows as direct writes on
-# completed setups; the CLI accepts them too).
+# may change, through this CLI (review/note by --set, images by the
+# --image flags; no direct-write exception remains, ADR-0017).
 TERMINAL_EDITABLE_FIELDS = {"review", "images", "note"}
 
 # Nested edits (dotted paths) are allowed only under these roots;
@@ -352,6 +352,18 @@ def apply_edits(setup, sets, unsets):
         if root not in EDITABLE_FIELDS:
             raise EditRefused("%s is not a setup field the edit CLI "
                               "knows; refusing to write it" % root)
+        if root == "images":
+            # Images attach only through the --image flags, so the
+            # CLI copies the bytes itself (ADR-0017); --set would
+            # record a screenshot it did not copy and --unset would
+            # remove the record (removal is a separate decision,
+            # not built). The classification above stays so
+            # pending_op `also` validation still knows the field.
+            raise EditRefused(
+                "images attach via --image/--image-label/"
+                "--image-role flags so the CLI copies the bytes "
+                "itself; --set/--unset images is refused (image "
+                "removal is not built)")
         if len(parts) > 1 and root not in NESTED_ROOTS:
             raise EditRefused(
                 "%s is edited whole, not by dotted path (%s)" % (root, path))

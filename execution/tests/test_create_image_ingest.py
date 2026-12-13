@@ -23,6 +23,7 @@ from test_create_cli import intent  # noqa: E402
 
 load_monitor()
 import create_setup  # noqa: E402
+import image_ingest  # noqa: E402  (shared ingest, lib/)
 store = load_lib("setup")
 
 NOW = ter.utc(2026, 12, 13, 10, 15)
@@ -203,7 +204,7 @@ class RefusalTests(ImageCase):
             [{"source": self.source("empty.png", b""),
               "label": "empty"}], "images[0].source")
         big = self.source("big.png", b"x" * 64)
-        with mock.patch.object(create_setup, "IMAGE_MAX_BYTES", 32):
+        with mock.patch.object(image_ingest, "IMAGE_MAX_BYTES", 32):
             self.assert_refused(
                 [{"source": big, "label": "big"}],
                 "images[0].source")
@@ -283,7 +284,7 @@ class FailureCleanupTests(ImageCase):
 
     def test_second_copy_failure_removes_first(self):
         setup = intent("line")
-        real_copy = create_setup._copy_image_exclusive
+        real_copy = image_ingest._copy_image_exclusive
         calls = []
 
         def flaky(source, dest):
@@ -292,7 +293,7 @@ class FailureCleanupTests(ImageCase):
                 raise OSError("copy failed")
             return real_copy(source, dest)
 
-        with mock.patch.object(create_setup, "_copy_image_exclusive",
+        with mock.patch.object(image_ingest, "_copy_image_exclusive",
                                flaky):
             code, out = self.create(setup, images=[
                 {"source": self.source("a.png"), "label": "one"},

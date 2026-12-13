@@ -50,8 +50,27 @@ An existing pending_op is repaired first (same convergence the
 monitor runs), and the repair is persisted before the new edit is
 validated, so a refused edit never loses a completed repair.
 
+Chart images attach through repeatable --image <path> /
+--image-label "<Tony's words>" / --image-role
+creation|entry|close|review flag triples (order pairs them; all
+three counts must match), in any status: documentation, never
+trading terms, so waiting, in_trade, and terminal setups all
+accept them (a completed/ setup's image lands in completed/ beside
+its file). The shared ingest (lib/image_ingest.py, same code as
+creation) validates source/extension/size/label/role and refuses
+duplicates before any field edit or venue action; the copies are
+made before the venue step and removed if the venue step or the
+save fails, so an invocation is all-or-nothing for images plus
+field edits. The one residual: a crash between copy and save can
+orphan an image file that references nothing. --set/--unset
+images refuses: the file never records a screenshot the CLI did
+not copy, and image removal is not built. Decorating a completed
+setup (review by --set, images by flag) goes through this CLI;
+no direct-write exception remains for setup files or images.
+
 Prints one JSON object: setup_id, result (edited | refused | error),
-status, changes [{field, old, new}], reason, saved, pending_op,
+status, changes [{field, old, new}], images (entries attached by
+this invocation), reason, saved, pending_op,
 notes, main_notes, dry_run_actions, log. Exit code 0 when edited
 (in dry-run: would edit), 1 when refused, 2 on an error.
 """
@@ -68,6 +87,7 @@ if BIN_DIR not in sys.path:
     sys.path.insert(0, BIN_DIR)
 import monitor  # noqa: E402  (RunContext; puts lib/ on sys.path)
 import edit as edit_ops  # noqa: E402  (lib/edit.py)
+import image_ingest  # noqa: E402  (lib/image_ingest.py, shared ingest)
 import instrument  # noqa: E402  (lib/instrument.py)
 import runlock  # noqa: E402  (lib/runlock.py, the run lock)
 import setup as store  # noqa: E402  (lib/setup.py; `setup` is the setup dict)
@@ -88,16 +108,20 @@ def _fragment(setup):
 
 def edit_setup(path, sets, unsets, now=None, dry_run=False,
                venue_mock=None, brokers=None, lock_dir=None,
-               lock_timeout=None):
+               lock_timeout=None, images=None):
     """Edit one setup. `sets` is [(dotted_path, value)], `unsets` is
-    [dotted_path]. Returns (exit_code, result_dict). `brokers`
-    (testing only) seeds ctx.brokers with fake Brokers, like
-    place_setup. The run lock is acquired before the setup file is
-    read and held across the whole sequence; released on every path.
+    [dotted_path], `images` is [{"source", "label", "role"}] to
+    attach (the CLI copies the bytes; any status, all-or-nothing
+    with the field edits). Returns (exit_code, result_dict).
+    `brokers` (testing only) seeds ctx.brokers with fake Brokers,
+    like place_setup. The run lock is acquired before the setup
+    file is read and held across the whole sequence; released on
+    every path.
     """
     now = now or dt.datetime.now(dt.timezone.utc)
     out = {"setup_id": None, "path": path, "dry_run": dry_run,
            "result": None, "status": None, "changes": [],
+           "images": [],
            "reason": None, "saved": False, "pending_op": None,
            "notes": [], "main_notes": [], "dry_run_actions": [],
            "log": []}
@@ -133,14 +157,15 @@ def edit_setup(path, sets, unsets, now=None, dry_run=False,
                       "edit not applied, retry when the run finishes"
                       % timeout)
     try:
-        return _edit_setup_locked(path, sets, unsets, now, dry_run,
-                                  venue_mock, brokers, out, finish)
+        return _edit_setup_locked(path, sets, unsets, images, now,
+                                  dry_run, venue_mock, brokers, out,
+                                  finish)
     finally:
         runlock.release(lock_fd)
 
 
-def _edit_setup_locked(path, sets, unsets, now, dry_run, venue_mock,
-                       brokers, out, finish):
+def _edit_setup_locked(path, sets, unsets, images, now, dry_run,
+                       venue_mock, brokers, out, finish):
     """The edit itself. Runs only with the run lock held."""
     # Load unvalidated: this CLI is the repair path for a file that
     # fails schema validation (audit item 6). The edited result must
@@ -197,12 +222,75 @@ def _edit_setup_locked(path, sets, unsets, now, dry_run, venue_mock,
         out["status"] = setup.get("status")
         out["notes"].append("repaired existing pending_op first")
 
+    # Images validate before field edits are applied and before any
+    # venue action: a bad image means no field edit and no venue
+    # call in this invocation. Duplicates against the recorded
+    # entries and destinations beside the file (plus the archive
+    # counterpart, so archiving can never collide) refuse loudly;
+    # nothing is overwritten or double-recorded.
+    dest_dir = os.path.dirname(os.path.abspath(path))
+    planned_images = []
+    if images:
+        existing = setup.get("images")
+        if existing is None:
+            existing = []
+        if not isinstance(existing, list) or not all(
+                isinstance(e, dict) for e in existing):
+            out["pending_op"] = setup.get("pending_op")
+            return finish(
+                1, "refused",
+                "existing images %r is malformed (not a list of "
+                "entries); refusing to append to it (NEEDS AGENT)"
+                % (setup.get("images"),), ctx)
+        planned_images, image_errors = image_ingest.validate_images(
+            images, sid, now, existing=existing)
+        counterpart = (os.path.dirname(dest_dir)
+                       if os.path.basename(dest_dir) == "completed"
+                       else os.path.join(dest_dir, "completed"))
+        dest_error = image_ingest.destination_error(
+            planned_images, (dest_dir, counterpart))
+        if dest_error is not None:
+            image_errors = image_errors + [dest_error]
+        if image_errors:
+            out["pending_op"] = setup.get("pending_op")
+            return finish(
+                1, "refused",
+                "invalid image(s); edit not applied, nothing "
+                "copied: " + "; ".join(
+                    "%s: %s" % (e["field"], e["error"])
+                    for e in image_errors), ctx)
     try:
-        new_setup, changes = edit_ops.apply_edits(setup, sets, unsets)
+        if sets or unsets or not planned_images:
+            new_setup, changes = edit_ops.apply_edits(
+                setup, sets, unsets)
+        else:
+            # Image-only attach: no field edits to validate. Any
+            # status accepts it (documentation, not trading terms);
+            # terminal field restrictions still gate --set/--unset
+            # above whenever they are present.
+            new_setup, changes = copy.deepcopy(setup), []
     except edit_ops.EditRefused as e:
         out["pending_op"] = setup.get("pending_op")
         return finish(1, "refused", str(e), ctx)
+    if planned_images:
+        old_images = copy.deepcopy(setup.get("images") or [])
+        entries = [p["entry"] for p in planned_images]
+        new_setup["images"] = old_images + entries
+        changes.append({"field": "images",
+                        "old": old_images or None,
+                        "new": copy.deepcopy(new_setup["images"])})
+        out["images"] = entries
     out["changes"] = changes
+    copied = [False]
+
+    def fail(code, result, reason):
+        # All-or-nothing: a refused/failed invocation leaves no
+        # image copies behind and records no image entries.
+        if copied[0]:
+            image_ingest.remove_copied(planned_images, dest_dir)
+            copied[0] = False
+        out["images"] = []
+        return finish(code, result, reason, ctx)
     roots = {c["field"].split(".")[0] for c in changes}
     # The edited result must pass schema validation (audit item 6):
     # an edit may repair an invalid file, never leave one invalid
@@ -216,11 +304,11 @@ def _edit_setup_locked(path, sets, unsets, now, dry_run, venue_mock,
         and roots <= edit_ops.TERMINAL_EDITABLE_FIELDS)
     if post_errors and not terminal_decoration:
         out["pending_op"] = setup.get("pending_op")
-        return finish(
+        return fail(
             1, "refused",
             "edited setup would be invalid: %s; edit not applied"
             % "; ".join("%s: %s" % (e["field"], e["error"])
-                        for e in post_errors), ctx)
+                        for e in post_errors))
     if pre_errors and not post_errors:
         out["notes"].append("edit repaired an invalid setup file")
     # Batch C item 8: seed exit/trigger watermarks on the edited
@@ -233,7 +321,7 @@ def _edit_setup_locked(path, sets, unsets, now, dry_run, venue_mock,
             setup, new_setup, roots, now))
     except edit_ops.EditRefused as e:
         out["pending_op"] = setup.get("pending_op")
-        return finish(1, "refused", str(e), ctx)
+        return fail(1, "refused", str(e))
     status = setup.get("status")
     venue = setup.get("venue")
     tpsl_changed = bool(roots & {"target", "stop"}) and (
@@ -254,12 +342,12 @@ def _edit_setup_locked(path, sets, unsets, now, dry_run, venue_mock,
         # not exist. Refuse the preview instead.
         if setup.get("pending_op") is not None and not pre_errors:
             out["pending_op"] = setup.get("pending_op")
-            return finish(
+            return fail(
                 1, "refused",
                 "dry-run cannot preview: an existing pending_op "
                 "would be repaired first and may change the "
                 "setup; run without --dry-run or let the monitor "
-                "converge it, then preview", ctx)
+                "converge it, then preview")
         if setup.get("pending_op") is not None and pre_errors:
             out["notes"].append(
                 "pending_op repair deferred until the file "
@@ -272,11 +360,11 @@ def _edit_setup_locked(path, sets, unsets, now, dry_run, venue_mock,
                 status == "in_trade"
                 or (partial and not setup.get("order_id"))):
             if not setup.get("position_id"):
-                return finish(
+                return fail(
                     1, "refused",
                     "setup is in_trade with no position_id "
                     "recorded; cannot attribute resting TP/SL "
-                    "orders, edit not applied (NEEDS AGENT)", ctx)
+                    "orders, edit not applied (NEEDS AGENT)")
             desired = edit_ops.tpsl_levels(new_setup)
             ctx.would(sid, "move TP/SL to target %s stop %s "
                            "(pending_op, cancel, place, verify; "
@@ -292,119 +380,155 @@ def _edit_setup_locked(path, sets, unsets, now, dry_run, venue_mock,
             ctx.would(sid, "record pending_op replace_entry; "
                            "monitor re-places the resting entry "
                            "order with the new TP/SL next run")
+        for planned in planned_images:
+            out["notes"].append(
+                "WOULD copy image %s -> %s"
+                % (planned["source"], os.path.join(
+                    dest_dir, planned["entry"]["file"])))
         out["notes"].append("dry-run: nothing written, no venue calls")
         return finish(0, "edited", None, ctx)
 
-    # In-trade TP/SL move (Bitunix): write-ahead, execute, verify,
-    # then apply every edit and clear the record in one atomic write.
-    if tpsl_changed and venue == "bitunix" and (
-            status == "in_trade" or (partial and not setup.get("order_id"))):
-        if not setup.get("position_id"):
-            return finish(
-                1, "refused",
-                "setup is in_trade with no position_id recorded; "
-                "cannot attribute resting TP/SL orders, edit not "
-                "applied (NEEDS AGENT)", ctx)
-        desired = edit_ops.tpsl_levels(new_setup)
-        # Combined edits (Batch F item 18): every non-TP/SL field
-        # edited in this invocation rides the pending_op, so a
-        # failed venue step preserves them for repair instead of
-        # silently losing them. Absent-in-new_setup roots are
-        # unsets. Watermarks ride too when seeding changed them,
-        # so an exit edit in the same invocation still applies
-        # only to post-edit bars after repair.
-        also, also_unset = {}, []
-        for root in sorted(roots - {"target", "stop"}):
-            if root in new_setup:
-                also[root] = copy.deepcopy(new_setup[root])
-            else:
-                also[root] = None
-                also_unset.append(root)
-        if new_setup.get("watermarks") != setup.get("watermarks"):
-            also["watermarks"] = copy.deepcopy(
-                new_setup.get("watermarks"))
-        setup["pending_op"] = {
-            "kind": "tpsl",
-            "from": _fragment(setup),
-            "to": _fragment(new_setup),
-            "recorded_at": now.astimezone(store.PT).isoformat(),
-        }
-        if also:
-            setup["pending_op"]["also"] = also
-            if also_unset:
-                setup["pending_op"]["also_unset"] = also_unset
-        store.save_setup(path, setup, dry_run)
-        out["saved"] = True
-        out["pending_op"] = setup["pending_op"]
+    # Copies land before any venue action or save, so a copy
+    # failure is a clean refusal of the whole invocation; every
+    # later failure path removes them via fail() / the OSError
+    # handler below. A crash between copy and save orphans the
+    # copies (they reference nothing; stated residual).
+    if planned_images:
         try:
-            result = edit_ops.reconcile_tpsl(ctx, setup, desired[0],
-                                             desired[1])
-        except (store.SetupError, RuntimeError, OSError) as e:
-            return finish(
+            image_ingest.copy_images(planned_images, dest_dir)
+        except OSError as e:
+            return fail(
                 2, "error",
-                "TP/SL move did not verify: %s; pending_op recorded, "
-                "monitor will converge it next run (NEEDS AGENT)"
-                % str(e)[:300], ctx)
-        if result == "position_gone":
-            setup.pop("pending_op", None)
-            store.save_setup(path, setup, dry_run)
-            out["pending_op"] = None
-            return finish(
-                1, "refused",
-                "position is gone on the venue; edit not applied, "
-                "monitor reconciles the close next run", ctx)
-        new_setup.pop("pending_op", None)
-        store.save_setup(path, new_setup, dry_run)
-        out["saved"] = True
-        out["pending_op"] = None
-        out["notes"].append(
-            "TP/SL moved on the venue and verified by re-read "
-            "(target %s, stop %s)" % desired)
-        return finish(0, "edited", None, ctx)
+                "image copy failed: %s; edit not applied, no "
+                "venue action taken, copies removed"
+                % str(e)[:300])
+        copied[0] = True
 
-    # Resting entry order: record write-ahead intent with the edit in
-    # one atomic write; the monitor executes the move/re-place under
-    # the replacement guards on its next run.
-    if setup.get("order_id") and status in ("watching", "trigger_retry"):
-        if limit_changed:
-            new_setup["pending_op"] = {
-                "kind": "move_limit",
-                "from": setup.get("limit_price"),
-                "to": new_setup.get("limit_price"),
-                "recorded_at": now.astimezone(store.PT).isoformat(),
-            }
-            out["notes"].append(
-                "limit_price edited; monitor moves the resting order "
-                "to %s next run (move my limit)"
-                % new_setup.get("limit_price"))
-        elif tpsl_changed:
-            new_setup["pending_op"] = {
-                "kind": "replace_entry",
+    try:
+        # In-trade TP/SL move (Bitunix): write-ahead, execute, verify,
+        # then apply every edit and clear the record in one atomic write.
+        if tpsl_changed and venue == "bitunix" and (
+                status == "in_trade" or (partial and not setup.get("order_id"))):
+            if not setup.get("position_id"):
+                return fail(
+                    1, "refused",
+                    "setup is in_trade with no position_id recorded; "
+                    "cannot attribute resting TP/SL orders, edit not "
+                    "applied (NEEDS AGENT)")
+            desired = edit_ops.tpsl_levels(new_setup)
+            # Combined edits (Batch F item 18): every non-TP/SL field
+            # edited in this invocation rides the pending_op, so a
+            # failed venue step preserves them for repair instead of
+            # silently losing them. Absent-in-new_setup roots are
+            # unsets. Watermarks ride too when seeding changed them,
+            # so an exit edit in the same invocation still applies
+            # only to post-edit bars after repair. Images never ride:
+            # a failed venue step removes their copies, so repair must
+            # not record entries for files that are gone; they append
+            # only in the verified final save below.
+            also, also_unset = {}, []
+            for root in sorted(roots - {"target", "stop", "images"}):
+                if root in new_setup:
+                    also[root] = copy.deepcopy(new_setup[root])
+                else:
+                    also[root] = None
+                    also_unset.append(root)
+            if new_setup.get("watermarks") != setup.get("watermarks"):
+                also["watermarks"] = copy.deepcopy(
+                    new_setup.get("watermarks"))
+            setup["pending_op"] = {
+                "kind": "tpsl",
                 "from": _fragment(setup),
                 "to": _fragment(new_setup),
                 "recorded_at": now.astimezone(store.PT).isoformat(),
             }
+            if also:
+                setup["pending_op"]["also"] = also
+                if also_unset:
+                    setup["pending_op"]["also_unset"] = also_unset
+            store.save_setup(path, setup, dry_run)
+            out["saved"] = True
+            out["pending_op"] = setup["pending_op"]
+            try:
+                result = edit_ops.reconcile_tpsl(ctx, setup, desired[0],
+                                                 desired[1])
+            except (store.SetupError, RuntimeError, OSError) as e:
+                return fail(
+                    2, "error",
+                    "TP/SL move did not verify: %s; pending_op recorded, "
+                    "monitor will converge it next run (NEEDS AGENT); "
+                    "image copies removed, no image entries appended"
+                    % str(e)[:300])
+            if result == "position_gone":
+                setup.pop("pending_op", None)
+                store.save_setup(path, setup, dry_run)
+                out["pending_op"] = None
+                return fail(
+                    1, "refused",
+                    "position is gone on the venue; edit not applied, "
+                    "monitor reconciles the close next run; image "
+                    "copies removed, no image entries appended")
+            new_setup.pop("pending_op", None)
+            store.save_setup(path, new_setup, dry_run)
+            out["saved"] = True
+            out["pending_op"] = None
             out["notes"].append(
-                "target/stop edited; monitor re-places the resting "
-                "entry order with the new TP/SL next run")
-    if "exit" in roots:
-        out["notes"].append(
-            "exit edit applies only to bars closing after the change "
-            "(watermark semantics)")
-    if roots & {"line", "trigger_price"} \
-            and status in ("watching", "trigger_retry"):
-        out["notes"].append(
-            "trigger edit applies only to bars closing after the "
-            "change (watermark semantics)")
-    if roots & {"line", "line_limit"}:
-        out["notes"].append(
-            "line edit shape-validated only; the pairing guard "
-            "re-verifies anchors at placement")
-    store.save_setup(path, new_setup, dry_run)
-    out["saved"] = True
-    out["pending_op"] = new_setup.get("pending_op")
-    return finish(0, "edited", None, ctx)
+                "TP/SL moved on the venue and verified by re-read "
+                "(target %s, stop %s)" % desired)
+            return finish(0, "edited", None, ctx)
 
+        # Resting entry order: record write-ahead intent with the edit in
+        # one atomic write; the monitor executes the move/re-place under
+        # the replacement guards on its next run.
+        if setup.get("order_id") and status in ("watching", "trigger_retry"):
+            if limit_changed:
+                new_setup["pending_op"] = {
+                    "kind": "move_limit",
+                    "from": setup.get("limit_price"),
+                    "to": new_setup.get("limit_price"),
+                    "recorded_at": now.astimezone(store.PT).isoformat(),
+                }
+                out["notes"].append(
+                    "limit_price edited; monitor moves the resting order "
+                    "to %s next run (move my limit)"
+                    % new_setup.get("limit_price"))
+            elif tpsl_changed:
+                new_setup["pending_op"] = {
+                    "kind": "replace_entry",
+                    "from": _fragment(setup),
+                    "to": _fragment(new_setup),
+                    "recorded_at": now.astimezone(store.PT).isoformat(),
+                }
+                out["notes"].append(
+                    "target/stop edited; monitor re-places the resting "
+                    "entry order with the new TP/SL next run")
+        if "exit" in roots:
+            out["notes"].append(
+                "exit edit applies only to bars closing after the change "
+                "(watermark semantics)")
+        if roots & {"line", "trigger_price"} \
+                and status in ("watching", "trigger_retry"):
+            out["notes"].append(
+                "trigger edit applies only to bars closing after the "
+                "change (watermark semantics)")
+        if roots & {"line", "line_limit"}:
+            out["notes"].append(
+                "line edit shape-validated only; the pairing guard "
+                "re-verifies anchors at placement")
+        store.save_setup(path, new_setup, dry_run)
+        out["saved"] = True
+        out["pending_op"] = new_setup.get("pending_op")
+        return finish(0, "edited", None, ctx)
+
+    except OSError as e:
+        return fail(
+            2, "error",
+            "edit failed while saving: %s; image copies removed, "
+            "no image entries appended%s"
+            % (str(e)[:300],
+               "; pending_op recorded, monitor will converge it "
+               "next run (NEEDS AGENT)" if out.get("pending_op")
+               else "; edit not applied"))
 
 def _parse_set(text):
     if "=" not in text:
@@ -438,6 +562,21 @@ def main(argv=None):
     ap.add_argument("--unset", action="append", default=[],
                     metavar="PATH",
                     help="remove a field, e.g. --unset stop (repeatable)")
+    ap.add_argument("--image", action="append", default=[],
+                    metavar="PATH",
+                    help="chart screenshot to copy next to the setup "
+                         "file; repeat per image, paired in order "
+                         "with --image-label and --image-role")
+    ap.add_argument("--image-label", action="append", default=[],
+                    metavar="LABEL",
+                    help="Tony's words for the matching --image; "
+                         "one per --image, same order, never "
+                         "invented")
+    ap.add_argument("--image-role", action="append", default=[],
+                    metavar="ROLE",
+                    help="role for the matching --image: creation, "
+                         "entry, close, or review; one per "
+                         "--image, same order")
     ap.add_argument("--dry-run", action="store_true",
                     help="validate and report; write nothing, call no venue")
     ap.add_argument("--now", default=None,
@@ -456,11 +595,31 @@ def main(argv=None):
                          "(testing only; default %g)"
                          % LOCK_TIMEOUT_SECONDS)
     args = ap.parse_args(argv)
+    # Flag pairing is part of the contract: one label and one role
+    # per image, in order. A mismatch refuses loudly; guessing
+    # which label or role belongs to which screenshot would
+    # mislabel Tony's record.
+    if not (len(args.image) == len(args.image_label)
+            == len(args.image_role)):
+        print(json.dumps({
+            "setup_id": os.path.basename(args.setup_path)[:-5],
+            "path": args.setup_path, "result": "refused",
+            "reason": "--image (%d), --image-label (%d), and "
+                      "--image-role (%d) must pair up: one label "
+                      "and one role per image, same order; "
+                      "nothing applied"
+                      % (len(args.image), len(args.image_label),
+                         len(args.image_role)),
+            "saved": False, "images": []}, indent=2))
+        return 1
+    images = [{"source": source, "label": args.image_label[i],
+               "role": args.image_role[i]}
+              for i, source in enumerate(args.image)]
     # Path restriction (Batch F item 18): the CLI edits only live
     # setup files under data/setups/<venue>/ (completed/ allowed
-    # for terminal decoration, which apply_edits restricts to
-    # review/images/note). A backup or stray copy elsewhere would
-    # diverge silently from the file the monitor trades.
+    # for terminal decoration: review/note by --set, images by
+    # flag). A backup or stray copy elsewhere would diverge
+    # silently from the file the monitor trades.
     repo_root = args.repo_root or os.path.dirname(BIN_DIR)
     target = os.path.realpath(args.setup_path)
     allowed = [os.path.join(repo_root, "data", "setups", venue)
@@ -486,7 +645,8 @@ def main(argv=None):
     code, out = edit_setup(
         args.setup_path, args.set, args.unset, now=now,
         dry_run=args.dry_run, venue_mock=venue_mock,
-        lock_dir=args.lock_dir, lock_timeout=args.lock_timeout)
+        lock_dir=args.lock_dir, lock_timeout=args.lock_timeout,
+        images=images)
     print(json.dumps(out, indent=2))
     return code
 
