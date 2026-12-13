@@ -4,8 +4,8 @@
     "status": "not_applicable"
   },
   "category": "thesis",
-  "chart_feed": null,
-  "chart_symbol": null,
+  "chart_feed": "CME_MINI:MES1!",
+  "chart_symbol": "MES",
   "created": "2026-01-01T00:00:00-08:00",
   "direction": "long",
   "entry_attempts": 0,
@@ -33,7 +33,7 @@
     "scale": "log"
   },
   "line_timeframe": "1h",
-  "max_wait": "48h",
+  "max_wait": "2 days",
   "note": "EXAMPLE SETUP - not a real trade. A line trigger: buy 1 MES long on a 1h close above the rising ray (7000 through 7100), target 7200, exit on a 30m close below 6950, no stop. Above-1h triggers are Bitunix-only; this example uses 1h. Copy this file to data/setups/ibkr/ and edit the anchors to make a real trade.",
   "size": 1,
   "size_unit": "contracts",

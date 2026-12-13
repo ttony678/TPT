@@ -46,7 +46,7 @@ class SetupValidationError(SetupError):
     """A setup file that fails schema validation at load (audit item 6).
 
     Carries `errors`: a list of {"field", "error"} dicts naming every
-    invalid field, so a caller (the future create/validate CLI) can
+    invalid field, so a caller (the create/validate CLI) can
     show structured feedback instead of parsing the message. The
     message itself names the fields too, because the monitor report
     renders only the message."""
@@ -341,6 +341,13 @@ DIRECTIONS = ("long", "short")
 VENUES = ("bitunix", "ibkr")
 TIMEFRAMES = ("30m", "1h", "4h", "1d", "1w")
 CATEGORIES = ("thesis", "reps")
+INSTRUMENT_CLASSES = ("crypto", "cme_futures", "us_equity", "us_option")
+# Instrument classes with a built checker/order flow today. The
+# schema names us_equity/us_option so a future build has a place to
+# land, but creation refuses them loudly instead of writing a setup
+# no instrument can evaluate (skill scope: stocks/options not built).
+SUPPORTED_INSTRUMENT_CLASSES = ("crypto", "cme_futures")
+ANCHOR_CHECK_STATUSES = ("ok", "verified", "not_applicable")
 
 
 def _is_number(value):
@@ -352,7 +359,7 @@ def _is_number(value):
 def validate_setup(setup):
     """Validate a setup dict against the schema (skill §1). Pure:
     returns a list of {"field", "error"} dicts, empty when valid,
-    naming every invalid field (not just the first), so the future
+    naming every invalid field (not just the first), so the
     create/validate CLI can reuse it for creation-time feedback and
     load_setup can fail closed with the full list.
 
@@ -439,6 +446,108 @@ def validate_setup(setup):
         except ValueError:
             err("created", "must be a full ISO-8601 timestamp, got %r"
                 % (created,))
+
+    # Pairing identity (skill §1). instrument_class, chart_feed, and
+    # anchor_check are required at creation (the create CLI enforces
+    # presence); at load they are validated when present, so a legacy
+    # active file that predates a field is not retroactively bricked
+    # mid-trade. A wrong value is never tolerated: it selects the bar
+    # grid / pairing source the trade arms under. anchor_check has
+    # two real shapes: the template string ("ok" / "not_applicable")
+    # and the recorded object ({status, reason, checked_at}) the live
+    # files carry; both validate, anything else fails closed.
+    instrument_class = setup.get("instrument_class")
+    if instrument_class is not None:
+        if instrument_class not in INSTRUMENT_CLASSES:
+            err("instrument_class", "must be one of %s, got %r"
+                % ("|".join(INSTRUMENT_CLASSES), instrument_class))
+        elif setup.get("venue") in VENUES and (
+                (instrument_class == "crypto")
+                != (setup.get("venue") == "bitunix")):
+            err("instrument_class",
+                "%r does not trade on venue %r (crypto is Bitunix; "
+                "cme_futures/us_equity/us_option are IBKR)"
+                % (instrument_class, setup.get("venue")))
+    chart_symbol = setup.get("chart_symbol")
+    if chart_symbol is not None and (
+            not isinstance(chart_symbol, str) or not chart_symbol):
+        err("chart_symbol",
+            "must be a non-empty string or null, got %r"
+            % (chart_symbol,))
+    exit_cfg_raw = setup.get("exit")
+    has_line = (
+        setup.get("line") is not None
+        or setup.get("line_limit") is not None
+        or (isinstance(exit_cfg_raw, dict)
+            and exit_cfg_raw.get("line") is not None))
+    chart_feed = setup.get("chart_feed")
+    if chart_feed is not None and (
+            not isinstance(chart_feed, str) or not chart_feed):
+        err("chart_feed",
+            "must be a non-empty feed string or null, got %r"
+            % (chart_feed,))
+    elif has_line and not chart_feed:
+        err("chart_feed",
+            "is required when a line is present (entry or exit): "
+            "the pairing check compares it to the bar source")
+    anchor_check = setup.get("anchor_check")
+    if anchor_check is not None:
+        if isinstance(anchor_check, str):
+            if anchor_check not in ANCHOR_CHECK_STATUSES:
+                err("anchor_check", "must be one of %s, got %r"
+                    % ("|".join(ANCHOR_CHECK_STATUSES), anchor_check))
+        elif isinstance(anchor_check, dict):
+            if anchor_check.get("status") not in ANCHOR_CHECK_STATUSES:
+                err("anchor_check.status", "must be one of %s, got %r"
+                    % ("|".join(ANCHOR_CHECK_STATUSES),
+                       anchor_check.get("status")))
+            if anchor_check.get("reason") is not None and not isinstance(
+                    anchor_check["reason"], str):
+                err("anchor_check.reason", "must be a string, got %r"
+                    % (anchor_check["reason"],))
+            checked_at = anchor_check.get("checked_at")
+            if checked_at is not None:
+                try:
+                    if not isinstance(checked_at, str) \
+                            or "T" not in checked_at:
+                        raise ValueError(checked_at)
+                    parse_iso(checked_at)
+                except ValueError:
+                    err("anchor_check.checked_at",
+                        "must be a full ISO-8601 timestamp, got %r"
+                        % (checked_at,))
+            unknown = set(anchor_check) - {
+                "status", "reason", "checked_at"}
+            if unknown:
+                err("anchor_check", "has unknown field(s): %s"
+                    % ", ".join(sorted(unknown)))
+        else:
+            err("anchor_check",
+                "must be a status string or an object with status, "
+                "got %r" % (anchor_check,))
+    bar_source = setup.get("bar_source")
+    if bar_source is not None:
+        if bar_source not in ("spot", "perp"):
+            err("bar_source", "must be spot|perp, got %r"
+                % (bar_source,))
+        elif setup.get("venue") == "ibkr":
+            err("bar_source",
+                "is Bitunix only; setup venue is 'ibkr'")
+    if setup.get("size_unit") is not None and (
+            not isinstance(setup["size_unit"], str)
+            or not setup["size_unit"]):
+        err("size_unit", "must be a non-empty string, got %r"
+            % (setup["size_unit"],))
+    for field in ("note", "trigger"):
+        if setup.get(field) is not None and not isinstance(
+                setup[field], str):
+            err(field, "must be a string or null, got %r"
+                % (setup[field],))
+    if setup.get("max_wait") is not None:
+        try:
+            parse_max_wait(setup["max_wait"], timeframe)
+        except SetupError as e:
+            err("max_wait", str(e))
 
     # Size and prices: finite positive numbers, never strings, never
     # NaN/Infinity (json parse rejects the literals; a computed

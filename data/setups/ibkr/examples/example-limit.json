@@ -14,7 +14,7 @@
   "last_entry_attempt": null,
   "last_entry_error": null,
   "limit_price": 7000,
-  "max_wait": "48h",
+  "max_wait": "2 days",
   "note": "EXAMPLE SETUP - not a real trade. A plain limit entry: buy 1 MES at 7000 on any touch (wick included), target 7200, no stop, no exit. Copy this file to data/setups/ibkr/ and edit the prices to make a real trade.",
   "size": 1,
   "size_unit": "contracts",
