@@ -23,6 +23,7 @@ from test_create_cli import intent  # noqa: E402
 
 load_monitor()
 import create_setup  # noqa: E402
+import image_ingest  # noqa: E402  (shared ingest, lib/)
 store = load_lib("setup")
 
 NOW = ter.utc(2026, 12, 13, 10, 15)
@@ -146,7 +147,8 @@ class HappyPathTests(ImageCase):
         setup = intent("line")
         code, out = self.create(setup, images=[
             {"source": self.source(), "label": "the line"},
-            {"source": self.source("b.png"), "label": "second"}])
+            {"source": self.source("b.png", PNG + b"2"),
+             "label": "second"}])
         self.assertEqual(code, 0, out)
         saved = store.load_setup(out["path"])
         # One listed image vanishes before archive; the other must
@@ -188,6 +190,15 @@ class RefusalTests(ImageCase):
         self.assert_nothing_written(setup)
         return out
 
+    def test_same_bytes_within_batch_refused(self):
+        # Identical content under distinct labels is a
+        # double-record (sha256 dedup), refused at creation too.
+        out = self.assert_refused(
+            [{"source": self.source("a.png"), "label": "one"},
+             {"source": self.source("b.png"), "label": "two"}],
+            "images[1]")
+        self.assertIn("identical content", out["reason"])
+
     def test_missing_source(self):
         self.assert_refused(
             [{"source": os.path.join(self.src_dir, "nope.png"),
@@ -203,7 +214,7 @@ class RefusalTests(ImageCase):
             [{"source": self.source("empty.png", b""),
               "label": "empty"}], "images[0].source")
         big = self.source("big.png", b"x" * 64)
-        with mock.patch.object(create_setup, "IMAGE_MAX_BYTES", 32):
+        with mock.patch.object(image_ingest, "IMAGE_MAX_BYTES", 32):
             self.assert_refused(
                 [{"source": big, "label": "big"}],
                 "images[0].source")
@@ -283,7 +294,7 @@ class FailureCleanupTests(ImageCase):
 
     def test_second_copy_failure_removes_first(self):
         setup = intent("line")
-        real_copy = create_setup._copy_image_exclusive
+        real_copy = image_ingest._copy_image_exclusive
         calls = []
 
         def flaky(source, dest):
@@ -292,11 +303,12 @@ class FailureCleanupTests(ImageCase):
                 raise OSError("copy failed")
             return real_copy(source, dest)
 
-        with mock.patch.object(create_setup, "_copy_image_exclusive",
+        with mock.patch.object(image_ingest, "_copy_image_exclusive",
                                flaky):
             code, out = self.create(setup, images=[
                 {"source": self.source("a.png"), "label": "one"},
-                {"source": self.source("b.png"), "label": "two"}])
+                {"source": self.source("b.png", PNG + b"2"),
+                 "label": "two"}])
         self.assertEqual((code, out["result"]), (2, "error"), out)
         self.assert_nothing_written(setup)
 

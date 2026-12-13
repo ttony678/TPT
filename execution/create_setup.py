@@ -76,8 +76,6 @@ import datetime as dt
 import json
 import os
 import re
-import shutil
-import stat
 import sys
 
 BIN_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -86,6 +84,7 @@ if BIN_DIR not in sys.path:
 import monitor  # noqa: E402  (puts lib/ on sys.path)
 import atomic  # noqa: E402  (lib/atomic.py)
 import edit as edit_ops  # noqa: E402  (field classification)
+import image_ingest  # noqa: E402  (lib/image_ingest.py, shared ingest)
 import place as placement_cli  # noqa: E402  (execution/place.py)
 import runlock  # noqa: E402  (lib/runlock.py, the run lock)
 import setup as store  # noqa: E402  (lib/setup.py)
@@ -119,15 +118,6 @@ _LINE_KEYS = {"kind", "scale", "anchor1", "anchor2",
 _ANCHOR_KEYS = {"price", "time_utc", "time_pt"}
 _EXIT_KEYS = {"price", "line", "timeframe"}
 
-# Creation image ingest (Dec 3 rule). Screenshots only: a chart
-# capture is png/jpg in practice; webp/gif accepted, anything else
-# refuses rather than filing an unrenderable attachment. The size
-# cap is generous for a screenshot and stops a stray video or
-# archive being copied into the trade record.
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
-IMAGE_MAX_BYTES = 20 * 1024 * 1024
-IMAGE_LABEL_MAX_CHARS = 200
-IMAGE_SLUG_MAX_CHARS = 40
 
 
 def _anchor_status(value):
@@ -339,143 +329,6 @@ def _validate_intent(intent, now):
     return setup, []
 
 
-def _image_slug(label):
-    """Deterministic short-label slug for the destination filename:
-    lowercase ASCII alphanumerics joined by single hyphens, capped.
-    Tony's exact words stay in the entry's label; only the filename
-    is slugified. Empty when the label has no usable characters."""
-    slug = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
-    return slug[:IMAGE_SLUG_MAX_CHARS].strip("-")
-
-
-def _validate_images(images, sid, now):
-    """Validate creation image requests before any write. Each is
-    {"source", "role", "label"}; role defaults to "creation" and
-    only "creation" is accepted here (entry/close/review images
-    are decoration on an existing setup, never creation intent).
-    Returns (planned, errors): planned entries carry the schema
-    record plus source/destination filename, errors name every
-    bad image. Destination existence is checked under the lock in
-    create_setup; everything about the source is checked here."""
-    planned, errors, seen = [], [], set()
-    added_at = now.astimezone(store.PT).isoformat(timespec="seconds")
-    for i, image in enumerate(images or []):
-        field = "images[%d]" % i
-        if not isinstance(image, dict):
-            errors.append({"field": field, "error":
-                           "image request must be an object with "
-                           "source/role/label, got %r" % (image,)})
-            continue
-        source = image.get("source")
-        role = image.get("role") or "creation"
-        label = image.get("label")
-        ok = True
-        if role != "creation":
-            errors.append({"field": field + ".role", "error":
-                           "only role 'creation' is ingested at "
-                           "creation, got %r; entry/close/review "
-                           "images decorate an existing setup"
-                           % (role,)})
-            ok = False
-        if not isinstance(label, str) or not label.strip():
-            errors.append({"field": field + ".label", "error":
-                           "label is required (Tony's words for "
-                           "what the image shows, never invented)"})
-            ok = False
-        elif len(label) > IMAGE_LABEL_MAX_CHARS:
-            errors.append({"field": field + ".label", "error":
-                           "label is %d chars, cap is %d"
-                           % (len(label), IMAGE_LABEL_MAX_CHARS)})
-            ok = False
-        slug = _image_slug(label) if isinstance(label, str) else ""
-        if isinstance(label, str) and label.strip() and not slug:
-            errors.append({"field": field + ".label", "error":
-                           "label %r has no filename-usable "
-                           "characters" % (label,)})
-            ok = False
-        ext = ""
-        if not isinstance(source, str) or not source:
-            errors.append({"field": field + ".source", "error":
-                           "source path is required"})
-            ok = False
-        else:
-            ext = os.path.splitext(source)[1].lower()
-            if ext not in IMAGE_EXTENSIONS:
-                errors.append({"field": field + ".source", "error":
-                               "extension %r is not an image type "
-                               "the journal renders (%s)"
-                               % (ext or "(none)",
-                                  ", ".join(sorted(
-                                      IMAGE_EXTENSIONS)))})
-                ok = False
-            try:
-                st = os.stat(source)
-            except OSError as e:
-                errors.append({"field": field + ".source", "error":
-                               "source %s is not readable: %s"
-                               % (source, e)})
-                ok = False
-            else:
-                if not stat.S_ISREG(st.st_mode):
-                    errors.append({"field": field + ".source",
-                                   "error": "source %s is not a "
-                                            "regular file" % source})
-                    ok = False
-                elif st.st_size == 0:
-                    errors.append({"field": field + ".source",
-                                   "error": "source %s is empty"
-                                            % source})
-                    ok = False
-                elif st.st_size > IMAGE_MAX_BYTES:
-                    errors.append({"field": field + ".source",
-                                   "error": "source %s is %d bytes, "
-                                            "cap is %d"
-                                            % (source, st.st_size,
-                                               IMAGE_MAX_BYTES)})
-                    ok = False
-        if not ok or not isinstance(sid, str) or not sid:
-            continue
-        name = "%s-%s-%s%s" % (sid, role, slug, ext)
-        if len(name.encode("utf-8")) > 240:
-            errors.append({"field": field, "error":
-                           "destination filename %r is too long"
-                           % name})
-            continue
-        if name in seen:
-            errors.append({"field": field, "error":
-                           "two images map to the same destination "
-                           "filename %s; give them distinct labels"
-                           % name})
-            continue
-        seen.add(name)
-        planned.append({
-            "source": source,
-            "entry": {"file": name, "role": role,
-                      "label": label.strip(),
-                      "added_at": added_at}})
-    return planned, errors
-
-
-def _copy_image_exclusive(source, dest):
-    """Copy source to dest, refusing to overwrite: O_EXCL create,
-    so an existing destination (or a racer outside the lock) fails
-    loudly instead of clobbering a trade record image. A failed
-    copy removes its partial destination."""
-    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    try:
-        with os.fdopen(fd, "wb") as out_f, open(source, "rb") as in_f:
-            shutil.copyfileobj(in_f, out_f)
-            out_f.flush()
-            os.fsync(out_f.fileno())
-    except BaseException:
-        try:
-            os.unlink(dest)
-        except OSError:
-            pass
-        raise
-
-
-
 def _duplicate_path(setups_root, sid):
     """The existing file carrying `sid` in either venue dir or its
     completed/ (Batch G semantics: identity is the recorded id,
@@ -539,8 +392,9 @@ def create_setup(intent, now=None, dry_run=False, place=True,
     # Images validate with intent, all-or-nothing, every bad field
     # named in one refusal. The sid for destination names comes
     # from intent even when other intent fields are invalid.
-    planned_images, image_errors = _validate_images(
-        images, out["setup_id"], now)
+    planned_images, image_errors = image_ingest.validate_images(
+        images, out["setup_id"], now, allowed_roles=("creation",),
+        default_role="creation")
     errors = errors + image_errors
     if errors:
         out["errors"] = errors
@@ -598,20 +452,13 @@ def create_setup(intent, now=None, dry_run=False, place=True,
                          "neither places until resolved "
                          "(NEEDS AGENT)" % (sid, duplicate)}]
             return finish(1, "refused", out["errors"][0]["error"])
-        for planned in planned_images:
-            name = planned["entry"]["file"]
-            for directory in (os.path.dirname(path),
-                              os.path.join(os.path.dirname(path),
-                                           "completed")):
-                dest = os.path.join(directory, name)
-                if os.path.exists(dest):
-                    out["errors"] = [{
-                        "field": "images",
-                        "error": "image destination %s already "
-                                 "exists; refusing to overwrite "
-                                 "it" % dest}]
-                    return finish(1, "refused",
-                                  out["errors"][0]["error"])
+        dest_error = image_ingest.destination_error(
+            planned_images,
+            (os.path.dirname(path),
+             os.path.join(os.path.dirname(path), "completed")))
+        if dest_error is not None:
+            out["errors"] = [dest_error]
+            return finish(1, "refused", dest_error["error"])
         if dry_run:
             if placeable and place:
                 out["placement"] = {
@@ -640,7 +487,7 @@ def create_setup(intent, now=None, dry_run=False, place=True,
                         os.path.dirname(path),
                         planned["entry"]["file"])))
             return finish(0, "would_create")
-        copied = []
+        copied = False
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             if os.path.exists(path):
@@ -654,18 +501,14 @@ def create_setup(intent, now=None, dry_run=False, place=True,
             # the copies so no orphan image files remain. A crash
             # between copy and setup write can still orphan an
             # image; it references nothing and harms nothing.
-            for planned in planned_images:
-                dest = os.path.join(os.path.dirname(path),
-                                    planned["entry"]["file"])
-                _copy_image_exclusive(planned["source"], dest)
-                copied.append(dest)
+            image_ingest.copy_images(planned_images,
+                                     os.path.dirname(path))
+            copied = True
             atomic.atomic_write_json(path, setup)
         except OSError as e:
-            for dest in copied:
-                try:
-                    os.unlink(dest)
-                except OSError:
-                    pass
+            if copied:
+                image_ingest.remove_copied(
+                    planned_images, os.path.dirname(path))
             return finish(2, "error",
                           "setup file not written: %s" % str(e)[:300])
         out["saved"] = True

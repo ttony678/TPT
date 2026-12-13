@@ -79,3 +79,34 @@ Intent `images` still refuses: the file never records a screenshot
 the CLI did not copy. Entry/close/review images remain decoration
 on an existing setup; decorating a completed setup is still the
 only direct-write exception.
+
+## Update 2026-12-13: edit-CLI image ingest; no exception left
+
+The decoration exception above is closed. Image ingest is
+extracted into `lib/image_ingest.py` (`validate_image` /
+`validate_images` / `copy_images`: source, extension, size,
+label, and role validated before any write; exclusive-create
+copy next to the setup file; copies removed on failure), and both
+CLIs call it, so creation and edit ingest cannot drift. The edit
+CLI accepts repeatable `--image` / `--image-label` /
+`--image-role` triples (counts must match exactly; roles
+creation|entry|close|review; multiple images per invocation) and
+appends the entries to `images`. Attach is allowed in any status
+(waiting, in_trade, terminal) because it is documentation, never
+trading terms; a `completed/` setup's image lands in `completed/`
+beside its file, and decorating a completed setup (review by
+`--set`, images by flag) now goes through the edit CLI. Direct-
+write exceptions for setup files and images: none.
+
+All-or-nothing with the rest of the invocation, under the run
+lock after any `pending_op` repair: image validation failure
+means no field edits and no venue action; copies are made before
+the venue step and removed, with no entries appended, if the
+venue step or the save fails. Images never ride a `pending_op`
+`also` record, so repair cannot record entries for removed
+copies. Duplicate destinations and already-recorded role+label
+pairs refuse loudly; `--set`/`--unset images` refuses, and image
+removal is not built (a separate decision). `--dry-run` validates
+and previews, copying nothing. Residual accepted: a crash
+between copy and save can orphan an image file that references
+nothing and harms nothing.
