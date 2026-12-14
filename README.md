@@ -621,6 +621,7 @@ The roles the assistant plays, kept separate: the Trade Assistant chat writes se
   - `journal/lib.py` — the shared trade helpers (leverage, margin, test-trade rule, outcome, message bodies).
   - `journal/store.py`, `journal/config.py` — data loading and settings.
   - `journal/tests/` — tests through the real HTTP server.
+- `evals/` — incident/revert eval (ADR-0021): `incidents.py` registers real production bugs with minimal reverts, `run_incident_eval.py` reintroduces each bug in a temp copy and checks the expected tests catch it. Every production bug fix adds an incident entry in the same PR.
 - `outbox/` — watcher, digest, feed, publishers, sync.
   - `outbox/db.py` — the outbox SQLite schema (messages + deliveries).
   - `outbox/watcher.py` — reads the monitor handoff, inserts entry/exit rows (plus --backfill).
