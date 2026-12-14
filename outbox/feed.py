@@ -11,7 +11,7 @@ monitor reports; entry/exit/digest publishing is unchanged.
 The monitor already decided: `report` is None for a silent run and
 `heartbeat` is the 20:01 PT line or None. This script never
 re-renders or reformats either body (the report format is frozen;
-its markdown bold markers show literally in Telegram plain text).
+the publisher renders its bold markers as HTML bold at send time).
 Two runbook rules the handoff alone does not encode are applied
 here, fail-loud rather than silent:
 
