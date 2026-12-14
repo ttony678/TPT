@@ -1,0 +1,166 @@
+"""Incident registry for the incident/revert eval (ADR-0021).
+
+Each incident is a real production bug or audit finding whose fix
+shipped. The revert is a minimal inverse change: exact string
+replacements (file, fixed_snippet, buggy_snippet) applied to a temp
+copy of the repo by run_incident_eval.py. The eval then runs the
+expected test file(s); the incident is "caught" when those tests
+fail with the bug reintroduced, "escaped" when they pass.
+
+Process rule: every production bug fix adds an incident entry here
+in the same PR. A snippet that no longer matches exactly once is a
+stale patch: the runner and the suite both fail loudly naming the
+incident, because a stale revert silently measuring nothing is
+worse than no eval.
+
+Candidates considered and dropped for now:
+- Percent tag (PR #41): feature addition, not a bug; reverting it
+  measures feature tests, not incident regression.
+- Mtime fill seeding guards (PR #39): the numeric-string timestamp
+  incident below covers the parsing half; the seeding guards have
+  no single-snippet revert that reproduces the original absence.
+"""
+
+INCIDENTS = [
+    {
+        "id": "partial-fill-repair-blindness",
+        "date": "2026-12-13",
+        "fix": "PR #45 (f907575)",
+        "description": "old_order_state read a visible partial-fill "
+                       "position as fully filled, so replace_entry "
+                       "repair abandoned the resting remainder under "
+                       "old TP/SL and edited levels never reached "
+                       "the venue.",
+        "revert": [(
+            "lib/placement.py",
+            '    if status in ("NEW_", "PART_FILLED"):\n'
+            '        if position is not None:\n'
+            '            _require_partial_quantity(setup, oid, detail, position)\n'
+            '        return "live"',
+            '    if status in ("NEW_", "PART_FILLED"):\n'
+            '        if position is not None:\n'
+            '            return "filled"\n'
+            '        return "live"',
+        )],
+        "tests": ["execution/tests/test_partial_replace_repair.py"],
+    },
+    {
+        "id": "orderlist-parser-shape",
+        "date": "2026-12-13",
+        "fix": "PR #36 (93cf36c)",
+        "description": "order_by_client_id guessed the pending-orders "
+                       "response shape; live venue rows sit under "
+                       "data.orderList with data.total as a string "
+                       "(LTC live test step 2).",
+        "revert": [(
+            "lib/broker.py",
+            '        rows = data.get("orderList") if isinstance(data, dict) else None',
+            '        rows = data.get("list") if isinstance(data, dict) else None',
+        )],
+        "tests": ["execution/tests/test_orderlist_parser.py"],
+    },
+    {
+        "id": "duplicate-clientid-query-before-retry",
+        "date": "2026-12-13",
+        "fix": "PR #37 (d0477fb)",
+        "description": "Venue does not deduplicate clientId post-fill "
+                       "(LTC step 3 created a real second order), so "
+                       "re-placing requires definitive not-found; a "
+                       "query failure must wedge, never re-place blind.",
+        "revert": [(
+            "lib/placement.py",
+            "    except RuntimeError as e:\n"
+            "        raise SetupError(\n"
+            "            \"could not reconcile placement intent %s: %s; not \"\n"
+            "            \"placing (NEEDS AGENT)\"\n"
+            "            % (intent[\"client_id\"], str(e)[:200]))",
+            "    except RuntimeError as e:\n"
+            "        return None",
+        )],
+        "tests": ["execution/tests/test_query_before_retry.py"],
+    },
+    {
+        "id": "numeric-string-timestamp",
+        "date": "2026-12-13",
+        "fix": "PR #39 (46c22b9)",
+        "description": "Bitunix sends ctime/mtime as millisecond "
+                       "strings; the parser only accepted numbers, so "
+                       "venue fill times never parsed.",
+        "revert": [(
+            "lib/placement.py",
+            "    if isinstance(value, str) and value.strip().isdigit():\n"
+            "        value = int(value.strip())",
+            "    if isinstance(value, str) and False:\n"
+            "        value = int(value.strip())",
+        )],
+        "tests": ["execution/tests/test_mtime_fill_seeding.py"],
+    },
+    {
+        "id": "hedge-leg-tpsl-scoping",
+        "date": "2026-12-12",
+        "fix": "Audit Batch A, PR #26 (7360a44)",
+        "description": "TP/SL cancel was symbol-wide; exiting one "
+                       "hedge leg stripped the opposite leg's TP/stop "
+                       "and left it naked. Cancel is scoped by "
+                       "positionId.",
+        "revert": [(
+            "lib/broker.py",
+            "            row_pid = o.get(\"positionId\")\n"
+            "            if row_pid is None or str(row_pid) != str(pid):\n"
+            "                continue",
+            "            row_pid = o.get(\"positionId\")\n"
+            "            if False:\n"
+            "                continue",
+        )],
+        "tests": ["execution/tests/test_broker.py"],
+    },
+    {
+        "id": "cap-counts-resting-orders",
+        "date": "2026-12-12",
+        "fix": "Audit Batch C, PR #28 (377584a)",
+        "description": "Position cap counted only in-trade setups; a "
+                       "resting order fills without further guard, so "
+                       "it must hold its cap slot from placement.",
+        "revert": [(
+            "lib/placement.py",
+            '    if setup.get("order_id") or setup.get("position_id"):',
+            '    if setup.get("position_id"):',
+        )],
+        "tests": ["execution/tests/test_batch_c.py"],
+    },
+    {
+        "id": "above-1h-trigger-refusal",
+        "date": "2026-12-12",
+        "fix": "Audit Batch G, PR #33 (20b2f26); ADR-0005",
+        "description": "Above-1h close triggers are Bitunix-only; "
+                       "enforcement lived in the creation flow only, "
+                       "so a hand-written IBKR 4h trigger could trade "
+                       "on an unaligned grid. Refused at validation.",
+        "revert": [(
+            "lib/setup.py",
+            '    if setup.get("venue") != "bitunix" \\\n'
+            '            and isinstance(timeframe, str) \\',
+            '    if setup.get("venue") == "never" \\\n'
+            '            and isinstance(timeframe, str) \\',
+        )],
+        "tests": ["execution/tests/test_batch_g.py"],
+    },
+    {
+        "id": "price-based-outcome-classification",
+        "date": "2026-12-13",
+        "fix": "PR #42 (76c6c85); ADR-0018",
+        "description": "W/L/S was classified on net realized P&L; "
+                       "Tony's rule is price-based (entry vs exit, "
+                       "scratch within +/-0.10%) regardless of fees. "
+                       "Revert widens the scratch band so real wins "
+                       "and losses read as scratches, the observable "
+                       "misclassification.",
+        "revert": [(
+            "journal/lib.py",
+            'SCRATCH_BAND_PCT = Decimal("0.10")',
+            'SCRATCH_BAND_PCT = Decimal("999")',
+        )],
+        "tests": ["journal/tests/test_lib.py",
+                  "execution/tests/test_outcome_tag.py"],
+    },
+]
