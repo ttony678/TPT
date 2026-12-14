@@ -50,9 +50,12 @@ STALE_CLAIM_SECONDS = 600.0
 
 
 def run(outbox_db, dry_run=False, limit=None, now=None,
-        stale_after=STALE_CLAIM_SECONDS):
+        stale_after=STALE_CLAIM_SECONDS, channels=None):
     """Send pending deliveries. Returns (sent, failed) counts.
-    `now` (epoch seconds) and `stale_after` are testing seams."""
+    `now` (epoch seconds) and `stale_after` are testing seams.
+    `channels` restricts delivery to those channels (the monitor
+    feed delivers telegram immediately without flushing discord);
+    None sends every configured channel, as before."""
     conn = db.connect(outbox_db)
     pubs = publishers.configured_publishers()
     if not pubs:
@@ -65,6 +68,8 @@ def run(outbox_db, dry_run=False, limit=None, now=None,
         if recovered:
             print("recovered %d stale claim(s)" % recovered)
     pending = db.pending_deliveries(conn)
+    if channels is not None:
+        pending = [r for r in pending if r["channel"] in channels]
     if limit is not None:
         pending = pending[:limit]
     sent, failed = 0, 0

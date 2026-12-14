@@ -5,12 +5,13 @@ Lean instructions for the periodic `trading-monitor` job, and nothing else. The 
 ## The run
 
 - Every 30 minutes at :01 and :31 PT, run the deterministic script from the repo root: `python3 execution/monitor.py`. No flags in a live run. Testing flags (`--dry-run`, `--setup-dir`, `--mock-checker`, and the rest) are for verification only, when the user asks.
-- Read the handoff, `data/state/last-run.json`, and relay its `report` verbatim to the Trade Monitor chat. That chat is the only destination: main chat gets nothing from the monitor, and setups, decorations, and analysis belong to the Trade Assistant chat, never here.
-- The script decides; the agent relays. Never re-decide a decision the script made, never reformat the report. The report format is frozen; it changes only on the user's word, with any proposed change presented as at least three options.
-- Silence when nothing is happening: 0 watching, 0 in trade, no errors, and all venues ok or paused means emit nothing, no report and no message.
-- Heartbeat: at the 20:01 PT run, emit one line even if the run would otherwise be silent: `Heartbeat: alive, N watching, M in trade` (N counts `watching` plus `trigger_retry`; M counts `in_trade`). If that run already has a report, the heartbeat is a separate one-line message alongside it.
-- Errors always speak. Any error, NEEDS AGENT flag, or venue fault (offline, expired, stale) reports immediately, even with no setups.
-- A run lock guarantees one run at a time. The script waits up to 120 seconds for the lock; a run that still exits as skipped carries an error in its handoff: surface it like any other error, never stay silent.
+- Then publish the run to Telegram, the monitor feed destination: `set -a; . "$HOME/.config/tpt/credentials.env"; set +a; python3 outbox/feed.py`. It reads the handoff (`data/state/last-run.json`), applies the silence, report, and heartbeat rules below, enqueues the report verbatim as a telegram-only outbox message, and delivers it immediately. Routine reports no longer go to the Trade Monitor chat; main chat gets nothing from the monitor, and setups, decorations, and analysis belong to the Trade Assistant chat, never here.
+- The scripts decide; the agent relays only escalations. Never re-decide a decision a script made, never reformat the report. The report format is frozen; it changes only on the user's word, with any proposed change presented as at least three options. The report body goes to Telegram verbatim, markdown bold markers included, as plain text.
+- Silence when nothing is happening: 0 watching, 0 in trade, no errors, and all venues ok or paused means emit nothing, no report and no message. The feed enforces this; a silent run publishes nothing and needs no chat message.
+- Heartbeat: at the 20:01 PT run, one line goes to Telegram even if the run would otherwise be silent: `Heartbeat: alive, N watching, M in trade` (N counts `watching` plus `trigger_retry`; M counts `in_trade`). If that run already has a report, the heartbeat is a separate one-line message alongside it.
+- Errors always speak. Any error, NEEDS AGENT flag, or venue fault (offline, expired, stale) reports immediately to Telegram, even with no setups, and escalates in the Trade Monitor chat as below.
+- A run lock guarantees one run at a time. The script waits up to 120 seconds for the lock; a run that still exits as skipped carries an error in its handoff and writes no handoff file: surface it like any other error, never stay silent. The feed cannot see a skipped run (it reads the previous run's handoff and dedupes it), so the chat escalation is that run's only report.
+- A feed failure (nonzero exit: missing, stale, or malformed handoff, missing Telegram credentials, a failed send) is an escalation: surface its stderr in the Trade Monitor chat exactly as reported. Trading already happened; never re-run the monitor to fix a feed failure.
 
 ## Never
 
@@ -29,8 +30,8 @@ Lean instructions for the periodic `trading-monitor` job, and nothing else. The 
 
 ## Escalation
 
-On a NEEDS AGENT flag, a script crash, a missing or stale handoff, or any state this file does not cover:
+On a NEEDS AGENT flag, a script crash, a missing or stale handoff, a feed failure, or any state this file does not cover:
 
-1. Surface it in the Trade Monitor chat exactly as the script reported it. Do not soften, summarize away, or hold it for the next run.
+1. Surface it in the Trade Monitor chat exactly as the script reported it, in addition to the Telegram report the feed already sent. Do not soften, summarize away, or hold it for the next run.
 2. Then read `skill.md` (monitor loop and safety invariants) before acting further. The routine-run savings end here; an anomaly gets the full context.
 3. Stop rather than guess. The script leaves flagged setups in a safe state and retries under its own guards next run. The kill switch is manual only and always the user's call.

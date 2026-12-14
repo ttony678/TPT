@@ -2,8 +2,8 @@
 outbox, when at least one position is actually open or at least one
 setup is waiting for its entry conditions.
 
-This is not the 20:01 monitor heartbeat; the heartbeat stays in the
-monitor chat. The digest lists the holding positions (entry, current
+This is not the 20:01 monitor heartbeat; the heartbeat goes to
+Telegram through outbox/feed.py. The digest lists the holding positions (entry, current
 price, target, and exit per position) and then the waiting setups
 (entry condition, current price, target, and exit per setup). The
 current price is fetched live from the setup's declared bar source

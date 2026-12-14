@@ -43,3 +43,4 @@ Keep records short and concrete. Engineering reasoning only: no hostnames, accou
 | [0016](0016-placement-idempotency-clientid-intent.md) | Placement idempotency via Bitunix clientId write-ahead intent | 2026-12-12 | accepted |
 | [0017](0017-create-cli-intent-in-file-out.md) | Setup creation goes through a CLI; intent in, file out | 2026-12-13 | accepted |
 | [0018](0018-price-based-outcome-classification.md) | Outcome classification and percent tag are price-based | 2026-12-13 | accepted |
+| [0019](0019-telegram-monitor-feed.md) | Monitor report feed goes to Telegram through the outbox | 2026-12-13 | accepted |

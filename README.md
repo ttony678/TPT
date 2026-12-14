@@ -41,7 +41,7 @@ There are three layers, and the boundary between them is the setup file.
 
 If the assistant vanished, the monitor would keep trading the existing setups exactly as written. What would stop is new setups, decorations, and error triage.
 
-The publishing and journal layer is a separate add-on on top of the trading core, not part of it. The outbox (watcher, worker, digest, sync) is schedule-based: it turns monitor output into published messages and mirrors data to the journal host. If the outbox vanished, the monitor would keep trading exactly as written. What would stop is the Discord messages, the 8pm digest, and the journal updates.
+The publishing and journal layer is a separate add-on on top of the trading core, not part of it. The outbox (watcher, worker, digest, feed, sync) is schedule-based: it turns monitor output into published messages and mirrors data to the journal host. If the outbox vanished, the monitor would keep trading exactly as written. What would stop is the Discord and Telegram messages, the 8pm digest, and the journal updates.
 
 ## Principles
 
@@ -71,8 +71,8 @@ The publishing and journal layer is a separate add-on on top of the trading core
 
 **Publishing and journal (optional add-on, schedule-based):**
 
-- Outbox jobs: watcher, worker, digest, sync. See [Watcher, digest, publishers, sync](#watcher-digest-publishers-sync-the-journal-side-jobs).
-- Discord publishing (on) and Telegram publishing (off until credentials arrive). Published messages carry no venue, no size, and no P&L.
+- Outbox jobs: watcher, worker, digest, feed, sync. See [Watcher, digest, publishers, sync](#watcher-digest-publishers-sync-the-journal-side-jobs).
+- Discord and Telegram publishing (on). Entry, exit, and digest messages go to both; the 30-minute monitor report and the heartbeat go to Telegram only. Published entry/exit/digest messages carry no venue, no size, and no P&L; the monitor report is the frozen report verbatim, unrealized P&L included, exactly as it rendered for chat.
 - Read-only journal: Trades, Trade detail, Message log, Stats. See [Journal app](#journal-app-the-read-only-mirror).
 
 ## Components
@@ -187,13 +187,14 @@ The agent VM reaches the signer host over SSH. An hourly guard restores the SSH 
 
 ### Outbox (the publishing queue)
 
-A SQLite database on the agent VM, two tables: `messages` (one row per publishable event: entry, exit, 8pm digest, with the structured fields, the log-card reason, and the exact published text) and `deliveries` (one row per message per channel: status, sent time, error). The journal reads a mirror of this database; it never writes to it.
+A SQLite database on the agent VM, two tables: `messages` (one row per publishable event: entry, exit, 8pm digest, and the telegram-only monitor report and heartbeat, with the structured fields, the log-card reason, and the exact published text) and `deliveries` (one row per message per channel: status, sent time, error). The journal reads a mirror of this database; it never writes to it. Its Message log shows entry, exit, and digest rows only; monitor report and heartbeat rows are feed deliveries, and at 48 a day they would flood the log.
 
 ### Watcher, digest, publishers, sync (the journal-side jobs)
 
 - **Watcher.** After each monitor run, drains the per-run handoff queue (`data/state/handoffs/run-*.json`, one file per live run beside `last-run.json`) in order, unlinking each only after processing it, and inserts a row for each new entry or exit; a watcher that misses runs loses no transition. With an empty queue it reads `last-run.json` as before. A dry-run handoff is refused even if pointed at directly. Dedup by a UNIQUE constraint on (setup_id, kind) with INSERT OR IGNORE, so nothing is published twice and a re-run is safe. A --backfill mode inserts any missing rows from the setup files.
 - **Worker.** Sends pending deliveries every 5 minutes, claiming each one (pending to sending) in a single update before calling its publisher, so overlapping workers can never post the same delivery twice; settling is guarded by claim ownership. A claim older than 10 minutes (a crashed worker) is recovered and resent: delivery is at-least-once, because a crash after the POST lands but before mark-sent cannot be told from a crash before it and the channels offer no idempotency key; a duplicate after such a crash is preferred over a lost message. Any send failure, publisher or not, settles failed and never resends. A failed delivery stays failed; retry is from chat.
-- **Digest.** At 20:00, inserts a holdings-and-waiting row when positions are open or setups are waiting. This is not the 20:01 heartbeat; the heartbeat stays in the monitor chat.
+- **Digest.** At 20:00, inserts a holdings-and-waiting row when positions are open or setups are waiting. This is not the 20:01 heartbeat.
+- **Feed.** Right after each monitor run, reads the handoff and publishes the run to Telegram: the report body verbatim as a telegram-only row, delivered immediately through the worker, with the runbook's silence rule (nothing watching, nothing in trade, no errors, venues ok or paused publishes nothing; a paused health-line-only report is silence) and the 20:01 heartbeat as its own message. Errors and venue faults always speak. Dedup by run time, so re-running on the same handoff publishes nothing twice; a missing, stale, malformed, or dry-run handoff, or missing Telegram credentials, fails loudly and queues nothing. Discord never receives monitor reports.
 - **Publishers.** Discord (per-channel webhook, one POST) and Telegram (a BotFather bot added to a channel or group as admin, one POST), behind one interface so a channel can be added or removed as a config change. Each reads the outbox, posts, and records delivery state. There is no Retry button anywhere; a failed delivery is retried from chat.
 - **Sync.** Copies the setup files, images, and an outbox mirror from the agent VM to the journal host. The journal shows a "synced at" time.
 
@@ -205,7 +206,7 @@ Decisions baked into the design: test trades (anything under $20 margin) are hid
 
 ## How the monitor works
 
-One job, `trading-monitor`, runs every 30 minutes at :01 and :31 PT, one minute past the bar close so the exchange has finalized the closed bar. The work is a deterministic script, `execution/monitor.py`. A cron agent runs it, reads the handoff file it writes, posts the report or heartbeat to the Trade Monitor chat, and handles only what the script flags. The agent never re-decides the script's decisions.
+One job, `trading-monitor`, runs every 30 minutes at :01 and :31 PT, one minute past the bar close so the exchange has finalized the closed bar. The work is a deterministic script, `execution/monitor.py`. A cron agent runs it, then runs `outbox/feed.py` to publish the report or heartbeat to Telegram, and handles only what the scripts flag. The agent never re-decides the scripts' decisions.
 
 A run lock (`data/state/monitor.lock`, held with `flock` for the whole run) guarantees one run at a time. A run colliding with another holder (a slow run, creation placement, an edit, a deploy pull) waits up to 120 seconds for the lock, then exits as skipped with an error in its handoff, loud and never silent; it writes no handoff file, so it cannot clobber the holder's output. Creation (`execution/create_setup.py`, including its placement through `execution/place.py`) and setup edits (`execution/edit_setup.py`) take the same lock across their read-execute-writeback sequences, waiting up to a bounded timeout for a run in progress; past the bound placement places nothing and defers to the monitor's next run (which retries a limit setup with no `order_id`), and an edit is refused with nothing applied. No path ever mutates unlocked.
 
@@ -309,7 +310,7 @@ A dry run writes its own handoff (`data/state/last-run-dry.json`, marked `dry_ru
 
 #### Heartbeat and silence
 
-Once a day, at the 20:01 PT run, the monitor emits a one-line heartbeat to the Trade Monitor chat even if that run would otherwise be silent: `Heartbeat: alive, N watching, M in trade`. Silence is a claim, not an absence: a quiet run asserts every dependency was reachable, every bar was fresh and complete, every setup was evaluated, and nothing changed. When nothing is watching, nothing is in trade, and nothing is wrong, the monitor stays silent. Any dependency unreachable or stale, any status change, any expiry, any order placed, filled, failed, or refused, any pairing refusal, and any open position always report. A truncated bar on a market holiday is expected (note it, do not trade it).
+Once a day, at the 20:01 PT run, the monitor emits a one-line heartbeat to Telegram even if that run would otherwise be silent: `Heartbeat: alive, N watching, M in trade`. Silence is a claim, not an absence: a quiet run asserts every dependency was reachable, every bar was fresh and complete, every setup was evaluated, and nothing changed. When nothing is watching, nothing is in trade, and nothing is wrong, the monitor stays silent. Any dependency unreachable or stale, any status change, any expiry, any order placed, filled, failed, or refused, any pairing refusal, and any open position always report. A truncated bar on a market holiday is expected (note it, do not trade it).
 
 ## The report
 
@@ -430,7 +431,7 @@ The label says Crypto Bar even when a CME bar wins. The Crypto Bar line alone ne
 
 #### Delivery
 
-All monitor output goes to the Trade Monitor chat only: the full report, the heartbeat, and every entry, close, skip, and failure notification. The main chat gets nothing from the monitor. The daily heartbeat at the 20:01 PT run is a separate one-line message alongside the report when the run already has one.
+Routine monitor output goes to Telegram only: the full report and the heartbeat, published verbatim by `outbox/feed.py` right after each run (markdown bold markers show literally in Telegram plain text; the format is frozen). Entry, close, and digest messages go to Discord and Telegram through the outbox. The main chat gets nothing from the monitor. Escalations (NEEDS AGENT, a crash, a missing or stale handoff, a feed failure) still surface in the Trade Monitor chat exactly as reported, in addition to Telegram. The daily heartbeat at the 20:01 PT run is a separate one-line message alongside the report when the run already has one.
 
 ## Venues in depth
 
@@ -562,7 +563,7 @@ The gateway history includes the forming bar; the checker filters it out and eva
 1. **The setup file is the authorization.** The user defined the trigger, size, price rule, target and exit; the watch executes exactly that, conditional on the trigger. Do not invent trades he did not define, and do not widen a setup's terms.
 2. **Never place a second order for a setup without the user's word.** Retries are not second orders, they are re-attempts after a *failed* placement, gated by the idempotency check. If an order or position already exists, do not place.
 3. **On any placement failure, check pending orders before doing anything else.**
-4. **Report every placed order** (orderId, price, qty, TP) to the Trade Monitor chat. Report every failure with the error, and **stop rather than guessing.**
+4. **Report every placed order** (orderId, price, qty, TP) in the monitor report to Telegram. Report every failure with the error, escalate it in the Trade Monitor chat, and **stop rather than guessing.**
 5. **IBKR paper until proven**, enforced fail-closed: a non-paper resolved account refuses every order path and blocks the venue in health.
 6. **Max 10 concurrent positions per venue** (Bitunix 10, IBKR 10), resting entry orders included. Enforced in the entry flow (see How the monitor works).
 7. **No daily loss limit and no automatic kill switch.** The kill switch is manual only, see below.
@@ -585,13 +586,13 @@ Deterministic, no LLM in the loop: trigger and exit evaluation, missed-bar walks
 
 The assistant filling in gaps: turning words into setup files, asking for missing pieces, applying defaults, the thesis-exit guard, decorations (category and review tags, chart images with labels taken from the user's words, never invented), triaging when the monitor flags an error, designing the journal, drafting messages, and explaining the system.
 
-The roles the assistant plays, kept separate: the Trade Assistant chat writes setups; the Trade Monitor chat only posts the monitor's output; the Trade Builder chat only does builds and system changes. A trade request arriving in the builder or monitor chat is never acted on there; the user is told to copy it into the Trade Assistant chat himself.
+The roles the assistant plays, kept separate: the Trade Assistant chat writes setups; the Trade Monitor chat only surfaces monitor escalations (routine output goes to Telegram); the Trade Builder chat only does builds and system changes. A trade request arriving in the builder or monitor chat is never acted on there; the user is told to copy it into the Trade Assistant chat himself.
 
 ## Repo layout
 
 - `README.md` — this map.
 - `skill.md` — instructions for the LLM assistant that creates setups (setup schema, creation flow, safety rules). The human-readable spec lives in this README.
-- `monitor-runbook.md` — lean instructions for the periodic monitor job: run the script, relay the report, escalate flags. The job reads this every run and the full `skill.md` only on escalation (ADR-0014).
+- `monitor-runbook.md` — lean instructions for the periodic monitor job: run the script, publish the feed to Telegram, escalate flags. The job reads this every run and the full `skill.md` only on escalation (ADR-0014).
 - `execution/` — the deterministic execution engine and its tests.
   - `execution/monitor.py` — the monitor loop.
   - `execution/create_setup.py` — the one path for creating a setup: intent in, validate, duplicate-check, atomic write, limit placement, JSON result out, under the run lock.
@@ -620,10 +621,11 @@ The roles the assistant plays, kept separate: the Trade Assistant chat writes se
   - `journal/lib.py` — the shared trade helpers (leverage, margin, test-trade rule, outcome, message bodies).
   - `journal/store.py`, `journal/config.py` — data loading and settings.
   - `journal/tests/` — tests through the real HTTP server.
-- `outbox/` — watcher, digest, publishers, sync.
+- `outbox/` — watcher, digest, feed, publishers, sync.
   - `outbox/db.py` — the outbox SQLite schema (messages + deliveries).
   - `outbox/watcher.py` — reads the monitor handoff, inserts entry/exit rows (plus --backfill).
   - `outbox/digest.py` — the 20:00 holdings and waiting digest, when positions are open or setups are waiting (holdings section, then a Waiting section with a full block per waiting setup).
+  - `outbox/feed.py` — publishes each monitor run's report and heartbeat to Telegram only, right after the run, verbatim, with the silence rule and run-time dedup.
   - `outbox/worker.py` — sends pending deliveries via the publishers.
   - `outbox/publishers.py` — Discord and Telegram behind one interface, off without credentials.
   - `outbox/sync.py` — copies setups, images, the Bitunix defaults, and the outbox mirror to the journal host.
@@ -631,7 +633,7 @@ The roles the assistant plays, kept separate: the Trade Assistant chat writes se
   - `outbox/crons/` — the schedule definitions for the agent VM.
   - `outbox/tests/` — tests for the outbox jobs.
 
-Current state (Dec 11, 2026): this repo is the source of truth and the live system runs from it. The monitor and outbox jobs run from the clone's code and data (`data/setups/`, `data/state/`), and the trading skill is symlinked from the workspace to `skill.md`. The journal is live at trades.nomsops.com (the author's instance; a mirror uses its own domain, configured on its own journal host) (Direction B, "Review desk"; `journal/` is a read-only stdlib-only web app, `outbox/` holds the watcher, digest, worker, publishers, and sync). Discord publishing is on; Telegram stays off until credentials arrive. The full test suite passes with zero tests deleted (see `AGENTS.md`).
+Current state (Dec 11, 2026): this repo is the source of truth and the live system runs from it. The monitor and outbox jobs run from the clone's code and data (`data/setups/`, `data/state/`), and the trading skill is symlinked from the workspace to `skill.md`. The journal is live at trades.nomsops.com (the author's instance; a mirror uses its own domain, configured on its own journal host) (Direction B, "Review desk"; `journal/` is a read-only stdlib-only web app, `outbox/` holds the watcher, digest, worker, publishers, and sync). Discord and Telegram publishing are on; the monitor report feed goes to Telegram only. The full test suite passes with zero tests deleted (see `AGENTS.md`).
 
 ## Mirroring this system (for a friend's assistant)
 
@@ -694,7 +696,7 @@ Collected in one place so they are findable without reading the whole spec. Each
 
 #### Reporting and publishing
 
-- **Telegram publishing is off** until credentials are provided. Discord publishing is on.
+- **The monitor report goes to Telegram verbatim**, markdown bold markers literal in plain text. Reformatting it for Telegram would change the frozen report format, which changes only on the owner's word with options presented. A skipped (lock-held) run writes no handoff file, so the feed cannot publish it; its error surfaces only through the Trade Monitor chat escalation.
 - **Create CLI dry-run does not simulate placement.** It validates intent and image sources and duplicate-checks, but placement guards and venue state are not simulated. Images ingest via `--image` flags on both CLIs (png/jpg/jpeg/webp/gif, 20 MiB cap; role `creation` at creation, any role on edit); a crash between image copy and setup save can orphan an image file that references nothing, and image removal is not built.
 - **A market-close manual-entry setup renders in both WAIT and ERROR.** Extending the ERROR-never-also-in-WAIT invariant to price/limit entries changes the golden-pinned report format, which changes only on the owner's word with options presented; stopped in Batch H, flagged here.
 - **Bitunix history pagination cap is unproven; realized is net.** Live-verified Dec 13, 2026: history rows live under `data.positionList`, `data.total` is a string equal to the rows returned (7 and 46 rows in two samples, the larger spanning over a year unpaginated), and `realizedPNL` is net of fees and funding exactly. One history request is sent with no page parameters (names undocumented in the repo, never guessed); a response whose reported total does not match the returned rows wedges loudly NEEDS AGENT instead of recording wrong numbers. Residual: page-rows versus all-history total semantics stay formally indistinguishable until a symbol exceeds the venue page cap, which is above 46 rows; if that cap is ever hit, the total check wedges loudly rather than reconciling from a partial page. IBKR has no persisted close intent: a filled close with an unreadable fill flags do-not-re-close, because re-firing the exit could place an opposite close (paused/paper bounds this).

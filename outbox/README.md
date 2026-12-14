@@ -15,6 +15,9 @@ only reads the monitor's handoff.
   the setup files. Idempotent (UNIQUE setup_id + kind, INSERT OR IGNORE).
 - `digest.py` — the 20:00 holdings digest, only when positions are open.
   Not the 20:01 monitor heartbeat.
+- `feed.py` — right after each monitor run, publishes the report
+  verbatim and the 20:01 heartbeat to Telegram only (silence rule,
+  run-time dedup, immediate delivery). Discord never gets reports.
 - `worker.py` — sends pending deliveries via the configured publishers,
   records sent/failed per channel. Never resends. Retry is from chat only.
 - `publishers.py` — Discord (webhook POST) and Telegram (bot sendMessage)
@@ -27,11 +30,14 @@ only reads the monitor's handoff.
 - `crons/` — the system-crontab schedule (not installed yet; see its README).
 - `tests/test_outbox.py` — db, watcher, digest, publishers, worker, sync,
   against the real setup files. No network, no credentials.
+- `tests/test_feed.py` — the Telegram monitor feed: silence, report,
+  heartbeat, errors, dedup, telegram-only delivery.
 
 ## Data flow
 
 ```
 monitor (30 min) -> last-run.json -> watcher -> outbox.db
+                     last-run.json -> feed -> outbox.db -> Telegram
                                         digest (20:00) -> outbox.db
 outbox.db -> worker -> Discord / Telegram (when configured)
 outbox.db + setups -> sync -> journal host data dir -> journal app

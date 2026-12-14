@@ -2,7 +2,8 @@
 
 One outbox lives on the agent VM only. Two tables:
 
-- messages: one row per publishable event (entry, exit, 8pm digest).
+- messages: one row per publishable event (entry, exit, 8pm digest,
+  and the telegram-only monitor_report / heartbeat feed rows).
   The body is the exact published text, stored as sent. Size and realized
   P&L never go into the body, but realized_pnl is stored here for the
   journal's own use (Realized line, Stats).
@@ -166,11 +167,22 @@ def get_message(conn, msg_id):
     return d
 
 
-def list_messages(conn, limit=200):
-    """All messages newest first, each with its deliveries."""
-    rows = conn.execute(
-        "SELECT * FROM messages ORDER BY created_at DESC, id DESC LIMIT ?",
-        (limit,)).fetchall()
+def list_messages(conn, limit=200, kinds=None):
+    """All messages newest first, each with its deliveries.
+    `kinds` restricts to those message kinds (the journal Message
+    log shows entry/exit/digest; monitor_report and heartbeat rows
+    are feed deliveries, not journal events, and at 48 a day they
+    would push real entries out of the log window)."""
+    if kinds:
+        marks = ",".join("?" for _ in kinds)
+        rows = conn.execute(
+            "SELECT * FROM messages WHERE kind IN (%s) "
+            "ORDER BY created_at DESC, id DESC LIMIT ?" % marks,
+            tuple(kinds) + (limit,)).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM messages ORDER BY created_at DESC, id DESC "
+            "LIMIT ?", (limit,)).fetchall()
     out = []
     for row in rows:
         d = dict(row)
