@@ -2,8 +2,9 @@
 
 Each publisher posts one message's exact body text to one channel and
 returns nothing on success, raising PublisherError on failure. The body
-is sent exactly as stored in the outbox (plain text, no reformatting, no
-markup), so it reads the same on both channels. No size and no realized
+is stored exactly as built; Discord sends it as-is (its markdown renders
+the bold markers), Telegram converts the same markers to HTML bold at
+send time only (ADR-0020), wording unchanged. No size and no realized
 P&L are ever in the body; the watcher builds the body that way.
 
 Publishers stay OFF until credentials arrive. A publisher with no
@@ -15,9 +16,14 @@ are never in the repo.
 Discord: one POST to a per-channel webhook URL.
 Telegram: one POST to a BotFather bot's sendMessage, the bot added to a
 channel or group as admin. The chat ID is the target channel or group.
+Telegram sends parse_mode HTML with **...** converted to <b>...</b>
+after escaping, so the frozen report renders bold instead of showing
+literal markers (ADR-0020).
 """
 
+import html
 import json
+import re
 import urllib.error
 import urllib.request
 
@@ -71,6 +77,20 @@ class DiscordPublisher(Publisher):
         _post_json(self.webhook_url, {"content": body})
 
 
+_BOLD = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
+
+
+def telegram_html(body):
+    """Render a stored body for Telegram HTML parse mode.
+
+    Escape first, so &, <, > in the body can never become markup, then
+    convert each non-empty **...** pair to <b>...</b>. An unmatched or
+    empty marker has no pair and stays literal text. Wording is never
+    altered; only the bold markers become tags.
+    """
+    return _BOLD.sub(r"<b>\1</b>", html.escape(body, quote=False))
+
+
 class TelegramPublisher(Publisher):
     channel = "telegram"
 
@@ -82,7 +102,9 @@ class TelegramPublisher(Publisher):
 
     def send(self, body):
         url = "https://api.telegram.org/bot%s/sendMessage" % self.bot_token
-        resp = _post_json(url, {"chat_id": self.chat_id, "text": body})
+        resp = _post_json(url, {"chat_id": self.chat_id,
+                                "text": telegram_html(body),
+                                "parse_mode": "HTML"})
         if resp.get("ok") is False:
             raise PublisherError("Telegram error: %s" % resp.get("description"))
 

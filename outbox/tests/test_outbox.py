@@ -88,6 +88,39 @@ def main():
         check("no publishers without creds", publishers.configured_publishers(), {})
         check("no channels without creds", publishers.configured_channels(), [])
 
+        # --- telegram HTML bold conversion (ADR-0020) ---
+        th = publishers.telegram_html
+        check("telegram bold pair", th("**LIVE:** BTC short"),
+              "<b>LIVE:</b> BTC short")
+        check("telegram two bold pairs",
+              th("**EXIT:** x\n**LIVE:** y"),
+              "<b>EXIT:</b> x\n<b>LIVE:</b> y")
+        check("telegram escapes html chars", th("a & b <c> **A&B**"),
+              "a &amp; b &lt;c&gt; <b>A&amp;B</b>")
+        check("telegram unmatched marker literal", th("**LIVE: BTC"),
+              "**LIVE: BTC")
+        check("telegram empty markers literal", th("**** x"), "**** x")
+        check("telegram no markers unchanged", th("plain & <text>"),
+              "plain &amp; &lt;text&gt;")
+        check("telegram nested markers valid html",
+              th("**a **b** c**"), "<b>a </b>b<b> c</b>")
+
+        sent = []
+        orig_post = publishers._post_json
+        publishers._post_json = lambda url, payload: (
+            sent.append((url, payload)) or {"ok": True})
+        try:
+            publishers.TelegramPublisher("tok", "-1").send("**LIVE:** x & y")
+            publishers.DiscordPublisher("https://example.invalid/hook").send(
+                "**LIVE:** x & y")
+        finally:
+            publishers._post_json = orig_post
+        check("telegram payload parse_mode", sent[0][1],
+              {"chat_id": "-1", "text": "<b>LIVE:</b> x &amp; y",
+               "parse_mode": "HTML"})
+        check("discord payload unchanged", sent[1][1],
+              {"content": "**LIVE:** x & y"})
+
         # --- watcher backfill: real completed setups, no channels ---
         outbox2 = os.path.join(tmp, "outbox2.db")
         ins, sk = watcher.backfill(outbox2, setups, channels=[], dry_run=False)
