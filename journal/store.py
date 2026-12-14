@@ -71,7 +71,11 @@ def load_messages(outbox_db, limit=200):
     from outbox import db
     conn = db.connect_ro(outbox_db)
     try:
-        return db.list_messages(conn, limit=limit)
+        # Entry/exit/digest only: monitor_report and heartbeat rows
+        # are Telegram feed deliveries (48 a day), not journal
+        # events; including them would flood the Message log.
+        return db.list_messages(
+            conn, limit=limit, kinds=("entry", "exit", "digest"))
     finally:
         conn.close()
 

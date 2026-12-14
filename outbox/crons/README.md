@@ -13,6 +13,7 @@ migration; the agent crons are the real schedule.
 | `outbox-watcher` | :10 and :40 | Reads the monitor handoff, inserts entry/exit rows. Runs after the monitor's :01/:31 runs. Idempotent and deduped. |
 | `outbox-worker` | every 5 min | Sends pending deliveries via the configured publishers. Does nothing when no publisher is configured. Never resends. |
 | `outbox-digest` | 20:00 daily | Inserts an 8pm holdings row, only when positions are open. Not the 20:01 monitor heartbeat. |
+| (monitor job) | :01 and :31, right after the monitor run | Runs `outbox/feed.py` with the credentials file sourced, publishing the report/heartbeat to Telegram only. Not a separate cron; part of the `trading-monitor` job per `monitor-runbook.md`. |
 | `outbox-sync` | :15 and :45 | Copies setups, images, defaults, and the outbox mirror to the journal host. |
 
 ## Before the first install
