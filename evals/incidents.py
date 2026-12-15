@@ -163,4 +163,21 @@ INCIDENTS = [
         "tests": ["journal/tests/test_lib.py",
                   "execution/tests/test_outcome_tag.py"],
     },
+    {
+        "id": "intrade-stop-vs-entry",
+        "date": "2026-12-15",
+        "fix": "Dec 15, 2026 in-trade stop validation fix",
+        "description": "In-trade stop edits validated against entry "
+                       "price, so a profit-locking stop between "
+                       "current price and entry (BTC short entry "
+                       "47011.4, price ~44338, stop 46750) was "
+                       "refused as wrong-side. In trade the stop "
+                       "validates against current price.",
+        "revert": [(
+            "lib/edit.py",
+            '    in_trade = (setup.get("status") == "in_trade"',
+            '    in_trade = False and (setup.get("status") == "in_trade"',
+        )],
+        "tests": ["execution/tests/test_edit_cli.py"],
+    },
 ]

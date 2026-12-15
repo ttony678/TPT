@@ -95,9 +95,9 @@ def sl_row(price, pid="pos-1", rid="sl-1"):
             "slQty": "0.02"}
 
 
-def position(pid="pos-1", qty="0.02"):
+def position(pid="pos-1", qty="0.02", mark="105"):
     return {"positionId": pid, "side": "BUY", "qty": qty,
-            "avgOpenPrice": "47000", "leverage": 5,
+            "avgOpenPrice": "47000", "markPrice": mark, "leverage": 5,
             "marginMode": "CROSS", "unrealizedPNL": "0"}
 
 
@@ -400,6 +400,88 @@ class TestTpslMove(EditCliCase):
         self.assertEqual(got["limit_price"], 97.0)
         self.assertEqual(got["pending_op"]["kind"], "move_limit")
         self.assertEqual(got["pending_op"]["to"], 97.0)
+
+
+class TestInTradeStopVsCurrent(EditCliCase):
+    """Dec 15, 2026: in-trade stop validates against current
+    price, not entry. A profit-locking stop sits between them."""
+
+    def short_in_profit(self):
+        s = ter.limit_setup(
+            direction="short", status="in_trade", position_id="pos-1",
+            order_id="ord-1", entry_price=47011.4, target=43250,
+            exit={"price": 50900, "timeframe": "1d"})
+        row = position(mark="44338")
+        row["side"] = "SELL"
+        self.broker.positions_list = [row]
+        self.broker.tpsl_rows = [tp_row(43250)]
+        return s
+
+    def test_short_profit_lock_stop_accepted_and_placed(self):
+        self.write(self.short_in_profit())
+        code, out = self.edit([("stop", 46750)])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.read()["stop"], 46750)
+        self.assertIn(("place_tpsl", 43250, 46750, "0.02"),
+                      self.broker.calls)
+        self.assertIn({"id": "sl-new", "positionId": "pos-1",
+                       "slPrice": "46750.0", "slQty": "0.02"},
+                      self.broker.tpsl_rows)
+
+    def test_short_stop_at_or_below_current_refused(self):
+        for stop in (44338, 44000):
+            with self.subTest(stop=stop):
+                before = self.write(self.short_in_profit())
+                code, out = self.edit([("stop", stop)])
+                self.assertEqual(code, 1, out)
+                self.assertIn("above current price", out["reason"])
+                self.assertEqual(self.bytes(), before)
+
+    def long_in_profit(self):
+        s = ter.limit_setup(status="in_trade", position_id="pos-1",
+                            order_id="ord-1", entry_price=100.0,
+                            target=130.0)
+        self.broker.positions_list = [position(mark="120")]
+        self.broker.tpsl_rows = [tp_row(130.0)]
+        return s
+
+    def test_long_profit_lock_stop_accepted_and_placed(self):
+        self.write(self.long_in_profit())
+        code, out = self.edit([("stop", 110.0)])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.read()["stop"], 110.0)
+        self.assertIn(("place_tpsl", 130.0, 110.0, "0.02"),
+                      self.broker.calls)
+
+    def test_long_stop_at_or_above_current_refused(self):
+        for stop in (120.0, 125.0):
+            with self.subTest(stop=stop):
+                before = self.write(self.long_in_profit())
+                code, out = self.edit([("stop", stop)])
+                self.assertEqual(code, 1, out)
+                self.assertIn("below current price", out["reason"])
+                self.assertEqual(self.bytes(), before)
+
+    def test_current_price_unavailable_refuses_no_fallback(self):
+        before = self.write(self.short_in_profit())
+        self.broker.positions_list = []
+        code, out = self.edit([("stop", 46750)])
+        self.assertEqual(code, 1, out)
+        self.assertIn("current price unavailable", out["reason"])
+        self.assertEqual(self.bytes(), before)
+
+    def test_watching_stop_validation_unchanged(self):
+        # Watching short: stop must sit above the entry reference,
+        # exactly as before; no venue fetch happens.
+        s = ter.limit_setup(direction="short", limit_price=47000.0,
+                            target=44000,
+                            exit={"price": 50900, "timeframe": "1d"})
+        before = self.write(s)
+        code, out = self.edit([("stop", 46750)])
+        self.assertEqual(code, 1, out)
+        self.assertIn("wrong side", out["reason"])
+        self.assertEqual(self.bytes(), before)
+        self.assertEqual(self.broker.calls, [])
 
 
 class TestRepair(EditCliCase):

@@ -319,14 +319,19 @@ def _partially_filled(setup):
     return False
 
 
-def apply_edits(setup, sets, unsets):
+def apply_edits(setup, sets, unsets, current_price=None):
     """Validate and apply `sets` [(dotted_path, value)] and `unsets`
     [dotted_path] to a copy of `setup`. Returns (new_setup, changes)
     where changes is [{field, old, new}] (old/new None when the field
     was absent / is removed). Raises EditRefused with nothing applied
     on any refusal: classification, entry-type switching, state rules,
     or shape. Venue execution (TP/SL move, limit move) is the
-    caller's job; this is the pure file-edit validation."""
+    caller's job; this is the pure file-edit validation.
+
+    `current_price` is the venue mark price of the open position,
+    fetched by the caller; an in-trade stop edit validates against
+    it (a profit-locking stop sits between price and entry) and
+    refuses when it is missing rather than falling back to entry."""
     paths = [p for p, _v in sets] + list(unsets)
     if not paths:
         raise EditRefused("no edits given (pass at least one --set or "
@@ -457,17 +462,32 @@ def apply_edits(setup, sets, unsets):
     _reconcile_line_slopes(setup, new_setup, sets, changes)
     if set(roots) & {"target", "stop", "limit_price",
                      "trigger_price"}:
-        _validate_target_stop_side(setup, new_setup)
+        _validate_target_stop_side(setup, new_setup, set(roots),
+                                   current_price)
     return new_setup, changes
 
 
-def _validate_target_stop_side(setup, new_setup):
+def _validate_target_stop_side(setup, new_setup, roots=None,
+                               current_price=None,
+                               stop_prevalidated=False):
     """Refuse a wrong-side target/stop edit (Batch F item 18): a
     long's target sits above the reference price and its stop
     below; a short's the reverse. Reference is the entry price
     when filled, else the resting entry price when the setup
     carries one; with no reference (line/market entry) the
-    target/stop ordering against each other is still checked."""
+    target/stop ordering against each other is still checked.
+
+    In trade (or partially filled) an edited stop is the exception
+    (Dec 15, 2026): it validates against the current price, not
+    entry, because a profit-locking stop sits between the two.
+    Short stop above current, long stop below current, entry
+    relation irrelevant. No current price refuses loudly; there
+    is no entry fallback. An unedited stop is not revalidated
+    in trade, so a target edit is never blocked by a resting
+    profit-locking stop. `stop_prevalidated` is pending_op repair:
+    the stop was validated against the then-current price when the
+    edit was recorded, and repair must not wedge because price
+    moved since."""
     direction = str(new_setup.get("direction") or "").lower()
     if direction not in ("long", "short"):
         return  # validation elsewhere names the bad direction
@@ -488,6 +508,32 @@ def _validate_target_stop_side(setup, new_setup):
         raise EditRefused(
             "%s %s is on the wrong side for a %s (must be %s); "
             "edit not applied" % (field, value, direction, relation))
+    if roots is None:
+        roots = {"target", "stop"}
+    in_trade = (setup.get("status") == "in_trade"
+                or _partially_filled(setup))
+    if in_trade:
+        if target is not None and "target" in roots and ref is not None:
+            if direction == "long" and not float(target) > ref:
+                refuse("target", target, "above %s" % ref)
+            if direction == "short" and not float(target) < ref:
+                refuse("target", target, "below %s" % ref)
+        if stop is not None and "stop" in roots \
+                and not stop_prevalidated:
+            if not _is_number(current_price) \
+                    or float(current_price) <= 0:
+                raise EditRefused(
+                    "cannot validate an in-trade stop edit: current "
+                    "price unavailable; refusing rather than "
+                    "comparing against entry (edit not applied)")
+            cur = float(current_price)
+            if direction == "long" and not float(stop) < cur:
+                refuse("stop", stop,
+                       "below current price %s" % cur)
+            if direction == "short" and not float(stop) > cur:
+                refuse("stop", stop,
+                       "above current price %s" % cur)
+        return
     if ref is not None:
         if target is not None:
             if direction == "long" and not float(target) > ref:
@@ -1203,7 +1249,8 @@ def validate_pending_op(op, setup=None):
                 store.present_entry_types(setup):
             bad("pending_op", "applying it would switch the entry type")
         try:
-            _validate_target_stop_side(setup, candidate)
+            _validate_target_stop_side(
+                setup, candidate, stop_prevalidated=True)
         except EditRefused as e:
             bad("pending_op", str(e))
     return op
