@@ -107,9 +107,11 @@ def _fragment(setup):
 
 
 def _position_current_price(ctx, setup):
-    """Mark price of the setup's open position from the venue, or
-    None when it cannot be read (fetch failure, position not
-    found, no usable price). The caller passes None through and
+    """Mark price of the setup's open position, or None when it
+    cannot be read (fetch failure, position not found, no usable
+    price). Bitunix rows carry no markPrice field live; Position
+    derives mark from unrealizedPNL/avgOpenPrice/qty/side
+    (lib/broker.py). The caller passes None through and
     validation refuses loudly; never an entry-price fallback."""
     try:
         broker = ctx.broker_for(setup)
@@ -125,7 +127,9 @@ def _position_current_price(ctx, setup):
             continue
         price = getattr(row, "current_price", None)
         if price is None and isinstance(row, dict):
-            price = row.get("markPrice", row.get("mktPrice"))
+            # Raw-row fallback for IBKR-shaped rows only; Bitunix
+            # live rows have no price field to fall back to.
+            price = row.get("mktPrice")
         try:
             price = float(price)
         except (TypeError, ValueError):
@@ -290,8 +294,9 @@ def _edit_setup_locked(path, sets, unsets, images, now, dry_run,
                     for e in image_errors), ctx)
     # In-trade stop edits validate against the current price, not
     # entry (Dec 15, 2026: a profit-locking stop sits between the
-    # two). Fetch the position's mark price from the venue; any
-    # failure leaves current_price None and apply_edits refuses
+    # two). Read the position row and derive its mark price
+    # (live rows carry no markPrice field); any failure leaves
+    # current_price None and apply_edits refuses
     # loudly, never falling back to entry. Dry-run makes no venue
     # calls, so an in-trade stop preview refuses the same way.
     current_price = None

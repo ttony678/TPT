@@ -180,4 +180,25 @@ INCIDENTS = [
         )],
         "tests": ["execution/tests/test_edit_cli.py"],
     },
+    {
+        "id": "markprice-field-invented",
+        "date": "2026-12-15",
+        "fix": "Dec 15, 2026 derived-mark fix",
+        "description": "PR #50 read markPrice from the Bitunix "
+                       "pending-positions row; the live row has no "
+                       "such field (fake rows invented it), so every "
+                       "in-trade stop edit refused live, twice, "
+                       "while tests passed. Mark is now derived "
+                       "from unrealizedPNL/avgOpenPrice/qty/side, "
+                       "the only code path, with live-shape "
+                       "fixtures pinning the payload.",
+        "revert": [(
+            "lib/broker.py",
+            "                   current_price=cls._derived_mark(\n"
+            "                       side, qty, entry_price, unrealized),",
+            "                   current_price=cls._num(row.get(\"markPrice\")),",
+        )],
+        "tests": ["execution/tests/test_broker.py",
+                  "execution/tests/test_edit_cli.py"],
+    },
 ]

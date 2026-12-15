@@ -29,6 +29,7 @@ Standard library only.
 """
 
 import json
+import math
 import re
 import time
 
@@ -111,18 +112,53 @@ class Position(dict):
         except (TypeError, ValueError):
             return None
 
+    @staticmethod
+    def _derived_mark(side, qty, entry_price, unrealized):
+        """Mark price derived from the venue's own unrealized P&L:
+        long unrealized = (mark - entry) x qty, short the mirror.
+        The live get_pending_positions row carries no markPrice
+        field (Dec 15, 2026 live failure: reading one invented by
+        the fakes made every in-trade stop edit refuse). Derived is
+        the only code path, so a future venue field cannot split
+        behavior; the value is mark by construction, matching the
+        MARK_PRICE TP/SL trigger. Any unusable input (unknown side,
+        qty zero/missing, entry or unrealized missing/non-numeric/
+        non-finite, derived mark non-positive) returns None and
+        callers fail loud, never an entry fallback."""
+        if side not in ("long", "short"):
+            return None
+        if qty is None or entry_price is None or unrealized is None:
+            return None
+        if not all(math.isfinite(v)
+                   for v in (qty, entry_price, unrealized)):
+            return None
+        if qty <= 0:
+            return None
+        if side == "long":
+            mark = entry_price + unrealized / qty
+        else:
+            mark = entry_price - unrealized / qty
+        if not math.isfinite(mark) or mark <= 0:
+            return None
+        return mark
+
     @classmethod
     def from_bitunix(cls, row):
         row = row if isinstance(row, dict) else {}
         side = (row.get("side") or "").upper()
         unreal = row.get("unrealizedPNL", row.get("unrealizedPnl"))
         pid = row.get("positionId")
+        side = {"BUY": "long", "SELL": "short"}.get(side)
+        qty = cls._num(row.get("qty"))
+        entry_price = cls._num(row.get("avgOpenPrice"))
+        unrealized = cls._num(unreal)
         return cls(row, symbol=row.get("symbol"), venue="bitunix",
-                   side={"BUY": "long", "SELL": "short"}.get(side),
-                   qty=cls._num(row.get("qty")),
-                   entry_price=cls._num(row.get("avgOpenPrice")),
-                   current_price=cls._num(row.get("markPrice")),
-                   unrealized=cls._num(unreal),
+                   side=side,
+                   qty=qty,
+                   entry_price=entry_price,
+                   current_price=cls._derived_mark(
+                       side, qty, entry_price, unrealized),
+                   unrealized=unrealized,
                    leverage=row.get("leverage"),
                    margin_mode=row.get("marginMode"),
                    position_id=str(pid) if pid is not None else None)

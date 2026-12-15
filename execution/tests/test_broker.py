@@ -380,19 +380,72 @@ class BitunixBrokerTest(unittest.TestCase):
             else {"code": 0, "data": {}})
 
     def test_positions_are_unified_and_raw(self):
+        # Live row shape (Dec 15, 2026): no markPrice field exists;
+        # current_price is mark derived from unrealizedPNL:
+        # short 47000 - 2.0/0.02 = 46900.
         rows = [{"positionId": 5, "symbol": "BTCUSDT", "side": "SELL",
-                 "qty": "0.02", "avgOpenPrice": "47000", "markPrice": "46900",
-                 "unrealizedPNL": "2.5", "leverage": 5, "marginMode": "CROSS"}]
+                 "qty": "0.02", "avgOpenPrice": "47000",
+                 "unrealizedPNL": "2.0", "leverage": 5, "marginMode": "CROSS"}]
         (p,) = bitunix_broker(self._positions_signer(rows)).positions("BTCUSDT")
         self.assertIsInstance(p, broker.Position)
         self.assertEqual((p.symbol, p.venue, p.side, p.qty, p.entry_price,
                           p.current_price, p.unrealized, p.leverage,
                           p.margin_mode, p.position_id),
                          ("BTCUSDT", "bitunix", "short", 0.02, 47000.0,
-                          46900.0, 2.5, 5, "CROSS", "5"))
+                          46900.0, 2.0, 5, "CROSS", "5"))
         # Raw keys read exactly as before (the flows read them).
         self.assertEqual(p.get("avgOpenPrice"), "47000")
         self.assertEqual(p["positionId"], 5)
+
+    def test_derived_mark_live_shape_and_long(self):
+        # Verbatim live values: short mark = 47011.4 -
+        # 55.14288/0.0208 = 44360.3. Long mirror: 100 + 10/0.5 = 120.
+        live = {"positionId": "1", "symbol": "BTCUSDT",
+                "marginCoin": "USDT", "qty": "0.0208",
+                "entryValue": "977.83712", "side": "SELL",
+                "marginMode": "CROSS", "positionMode": "HEDGE",
+                "leverage": 50, "fee": "0", "funding": "0",
+                "realizedPNL": "0", "margin": "19.5567424",
+                "unrealizedPNL": "55.14288", "liqPrice": "0",
+                "avgOpenPrice": "47011.4", "marginRate": "0",
+                "ctime": "0", "mtime": "0", "subAccountId": "0"}
+        p = broker.Position.from_bitunix(live)
+        self.assertAlmostEqual(p.current_price, 44360.3, places=9)
+        long_row = dict(live, side="BUY", qty="0.5",
+                        avgOpenPrice="100", unrealizedPNL="10")
+        self.assertEqual(
+            broker.Position.from_bitunix(long_row).current_price,
+            120.0)
+        # An invented markPrice field is ignored: derived is the
+        # only code path.
+        invented = dict(live, markPrice="1")
+        self.assertAlmostEqual(
+            broker.Position.from_bitunix(invented).current_price,
+            44360.3, places=9)
+
+    def test_derived_mark_guards(self):
+        base = {"positionId": "1", "symbol": "BTCUSDT", "side": "BUY",
+                "qty": "0.5", "avgOpenPrice": "100",
+                "unrealizedPNL": "10"}
+        cases = [
+            dict(base, qty="0"), dict(base, qty="-0.5"),
+            {k: v for k, v in base.items() if k != "qty"},
+            {k: v for k, v in base.items() if k != "avgOpenPrice"},
+            {k: v for k, v in base.items() if k != "unrealizedPNL"},
+            dict(base, unrealizedPNL="n/a"),
+            dict(base, unrealizedPNL="nan"),
+            dict(base, unrealizedPNL="inf"),
+            dict(base, avgOpenPrice="n/a"),
+            dict(base, side="HOLD"),
+            # Derived mark non-positive: long 100 - 150/1 < 0,
+            # short 100 - 150/1 < 0.
+            dict(base, qty="1", unrealizedPNL="-150"),
+            dict(base, side="SELL", qty="1", unrealizedPNL="150"),
+        ]
+        for row in cases:
+            with self.subTest(row=row):
+                self.assertIsNone(
+                    broker.Position.from_bitunix(row).current_price)
 
     def test_find_position_side_and_qty_not_positions_zero(self):
         rows = [{"positionId": "a", "symbol": "BTCUSDT", "side": "SELL", "qty": "0.02"},

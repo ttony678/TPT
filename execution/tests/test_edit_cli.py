@@ -95,10 +95,26 @@ def sl_row(price, pid="pos-1", rid="sl-1"):
             "slQty": "0.02"}
 
 
-def position(pid="pos-1", qty="0.02", mark="105"):
-    return {"positionId": pid, "side": "BUY", "qty": qty,
-            "avgOpenPrice": "47000", "markPrice": mark, "leverage": 5,
-            "marginMode": "CROSS", "unrealizedPNL": "0"}
+def position(pid="pos-1", qty="0.02", mark="105", side="BUY",
+             entry="47000"):
+    # Live get_pending_positions shape (Dec 15, 2026): no markPrice
+    # field exists on the venue row. Mark is derived from
+    # unrealizedPNL/avgOpenPrice/qty/side, so the fake encodes the
+    # wanted mark into unrealizedPNL exactly as the venue would.
+    mark_f, entry_f, qty_f = float(mark), float(entry), float(qty)
+    if side == "BUY":
+        unreal = (mark_f - entry_f) * qty_f
+    else:
+        unreal = (entry_f - mark_f) * qty_f
+    return {"positionId": pid, "symbol": "BTCUSDT",
+            "marginCoin": "USDT", "side": side, "qty": qty,
+            "entryValue": str(entry_f * qty_f),
+            "avgOpenPrice": entry, "leverage": 5,
+            "marginMode": "CROSS", "positionMode": "HEDGE",
+            "fee": "0", "funding": "0", "realizedPNL": "0",
+            "margin": "0", "unrealizedPNL": repr(unreal),
+            "liqPrice": "0", "marginRate": "0",
+            "ctime": "0", "mtime": "0", "subAccountId": "0"}
 
 
 class EditCliCase(unittest.TestCase):
@@ -411,8 +427,7 @@ class TestInTradeStopVsCurrent(EditCliCase):
             direction="short", status="in_trade", position_id="pos-1",
             order_id="ord-1", entry_price=47011.4, target=43250,
             exit={"price": 50900, "timeframe": "1d"})
-        row = position(mark="44338")
-        row["side"] = "SELL"
+        row = position(mark="44338", side="SELL", entry="47011.4")
         self.broker.positions_list = [row]
         self.broker.tpsl_rows = [tp_row(43250)]
         return s
@@ -460,6 +475,44 @@ class TestInTradeStopVsCurrent(EditCliCase):
                 code, out = self.edit([("stop", stop)])
                 self.assertEqual(code, 1, out)
                 self.assertIn("below current price", out["reason"])
+                self.assertEqual(self.bytes(), before)
+
+    def test_live_shape_row_profit_lock_accepted(self):
+        # Verbatim live payload values (Dec 15, 2026): no markPrice
+        # field; derived mark = 47011.4 - 55.14288/0.0208 = 44360.3.
+        s = self.short_in_profit()
+        row = {"positionId": "pos-1", "symbol": "BTCUSDT",
+               "marginCoin": "USDT", "qty": "0.0208",
+               "entryValue": "977.83712", "side": "SELL",
+               "marginMode": "CROSS", "positionMode": "HEDGE",
+               "leverage": 50, "fee": "0", "funding": "0",
+               "realizedPNL": "0", "margin": "19.5567424",
+               "unrealizedPNL": "55.14288", "liqPrice": "0",
+               "avgOpenPrice": "47011.4", "marginRate": "0",
+               "ctime": "0", "mtime": "0", "subAccountId": "0"}
+        self.assertNotIn("markPrice", row)
+        self.broker.positions_list = [row]
+        self.write(s)
+        code, out = self.edit([("stop", 46750)])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.read()["stop"], 46750)
+
+    def test_unusable_position_row_refuses_no_fallback(self):
+        # Derived mark guards: any unusable input refuses loudly
+        # rather than comparing against entry.
+        for mutate in (
+                lambda r: r.update(unrealizedPNL="n/a"),
+                lambda r: r.update(qty="0"),
+                lambda r: r.pop("avgOpenPrice"),
+                lambda r: r.pop("unrealizedPNL")):
+            with self.subTest(mutate=mutate):
+                s = self.short_in_profit()
+                mutate(self.broker.positions_list[0])
+                before = self.write(s)
+                code, out = self.edit([("stop", 46750)])
+                self.assertEqual(code, 1, out)
+                self.assertIn("current price unavailable",
+                              out["reason"])
                 self.assertEqual(self.bytes(), before)
 
     def test_current_price_unavailable_refuses_no_fallback(self):
