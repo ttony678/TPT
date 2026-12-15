@@ -106,6 +106,34 @@ def _fragment(setup):
             for f in ("target", "stop") if f in setup}
 
 
+def _position_current_price(ctx, setup):
+    """Mark price of the setup's open position from the venue, or
+    None when it cannot be read (fetch failure, position not
+    found, no usable price). The caller passes None through and
+    validation refuses loudly; never an entry-price fallback."""
+    try:
+        broker = ctx.broker_for(setup)
+        rows = broker.positions(setup.get("symbol"), ctx=ctx)
+    except Exception:
+        return None
+    pid = setup.get("position_id")
+    for row in rows or []:
+        row_pid = getattr(row, "position_id", None)
+        if row_pid is None and isinstance(row, dict):
+            row_pid = row.get("positionId")
+        if pid is not None and str(row_pid) != str(pid):
+            continue
+        price = getattr(row, "current_price", None)
+        if price is None and isinstance(row, dict):
+            price = row.get("markPrice", row.get("mktPrice"))
+        try:
+            price = float(price)
+        except (TypeError, ValueError):
+            return None
+        return price if price > 0 else None
+    return None
+
+
 def edit_setup(path, sets, unsets, now=None, dry_run=False,
                venue_mock=None, brokers=None, lock_dir=None,
                lock_timeout=None, images=None):
@@ -260,10 +288,22 @@ def _edit_setup_locked(path, sets, unsets, images, now, dry_run,
                 "copied: " + "; ".join(
                     "%s: %s" % (e["field"], e["error"])
                     for e in image_errors), ctx)
+    # In-trade stop edits validate against the current price, not
+    # entry (Dec 15, 2026: a profit-locking stop sits between the
+    # two). Fetch the position's mark price from the venue; any
+    # failure leaves current_price None and apply_edits refuses
+    # loudly, never falling back to entry. Dry-run makes no venue
+    # calls, so an in-trade stop preview refuses the same way.
+    current_price = None
+    stop_set = [v for p, v in sets if p.split(".")[0] == "stop"]
+    if stop_set and stop_set[0] is not None and not dry_run and (
+            setup.get("status") == "in_trade"
+            or edit_ops._partially_filled(setup)):
+        current_price = _position_current_price(ctx, setup)
     try:
         if sets or unsets or not planned_images:
             new_setup, changes = edit_ops.apply_edits(
-                setup, sets, unsets)
+                setup, sets, unsets, current_price=current_price)
         else:
             # Image-only attach: no field edits to validate. Any
             # status accepts it (documentation, not trading terms);
