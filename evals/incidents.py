@@ -201,4 +201,44 @@ INCIDENTS = [
         "tests": ["execution/tests/test_broker.py",
                   "execution/tests/test_edit_cli.py"],
     },
+    {
+        "id": "tp-trigger-mark-price-wick-miss",
+        "date": "2026-12-15",
+        "fix": "Dec 15, 2026 TP-last/SL-mark default",
+        "description": "TP triggered on MARK_PRICE: the Dec 12, 2026 "
+                       "XRP long TP 0.794 never filled when last "
+                       "price wicked to 0.7946 because mark never "
+                       "reached it. Tony decided Dec 15, 2026: TP "
+                       "LAST_PRICE (fills when the chart touches), "
+                       "SL stays MARK_PRICE (wick protection); "
+                       "reconcile treats stale trigger types as "
+                       "drift so same-value edits converge resting "
+                       "pairs.",
+        "revert": [(
+            "lib/broker.py",
+            'TP_STOP_TYPE = "LAST_PRICE"',
+            'TP_STOP_TYPE = "MARK_PRICE"',
+        )],
+        "tests": ["execution/tests/test_broker.py",
+                  "execution/tests/test_batch_f.py"],
+    },
+    {
+        "id": "line-limit-price-precision",
+        "date": "2026-12-15",
+        "fix": "Dec 15, 2026 quotePrecision rounding",
+        "description": "Checker rounded computed line-limit prices "
+                       "to a universal 4 decimals; LTCUSDT "
+                       "quotePrecision is 2, so 41.4198 was "
+                       "rejected by the venue (code 10002) Dec 15, "
+                       "2026. Computed prices now round nearest "
+                       "to the symbol quotePrecision from "
+                       "trading_pairs, cached, fail loud when "
+                       "unreadable.",
+        "revert": [(
+            "bitunix/check_setup.py",
+            "            precision)",
+            "            4)",
+        )],
+        "tests": ["execution/tests/test_line_limit.py"],
+    },
 ]

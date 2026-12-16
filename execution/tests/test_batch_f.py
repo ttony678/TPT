@@ -79,11 +79,13 @@ class TpslBroker(FakeBroker):
         if target is not None:
             self.tpsl_rows.append(
                 {"id": "tp-new", "positionId": setup["position_id"],
-                 "tpPrice": str(target), "tpQty": str(qty)})
+                 "tpPrice": str(target), "tpQty": str(qty),
+                     "tpStopType": "LAST_PRICE"})
         if stop is not None:
             self.tpsl_rows.append(
                 {"id": "sl-new", "positionId": setup["position_id"],
-                 "slPrice": str(stop), "slQty": str(qty)})
+                 "slPrice": str(stop), "slQty": str(qty),
+                     "slStopType": "MARK_PRICE"})
         return "tpsl-1"
 
 
@@ -121,6 +123,33 @@ class Item18EditTests(unittest.TestCase):
         self.assertEqual(fake.placed_tpsl, [(50000, None, "0.02")])
         self.assertEqual(fake.tpsl_rows[0]["tpQty"], "0.02")
 
+    def test_stale_tp_trigger_type_is_drift_and_replaces(self):
+        # Dec 15, 2026 TP-last/SL-mark: right level, stale MARK_PRICE
+        # TP type is NOT aligned; a same-value reconcile re-places.
+        rows = [{"id": "tp-1", "positionId": "pos-1",
+                 "tpPrice": "50000", "tpQty": "0.02",
+                 "tpStopType": "MARK_PRICE"},
+                {"id": "sl-1", "positionId": "pos-1",
+                 "slPrice": "46000", "slQty": "0.02",
+                 "slStopType": "MARK_PRICE"}]
+        result, fake = self.reconcile(rows, 50000, 46000)
+        self.assertEqual(result, "aligned")
+        self.assertEqual(fake.placed_tpsl, [(50000, 46000, "0.02")])
+        types = {r.get("tpStopType") or r.get("slStopType")
+                 for r in fake.tpsl_rows}
+        self.assertEqual(types, {"LAST_PRICE", "MARK_PRICE"})
+
+    def test_current_trigger_types_are_aligned_no_replace(self):
+        rows = [{"id": "tp-1", "positionId": "pos-1",
+                 "tpPrice": "50000", "tpQty": "0.02",
+                 "tpStopType": "LAST_PRICE"},
+                {"id": "sl-1", "positionId": "pos-1",
+                 "slPrice": "46000", "slQty": "0.02",
+                 "slStopType": "MARK_PRICE"}]
+        result, fake = self.reconcile(rows, 50000, 46000)
+        self.assertEqual(result, "aligned")
+        self.assertEqual(fake.placed_tpsl, [])
+
     def test_place_tpsl_payloads(self):
         # First unit coverage of place_tpsl (live payload still
         # unverified): exact field set per leg combination.
@@ -145,10 +174,11 @@ class Item18EditTests(unittest.TestCase):
             self.assertEqual(data["positionId"], "pos-1")
             if target is not None:
                 self.assertEqual(data["tpPrice"], str(target))
-                self.assertEqual(data["tpStopType"], "MARK_PRICE")
+                self.assertEqual(data["tpStopType"], "LAST_PRICE")
                 self.assertEqual(data["tpQty"], "0.02")
             if stop is not None:
                 self.assertEqual(data["slPrice"], str(stop))
+                self.assertEqual(data["slStopType"], "MARK_PRICE")
                 self.assertEqual(data["slQty"], "0.02")
         # Dry-run sends nothing.
         signer = RecordingSigner()

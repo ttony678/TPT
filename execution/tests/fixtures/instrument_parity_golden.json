@@ -301,7 +301,7 @@
    "exit_hit": false,
    "exit_price": 87000.0,
    "exit_timeframe": "4h",
-   "line_limit_price": 87794.8245,
+   "line_limit_price": 87794.8,
    "missed_bars": [
     {
      "close": 90000,

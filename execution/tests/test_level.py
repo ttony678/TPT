@@ -205,16 +205,20 @@ class TestBitunixTriggerParity(unittest.TestCase):
         cfg = BITUNIX.validate(bitunix_setup(
             timeframe="4h", line_timeframe="4h",
             line_limit=line_cfg(slope=0.01)))
+        # No network: BTC quotePrecision is 1 (Dec 15, 2026).
+        cfg.instrument.feed = type("F", (), {
+            "quote_precision": staticmethod(lambda s: 1)})
         bars = [{"open_utc": utc(2026, 12, 9, 12 - 4 * i),
                  "open": 48000.0, "high": 48010.0, "low": 47990.0,
                  "close": 48000.0} for i in range(3)]
         out, _ctx = BITUNIX.evaluate_entry(
             cfg, bars, 48000.0, utc(2026, 12, 9, 18, 1))
         # Forming 4h bar opens 16:00 UTC, three 4h bars after the
-        # 04:00 anchor: 47000 * exp(0.03), rounded to 4 decimals.
+        # 04:00 anchor: 47000 * exp(0.03), rounded nearest to BTC
+        # quotePrecision (1 decimal, Dec 15, 2026).
         self.assertEqual(out["line_limit_price"],
-                         round(47000.0 * math.exp(0.03), 4))
-        self.assertEqual(out["line_limit_price"], 48431.3631)
+                         round(47000.0 * math.exp(0.03), 1))
+        self.assertEqual(out["line_limit_price"], 48431.4)
 
 
 class TestBitunixExitParity(unittest.TestCase):

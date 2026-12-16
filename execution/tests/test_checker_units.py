@@ -216,6 +216,9 @@ class TestEvaluateEntry(unittest.TestCase):
         cfg = BITUNIX.validate(base_setup(
             timeframe="4h", line_timeframe="4h",
             line_limit=flat_line()))
+        # No network: BTC quotePrecision is 1 (Dec 15, 2026).
+        cfg.instrument.feed = type("F", (), {
+            "quote_precision": staticmethod(lambda s: 1)})
         bars = [{"open_utc": utc(2026, 12, 9, 12 - 4 * i),
                  "open": 48000.0, "high": 48010.0, "low": 47990.0,
                  "close": 48000.0} for i in range(3)]

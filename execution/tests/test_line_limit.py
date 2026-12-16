@@ -128,6 +128,10 @@ def std_patches():
         "fetch_bars": lambda s, tf, src="spot", limit=10, end_time_s=None:
             bitunix_bars(timeframe=tf),
         "last_price_for_source": lambda s, src: 48050.0,
+        # Venue quotePrecision (Dec 15, 2026): BTC 1, LTC 2, XRP 4;
+        # sub-cent SHIB faked at 8. Never the network in tests.
+        "quote_precision": lambda s: {"BTCUSDT": 1, "LTCUSDT": 2,
+                                      "XRPUSDT": 4}.get(s, 8),
         "_utcnow": lambda: utc(2026, 12, 9, 18, 1),
     }
 
@@ -199,7 +203,7 @@ class TestCheckerLineLimit(unittest.TestCase):
         out = run_checker(setup, std_patches())
         self.assertEqual(out["status"], "no_trigger")
         self.assertEqual(out.get("line_limit_price"),
-                         round(47000.0 * math.exp(0.003), 4))
+                         round(47000.0 * math.exp(0.003), 1))
 
     def test_line_limit_price_stable_within_bar(self):
         # Two evaluations at different instants inside the same 4h bar
@@ -215,7 +219,7 @@ class TestCheckerLineLimit(unittest.TestCase):
         self.assertEqual(out_a.get("line_limit_price"),
                          out_b.get("line_limit_price"))
         self.assertEqual(out_a.get("line_limit_price"),
-                         round(47000.0 * math.exp(0.003), 4))
+                         round(47000.0 * math.exp(0.003), 1))
 
     def test_line_limit_price_steps_on_bar_roll(self):
         # The next 4h bar reports a DIFFERENT line_limit_price.
@@ -230,7 +234,7 @@ class TestCheckerLineLimit(unittest.TestCase):
         self.assertNotEqual(out_a.get("line_limit_price"),
                             out_b.get("line_limit_price"))
         self.assertEqual(out_b.get("line_limit_price"),
-                         round(47000.0 * math.exp(0.004), 4))
+                         round(47000.0 * math.exp(0.004), 1))
 
     def test_exit_still_evaluated(self):
         # Exit price 46000 on 1d; bars close at 45500 (below it for a
@@ -283,8 +287,10 @@ class TestCheckerLineLimit(unittest.TestCase):
 
 
 class TestMagnitudeAwareRounding(unittest.TestCase):
-    """Audit item 8: line-limit price rounding must keep precision on
-    sub-cent coins without changing any price at/above $0.01."""
+    """Line-limit price rounding follows the venue quotePrecision
+    (Dec 15, 2026), which keeps sub-cent precision where the venue
+    allows it; round_price/price_decimals remain the display and
+    anchor-comparison rule (audit item 8)."""
 
     def subcent_setup(self, price):
         setup = line_limit_setup(symbol="SHIBUSDT",
@@ -344,6 +350,10 @@ class TestCheckerLineLimitAnchorCheck(unittest.TestCase):
             "fetch_bars": lambda s, tf, src="spot", limit=10,
             end_time_s=None: self.anchor_bars(),
             "last_price_for_source": lambda s, src: 48050.0,
+        # Venue quotePrecision (Dec 15, 2026): BTC 1, LTC 2, XRP 4;
+        # sub-cent SHIB faked at 8. Never the network in tests.
+        "quote_precision": lambda s: {"BTCUSDT": 1, "LTCUSDT": 2,
+                                      "XRPUSDT": 4}.get(s, 8),
         }
         out = run_checker(setup, patches, anchor_check=True)
         self.assertEqual(out["status"], "anchor_ok")
@@ -392,6 +402,10 @@ class TestCheckerLineLimitAnchorCheck(unittest.TestCase):
             "fetch_bars": lambda s, tf, src="spot", limit=10,
             end_time_s=None: self.anchor_bars(),
             "last_price_for_source": lambda s, src: 48050.0,
+        # Venue quotePrecision (Dec 15, 2026): BTC 1, LTC 2, XRP 4;
+        # sub-cent SHIB faked at 8. Never the network in tests.
+        "quote_precision": lambda s: {"BTCUSDT": 1, "LTCUSDT": 2,
+                                      "XRPUSDT": 4}.get(s, 8),
         }
         out = run_checker(setup, patches, anchor_check=True)
         self.assertEqual(out["status"], "anchor_refused")
@@ -1087,6 +1101,41 @@ class LineLimitReplaceTest(unittest.TestCase):
         self.assertEqual(len(ctx.error_items), 0)
         self.assertEqual(len(ctx.skipped), 1)
         self.assertIn("Entry failed:", ctx.skipped[0]["reason"])
+
+
+class TestQuotePrecisionRounding(unittest.TestCase):
+    """Dec 15, 2026: computed line-limit prices round nearest to the
+    symbol's venue quotePrecision; unreadable precision fails loud."""
+
+    def ltc_setup(self, price=41.4198):
+        setup = line_limit_setup(symbol="LTCUSDT",
+                                 chart_feed="BITUNIX:LTCUSDT",
+                                 target=50, exit={"price": 36,
+                                                  "timeframe": "1d"})
+        for anchor in ("anchor1", "anchor2"):
+            setup["line_limit"][anchor]["price"] = price
+        return setup
+
+    def test_ltc_line_price_rounds_to_two_decimals(self):
+        # Live case: 41.4198 sent at 4 decimals, venue rejected it
+        # (code 10002); LTC quotePrecision is 2.
+        out = run_checker(self.ltc_setup(), std_patches())
+        self.assertEqual(out.get("line_limit_price"), 41.42)
+
+    def test_nearest_rounding_both_directions(self):
+        out = run_checker(self.ltc_setup(41.4149), std_patches())
+        self.assertEqual(out.get("line_limit_price"), 41.41)
+        out = run_checker(self.ltc_setup(41.4151), std_patches())
+        self.assertEqual(out.get("line_limit_price"), 41.42)
+
+    def test_unreadable_precision_fails_loud(self):
+        patches = std_patches()
+        def boom(symbol):
+            raise RuntimeError("trading_pairs: no quotePrecision")
+        patches["quote_precision"] = boom
+        out = run_checker_error(self.ltc_setup(), patches)
+        self.assertEqual(out["status"], "error")
+        self.assertIn("quotePrecision", str(out))
 
 
 if __name__ == "__main__":

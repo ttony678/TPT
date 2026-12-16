@@ -234,6 +234,12 @@ def perp_last_price(symbol):
     return instrument.perp_last_price(symbol, get=_get)
 
 
+def quote_precision(symbol):
+    """Venue price decimals for `symbol` (trading_pairs, cached in
+    the instrument module). Raises when unreadable."""
+    return instrument.quote_precision(symbol, get=_get)
+
+
 def _get(url):
     """Late-bound `get` (resolved at call time, so a test that patches
     this module's `get` is honored by the instrument's fetches)."""
@@ -259,6 +265,10 @@ class _CheckerFeed:
     @staticmethod
     def perp_last_price(symbol):
         return perp_last_price(symbol)
+
+    @staticmethod
+    def quote_precision(symbol):
+        return quote_precision(symbol)
 
 
 _FEED = _CheckerFeed
@@ -839,16 +849,29 @@ def evaluate_entry(config, bars, now_price, now):
         # not at the instant "now". The value is stable while a bar is
         # forming and steps only when a new bar opens, so the monitor
         # adjusts the limit at most once per line-timeframe bar (4h =
-        # every 8 polls). Rounded magnitude-aware (audit item 8): 4
-        # decimals at/above $0.01 exactly as before, more below it so
-        # a sub-cent line value keeps precision instead of collapsing
-        # to 0.0. This is an order price, not a display value.
+        # every 8 polls). Rounded NEAREST to the symbol's venue
+        # quotePrecision (Dec 15, 2026): a universal 4 decimals sent
+        # 41.4198 for LTC (quotePrecision 2) and the venue rejected
+        # it, code 10002. Nearest keeps the limit within half a tick
+        # of the line either direction. Precision unreadable raises
+        # (checker error, fail loud) rather than guessing. This is an
+        # order price, not a display value. User-stated plain limit /
+        # TP / SL prices are Tony's exact levels and are NOT rounded
+        # here; only computed (line-derived) prices are.
         bar_open = current_bar_open(now, config.line_tf)
         line_level = level_lib.TrendLineLevel.timestamp(
             config.line_limit, config.line_tf_secs)
-        ll_price = instrument.round_price(
+        try:
+            precision = config.instrument.quote_precision()
+        except Exception as e:
+            raise CheckerError(
+                "cannot read quotePrecision for %s (%s); refusing "
+                "to guess line-limit price precision"
+                % (config.symbol, e), config.setup_id)
+        ll_price = round(
             line_level.current_value({"open_utc": bar_open},
-                                     chronological_bars), 4)
+                                     chronological_bars),
+            precision)
         out = base_output(config, "no_trigger", last_closed_start, close,
                           now_price, bars)
         out["note"] = "line-limit entry; no trigger to evaluate"

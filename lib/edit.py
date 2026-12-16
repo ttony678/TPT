@@ -41,6 +41,7 @@ import copy
 import datetime as dt
 import math
 
+import broker as broker_lib  # TP/SL trigger-type constants
 import checker as checker_runner  # lib/checker.py (aliased: `checker` is a path)
 import instrument  # lib/instrument.py (bar grids for watermark seeding)
 import placement  # lib/placement.py (move_limit / replace_limit / fill)
@@ -740,6 +741,12 @@ def _levels_match(current, desired):
         if cur is None or want is None:
             if cur is not want:
                 return False
+        elif isinstance(cur, str) or isinstance(want, str):
+            # Trigger types (tpStopType/slStopType): exact match. A
+            # stale type is drift even at the right level (Dec 15,
+            # 2026 TP-last/SL-mark), so a same-value edit re-places.
+            if cur != want:
+                return False
         elif not math.isclose(cur, want, rel_tol=1e-9, abs_tol=0.0):
             return False
     return True
@@ -766,10 +773,10 @@ def _resting_tpsl(brk, setup):
             unattributed.append(row)
         elif str(row_pid) == str(pid):
             mine.append(row)
-    tps = [(r["tpPrice"], r.get("tpQty")) for r in mine
-           if r.get("tpPrice") is not None]
-    sls = [(r["slPrice"], r.get("slQty")) for r in mine
-           if r.get("slPrice") is not None]
+    tps = [(r["tpPrice"], r.get("tpQty"), r.get("tpStopType"))
+           for r in mine if r.get("tpPrice") is not None]
+    sls = [(r["slPrice"], r.get("slQty"), r.get("slStopType"))
+           for r in mine if r.get("slPrice") is not None]
     if len(tps) > 1 or len(sls) > 1:
         raise SetupError(
             "multiple resting TP/SL orders for position %s; ambiguous "
@@ -784,7 +791,9 @@ def _resting_tpsl(brk, setup):
                    float(tps[0][1]) if tps and tps[0][1] is not None
                    else None,
                    float(sls[0][1]) if sls and sls[0][1] is not None
-                   else None)
+                   else None,
+                   tps[0][2] if tps else None,
+                   sls[0][2] if sls else None)
     except (TypeError, ValueError) as e:
         raise SetupError("resting TP/SL price/qty unreadable: %s "
                          "(NEEDS AGENT)" % e)
@@ -822,7 +831,9 @@ def reconcile_tpsl(ctx, setup, target, stop):
         qty_f = None
     desired = (target, stop,
                qty_f if target is not None else None,
-               qty_f if stop is not None else None)
+               qty_f if stop is not None else None,
+               broker_lib.TP_STOP_TYPE if target is not None else None,
+               broker_lib.SL_STOP_TYPE if stop is not None else None)
     if _levels_match(current, desired):
         return "aligned"
     if ctx.dry_run:

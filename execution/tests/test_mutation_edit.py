@@ -52,9 +52,11 @@ def position(qty="0.02", avg="97"):
 
 def tpsl_rows(tp=110.0, sl=95.0, qty="0.02"):
     return [{"id": "tp-1", "positionId": "pos-1",
-             "tpPrice": str(tp), "tpQty": qty},
+             "tpPrice": str(tp), "tpQty": qty,
+             "tpStopType": "LAST_PRICE"},
             {"id": "sl-1", "positionId": "pos-1",
-             "slPrice": str(sl), "slQty": qty}]
+             "slPrice": str(sl), "slQty": qty,
+             "slStopType": "MARK_PRICE"}]
 
 
 class RepairCase(unittest.TestCase):
