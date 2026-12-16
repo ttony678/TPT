@@ -36,6 +36,13 @@ import time
 import instrument as instrument_lib  # lib/instrument.py (conid resolver)
 
 
+# TP/SL trigger types (Tony, Dec 15, 2026): TP fills when the chart
+# (last price) touches the level; the stop stays on mark price for
+# wick protection. System default, no per-setup field in v1.
+TP_STOP_TYPE = "LAST_PRICE"
+SL_STOP_TYPE = "MARK_PRICE"
+
+
 class BrokerPausedError(RuntimeError):
     """Raised when an order would be placed on a paused venue (IBKR while
     the ignore-ibkr flag is set). The monitor skips paused IBKR flows
@@ -553,12 +560,12 @@ class BitunixBroker(Broker):
     def _attach_tpsl(self, setup, data):
         if setup.get("target") is not None:
             data["tpPrice"] = str(setup["target"])
-            data["tpStopType"] = "MARK_PRICE"
+            data["tpStopType"] = TP_STOP_TYPE
             data["tpOrderType"] = "MARKET"
         stop = self.ops.stop_of(setup)
         if stop is not None:
             data["slPrice"] = str(stop)
-            data["slStopType"] = "MARK_PRICE"
+            data["slStopType"] = SL_STOP_TYPE
             data["slOrderType"] = "MARKET"
         return stop
 
@@ -701,12 +708,12 @@ class BitunixBroker(Broker):
                 "positionId": str(setup["position_id"])}
         if target is not None:
             data["tpPrice"] = str(target)
-            data["tpStopType"] = "MARK_PRICE"
+            data["tpStopType"] = TP_STOP_TYPE
             data["tpOrderType"] = "MARKET"
             data["tpQty"] = str(qty)
         if stop is not None:
             data["slPrice"] = str(stop)
-            data["slStopType"] = "MARK_PRICE"
+            data["slStopType"] = SL_STOP_TYPE
             data["slOrderType"] = "MARKET"
             data["slQty"] = str(qty)
         desc = ("place TP/SL: %s position %s, TP %s, stop %s, qty %s"

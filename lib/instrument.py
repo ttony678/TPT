@@ -206,6 +206,37 @@ def perp_bars(symbol, timeframe, limit=10, end_time_s=None,
     return bars
 
 
+_QUOTE_PRECISION_CACHE = {}
+
+
+def quote_precision(symbol, get=http_get_json):
+    """The symbol's quotePrecision (price decimals) from Bitunix
+    trading_pairs, cached per process. Fail loud: an unreadable or
+    missing precision raises, never a guessed default (Dec 15, 2026:
+    a universal 4-decimal line-limit price, 41.4198, was rejected by
+    the venue because LTCUSDT quotePrecision is 2; BTCUSDT is 1,
+    XRPUSDT is 4)."""
+    if symbol in _QUOTE_PRECISION_CACHE:
+        return _QUOTE_PRECISION_CACHE[symbol]
+    d = get("%s/api/v1/futures/market/trading_pairs?symbols=%s"
+            % (FAPI_HOST, symbol))
+    if str(d.get("code")) != "0":
+        raise RuntimeError("trading_pairs error: %s"
+                           % json.dumps(d)[:300])
+    for row in d.get("data") or []:
+        if isinstance(row, dict) and row.get("symbol") == symbol:
+            try:
+                precision = int(row["quotePrecision"])
+            except (KeyError, TypeError, ValueError):
+                break
+            if precision < 0:
+                break
+            _QUOTE_PRECISION_CACHE[symbol] = precision
+            return precision
+    raise RuntimeError("trading_pairs: no quotePrecision for %s"
+                       % symbol)
+
+
 def perp_last_price(symbol, get=http_get_json):
     """Last perp price from the fapi tickers endpoint (returns ALL
     symbols; filtered locally)."""
@@ -234,6 +265,7 @@ class _DefaultCryptoFeed:
     perp_bars = staticmethod(perp_bars)
     spot_last_price = staticmethod(spot_last_price)
     perp_last_price = staticmethod(perp_last_price)
+    quote_precision = staticmethod(quote_precision)
 
 
 # --- IBKR gateway market data (CME futures) --------------------------------
@@ -671,10 +703,21 @@ class CryptoInstrument(Instrument):
         """The symbol itself (no lookup)."""
         return self.symbol
 
+    def quote_precision(self):
+        """Venue price decimals for this symbol (trading_pairs,
+        cached). Raises when unreadable; callers rounding a computed
+        order price must fail loud rather than guess."""
+        fn = getattr(self.feed, "quote_precision", None)
+        if fn is None:
+            raise InstrumentError(
+                "no quote_precision source for %s; refusing to guess "
+                "price precision" % self.symbol)
+        return fn(self.symbol)
+
     def tick_size(self):
-        # Nominal tick at/above $0.01 (the line-limit price rounds to
-        # 4 decimals there; below $0.01 rounding is magnitude-aware,
-        # see price_decimals).
+        # Nominal only; the real tick is 10^-quote_precision per
+        # symbol (BTC 0.1, LTC 0.01, XRP 0.0001). Kept for display
+        # callers; order prices round via quote_precision.
         return 0.0001
 
 

@@ -132,7 +132,7 @@ class BitunixBrokerTest(unittest.TestCase):
         self.assertEqual(data, {
             "symbol": "BTCUSDT", "side": "BUY", "tradeSide": "OPEN",
             "orderType": "MARKET", "qty": "0.02",
-            "tpPrice": "50000", "tpStopType": "MARK_PRICE",
+            "tpPrice": "50000", "tpStopType": "LAST_PRICE",
             "tpOrderType": "MARKET", "slPrice": "46000",
             "slStopType": "MARK_PRICE", "slOrderType": "MARKET"})
 
@@ -186,7 +186,7 @@ class BitunixBrokerTest(unittest.TestCase):
         pending = [
             {"id": "9141740667549212007", "positionId": "9141740667549212007",
              "symbol": "XRPUSDT", "base": "XRP", "quote": "USDT",
-             "tpPrice": "0.767", "tpStopType": "MARK_PRICE",
+             "tpPrice": "0.767", "tpStopType": "LAST_PRICE",
              "tpOrderType": "MARKET", "tpQty": "64"},
             {"id": "sl1", "positionId": "p2", "symbol": "XRPUSDT",
              "base": "XRP", "quote": "USDT", "slPrice": "0.79",

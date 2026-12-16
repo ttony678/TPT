@@ -122,6 +122,8 @@ def run_bitunix(setup, bars, now, anchor=False):
     fb, lp = crypto_feed(bars, 90123.5)
     patches = {"spot_bars": fb, "perp_bars": fb,
                "spot_last_price": lp, "perp_last_price": lp,
+               # BTC quotePrecision 1 (Dec 15, 2026); no network.
+               "quote_precision": lambda s: 1,
                "_utcnow": lambda: now}
     if anchor:
         return run_checker(BITUNIX, setup, patches, anchor_check=True,

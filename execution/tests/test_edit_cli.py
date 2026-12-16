@@ -70,11 +70,13 @@ class StatefulBroker(FakeBroker):
             if target is not None:
                 self.tpsl_rows.append(
                     {"id": "tp-new", "positionId": setup["position_id"],
-                     "tpPrice": str(target), "tpQty": str(qty)})
+                     "tpPrice": str(target), "tpQty": str(qty),
+                     "tpStopType": "LAST_PRICE"})
             if stop is not None:
                 self.tpsl_rows.append(
                     {"id": "sl-new", "positionId": setup["position_id"],
-                     "slPrice": str(stop), "slQty": str(qty)})
+                     "slPrice": str(stop), "slQty": str(qty),
+                     "slStopType": "MARK_PRICE"})
         return "tpsl-1"
 
     def place_limit(self, ctx, setup, price=None, qty=None,
@@ -87,12 +89,12 @@ class StatefulBroker(FakeBroker):
 
 def tp_row(price, pid="pos-1", rid="tp-1"):
     return {"id": rid, "positionId": pid, "tpPrice": str(price),
-            "tpQty": "0.02"}
+            "tpQty": "0.02", "tpStopType": "LAST_PRICE"}
 
 
 def sl_row(price, pid="pos-1", rid="sl-1"):
     return {"id": rid, "positionId": pid, "slPrice": str(price),
-            "slQty": "0.02"}
+            "slQty": "0.02", "slStopType": "MARK_PRICE"}
 
 
 def position(pid="pos-1", qty="0.02", mark="105", side="BUY",
@@ -440,7 +442,8 @@ class TestInTradeStopVsCurrent(EditCliCase):
         self.assertIn(("place_tpsl", 43250, 46750, "0.02"),
                       self.broker.calls)
         self.assertIn({"id": "sl-new", "positionId": "pos-1",
-                       "slPrice": "46750.0", "slQty": "0.02"},
+                       "slPrice": "46750.0", "slQty": "0.02",
+                       "slStopType": "MARK_PRICE"},
                       self.broker.tpsl_rows)
 
     def test_short_stop_at_or_below_current_refused(self):

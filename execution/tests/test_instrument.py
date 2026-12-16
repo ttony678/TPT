@@ -473,5 +473,48 @@ class TestMonitorUsesInstrument(unittest.TestCase):
                                         "status": "watching"}, "/tmp/x.json")
         self.assertEqual(str(cm.exception), "unrecognized venue: 'kraken'")
 
+class TestQuotePrecision(unittest.TestCase):
+    """Dec 15, 2026: quotePrecision from trading_pairs, cached,
+    fail loud when unreadable (never a guessed 4)."""
+
+    def setUp(self):
+        instrument._QUOTE_PRECISION_CACHE.clear()
+
+    def tearDown(self):
+        instrument._QUOTE_PRECISION_CACHE.clear()
+
+    def test_parses_and_caches(self):
+        calls = []
+        def get(url):
+            calls.append(url)
+            return {"code": 0, "data": [
+                {"symbol": "LTCUSDT", "quotePrecision": 2},
+                {"symbol": "BTCUSDT", "quotePrecision": 1}]}
+        self.assertEqual(
+            instrument.quote_precision("LTCUSDT", get=get), 2)
+        self.assertEqual(
+            instrument.quote_precision("LTCUSDT", get=get), 2)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("trading_pairs", calls[0])
+
+    def test_missing_symbol_raises(self):
+        with self.assertRaises(RuntimeError):
+            instrument.quote_precision(
+                "LTCUSDT", get=lambda url: {"code": 0, "data": []})
+
+    def test_missing_field_raises(self):
+        with self.assertRaises(RuntimeError):
+            instrument.quote_precision(
+                "LTCUSDT",
+                get=lambda url: {"code": 0, "data": [
+                    {"symbol": "LTCUSDT"}]})
+
+    def test_error_code_raises(self):
+        with self.assertRaises(RuntimeError):
+            instrument.quote_precision(
+                "LTCUSDT",
+                get=lambda url: {"code": 10002, "data": []})
+
+
 if __name__ == "__main__":
     unittest.main()
