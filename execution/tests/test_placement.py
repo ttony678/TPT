@@ -1230,5 +1230,94 @@ class BatchAExpireFillTests(unittest.TestCase):
         self.assertIn("filled 6.0 of 10", ctx.errors[0]["detail"])
 
 
+class BracketGuardTests(unittest.TestCase):
+    """Dec 16, 2026 abstraction audit: bracket-leg hazards refuse
+    in the placement layer before anything is cancelled."""
+
+    def ibkr_limit(self, **kw):
+        base = dict(venue="ibkr", symbol="MES", limit_price=7180.0,
+                    target=7400.0, stop=7000.0, size=2,
+                    order_id="e-1", tp_order_id="tp-1",
+                    stop_order_id="sl-1")
+        base.update(kw)
+        return ter.limit_setup(**base)
+
+    def test_move_limit_bracket_legs_refused_no_cancel(self):
+        s = self.ibkr_limit()
+        fb = FakeBroker("ibkr", order_details={
+            "e-1": {"status": "Submitted", "filled": "0"}})
+        ctx = ctx_with(fb, setup=s)
+        with self.assertRaises(store.SetupError) as cm:
+            placement.move_limit(ctx, s, 7190.0, label="limit",
+                                 stored_price_field=None)
+        self.assertIn("orphan", str(cm.exception))
+        self.assertNotIn("cancel_order", fb.names())
+        self.assertNotIn("place_limit", fb.names())
+        self.assertEqual(s["order_id"], "e-1")
+
+    def test_move_limit_bracket_partial_refused_no_cancel(self):
+        # No declared legs, but a known partial: the remainder
+        # re-place would be refused after the cancel.
+        s = self.ibkr_limit(target=None, stop="none",
+                            tp_order_id=None, stop_order_id=None,
+                            filled_qty=1.0)
+        s.pop("tp_order_id"); s.pop("stop_order_id")
+        fb = FakeBroker("ibkr", order_details={
+            "e-1": {"status": "Submitted", "filled": "1"}})
+        ctx = ctx_with(fb, setup=s)
+        with self.assertRaises(store.SetupError) as cm:
+            placement.move_limit(ctx, s, 7190.0, label="limit",
+                                 stored_price_field=None)
+        self.assertIn("partial", str(cm.exception))
+        self.assertNotIn("cancel_order", fb.names())
+
+    def test_expire_bracket_legs_refused_no_cancel(self):
+        s = self.ibkr_limit()
+        fb = FakeBroker("ibkr", order_details={
+            "e-1": {"status": "Submitted", "filled": "0"}})
+        ctx = ctx_with(fb, setup=s)
+        with self.assertRaises(store.SetupError) as cm:
+            position_mgr.expire(ctx, s)
+        self.assertIn("orphan", str(cm.exception))
+        self.assertNotIn("cancel_order", fb.names())
+
+    def test_expire_bracket_partial_refused_no_cancel(self):
+        s = self.ibkr_limit(filled_qty=1.0)
+        fb = FakeBroker("ibkr", order_details={
+            "e-1": {"status": "PartiallyFilled", "filled": "1",
+                    "quantity": "2"}})
+        ctx = ctx_with(fb, setup=s)
+        with self.assertRaises(store.SetupError) as cm:
+            position_mgr.expire(ctx, s)
+        self.assertIn("partial", str(cm.exception))
+        self.assertNotIn("cancel_order", fb.names())
+
+    def test_partial_close_bracket_refused_before_cancel_tpsl(self):
+        s = self.ibkr_limit(status="in_trade")
+        fb = FakeBroker("ibkr")
+        ctx = ctx_with(fb, setup=s)
+        with self.assertRaises(store.SetupError) as cm:
+            position_mgr._cancel_then_close(ctx, s, fb, None, 1)
+        self.assertIn("partial close", str(cm.exception))
+        self.assertNotIn("cancel_tpsl", fb.names())
+        self.assertNotIn("close_market", fb.names())
+
+    def test_full_close_bracket_passes_guard(self):
+        s = self.ibkr_limit(status="in_trade")
+        fb = FakeBroker("ibkr")
+        ctx = ctx_with(fb, setup=s)
+        oid = position_mgr._cancel_then_close(ctx, s, fb, None, 2)
+        self.assertEqual(oid, "fake-close")
+        self.assertIn("close_market", fb.names())
+
+    def test_bitunix_partial_close_unaffected(self):
+        s = ter.limit_setup(status="in_trade", size=0.02)
+        fb = FakeBroker()
+        ctx = ctx_with(fb, setup=s)
+        oid = position_mgr._cancel_then_close(
+            ctx, s, fb, "pos-1", 0.01)
+        self.assertEqual(oid, "fake-close")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

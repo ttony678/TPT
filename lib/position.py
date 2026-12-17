@@ -77,6 +77,10 @@ def _cancel_then_close(ctx, setup, brk, position_id, qty,
     the stripped levels named; the un-advanced exit watermark
     retries the close on the next evaluating run, and until
     then the position has no TP/SL (documented limitation)."""
+    # Partial-close guard (Dec 16 audit): a bracket-leg venue
+    # close ignores qty and closes full size. Refuse before
+    # cancelling TP/SL so protection stays in place.
+    placement.require_close_qty_safe(setup, qty)
     prefix = ("remainder already cancelled; "
               if remainder_cancelled else "")
     try:
@@ -797,6 +801,12 @@ def expire(ctx, setup):
             # partial (filled_qty_base) counts even when this order's
             # own fill is unreadable: known exposure never expires
             # silently.
+            # Bracket-leg guard (Dec 16 audit): expiring a partial
+            # bracket setup cancels the remainder and leaves
+            # full-size legs overshooting the partial. Refuse
+            # before cancelling anything; NEEDS AGENT decides.
+            placement.require_bracket_safe_cancel(
+                setup, "expire the resting limit", partial=True)
             placement.record_partial_fill(ctx, setup, detail)
             if placement.old_order_state(
                     ctx, setup, setup["order_id"]) == "live":
@@ -809,6 +819,11 @@ def expire(ctx, setup):
             report.collect_error(ctx, setup, reason)
             ctx.error(sid, "partial position on expiry", reason)
             return "watching"
+        # Bracket-leg guard (Dec 16 audit): cancelling only the
+        # entry orphans declared/recorded TP/stop legs. Refuse
+        # before the cancel; the order stays resting.
+        placement.require_bracket_safe_cancel(
+            setup, "expire the resting limit")
         brk.cancel_order(ctx, setup, setup["order_id"],
                          "max_wait expiry")
     # SKIP with Reason "Expired": the setup reached a terminal

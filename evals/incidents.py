@@ -131,17 +131,17 @@ INCIDENTS = [
     {
         "id": "above-1h-trigger-refusal",
         "date": "2026-12-12",
-        "fix": "Audit Batch G, PR #33 (20b2f26); ADR-0005",
+        "fix": "Audit Batch G, PR #33 (20b2f26); ADR-0005; enforcement moved to SUPPORTED_TIMEFRAMES Dec 16, 2026",
         "description": "Above-1h close triggers are Bitunix-only; "
                        "enforcement lived in the creation flow only, "
                        "so a hand-written IBKR 4h trigger could trade "
                        "on an unaligned grid. Refused at validation.",
         "revert": [(
             "lib/setup.py",
-            '    if setup.get("venue") != "bitunix" \\\n'
-            '            and isinstance(timeframe, str) \\',
-            '    if setup.get("venue") == "never" \\\n'
-            '            and isinstance(timeframe, str) \\',
+            '        if supported is not None \\\n'
+            '                and timeframe.lower() not in supported:',
+            '        if supported is not None \\\n'
+            '                and timeframe.lower() in ():',
         )],
         "tests": ["execution/tests/test_batch_g.py"],
     },

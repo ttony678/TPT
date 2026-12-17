@@ -3,15 +3,21 @@
 clientId (Dec 12, 2026 audit item 2).
 
 A venue-simulating fake signer stands in for Bitunix: it stores
-orders by clientId, rejects a duplicate clientId with error 30042,
-answers get_pending_orders / get_order_detail by clientId, and can
-lose a placement response after accepting the order. The real
-BitunixBroker and placement paths run against it. All exchange
-calls are faked; nothing leaves the process, no live state is
-touched. clientId acceptance and query-by-clientId (rows under
-data.orderList, data.total a string) are live-verified Dec 13,
-2026; duplicate rejection and detail-by-clientId are documented,
-not yet live-verified; divergence in production fails stop.
+orders by clientId, answers get_pending_orders / get_order_detail
+by clientId, and can lose a placement response after accepting
+the order. The real BitunixBroker and placement paths run
+against it. All exchange calls are faked; nothing leaves the
+process, no live state is touched. clientId acceptance and
+query-by-clientId (rows under data.orderList, data.total a
+string) are live-verified Dec 13, 2026. Duplicate clientId is
+NOT rejected: live Dec 13, 2026, re-placing the same clientId
+post-fill created a real second order, so this fake accepts
+duplicates the same way (resting-duplicate case untested live;
+the fake must not be more protective than the venue). The 30042
+duplicate_signal mode is a hypothetical defense-in-depth signal
+only, never venue behavior. Detail-by-clientId not-found shape
+is unverified; the fake raises an explicit not-found error
+without inventing a venue error code.
 
 Run: python3 execution/tests/test_batch_d.py
 """
@@ -47,7 +53,7 @@ class VenueSigner:
         self.next_id = 1000
         # Failure modes, armed by tests:
         self.lose_next_response = False   # accept, then timeout
-        self.duplicate_signal = False     # accept, then raise 30042
+        self.duplicate_signal = False     # hypothetical: accept, then signal 30042
         self.reject_code = None           # definitive venue rejection
         self.query_fails = False          # pending-orders query dies
 
@@ -90,9 +96,10 @@ class VenueSigner:
                     if r.get("clientId") == params["clientId"]:
                         row = r
             if row is None:
+                # Explicit not-found, no invented venue code: the
+                # live not-found shape is unverified (Dec 13).
                 raise RuntimeError(
-                    'bitunix error: {"code": 404, '
-                    '"msg": "order not found"}')
+                    'bitunix error: {"msg": "order not found"}')
             return {"code": 0, "data": dict(row)}
         if "cancel_orders" in path:
             for item in (data or {}).get("orderList") or []:
@@ -104,11 +111,9 @@ class VenueSigner:
             self.place_calls += 1
             data = data or {}
             cid = data.get("clientId")
-            if cid and any(r.get("clientId") == cid
-                           for r in self.orders.values()):
-                raise RuntimeError(
-                    'bitunix error: {"code": 30042, '
-                    '"msg": "Client ID duplicate"}')
+            # No duplicate-clientId rejection: the venue accepted
+            # a second order with the same clientId live Dec 13,
+            # 2026 (post-fill). Query-before-retry is the guard.
             if self.reject_code is not None:
                 raise RuntimeError(
                     'bitunix error: {"code": %d, "msg": "rejected"}'
@@ -416,6 +421,22 @@ class BrokerClientIdTests(unittest.TestCase):
             brk.order_by_client_id("BTCUSDT", "cid-2")["orderId"],
             filled["orderId"])
         self.assertIsNone(brk.order_by_client_id("BTCUSDT", "cid-9"))
+
+    def test_duplicate_client_id_accepted_second_order(self):
+        # Live Dec 13, 2026: same clientId re-placed post-fill
+        # created a real second order. The fake matches: no
+        # 30042 rejection, two orders carry the clientId.
+        signer = VenueSigner()
+        first = signer.add_order(client_id="cid-dup", status="FILLED")
+        brk = bitunix_broker(signer)
+        s = ter.limit_setup()
+        ctx = ctx_with(signer, s)
+        oid = brk.place_limit(ctx, s, price=47000.0,
+                              client_id="cid-dup")
+        self.assertNotEqual(oid, first["orderId"])
+        dups = [r for r in signer.orders.values()
+                if r.get("clientId") == "cid-dup"]
+        self.assertEqual(len(dups), 2)
 
     def test_venue_error_code_classification(self):
         import broker as broker_mod

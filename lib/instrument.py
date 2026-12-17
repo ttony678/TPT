@@ -25,8 +25,11 @@ Two concrete instruments:
   ET session end; 1w is not built; symbol resolves via
   resolve_front_month to (conid, multiplier); units paper.
 
-Stocks are NOT built: instrument_for raises a clear error for an IBKR
-symbol that is not a known CME future rather than mis-resolving it.
+Stocks are NOT built: dispatch is by instrument_class (legacy files
+without one infer the class from venue), and instrument_for refuses
+us_equity/us_option explicitly, mismatched venue+class pairs, and an
+IBKR symbol that is not a known CME future rather than mis-resolving
+any of them.
 
 Execution (signer, gateway orders, positions, TP/SL) is NOT here: that
 is the future Broker abstraction. A future pipeline of sequential entry
@@ -572,9 +575,19 @@ class Instrument:
     the checker path are classmethods on the class, so dispatch through
     instrument_for(setup) selects them by instrument, not venue."""
     venue = None
+    instrument_class = None
     VENUE_LABEL = None
     REALIZED_UNIT = None
     SUPPORTED_TIMEFRAMES = frozenset()
+    # Capability flags (Dec 16, 2026 abstraction hardening): shared
+    # code asks the instrument instead of comparing venue strings at
+    # the sites touched. hedge_mode: opposite-direction setups are
+    # separate positions (Bitunix). bracket_legs: TP/stop are
+    # separate child orders that cancelling the entry can orphan
+    # (IBKR). trigger_timeframes is SUPPORTED_TIMEFRAMES, the
+    # enforcement point for close-trigger refusal (ADR-0005).
+    HEDGE_MODE = False
+    BRACKET_LEGS = False
 
     def __init__(self, symbol, bar_source=None, feed=None):
         self.symbol = symbol
@@ -589,6 +602,22 @@ class Instrument:
     @classmethod
     def supported_timeframes(cls):
         return set(cls.SUPPORTED_TIMEFRAMES)
+
+    @classmethod
+    def trigger_timeframes(cls):
+        """Close-trigger timeframes this instrument supports. The
+        enforcement point for ADR-0005: validation and placement
+        refuse a line/price trigger outside this set. Line and
+        exit timeframes are decoupled and unrestricted here."""
+        return frozenset(cls.SUPPORTED_TIMEFRAMES)
+
+    @classmethod
+    def hedge_mode(cls):
+        return bool(cls.HEDGE_MODE)
+
+    @classmethod
+    def bracket_legs(cls):
+        return bool(cls.BRACKET_LEGS)
 
     @classmethod
     def realized_unit(cls):
@@ -621,6 +650,8 @@ class CryptoInstrument(Instrument):
     """Bitunix crypto: 24/7 on a fixed UTC grid, bars from spot (default)
     or perp, symbol direct, units USDT."""
     venue = "bitunix"
+    instrument_class = "crypto"
+    HEDGE_MODE = True
     VENUE_LABEL = "Bitunix"
     REALIZED_UNIT = "USDT"
     SUPPORTED_TIMEFRAMES = frozenset(INTERVALS)
@@ -726,6 +757,8 @@ class CMEInstrument(Instrument):
     ET, 1d close is the settlement, 1w not built, symbol resolves to
     (conid, multiplier), units paper."""
     venue = "ibkr"
+    instrument_class = "cme_futures"
+    BRACKET_LEGS = True
     VENUE_LABEL = "IBKR"
     REALIZED_UNIT = "paper"
     # Close triggers: 30m and 1h only (4h+ alignment unsolved; the setup
@@ -886,33 +919,96 @@ class CMEInstrument(Instrument):
         return self.spec["tick_size"]
 
 
-# The venue -> instrument-class registry instrument_for dispatches
-# through. Today each venue hosts exactly one class; when a venue hosts
-# a second (e.g. an IBKR stock beside CME futures), instrument_for
-# grows the symbol classification and this stops being one-to-one.
-# Private: instrument_for(setup) is the one public dispatch point, so
-# callers never select behavior by venue string.
-_INSTRUMENT_CLASSES = {
-    "bitunix": CryptoInstrument,
-    "ibkr": CMEInstrument,
+# Dispatch registries (Dec 16, 2026): instrument_class selects the
+# Instrument; venue is checked against the class, never the other
+# way round. A venue may host several classes (IBKR: cme_futures
+# built, us_equity/us_option named but refused until built), so
+# class -> venue is many-to-one while class -> Instrument is the
+# dispatch. Legacy setup files without instrument_class infer it
+# from venue (the only classes that existed when they were written).
+# Private: instrument_for(setup) is the one public dispatch point.
+_CLASS_INSTRUMENTS = {
+    "crypto": CryptoInstrument,
+    "cme_futures": CMEInstrument,
+}
+_CLASS_VENUES = {
+    "crypto": "bitunix",
+    "cme_futures": "ibkr",
+    "us_equity": "ibkr",
+    "us_option": "ibkr",
+}
+_VENUE_DEFAULT_CLASS = {
+    "bitunix": "crypto",
+    "ibkr": "cme_futures",
+}
+# Venue -> built Instrument class, for display labels only.
+_VENUE_INSTRUMENTS = {
+    cls.venue: cls for cls in _CLASS_INSTRUMENTS.values()
 }
 
 # Venues a setup may declare, for venue validation only (the monitor
 # and place.py refuse anything else before dispatch).
-KNOWN_VENUES = frozenset(_INSTRUMENT_CLASSES)
+KNOWN_VENUES = frozenset(_VENUE_DEFAULT_CLASS)
+
+
+def instrument_class_for(setup):
+    """The setup's instrument_class, validated against its venue.
+
+    Returns (class_name, Instrument subclass or None when the class
+    is named but not built). Raises InstrumentError for an unknown
+    venue, an unknown class, or a venue+class mismatch: a wrong
+    class selects the wrong bar grid, so it never falls through to
+    the venue's default. Absent class (legacy file) infers from
+    venue. Symbol is not checked here, so validation can ask about
+    capabilities (trigger timeframes) without constructing."""
+    venue = setup.get("venue")
+    if venue not in KNOWN_VENUES:
+        raise InstrumentError("unrecognized venue: %r" % (venue,))
+    class_name = setup.get("instrument_class")
+    if class_name is None:
+        class_name = _VENUE_DEFAULT_CLASS[venue]
+    elif class_name not in _CLASS_VENUES:
+        raise InstrumentError(
+            "unrecognized instrument_class: %r" % (class_name,))
+    elif _CLASS_VENUES[class_name] != venue:
+        raise InstrumentError(
+            "instrument_class %r does not trade on venue %r "
+            "(crypto is Bitunix; cme_futures/us_equity/us_option "
+            "are IBKR)" % (class_name, venue))
+    return class_name, _CLASS_INSTRUMENTS.get(class_name)
+
+
+def trigger_timeframes_for(setup):
+    """Supported close-trigger timeframes for a setup, from its
+    instrument's SUPPORTED_TIMEFRAMES (ADR-0005 enforcement point).
+    A named-but-unbuilt class (us_equity/us_option) keeps the
+    ADR-0005 ceiling (30m/1h) for validation wording; dispatch
+    still refuses it outright, so this never arms anything."""
+    _class_name, cls = instrument_class_for(setup)
+    if cls is None:
+        return frozenset(("30m", "1h"))
+    return cls.trigger_timeframes()
 
 
 def instrument_for(setup, feed=None):
-    """Resolve a setup dict to its Instrument, from setup['venue'],
-    setup['symbol'], and setup.get('bar_source'). The single dispatch
-    point for instrument behavior (bar grid, checker path, labels):
-    callers resolve through here, never by venue string. Raises
-    InstrumentError (a ValueError) for an unknown venue, an unsupported
-    bar_source, or an IBKR symbol that is not a CME future."""
-    cls = _INSTRUMENT_CLASSES.get(setup.get("venue"))
+    """Resolve a setup dict to its Instrument, dispatching on
+    instrument_class (inferred from venue only for legacy files
+    without one), then symbol and bar_source. The single dispatch
+    point for instrument behavior (bar grid, checker path, labels,
+    capabilities): callers resolve through here, never by venue
+    string. Raises InstrumentError (a ValueError) for an unknown
+    venue or class, a venue+class mismatch, a named-but-unbuilt
+    class (us_equity/us_option, whatever the symbol: MES declared
+    as equity refuses as equity, never dispatches to CME), an
+    unsupported bar_source, or an IBKR symbol that is not a CME
+    future."""
+    class_name, cls = instrument_class_for(setup)
     if cls is None:
         raise InstrumentError(
-            "unrecognized venue: %r" % (setup.get("venue"),))
+            "instrument_class %r is not built (no checker, grid, "
+            "or order flow); refusing rather than dispatching "
+            "symbol %r to another instrument"
+            % (class_name, setup.get("symbol")))
     symbol = setup.get("symbol")
     if cls is CryptoInstrument:
         return CryptoInstrument(symbol, bar_source_for(setup), feed=feed)
@@ -936,7 +1032,7 @@ def _label_class(venue):
     "Bitunix"` branches did; venue validation (the monitor's
     process_setup) refuses an unknown venue before this matters. Never
     raises, so report rendering cannot fail on a label."""
-    return _INSTRUMENT_CLASSES.get(venue, CryptoInstrument)
+    return _VENUE_INSTRUMENTS.get(venue, CryptoInstrument)
 
 
 def venue_label(venue):
