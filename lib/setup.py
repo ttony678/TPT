@@ -25,6 +25,7 @@ import re
 from zoneinfo import ZoneInfo
 
 import atomic
+import instrument
 
 # Real Pacific time (Batch H P2): fixed PST (UTC-8) made the
 # 20:01 heartbeat fire at 21:01 PDT, bar-window labels an hour
@@ -581,23 +582,35 @@ def validate_setup(setup):
             and setup.get("venue") != "bitunix":
         err("line_limit", "entry is Bitunix only; setup venue is %r"
             % (setup.get("venue"),))
-    # Above-1h close triggers are Bitunix-only (ADR-0005), enforced
-    # at load, not only in the creation flow (Batch G item 22): a
-    # hand-written or legacy IBKR 4h/1d/1w line/price trigger flags
-    # NEEDS AGENT and never trades, however it got there. The rule
-    # is the TRIGGER timeframe only: a line timeframe above 1h with
-    # a 30m/1h trigger is fine, and exit timeframes are not
-    # restricted (an IBKR 1d exit is allowed; ADR-0005 is about
-    # entry triggers). Market/limit entries have no close trigger.
-    if setup.get("venue") != "bitunix" \
-            and isinstance(timeframe, str) \
-            and timeframe.lower() in ("4h", "1d", "1w") \
+    # Close-trigger timeframes are the instrument's capability
+    # (SUPPORTED_TIMEFRAMES, ADR-0005), enforced at load, not only
+    # in the creation flow (Batch G item 22): a hand-written or
+    # legacy IBKR 4h/1d/1w line/price trigger flags NEEDS AGENT
+    # and never trades, however it got there. Crypto supports
+    # every timeframe; CME (and named-but-unbuilt IBKR classes)
+    # support 30m/1h triggers only. The rule is the TRIGGER
+    # timeframe only: a line timeframe above 1h with a 30m/1h
+    # trigger is fine, and exit timeframes are not restricted
+    # (an IBKR 1d exit is allowed; ADR-0005 is about entry
+    # triggers). Market/limit entries have no close trigger. An
+    # unknown/mismatched venue+class already errored above; the
+    # capability lookup then has nothing to add.
+    if isinstance(timeframe, str) \
+            and timeframe.lower() in TIMEFRAMES \
             and (setup.get("line") is not None
                  or setup.get("trigger_price") is not None):
-        err("timeframe",
-            "above-1h close triggers are Bitunix-only (ADR-0005); "
-            "%s trigger on venue %r refused, use 30m or 1h"
-            % (timeframe.lower(), setup.get("venue")))
+        try:
+            supported = instrument.trigger_timeframes_for(setup)
+        except instrument.InstrumentError:
+            supported = None
+        if supported is not None \
+                and timeframe.lower() not in supported:
+            err("timeframe",
+                "above-1h close triggers are Bitunix-only "
+                "(ADR-0005); %s trigger is outside the supported "
+                "trigger timeframes %s for venue %r, use 30m or 1h"
+                % (timeframe.lower(),
+                   "/".join(sorted(supported)), setup.get("venue")))
     for field in ("line", "line_limit"):
         if setup.get(field) is not None:
             validate_line(setup[field], field)

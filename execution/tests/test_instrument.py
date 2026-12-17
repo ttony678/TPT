@@ -94,6 +94,60 @@ class TestFactory(unittest.TestCase):
             instrument.instrument_for(
                 {"venue": "ibkr", "symbol": "MES", "bar_source": "spot"})
 
+    def test_dispatch_on_instrument_class(self):
+        crypto = instrument.instrument_for(
+            {"venue": "bitunix", "symbol": "BTCUSDT",
+             "instrument_class": "crypto"})
+        self.assertIsInstance(crypto, instrument.CryptoInstrument)
+        cme = instrument.instrument_for(
+            {"venue": "ibkr", "symbol": "MES",
+             "instrument_class": "cme_futures"})
+        self.assertIsInstance(cme, instrument.CMEInstrument)
+        # Capability flags ride the instrument, not the venue.
+        self.assertTrue(type(crypto).hedge_mode())
+        self.assertFalse(type(crypto).bracket_legs())
+        self.assertFalse(type(cme).hedge_mode())
+        self.assertTrue(type(cme).bracket_legs())
+        self.assertEqual(type(cme).trigger_timeframes(),
+                         frozenset(("30m", "1h")))
+        self.assertIn("4h", type(crypto).trigger_timeframes())
+
+    def test_us_equity_refused_any_symbol(self):
+        # AAPL and MES-as-equity both refuse as unbuilt equity;
+        # neither falls through to the CME grid.
+        for sym in ("AAPL", "MES"):
+            with self.subTest(symbol=sym):
+                with self.assertRaises(
+                        instrument.InstrumentError) as cm:
+                    instrument.instrument_for(
+                        {"venue": "ibkr", "symbol": sym,
+                         "instrument_class": "us_equity"})
+                self.assertIn("us_equity", str(cm.exception))
+                self.assertIn("not built", str(cm.exception))
+
+    def test_venue_class_mismatch_refused(self):
+        for setup in (
+                {"venue": "bitunix", "symbol": "BTCUSDT",
+                 "instrument_class": "cme_futures"},
+                {"venue": "ibkr", "symbol": "MES",
+                 "instrument_class": "crypto"},
+                {"venue": "bitunix", "symbol": "AAPL",
+                 "instrument_class": "us_equity"}):
+            with self.subTest(setup=setup):
+                with self.assertRaises(
+                        instrument.InstrumentError) as cm:
+                    instrument.instrument_for(setup)
+                self.assertIn("does not trade on venue",
+                              str(cm.exception))
+
+    def test_unknown_instrument_class_refused(self):
+        with self.assertRaises(instrument.InstrumentError) as cm:
+            instrument.instrument_for(
+                {"venue": "ibkr", "symbol": "MES",
+                 "instrument_class": "bond"})
+        self.assertIn("unrecognized instrument_class",
+                      str(cm.exception))
+
     def test_instrument_error_is_value_error(self):
         # The checkers' bar_source refusal catches ValueError.
         self.assertTrue(issubclass(instrument.InstrumentError, ValueError))

@@ -43,7 +43,7 @@ from setup import SetupError
 
 MAX_POSITIONS_PER_VENUE = 10         # §7 invariant 6, §4 entry flow step 5
 MAX_ENTRY_ATTEMPTS = 3               # §4 Retry: 3 attempts per trigger event
-SETTLEMENT_EXCEPTION_ACTIVE = False  # §4 step 3, §6: gated, pending Nov 30 test
+SETTLEMENT_EXCEPTION_ACTIVE = False  # §4 step 3, §6: Nov 30 test proved forming bar tracks live last, not settlement; gate stays off
 
 
 def _created_before(other_created, other_id, own_created, own_id):
@@ -330,6 +330,80 @@ def broker_for_setup(ctx, setup):
     """The setup's Broker from the run context (tests inject a fake one
     via ctx.brokers)."""
     return ctx.broker_for(setup)
+
+
+# --- Bracket-leg hazard guards (Dec 16, 2026 abstraction audit) -----
+# IBKR TP/stop are separate bracket child orders. Cancelling only
+# the entry (move_limit, expire) can orphan them; a partial fill
+# leaves full-size legs that overshoot; IBKR close_market ignores
+# qty and closes full size. Edit refusals shielded these paths,
+# but the paths themselves did not. These guards refuse loudly
+# BEFORE anything is cancelled, keyed on the instrument's
+# bracket_legs capability, not the venue string.
+
+def _bracket_legs_capability(setup):
+    try:
+        class_name, cls = instrument.instrument_class_for(setup)
+    except instrument.InstrumentError as e:
+        raise SetupError("%s (NEEDS AGENT)" % e)
+    if cls is None:
+        raise SetupError(
+            "instrument_class %r is not built; refusing "
+            "(NEEDS AGENT)" % class_name)
+    return cls.bracket_legs()
+
+
+def bracket_legs_declared(setup):
+    """True when TP/stop bracket legs exist or are declared: a
+    recorded leg id, or a target/stop the entry bracket carries."""
+    return bool(setup.get("tp_order_id")
+                or setup.get("stop_order_id")
+                or setup.get("target") is not None
+                or store.stop_of(setup) is not None)
+
+
+def require_bracket_safe_cancel(setup, action, partial=False):
+    """Refuse an entry-cancel action (move/expire) that would
+    orphan bracket legs or strand a partial under full-size legs.
+    No-op for non-bracket instruments (Bitunix TP/SL ride the
+    position) and for bracket setups with no legs and no partial.
+    Raises before any cancel; the resting order stays untouched."""
+    if not _bracket_legs_capability(setup):
+        return
+    if partial:
+        raise SetupError(
+            "refusing to %s: partial fill on a bracket-leg "
+            "setup; cancelling the entry would strand the "
+            "partial under full-size TP/stop legs (unproven "
+            "live, NEEDS AGENT)" % action)
+    if bracket_legs_declared(setup):
+        raise SetupError(
+            "refusing to %s: bracket TP/stop legs are declared "
+            "or recorded; cancelling only the entry would "
+            "orphan them (unproven live, NEEDS AGENT)" % action)
+
+
+def require_close_qty_safe(setup, qty):
+    """Refuse a partial-quantity close on a bracket-leg setup:
+    IBKR close_market ignores qty and closes the full setup
+    size, overshooting a partial. Full-size closes pass; the
+    guard runs before TP/SL are cancelled, so a refusal leaves
+    protection in place."""
+    if qty is None or not _bracket_legs_capability(setup):
+        return
+    try:
+        qty_f = float(qty)
+        size_f = float(setup.get("size"))
+    except (TypeError, ValueError):
+        raise SetupError(
+            "refusing close: quantity %r or size %r unreadable "
+            "on a bracket-leg setup (NEEDS AGENT)"
+            % (qty, setup.get("size")))
+    if qty_f != size_f:
+        raise SetupError(
+            "refusing partial close of %s of %s on a bracket-leg "
+            "setup: the venue close ignores qty and would close "
+            "full size (NEEDS AGENT)" % (qty, setup.get("size")))
 
 
 # --- Placement intent (Batch D: ambiguous-placement idempotency) -----------
@@ -1368,19 +1442,32 @@ def run_entry_guards(ctx, setup, checker_out, check_market_close=False,
     passed to record_placement_failure), never a quiet divergence."""
     venue = setup["venue"]
     sid = setup["id"]
-    # 0. Above-1h close triggers are Bitunix-only (ADR-0005),
-    # enforced here as defense in depth behind load validation
-    # (Batch G item 22): however the file got here, it never
-    # trades. Exit timeframes are not restricted.
-    if venue != "bitunix" \
-            and str(setup.get("timeframe") or "").lower() \
-            in ("4h", "1d", "1w") \
-            and (setup.get("line") is not None
-                 or setup.get("trigger_price") is not None):
-        raise SetupError(
-            "above-1h close trigger (%s) on %s refused: "
-            "Bitunix-only (ADR-0005), use 30m or 1h (NEEDS AGENT)"
-            % (setup.get("timeframe"), venue))
+    # 0. Close-trigger timeframe capability (the instrument's
+    # SUPPORTED_TIMEFRAMES, ADR-0005), enforced here as defense
+    # in depth behind load validation (Batch G item 22): however
+    # the file got here, it never trades. Exit timeframes are
+    # not restricted. An unknown/mismatched venue+class or an
+    # unbuilt class refuses here too, before any placement.
+    if setup.get("line") is not None \
+            or setup.get("trigger_price") is not None:
+        try:
+            supported = instrument.trigger_timeframes_for(setup)
+            _class_name, inst_cls = instrument.instrument_class_for(
+                setup)
+        except instrument.InstrumentError as e:
+            raise SetupError("%s (NEEDS AGENT)" % e)
+        if inst_cls is None:
+            raise SetupError(
+                "instrument_class %r is not built; refusing to "
+                "place (NEEDS AGENT)" % _class_name)
+        if str(setup.get("timeframe") or "").lower() \
+                not in supported:
+            raise SetupError(
+                "above-1h close trigger (%s) on %s refused: "
+                "Bitunix-only (ADR-0005), supported trigger "
+                "timeframes %s, use 30m or 1h (NEEDS AGENT)"
+                % (setup.get("timeframe"), venue,
+                   "/".join(sorted(supported))))
     # 1. Idempotency first.
     if check_idempotency(ctx, setup):
         ctx.log("%s: order/position already exists (idempotency); treating "
@@ -1898,6 +1985,21 @@ def move_limit(ctx, setup, price, label="line-limit",
     # Audit item 8: refuse a non-positive new price before touching
     # anything; the resting order stays exactly as it is.
     store.require_positive_limit_price(price)
+    # Bracket-leg guard (Dec 16 audit): moving a resting bracket
+    # entry cancels only the entry and orphans its TP/stop legs;
+    # a known partial would then re-place at remainder qty, which
+    # the bracket broker refuses after the cancel. Refuse before
+    # touching anything. The partial discovered from the order
+    # detail below is guarded again before the cancel.
+    if setup.get("order_id"):
+        try:
+            known_partial = bool(
+                filled_qty_base(setup) > 0
+                or float(setup.get("filled_qty") or 0) > 0)
+        except (TypeError, ValueError):
+            known_partial = True  # unreadable fill: fail closed
+        require_bracket_safe_cancel(
+            setup, "move the resting limit", partial=known_partial)
     # Batch D: a leftover replacement intent (crash or lost
     # response after the replacement was placed) reconciles before
     # anything concludes the old order is gone: a live replacement
@@ -2007,6 +2109,11 @@ def move_limit(ctx, setup, price, label="line-limit",
         qty = remainder
         ctx.log("%s: partially filled %s of %s; moving remainder %s"
                 % (sid, total_filled, size, remainder))
+    if partial:
+        # Bracket-leg guard, partial discovered from the detail:
+        # refuse before the TP guard can cancel anything.
+        require_bracket_safe_cancel(
+            setup, "move the resting limit", partial=True)
     # 4. TP guard on the NEW limit price, not the current price. On
     #    refusal the old order is cancelled as part of closing, so
     #    no stale order is left resting.
