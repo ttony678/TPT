@@ -332,8 +332,8 @@ def anchor_pair_text(line_cfg, timeframe, zone=None):
     Daily/weekly lines: UTC bar dates, no zone suffix
     ("2026-12-05 -> 2026-12-17 L+"). Intraday lines: stored
     UTC converted to the display zone (config, default
-    America/Los_Angeles), date:hour with the derived zone
-    suffix ("2026-12-05:04 -> 2026-12-05:20 H- PST").
+    America/Los_Angeles), dateTHH:MM with the derived zone
+    suffix ("2026-12-05T04:00 -> 2026-12-05T20:00 H- PST").
     Returns None when either anchor time is
     missing/unparseable.
 
@@ -364,7 +364,7 @@ def anchor_pair_text(line_cfg, timeframe, zone=None):
         return "%s -> %s%s" % (stamps[0], stamps[1],
                                (" " + tag) if tag else "")
     local = [t.astimezone(zone or PT_ZONE) for t in times]
-    stamps = [t.strftime("%Y-%m-%d:%H") for t in local]
+    stamps = [t.strftime("%Y-%m-%dT%H:%M") for t in local]
     zones = [t.tzname() for t in local]
     zone_name = zones[0] if zones[0] == zones[1] else \
         "%s/%s" % tuple(zones)

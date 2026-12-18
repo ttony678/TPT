@@ -67,23 +67,27 @@ VECTORS = (
           0.0, "low"), "1d", "2026-12-05 -> 2026-12-17 L"),
     (line(40.0, "2026-12-05 00:00", 40.0, "2026-12-17 00:00",
           0.0), "1d", "2026-12-05 -> 2026-12-17"),
-    # Intraday: display-zone date:hour, derived suffix.
+    # Intraday: display-zone dateTHH:MM, derived suffix.
     (line(100.0, "2026-12-05 12:00", 90.0, "2026-12-06 04:00",
           -0.01, "high"), "4h",
-     "2026-12-05:04 -> 2026-12-05:20 H- PST"),
+     "2026-12-05T04:00 -> 2026-12-05T20:00 H- PST"),
     (line(90.0, "2026-07-05 12:00", 100.0, "2026-07-06 04:00",
           0.01, "low"), "1h",
-     "2026-07-05:05 -> 2026-07-05:21 L+ PDT"),
+     "2026-07-05T05:00 -> 2026-07-05T21:00 L+ PDT"),
     # DST straddles name both zones.
     (line(100.0, "2026-03-08 08:00", 90.0, "2026-03-08 12:00",
           -0.01, "high"), "1h",
-     "2026-03-08:00 -> 2026-03-08:05 H- PST/PDT"),
+     "2026-03-08T00:00 -> 2026-03-08T05:00 H- PST/PDT"),
     (line(90.0, "2026-11-01 07:00", 100.0, "2026-11-01 11:00",
           0.01, "low"), "30m",
-     "2026-11-01:00 -> 2026-11-01:03 L+ PDT/PST"),
+     "2026-11-01T00:00 -> 2026-11-01T03:00 L+ PDT/PST"),
+    # Minutes kept: a 30m anchor is distinct from the hour.
+    (line(90.0, "2026-12-18 21:30", 100.0, "2026-12-18 22:30",
+          0.01, "low"), "30m",
+     "2026-12-18T13:30 -> 2026-12-18T14:30 L+ PST"),
     # Legacy intraday: sign only plus zone.
     (line(100.0, "2026-12-05 12:00", 90.0, "2026-12-06 04:00",
-          -0.01), "4h", "2026-12-05:04 -> 2026-12-05:20 - PST"),
+          -0.01), "4h", "2026-12-05T04:00 -> 2026-12-05T20:00 - PST"),
     # Missing/unparseable anchor time: no pair invented.
     ({"anchor1": {"price": 1.0},
       "anchor2": {"price": 2.0, "time_utc": "2026-12-17 00:00"},
@@ -106,7 +110,7 @@ class TestAnchorPairText(unittest.TestCase):
         self.assertEqual(
             reporter.anchor_pair_text(
                 cfg, "4h", ZoneInfo("America/New_York")),
-            "2026-12-05:07 -> 2026-12-05:23 H- EST")
+            "2026-12-05T07:00 -> 2026-12-05T23:00 H- EST")
         # Daily ignores the zone entirely.
         daily = line(31.16, "2026-12-05 00:00", 39.69,
                      "2026-12-17 00:00", 0.02, "low")
@@ -142,13 +146,13 @@ class TestDisplayTimezoneConfig(unittest.TestCase):
             self.assertIsNone(err)
             self.assertEqual(
                 reporter.anchor_pair_text(cfg, "4h", zone),
-                "2026-12-05:07 -> 2026-12-05:23 H- EST")
+                "2026-12-05T07:00 -> 2026-12-05T23:00 H- EST")
             zone, err = health.read_display_timezone(
                 self._write(tmp, {"timezone": "Asia/Tokyo"}))
             self.assertIsNone(err)
             self.assertEqual(
                 reporter.anchor_pair_text(cfg, "4h", zone),
-                "2026-12-05:21 -> 2026-12-06:13 H- JST")
+                "2026-12-05T21:00 -> 2026-12-06T13:00 H- JST")
 
     def test_invalid_config_defaults_with_error(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -206,7 +210,7 @@ class TestMonitorDisplay(unittest.TestCase):
                          "4h limit on the line")
         self.assertEqual(
             reporter.trigger_anchor_pair(setup),
-            "2026-12-05:04 -> 2026-12-05:20 H- PST")
+            "2026-12-05T04:00 -> 2026-12-05T20:00 H- PST")
         # 30m trigger on a 1d line: daily form, no suffix.
         setup = self.setup(
             timeframe="30m",
