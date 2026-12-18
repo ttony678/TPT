@@ -332,6 +332,62 @@ def main():
     check("origin chip hidden absent",
           "From:" in render.chips_for(t), False)
 
+    # Anchor-pair nomenclature (Dec 18, 2026): IDENTICAL vectors
+    # to execution/tests/test_anchor_nomenclature.py.
+    def _aline(p1, t1, p2, t2, slope):
+        return {"kind": "ray", "scale": "log",
+                "anchor1": {"price": p1, "time_utc": t1},
+                "anchor2": {"price": p2, "time_utc": t2},
+                "log_slope_per_bar": slope}
+    for cfg, tf, want in (
+        (_aline(31.16, "2026-12-05 00:00", 39.69, "2026-12-17 00:00", 0.02),
+         "1d", "2026-12-05 -> 2026-12-17 L UTC"),
+        (_aline(72.28, "2026-10-04 00:00", 42.93, "2026-12-16 00:00", -0.01),
+         "1d", "2026-10-04 -> 2026-12-16 H UTC"),
+        (_aline(31.16, "2026-12-05 00:00", 39.69, "2026-12-17 00:00", 0.02),
+         "1w", "2026-12-05 -> 2026-12-17 L UTC"),
+        (_aline(100.0, "2026-12-05 12:00", 90.0, "2026-12-06 04:00", -0.01),
+         "4h", "2026-12-05:04 -> 2026-12-05:20 H PST"),
+        (_aline(90.0, "2026-07-05 12:00", 100.0, "2026-07-06 04:00", 0.01),
+         "1h", "2026-07-05:05 -> 2026-07-05:21 L PDT"),
+        (_aline(100.0, "2026-03-08 08:00", 90.0, "2026-03-08 12:00", -0.01),
+         "1h", "2026-03-08:00 -> 2026-03-08:05 H PST/PDT"),
+        (_aline(90.0, "2026-11-01 07:00", 100.0, "2026-11-01 11:00", 0.01),
+         "30m", "2026-11-01:00 -> 2026-11-01:03 L PDT/PST"),
+        (_aline(40.0, "2026-12-05 00:00", 40.0, "2026-12-17 00:00", 0.0),
+         "1d", "2026-12-05 -> 2026-12-17 UTC"),
+        ({"anchor1": {"price": 1.0},
+          "anchor2": {"price": 2.0, "time_utc": "2026-12-17 00:00"},
+          "log_slope_per_bar": 0.01}, "1d", None),
+        (_aline(1.0, "bogus", 2.0, "2026-12-17 00:00", 0.01), "1d", None),
+        (None, "1d", None),
+    ):
+        check("anchor pair %s %s" % (tf, want),
+              lib.anchor_pair_text(cfg, tf), want)
+    # Journal Terms show the pair; published bodies do not.
+    from journal import render as _render
+    _line_setup = {"id": "ltc-short", "status": "watching",
+                   "category": "thesis", "direction": "short",
+                   "timeframe": "1d", "line_timeframe": "1d",
+                   "line": _aline(31.16, "2026-12-05 00:00",
+                                  39.69, "2026-12-17 00:00", 0.02),
+                   "exit": {"line": _aline(72.28, "2026-10-04 00:00",
+                                           42.93, "2026-12-16 00:00",
+                                           -0.01),
+                            "timeframe": "1d"},
+                   "target": 38.5, "size": 24.14, "size_unit": "LTC"}
+    check("journal trigger term anchors",
+          "2026-12-05 -> 2026-12-17 L UTC" in _render.trigger_term(_line_setup),
+          True)
+    check("journal exit term anchors",
+          dict(_render.terms_for(_line_setup))["Exit"],
+          "1d close over the line (2026-10-04 -> 2026-12-16 H UTC)")
+    check("published exit description no anchors",
+          lib.exit_description(_line_setup), "1d close over the line")
+    check("digest waiting line no anchors",
+          lib.waiting_entry_line(_line_setup),
+          "Trigger: 1d close under uptrend")
+
     print("\n%d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0
 

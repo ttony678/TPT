@@ -18,6 +18,9 @@ import json
 import os
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+PT_ZONE = ZoneInfo("America/Los_Angeles")
 
 # Test-trade threshold (USD margin). The five real trades compute to
 # 19.61-20.00 margin (qty rounded to whole coins, so the notional is just
@@ -318,6 +321,54 @@ def line_trend_word(line_cfg):
     return "uptrend" if slope > 0 else "downtrend"
 
 
+def anchor_pair_text(line_cfg, timeframe):
+    """Compact anchor-pair nomenclature (Tony option 3, Dec 18, 2026).
+
+    Daily/weekly lines: UTC dates, e.g.
+    "2026-12-05 -> 2026-12-17 L UTC". Intraday lines: PT date:hour,
+    e.g. "2026-12-05:04 -> 2026-12-05:20 H PST" (PDT in daylight
+    time; "PST/PDT" when the pair straddles the boundary). The
+    suffix sits after both anchors: H when the line falls (anchors
+    are highs), L when it rises (anchors are lows), omitted when
+    flat/unreadable, then the zone. Stored time_utc is unchanged;
+    this is display only. Returns None when either anchor time is
+    missing/unparseable, so display never invents a pair.
+
+    NOTE: lib/report.py carries an identical copy for the monitor
+    report; pinned by identical vectors in journal/tests/test_lib.py
+    and execution/tests/test_anchor_nomenclature.py. Change both
+    or neither.
+    """
+    if not isinstance(line_cfg, dict):
+        return None
+    times = []
+    for key in ("anchor1", "anchor2"):
+        a = line_cfg.get(key)
+        raw = a.get("time_utc") if isinstance(a, dict) else None
+        try:
+            times.append(datetime.strptime(
+                str(raw), "%Y-%m-%d %H:%M").replace(
+                    tzinfo=timezone.utc))
+        except (ValueError, TypeError):
+            return None
+    trend = line_trend_word(line_cfg)
+    letter = {"uptrend": "L", "downtrend": "H"}.get(trend)
+    suffix = (letter + " ") if letter else ""
+    if timeframe in ("1d", "1w"):
+        stamps = [t.strftime("%Y-%m-%d") for t in times]
+        return "%s -> %s %sUTC" % (stamps[0], stamps[1], suffix)
+    local = [t.astimezone(PT_ZONE) for t in times]
+    stamps = [t.strftime("%Y-%m-%d:%H") for t in local]
+    zones = [t.tzname() for t in local]
+    zone = zones[0] if zones[0] == zones[1] else "%s/%s" % tuple(zones)
+    return "%s -> %s %s%s" % (stamps[0], stamps[1], suffix, zone)
+
+
+def _with_anchors(text, line_cfg, timeframe):
+    pair = anchor_pair_text(line_cfg, timeframe)
+    return "%s (%s)" % (text, pair) if pair else text
+
+
 def waiting_entry_line(setup):
     """The entry-condition line for a waiting setup, or None when the
     setup has no entry condition to show: a market entry (it places
@@ -363,15 +414,26 @@ def never_entered(setup):
     return setup.get("entry_price") is None
 
 
-def exit_description(setup):
+def exit_description(setup, include_anchors=False):
     """Human-readable exit: "1d close over 45" (short) or
-    "1d close below 0.9605" (long). Returns "" when the setup has no exit."""
+    "1d close below 0.9605" (long); a line exit reads "1d close
+    over the line". Returns "" when the setup has no exit.
+    include_anchors appends the compact anchor pair (journal
+    Terms only; published entry/digest bodies keep the frozen
+    text, anchors were never shown there)."""
     ex = setup.get("exit")
     if not ex:
         return ""
-    price = ex.get("price")
     tf = ex.get("timeframe") or setup.get("timeframe") or ""
     direction = (setup.get("direction") or "").lower()
+    if ex.get("line") is not None:
+        word = "over" if direction == "short" else "below"
+        text = ("%s close %s the line" % (tf, word) if tf
+                else "close %s the line" % word)
+        if include_anchors:
+            text = _with_anchors(text, ex.get("line"), tf)
+        return text
+    price = ex.get("price")
     word = "over" if direction == "short" else "below"
     if tf:
         return "%s close %s %s" % (tf, word, format_price(price))

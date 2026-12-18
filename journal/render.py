@@ -186,6 +186,17 @@ def trigger_term(setup):
             if scale:
                 desc += ", %s scale" % scale
             desc += ": %s to %s)" % (lib.format_price(p1), lib.format_price(p2))
+        pair = lib.anchor_pair_text(line, tf)
+        if pair:
+            desc += " (%s)" % pair
+        return desc
+    if setup.get("line_limit"):
+        line = setup["line_limit"]
+        tf = setup.get("line_timeframe") or setup.get("timeframe") or ""
+        desc = "%s limit on the line" % tf if tf else "limit on the line"
+        pair = lib.anchor_pair_text(line, tf)
+        if pair:
+            desc += " (%s)" % pair
         return desc
     if setup.get("trigger_price") is not None:
         tf = setup.get("timeframe") or ""
@@ -222,7 +233,7 @@ def terms_for(setup, defaults=None, defaults_mtime=None):
     return rows + [
         ("Trigger", trigger_term(setup)),
         ("Target", lib.format_price(target) if target is not None else "none"),
-        ("Exit", lib.exit_description(setup) or "none"),
+        ("Exit", lib.exit_description(setup, include_anchors=True) or "none"),
         ("Stop", stop_s),
         ("Size", size_s),
         ("Leverage", lev_s),
