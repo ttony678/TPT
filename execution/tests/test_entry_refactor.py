@@ -73,7 +73,7 @@ def flat_line(price=47000.0):
     return {"kind": "ray", "scale": "log",
             "anchor1": {"price": price, "time_utc": "2026-12-09 00:00"},
             "anchor2": {"price": price, "time_utc": "2026-12-09 04:00"},
-            "log_slope_per_bar": 0.0}
+            "log_slope_per_bar": 0.0, "anchor_kind": "low"}
 
 
 def line_setup(**overrides):

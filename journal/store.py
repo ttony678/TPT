@@ -20,6 +20,13 @@ def load_defaults(data_dir):
     return lib.load_bitunix_defaults(path)
 
 
+def load_display_timezone(data_dir):
+    """The display zone from the synced display-timezone.json
+    (beside bitunix-defaults.json); default America/Los_Angeles."""
+    return lib.read_display_timezone(
+        os.path.join(data_dir, "display-timezone.json"))
+
+
 def load_setups(setups_dir, defaults=None, defaults_mtime=None):
     """All Bitunix setup files (active + completed) as trade dicts,
     newest first. Each dict carries the setup's own fields plus computed

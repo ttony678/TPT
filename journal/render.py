@@ -165,10 +165,17 @@ def fmt_created(setup):
     return lib.format_pt(setup.get("_created_dt"))
 
 
-def trigger_term(setup):
+def trigger_term(setup, zone=None):
     """The Terms Trigger line, from the setup's entry type."""
     if setup.get("trigger"):
-        return str(setup["trigger"])
+        # Authored wording stays, anchor pair appended so Terms
+        # carry the same pair the monitor block shows.
+        text = str(setup["trigger"])
+        cfg = setup.get("line") or setup.get("line_limit")
+        pair = lib.anchor_pair_text(
+            cfg, setup.get("line_timeframe")
+            or setup.get("timeframe") or "", zone) if cfg else None
+        return "%s (%s)" % (text, pair) if pair else text
     direction = (setup.get("direction") or "").lower()
     if setup.get("line"):
         line = setup["line"]
@@ -186,6 +193,17 @@ def trigger_term(setup):
             if scale:
                 desc += ", %s scale" % scale
             desc += ": %s to %s)" % (lib.format_price(p1), lib.format_price(p2))
+        pair = lib.anchor_pair_text(line, tf, zone)
+        if pair:
+            desc += " (%s)" % pair
+        return desc
+    if setup.get("line_limit"):
+        line = setup["line_limit"]
+        tf = setup.get("line_timeframe") or setup.get("timeframe") or ""
+        desc = "%s limit on the line" % tf if tf else "limit on the line"
+        pair = lib.anchor_pair_text(line, tf, zone)
+        if pair:
+            desc += " (%s)" % pair
         return desc
     if setup.get("trigger_price") is not None:
         tf = setup.get("timeframe") or ""
@@ -197,7 +215,7 @@ def trigger_term(setup):
     return "Market entry on the user's word, %s" % fmt_created(setup)
 
 
-def terms_for(setup, defaults=None, defaults_mtime=None):
+def terms_for(setup, defaults=None, defaults_mtime=None, zone=None):
     """Terms rows for the trade detail: From (AI setups only),
     Trigger, Target, Exit, Stop, Size, Leverage, Note."""
     lev = lib.effective_leverage(setup, defaults, defaults_mtime)
@@ -220,9 +238,9 @@ def terms_for(setup, defaults=None, defaults_mtime=None):
     if setup.get("origin") == "ai":
         rows.append(("From", "AI"))
     return rows + [
-        ("Trigger", trigger_term(setup)),
+        ("Trigger", trigger_term(setup, zone)),
         ("Target", lib.format_price(target) if target is not None else "none"),
-        ("Exit", lib.exit_description(setup) or "none"),
+        ("Exit", lib.exit_description(setup, include_anchors=True, zone=zone) or "none"),
         ("Stop", stop_s),
         ("Size", size_s),
         ("Leverage", lev_s),
@@ -421,7 +439,7 @@ def view_trades(all_trades, filt="all", compact=False, hidden_count=0):
     return h
 
 
-def view_detail(t, all_trades, defaults=None, defaults_mtime=None):
+def view_detail(t, all_trades, defaults=None, defaults_mtime=None, zone=None):
     """Trade detail page: outcome header, images, review, terms, events."""
     pnl = t.get("realized_pnl")
     h = '<a class="back" href="/trades">&larr; Trades</a> '
@@ -484,7 +502,7 @@ def view_detail(t, all_trades, defaults=None, defaults_mtime=None):
     h += '</div>'
 
     h += '<h2>Terms</h2><div class="panel"><dl class="terms">'
-    for k, v in terms_for(t, defaults, defaults_mtime):
+    for k, v in terms_for(t, defaults, defaults_mtime, zone):
         h += '<dt>%s</dt><dd>%s</dd>' % (esc(k), esc(v))
     h += '</dl></div>'
 

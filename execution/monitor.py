@@ -171,6 +171,7 @@ class RunContext:
         self.checker_mock = checker_mock
         self.venue = venue_api.VenueClient(mock=venue_mock)
         self.venues = {}            # venue -> VenueStatus
+        self.display_zone = PT      # anchor display zone (config in _run_inner)
         self.account_id = None      # IBKR account id (resolved once)
         self.exits = []             # closed-this-run entries (for the report)
         self.live = []              # in-progress entries (for the report)
@@ -591,6 +592,13 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
     ctx.bitunix_defaults = health.read_bitunix_defaults(defaults_path)
     if ctx.bitunix_defaults:
         ctx.log("Bitunix defaults: %s" % ctx.bitunix_defaults)
+    # Display timezone (Dec 18, 2026): intraday anchor display
+    # converts stored UTC through this zone. Beside the leverage
+    # defaults in data/state; missing is America/Los_Angeles.
+    ctx.display_zone, _tz_error = health.read_display_timezone(
+        os.path.join(hidden, "display-timezone.json"))
+    if _tz_error:
+        ctx.log("NEEDS AGENT: " + _tz_error)
     run_start = dt.datetime.now(dt.timezone.utc)
     log_name = "run-%s%s.log" % (
         now.astimezone(PT).strftime("%Y-%m-%d-%H%M"),

@@ -48,11 +48,11 @@ NOW = dt.datetime(2026, 12, 18, 14, 1, tzinfo=dt.timezone.utc)
 RISING = {"kind": "ray", "scale": "log",
           "anchor1": {"price": 31.16, "time_utc": "2026-12-05 00:00"},
           "anchor2": {"price": 39.69, "time_utc": "2026-12-17 00:00"},
-          "log_slope_per_bar": 0.02}
+          "log_slope_per_bar": 0.02, "anchor_kind": "low"}
 FALLING = {"kind": "ray", "scale": "log",
            "anchor1": {"price": 72.28, "time_utc": "2026-10-04 00:00"},
            "anchor2": {"price": 42.93, "time_utc": "2026-12-16 00:00"},
-           "log_slope_per_bar": -0.01}
+           "log_slope_per_bar": -0.01, "anchor_kind": "high"}
 FLAT = {"kind": "horizontal", "scale": "log",
         "anchor1": {"price": 40.0, "time_utc": "2026-12-05 00:00"},
         "anchor2": {"price": 40.0, "time_utc": "2026-12-17 00:00"},
@@ -241,18 +241,24 @@ class TestTriggerWording(unittest.TestCase):
                          "1d close under uptrend")
         self.assertEqual(ctx.waiting[0]["origin"], "ai")
         block = reporter.render_block(ctx.waiting[0], "wait")
-        self.assertIn("Trigger: 1d close under uptrend", block)
+        self.assertEqual(ctx.waiting[0]["trigger_anchors"],
+                         "2026-12-05 -> 2026-12-17 L+")
+        self.assertIn("Trigger: 1d close under uptrend\n"
+                      "         2026-12-05 -> 2026-12-17 L+", block)
         self.assertIn("From: AI", block)
 
     def test_exit_wording_unchanged(self):
         # Scoped change: exit line keeps above/below the line,
         # whatever the exit line slope.
-        for direction, want in (("long", "1d close below the line"),
-                                ("short", "1d close above the line")):
+        for direction, want in (
+                ("long", "1d close below the line"),
+                ("short", "1d close above the line")):
             setup = line_setup(
                 direction=direction,
                 exit={"line": dict(RISING), "timeframe": "1d"})
             self.assertEqual(reporter.exit_text(setup), want)
+            self.assertEqual(reporter.exit_anchor_pair(setup),
+                             "2026-12-05 -> 2026-12-17 L+")
 
 
 class TestOriginDisplay(unittest.TestCase):

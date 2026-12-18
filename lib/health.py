@@ -18,6 +18,7 @@ import datetime as dt
 import json
 import os
 import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import checker as checker_runner  # lib/checker.py
 import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
@@ -146,6 +147,47 @@ def read_bitunix_defaults(path):
     if "margin_mode" in data:
         out["margin_mode"] = data["margin_mode"]
     return out
+
+
+DISPLAY_TIMEZONE_DEFAULT = "America/Los_Angeles"
+
+
+def read_display_timezone(path):
+    """Read the display timezone config (Dec 18, 2026).
+
+    `data/state/display-timezone.json`, beside the Bitunix
+    leverage defaults, e.g. {"timezone": "America/Los_Angeles"}.
+    Stored anchor times are UTC; intraday anchors convert to
+    this zone at display time and the suffix (PST/PDT/...) is
+    derived from the zone, never hardcoded. One config change
+    redisplays every anchor.
+
+    Returns (zone, error): a missing file is the default zone
+    with no error (today's behavior); an unparseable file or
+    unknown IANA name is the default zone plus an error string
+    for the run log. Display config never blocks trading.
+    """
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return ZoneInfo(DISPLAY_TIMEZONE_DEFAULT), None
+    except (OSError, ValueError) as e:
+        return (ZoneInfo(DISPLAY_TIMEZONE_DEFAULT),
+                "display timezone config unreadable (%s); "
+                "using %s" % (e, DISPLAY_TIMEZONE_DEFAULT))
+    name = data.get("timezone") if isinstance(data, dict) else None
+    if not isinstance(name, str) or not name:
+        return (ZoneInfo(DISPLAY_TIMEZONE_DEFAULT),
+                "display timezone config needs {\"timezone\": "
+                "\"<IANA name>\"}; using %s"
+                % DISPLAY_TIMEZONE_DEFAULT)
+    try:
+        return ZoneInfo(name), None
+    except (ZoneInfoNotFoundError, ValueError) as e:
+        return (ZoneInfo(DISPLAY_TIMEZONE_DEFAULT),
+                "display timezone %r unknown (%s); using %s"
+                % (name, e, DISPLAY_TIMEZONE_DEFAULT))
 
 
 def read_previous_venue_status(hidden_dir):

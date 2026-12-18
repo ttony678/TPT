@@ -412,6 +412,15 @@ def validate_setup(setup):
         if cfg.get("scale") is not None and cfg["scale"] != "log":
             err(field + ".scale", "is always log, got %r"
                 % (cfg["scale"],))
+        # Anchor kind (Dec 18, 2026): which OHLC extreme the
+        # anchors sit on, stored because slope cannot tell H+
+        # from L+ or L- from H-. Absent is legacy (display
+        # shows sign only, never a guessed letter); a present
+        # value must be exact.
+        if cfg.get("anchor_kind") is not None \
+                and cfg["anchor_kind"] not in ("high", "low"):
+            err(field + ".anchor_kind",
+                "must be high|low, got %r" % (cfg["anchor_kind"],))
         for anchor in ("anchor1", "anchor2"):
             a = cfg.get(anchor)
             if not isinstance(a, dict):

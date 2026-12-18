@@ -4,7 +4,8 @@ journal host, read-only.
 - Setup files and images: rsync from the Bitunix setups dir (active and
   completed/) to the journal data dir's setups/. Files are never edited
   on the journal host; the sync is one-way.
-- Bitunix defaults (bitunix-defaults.json): copied to the journal data
+- Bitunix defaults (bitunix-defaults.json) and the display timezone
+  config (display-timezone.json): copied to the journal data
   dir, so the journal can resolve leverage and margin for setups that do
   not declare one (same rule as the monitor: declared, then the default).
 - Outbox .db: copied with SQLite's backup API to a temp file first, so
@@ -75,7 +76,7 @@ def count_setups(setups_dir):
 
 
 def sync(setups_dir, outbox_db, host, data_dir, dry_run=False, dest=None,
-         defaults_file=None):
+         defaults_file=None, timezone_file=None):
     """Sync under an exclusive lock (Batch H P2): two overlapping
     syncs rsync --delete into the same staging dir and host dir,
     so interleaved runs could mirror a half-assembled stage or
@@ -87,7 +88,7 @@ def sync(setups_dir, outbox_db, host, data_dir, dry_run=False, dest=None,
         # block) a real sync.
         return _sync_locked(setups_dir, outbox_db, host, data_dir,
                             dry_run=True, dest=dest,
-                            defaults_file=defaults_file)
+                            defaults_file=defaults_file, timezone_file=timezone_file)
     stage = dest or os.path.join(ROOT, "data", "journal")
     lock_dir = os.path.dirname(os.path.abspath(stage))
     os.makedirs(lock_dir, exist_ok=True)
@@ -102,13 +103,13 @@ def sync(setups_dir, outbox_db, host, data_dir, dry_run=False, dest=None,
     try:
         return _sync_locked(setups_dir, outbox_db, host, data_dir,
                             dry_run=dry_run, dest=dest,
-                            defaults_file=defaults_file)
+                            defaults_file=defaults_file, timezone_file=timezone_file)
     finally:
         runlock.release(fd)
 
 
 def _sync_locked(setups_dir, outbox_db, host, data_dir, dry_run=False,
-                 dest=None, defaults_file=None):
+                 dest=None, defaults_file=None, timezone_file=None):
     """Sync to the journal host (host:data_dir) or a local dest dir.
     Returns the sync metadata dict.
 
@@ -139,6 +140,19 @@ def _sync_locked(setups_dir, outbox_db, host, data_dir, dry_run=False,
         print("copy %s -> %s" % (defaults_file, os.path.join(stage, "bitunix-defaults.json")))
     else:
         print("no defaults file, skipping")
+
+    # 1c. Display timezone config, so journal anchor display
+    # converts stored UTC through the same zone as the monitor.
+    if timezone_file and os.path.exists(timezone_file):
+        if not dry_run:
+            atomic.atomic_copy_file(
+                timezone_file,
+                os.path.join(stage, "display-timezone.json"))
+        print("copy %s -> %s" % (
+            timezone_file,
+            os.path.join(stage, "display-timezone.json")))
+    else:
+        print("no display timezone file, skipping")
 
     # 2. Outbox .db via the backup API, then copy into the stage.
     if os.path.exists(outbox_db):
@@ -190,6 +204,7 @@ def main(argv=None):
     ap.add_argument("--setups-dir", default=config.BITUNIX_SETUPS_DIR)
     ap.add_argument("--outbox-db", default=config.OUTBOX_DB)
     ap.add_argument("--defaults-file", default=config.BITUNIX_DEFAULTS)
+    ap.add_argument("--timezone-file", default=config.DISPLAY_TIMEZONE)
     ap.add_argument("--host", default=config.JOURNAL_HOST)
     ap.add_argument("--data-dir", default=config.JOURNAL_DATA_DIR)
     ap.add_argument("--dest", default=None,
@@ -198,7 +213,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     sync(args.setups_dir, args.outbox_db, args.host, args.data_dir,
          dry_run=args.dry_run, dest=args.dest,
-         defaults_file=args.defaults_file)
+         defaults_file=args.defaults_file,
+         timezone_file=args.timezone_file)
     return 0
 
 

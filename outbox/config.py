@@ -32,6 +32,11 @@ BITUNIX_DEFAULTS = os.environ.get(
     "TPT_BITUNIX_DEFAULTS",
     os.path.join(ROOT, "data", "state", "bitunix-defaults.json"))
 
+# Display timezone config (anchor display; beside the defaults).
+DISPLAY_TIMEZONE = os.environ.get(
+    "TPT_DISPLAY_TIMEZONE",
+    os.path.join(ROOT, "data", "state", "display-timezone.json"))
+
 # Channels to publish to. Empty by default: publishers stay OFF until
 # credentials arrive (Discord webhook URL, Telegram bot token + chat ID).
 # Comma-separated, e.g. "discord,telegram".
