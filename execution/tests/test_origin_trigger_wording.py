@@ -11,7 +11,7 @@ chip/terms and digest wording are pinned in
 journal/tests/test_lib.py).
 
 Trigger wording: a waiting line setup renders succinctly,
-"1d close under uptrend (2026-12-05 -> 2026-12-17 L UTC)" / "1d close over downtrend (2026-10-04 -> 2026-12-16 H UTC)", trend
+"1d close under uptrend" / "1d close over downtrend", trend
 word from the line slope (rising = uptrend, falling =
 downtrend), computed always (the authored `trigger` text no
 longer overrides the WAIT line). A flat line (slope 0) reads
@@ -48,11 +48,11 @@ NOW = dt.datetime(2026, 12, 18, 14, 1, tzinfo=dt.timezone.utc)
 RISING = {"kind": "ray", "scale": "log",
           "anchor1": {"price": 31.16, "time_utc": "2026-12-05 00:00"},
           "anchor2": {"price": 39.69, "time_utc": "2026-12-17 00:00"},
-          "log_slope_per_bar": 0.02}
+          "log_slope_per_bar": 0.02, "anchor_kind": "low"}
 FALLING = {"kind": "ray", "scale": "log",
            "anchor1": {"price": 72.28, "time_utc": "2026-10-04 00:00"},
            "anchor2": {"price": 42.93, "time_utc": "2026-12-16 00:00"},
-           "log_slope_per_bar": -0.01}
+           "log_slope_per_bar": -0.01, "anchor_kind": "high"}
 FLAT = {"kind": "horizontal", "scale": "log",
         "anchor1": {"price": 40.0, "time_utc": "2026-12-05 00:00"},
         "anchor2": {"price": 40.0, "time_utc": "2026-12-17 00:00"},
@@ -193,12 +193,12 @@ class TestTriggerWording(unittest.TestCase):
     # journal/tests/test_lib.py.
     VECTORS = (
         # (direction, line, expected trigger text)
-        ("short", RISING, "1d close under uptrend (2026-12-05 -> 2026-12-17 L UTC)"),
-        ("long", FALLING, "1d close over downtrend (2026-10-04 -> 2026-12-16 H UTC)"),
-        ("long", RISING, "1d close over uptrend (2026-12-05 -> 2026-12-17 L UTC)"),
-        ("short", FALLING, "1d close under downtrend (2026-10-04 -> 2026-12-16 H UTC)"),
-        ("short", FLAT, "1d close under the line (2026-12-05 -> 2026-12-17 UTC)"),
-        ("long", FLAT, "1d close over the line (2026-12-05 -> 2026-12-17 UTC)"),
+        ("short", RISING, "1d close under uptrend"),
+        ("long", FALLING, "1d close over downtrend"),
+        ("long", RISING, "1d close over uptrend"),
+        ("short", FALLING, "1d close under downtrend"),
+        ("short", FLAT, "1d close under the line"),
+        ("long", FLAT, "1d close over the line"),
     )
 
     def test_trigger_text_vectors(self):
@@ -238,24 +238,27 @@ class TestTriggerWording(unittest.TestCase):
         reporter.collect_waiting(ctx, setup, "bitunix", "x.json")
         self.assertEqual(len(ctx.waiting), 1)
         self.assertEqual(ctx.waiting[0]["trigger"],
-                         "1d close under uptrend (2026-12-05 -> 2026-12-17 L UTC)")
+                         "1d close under uptrend")
         self.assertEqual(ctx.waiting[0]["origin"], "ai")
         block = reporter.render_block(ctx.waiting[0], "wait")
-        self.assertIn("Trigger: 1d close under uptrend (2026-12-05 -> 2026-12-17 L UTC)", block)
+        self.assertEqual(ctx.waiting[0]["trigger_anchors"],
+                         "2026-12-05 -> 2026-12-17 L+")
+        self.assertIn("Trigger: 1d close under uptrend\n"
+                      "         2026-12-05 -> 2026-12-17 L+", block)
         self.assertIn("From: AI", block)
 
     def test_exit_wording_unchanged(self):
         # Scoped change: exit line keeps above/below the line,
         # whatever the exit line slope.
         for direction, want in (
-                ("long", "1d close below the line "
-                 "(2026-12-05 -> 2026-12-17 L UTC)"),
-                ("short", "1d close above the line "
-                 "(2026-12-05 -> 2026-12-17 L UTC)")):
+                ("long", "1d close below the line"),
+                ("short", "1d close above the line")):
             setup = line_setup(
                 direction=direction,
                 exit={"line": dict(RISING), "timeframe": "1d"})
             self.assertEqual(reporter.exit_text(setup), want)
+            self.assertEqual(reporter.exit_anchor_pair(setup),
+                             "2026-12-05 -> 2026-12-17 L+")
 
 
 class TestOriginDisplay(unittest.TestCase):

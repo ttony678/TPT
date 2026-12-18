@@ -177,6 +177,17 @@ def _direction_label(setup):
     return "?"
 
 
+def _ctx_zone(ctx):
+    return getattr(ctx, "display_zone", None) or PT
+
+
+def _safe_trigger_anchors(ctx, setup):
+    try:
+        return trigger_anchor_pair(setup, _ctx_zone(ctx))
+    except store.SetupError:
+        return None
+
+
 def _safe_trigger_text(setup):
     """skip_trigger_text, or '?' when it cannot be derived
     (invalid direction/entry fields): collecting a report
@@ -217,9 +228,29 @@ def exit_text(setup):
     if ex.get("line") is not None:
         direction = store.direction_of(setup)
         word = "below" if direction == "long" else "above"
-        return _with_anchors(
-            "%s close %s the line" % (store.exit_timeframe(setup), word),
-            ex.get("line"), store.exit_timeframe(setup))
+        return "%s close %s the line" % (store.exit_timeframe(setup),
+                                         word)
+    return None
+
+
+def _line_slope(line_cfg):
+    """The line's slope sign source: stored log_slope_per_bar,
+    anchor prices as fallback for a raw dict without one, None
+    when neither reads. Display only."""
+    if not isinstance(line_cfg, dict):
+        return None
+    raw = line_cfg.get("log_slope_per_bar")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) \
+            and raw == raw:
+        return float(raw)
+    a1 = line_cfg.get("anchor1")
+    a2 = line_cfg.get("anchor2")
+    a1 = a1.get("price") if isinstance(a1, dict) else None
+    a2 = a2.get("price") if isinstance(a2, dict) else None
+    if isinstance(a1, (int, float)) and isinstance(a2, (int, float)) \
+            and not isinstance(a1, bool) \
+            and not isinstance(a2, bool):
+        return float(a2) - float(a1)
     return None
 
 
@@ -227,11 +258,7 @@ def line_trend_word(line_cfg):
     """The trend word for a line: "uptrend" when the line rises,
     "downtrend" when it falls, "the line" when it is flat (slope
     exactly 0, e.g. a horizontal line) or its slope cannot be
-    read (Dec 18, 2026, Tony's succinct trigger wording). The
-    stored log_slope_per_bar decides; the anchor prices are the
-    fallback for a raw dict without one. Display only: a slope
-    the system cannot interpret still fails load validation
-    before any trade, it just never invents a trend here.
+    read (Dec 18, 2026, Tony's succinct trigger wording).
 
     NOTE: journal/lib.py carries an identical copy for the
     digest waiting line. The trading core must not import the
@@ -239,41 +266,32 @@ def line_trend_word(line_cfg):
     copies are pinned by identical test vectors in
     execution/tests/test_origin_trigger_wording.py and
     journal/tests/test_lib.py. Change both or neither."""
-    slope = None
-    if isinstance(line_cfg, dict):
-        raw = line_cfg.get("log_slope_per_bar")
-        if isinstance(raw, (int, float)) \
-                and not isinstance(raw, bool):
-            slope = float(raw)
-        if slope is None or slope != slope:  # missing or NaN
-            a1 = line_cfg.get("anchor1")
-            a2 = line_cfg.get("anchor2")
-            a1 = a1.get("price") if isinstance(a1, dict) else None
-            a2 = a2.get("price") if isinstance(a2, dict) else None
-            if isinstance(a1, (int, float)) \
-                    and isinstance(a2, (int, float)) \
-                    and not isinstance(a1, bool) \
-                    and not isinstance(a2, bool):
-                slope = float(a2) - float(a1)
-            else:
-                slope = None
+    slope = _line_slope(line_cfg)
     if slope is None or slope == 0:
         return "the line"
     return "uptrend" if slope > 0 else "downtrend"
 
 
-def anchor_pair_text(line_cfg, timeframe):
-    """Compact anchor-pair nomenclature (Tony option 3, Dec 18, 2026).
+def anchor_pair_text(line_cfg, timeframe, zone=None):
+    """Compact anchor-pair nomenclature (Tony, Dec 18, 2026).
 
-    Daily/weekly lines: UTC dates, e.g.
-    "2026-12-05 -> 2026-12-17 L UTC". Intraday lines: PT date:hour,
-    e.g. "2026-12-05:04 -> 2026-12-05:20 H PST" (PDT in daylight
-    time; "PST/PDT" when the pair straddles the boundary). The
-    suffix sits after both anchors: H when the line falls (anchors
-    are highs), L when it rises (anchors are lows), omitted when
-    flat/unreadable, then the zone. Stored time_utc is unchanged;
-    this is display only. Returns None when either anchor time is
-    missing/unparseable, so display never invents a pair.
+    Letter + sign: H- downtrend on highs, L+ uptrend on lows,
+    H+ uptrend on highs, L- downtrend on lows. The letter is
+    the stored anchor_kind (high/low); the sign is the slope.
+    A legacy line without anchor_kind shows the sign only,
+    never a letter guessed from slope (slope inference is
+    exactly wrong for H+/L-). Flat shows the letter alone, or
+    nothing when legacy.
+
+    Daily/weekly lines: UTC bar dates, no zone suffix
+    ("2026-12-05 -> 2026-12-17 L+"). Intraday lines: stored
+    UTC converted to the display zone (config, default
+    America/Los_Angeles), date:hour with the derived zone
+    suffix ("2026-12-05:04 -> 2026-12-05:20 H- PST", PDT in
+    daylight time, "PST/PDT" across the boundary). Stored
+    time_utc is unchanged; display only. Returns None when
+    either anchor time is missing/unparseable, so display
+    never invents a pair.
 
     NOTE: journal/lib.py carries an identical copy; pinned by
     identical vectors in execution/tests/test_anchor_nomenclature.py
@@ -291,22 +309,48 @@ def anchor_pair_text(line_cfg, timeframe):
                     tzinfo=dt.timezone.utc))
         except (ValueError, TypeError):
             return None
-    trend = line_trend_word(line_cfg)
-    letter = {"uptrend": "L", "downtrend": "H"}.get(trend)
-    suffix = (letter + " ") if letter else ""
+    letter = {"high": "H", "low": "L"}.get(line_cfg.get("anchor_kind"))
+    slope = _line_slope(line_cfg)
+    sign = "+" if slope and slope > 0 else "-" if slope and slope < 0 \
+        else ""
+    tag = (letter or "") + sign
     if timeframe in ("1d", "1w"):
         stamps = [t.strftime("%Y-%m-%d") for t in times]
-        return "%s -> %s %sUTC" % (stamps[0], stamps[1], suffix)
-    local = [t.astimezone(PT) for t in times]
+        return "%s -> %s%s" % (stamps[0], stamps[1],
+                               (" " + tag) if tag else "")
+    local = [t.astimezone(zone or PT) for t in times]
     stamps = [t.strftime("%Y-%m-%d:%H") for t in local]
     zones = [t.tzname() for t in local]
-    zone = zones[0] if zones[0] == zones[1] else "%s/%s" % tuple(zones)
-    return "%s -> %s %s%s" % (stamps[0], stamps[1], suffix, zone)
+    zone_name = zones[0] if zones[0] == zones[1] else \
+        "%s/%s" % tuple(zones)
+    return "%s -> %s %s%s" % (stamps[0], stamps[1],
+                              (tag + " ") if tag else "", zone_name)
 
 
-def _with_anchors(text, line_cfg, timeframe):
-    pair = anchor_pair_text(line_cfg, timeframe)
-    return "%s (%s)" % (text, pair) if pair else text
+def trigger_anchor_pair(setup, zone=None):
+    """The anchor pair for the entry line (line trigger or line
+    limit), rendered as the indented line under Trigger, or
+    None when the entry has no line / no readable anchors."""
+    etype = store.entry_type(setup)
+    if etype == "line":
+        cfg = setup.get("line")
+    elif etype == "line_limit":
+        cfg = setup.get("line_limit")
+    else:
+        return None
+    return anchor_pair_text(
+        cfg, setup.get("line_timeframe") or setup.get("timeframe"),
+        zone)
+
+
+def exit_anchor_pair(setup, zone=None):
+    """The anchor pair for a line exit, rendered as the
+    indented line under Exit, or None."""
+    ex = setup.get("exit") or {}
+    if ex.get("line") is None:
+        return None
+    return anchor_pair_text(ex.get("line"),
+                            store.exit_timeframe(setup), zone)
 
 
 def skip_trigger_text(setup):
@@ -326,19 +370,13 @@ def skip_trigger_text(setup):
         word = "over" if direction == "long" else "under"
         if not setup.get("timeframe"):
             raise store.SetupError("trigger text needs a timeframe")
-        return _with_anchors(
-            "%s close %s %s" % (
-                setup["timeframe"], word,
-                line_trend_word(setup.get("line"))),
-            setup.get("line"),
-            setup.get("line_timeframe") or setup["timeframe"])
+        return "%s close %s %s" % (
+            setup["timeframe"], word,
+            line_trend_word(setup.get("line")))
     if etype == "line_limit":
         if not setup.get("timeframe"):
             raise store.SetupError("trigger text needs a timeframe")
-        return _with_anchors(
-            "%s limit on the line" % setup["timeframe"],
-            setup.get("line_limit"),
-            setup.get("line_timeframe") or setup["timeframe"])
+        return "%s limit on the line" % setup["timeframe"]
     return "Market entry"
 
 
@@ -724,6 +762,8 @@ def render_block(entry, kind):
         # signed-distance parenthetical.
         if entry.get("exit") is not None:
             lines.append("Exit: %s" % entry["exit"])
+            if entry.get("exit_anchors"):
+                lines.append("      " + entry["exit_anchors"])
         if entry.get("unrealized") is not None:
             lines.append("Unrealized: %+.2f (%s)"
                          % (entry["unrealized"], entry.get("unrealized_unit", "")))
@@ -736,6 +776,8 @@ def render_block(entry, kind):
         # omitted when no live price was read.
         lines.append("**%s %s — %s**" % (ticker, direction, venue))
         lines.append("Trigger: %s" % entry.get("trigger"))
+        if entry.get("trigger_anchors"):
+            lines.append("         " + entry["trigger_anchors"])
         if entry.get("target") is not None:
             lines.append("Target: %s" % fmt_num(entry["target"]))
         if entry.get("current") is not None:
@@ -747,6 +789,8 @@ def render_block(entry, kind):
         # failure needing attention, not a skipped trigger.
         lines.append("**%s %s — %s (error)**" % (ticker, direction, venue))
         lines.append("Trigger: %s" % entry.get("trigger"))
+        if entry.get("trigger_anchors"):
+            lines.append("         " + entry["trigger_anchors"])
         if entry.get("target") is not None:
             lines.append("Target: %s" % fmt_num(entry["target"]))
         if entry.get("current") is not None:
@@ -756,6 +800,8 @@ def render_block(entry, kind):
         lines.append("**%s %s — %s (waiting)**" % (ticker, direction, venue))
         if entry.get("wait_kind") in ("price", "line"):
             lines.append("Trigger: %s" % entry.get("trigger"))
+            if entry.get("trigger_anchors"):
+                lines.append("         " + entry["trigger_anchors"])
         else:
             lines.append("Limit: %s" % fmt_num(entry.get("limit")))
         # Current price, right under the trigger/limit (Nov 26):
@@ -774,6 +820,8 @@ def render_block(entry, kind):
             lines.append("TP: %s" % fmt_num(entry["tp"]))
         if entry.get("exit") is not None:
             lines.append("Exit: %s" % entry["exit"])
+            if entry.get("exit_anchors"):
+                lines.append("      " + entry["exit_anchors"])
     # Origin (Dec 18, 2026): a suggested (AI) setup carries a
     # "From: AI" line right under its block header, every block
     # kind; a user setup (origin absent/user) shows nothing, so
@@ -903,6 +951,7 @@ def collect_error(ctx, setup, reason, current=None):
         "venue": venue_label(venue),
         "setup_id": setup["id"],
         "trigger": _safe_trigger_text(setup),
+        "trigger_anchors": _safe_trigger_anchors(ctx, setup),
         "target": setup.get("target"),
         "current": current,
         "reason": reason,
@@ -926,6 +975,7 @@ def collect_skip(ctx, setup, reason, current=None):
         "venue": venue_label(venue),
         "setup_id": setup["id"],
         "trigger": _safe_trigger_text(setup),
+        "trigger_anchors": _safe_trigger_anchors(ctx, setup),
         "target": setup.get("target"),
         "current": current,
         "reason": reason,
@@ -951,6 +1001,7 @@ def collect_live(ctx, setup, venue, checker_out, unrealized, position=None):
         "entry": setup.get("entry_price"), "tp": setup.get("target"),
         "sl": store.stop_of(setup),
         "exit": exit_text(setup),
+        "exit_anchors": exit_anchor_pair(setup, _ctx_zone(ctx)),
         "unrealized": unrealized, "unrealized_unit": realized_unit(venue),
         "now_price": checker_out.get("now_price"),
         "report_bar": checker_out.get("report_bar"),
@@ -1014,6 +1065,8 @@ def collect_unverified_live(ctx, st, venue, path):
         "unrealized": None, "unrealized_unit":
             realized_unit(venue),
         "exit": exit_line,
+        "exit_anchors": exit_anchor_pair(st, _ctx_zone(ctx))
+        if exit_line else None,
         "now_price": None, "report_bar": None,
         "unverified": True,
         # The position's actual leverage/margin mode (the user
@@ -1071,7 +1124,9 @@ def collect_waiting(ctx, setup, venue, path):
         # theirs; WAIT now matches, so a verbose authored string
         # cannot keep the old wording alive.
         entry = dict(base, wait_kind="line",
-                     trigger=skip_trigger_text(setup))
+                     trigger=skip_trigger_text(setup),
+                     trigger_anchors=trigger_anchor_pair(
+                         setup, _ctx_zone(ctx)))
     else:
         return
     if entry.get("wait_kind") != "line" \
@@ -1085,6 +1140,7 @@ def collect_waiting(ctx, setup, venue, path):
     entry.update({
         "tp": setup.get("target"),
         "exit": exit_text(setup),
+        "exit_anchors": exit_anchor_pair(setup, _ctx_zone(ctx)),
         "now_price": now_price,
         "category": setup.get("category"),
         "origin": setup.get("origin"),
@@ -1108,6 +1164,7 @@ def collect_entered(ctx, setup, venue, path):
         "tp": setup.get("target"),
         "sl": store.stop_of(setup),
         "exit": exit_text(setup),
+        "exit_anchors": exit_anchor_pair(setup, _ctx_zone(ctx)),
         "unrealized": 0.0,
         "unrealized_unit": realized_unit(venue),
         "now_price": (ctx.checker_cache.get(path) or {}).get("now_price"),

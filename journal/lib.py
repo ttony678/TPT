@@ -283,60 +283,63 @@ def is_waiting_setup(setup):
     return setup.get("status") in ("watching", "trigger_retry")
 
 
-def line_trend_word(line_cfg):
-    """The trend word for a line: "uptrend" when the line rises,
-    "downtrend" when it falls, "the line" when it is flat (slope
-    exactly 0) or its slope cannot be read (Dec 18, 2026, Tony's
-    succinct trigger wording). The stored log_slope_per_bar
-    decides; the anchor prices are the fallback for a dict
-    without one.
+def _line_slope(line_cfg):
+    """The line's slope sign source: stored log_slope_per_bar,
+    anchor prices as fallback for a raw dict without one, None
+    when neither reads. Display only.
 
-    NOTE: lib/report.py carries an identical copy for the monitor
-    report. The trading core must not import the journal package
-    and the journal is standalone, so the two copies are pinned
-    by identical test vectors in journal/tests/test_lib.py and
-    execution/tests/test_origin_trigger_wording.py. Change both
-    or neither.
-    """
-    slope = None
-    if isinstance(line_cfg, dict):
-        raw = line_cfg.get("log_slope_per_bar")
-        if isinstance(raw, (int, float)) \
-                and not isinstance(raw, bool):
-            slope = float(raw)
-        if slope is None or slope != slope:  # missing or NaN
-            a1 = line_cfg.get("anchor1")
-            a2 = line_cfg.get("anchor2")
-            a1 = a1.get("price") if isinstance(a1, dict) else None
-            a2 = a2.get("price") if isinstance(a2, dict) else None
-            if isinstance(a1, (int, float)) \
-                    and isinstance(a2, (int, float)) \
-                    and not isinstance(a1, bool) \
-                    and not isinstance(a2, bool):
-                slope = float(a2) - float(a1)
-            else:
-                slope = None
+    NOTE: lib/report.py carries an identical copy; pinned by
+    identical vectors. Change both or neither."""
+    if not isinstance(line_cfg, dict):
+        return None
+    raw = line_cfg.get("log_slope_per_bar")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) \
+            and raw == raw:
+        return float(raw)
+    a1 = line_cfg.get("anchor1")
+    a2 = line_cfg.get("anchor2")
+    a1 = a1.get("price") if isinstance(a1, dict) else None
+    a2 = a2.get("price") if isinstance(a2, dict) else None
+    if isinstance(a1, (int, float)) and isinstance(a2, (int, float)) \
+            and not isinstance(a1, bool) \
+            and not isinstance(a2, bool):
+        return float(a2) - float(a1)
+    return None
+
+
+def line_trend_word(line_cfg):
+    """The trend word for a line: "uptrend" rising, "downtrend"
+    falling, "the line" flat/unreadable (Dec 18, 2026).
+
+    NOTE: lib/report.py carries an identical copy; pinned by
+    identical vectors. Change both or neither."""
+    slope = _line_slope(line_cfg)
     if slope is None or slope == 0:
         return "the line"
     return "uptrend" if slope > 0 else "downtrend"
 
 
-def anchor_pair_text(line_cfg, timeframe):
-    """Compact anchor-pair nomenclature (Tony option 3, Dec 18, 2026).
+def anchor_pair_text(line_cfg, timeframe, zone=None):
+    """Compact anchor-pair nomenclature (Tony, Dec 18, 2026).
 
-    Daily/weekly lines: UTC dates, e.g.
-    "2026-12-05 -> 2026-12-17 L UTC". Intraday lines: PT date:hour,
-    e.g. "2026-12-05:04 -> 2026-12-05:20 H PST" (PDT in daylight
-    time; "PST/PDT" when the pair straddles the boundary). The
-    suffix sits after both anchors: H when the line falls (anchors
-    are highs), L when it rises (anchors are lows), omitted when
-    flat/unreadable, then the zone. Stored time_utc is unchanged;
-    this is display only. Returns None when either anchor time is
-    missing/unparseable, so display never invents a pair.
+    Letter + sign: H- downtrend on highs, L+ uptrend on lows,
+    H+ uptrend on highs, L- downtrend on lows. The letter is
+    the stored anchor_kind (high/low); the sign is the slope.
+    A legacy line without anchor_kind shows the sign only,
+    never a letter guessed from slope. Flat shows the letter
+    alone, or nothing when legacy.
 
-    NOTE: lib/report.py carries an identical copy for the monitor
-    report; pinned by identical vectors in journal/tests/test_lib.py
-    and execution/tests/test_anchor_nomenclature.py. Change both
+    Daily/weekly lines: UTC bar dates, no zone suffix
+    ("2026-12-05 -> 2026-12-17 L+"). Intraday lines: stored
+    UTC converted to the display zone (config, default
+    America/Los_Angeles), date:hour with the derived zone
+    suffix ("2026-12-05:04 -> 2026-12-05:20 H- PST").
+    Returns None when either anchor time is
+    missing/unparseable.
+
+    NOTE: lib/report.py carries an identical copy; pinned by
+    identical vectors in journal/tests/test_lib.py and
+    execution/tests/test_anchor_nomenclature.py. Change both
     or neither.
     """
     if not isinstance(line_cfg, dict):
@@ -351,22 +354,41 @@ def anchor_pair_text(line_cfg, timeframe):
                     tzinfo=timezone.utc))
         except (ValueError, TypeError):
             return None
-    trend = line_trend_word(line_cfg)
-    letter = {"uptrend": "L", "downtrend": "H"}.get(trend)
-    suffix = (letter + " ") if letter else ""
+    letter = {"high": "H", "low": "L"}.get(line_cfg.get("anchor_kind"))
+    slope = _line_slope(line_cfg)
+    sign = "+" if slope and slope > 0 else "-" if slope and slope < 0 \
+        else ""
+    tag = (letter or "") + sign
     if timeframe in ("1d", "1w"):
         stamps = [t.strftime("%Y-%m-%d") for t in times]
-        return "%s -> %s %sUTC" % (stamps[0], stamps[1], suffix)
-    local = [t.astimezone(PT_ZONE) for t in times]
+        return "%s -> %s%s" % (stamps[0], stamps[1],
+                               (" " + tag) if tag else "")
+    local = [t.astimezone(zone or PT_ZONE) for t in times]
     stamps = [t.strftime("%Y-%m-%d:%H") for t in local]
     zones = [t.tzname() for t in local]
-    zone = zones[0] if zones[0] == zones[1] else "%s/%s" % tuple(zones)
-    return "%s -> %s %s%s" % (stamps[0], stamps[1], suffix, zone)
+    zone_name = zones[0] if zones[0] == zones[1] else \
+        "%s/%s" % tuple(zones)
+    return "%s -> %s %s%s" % (stamps[0], stamps[1],
+                              (tag + " ") if tag else "", zone_name)
 
 
-def _with_anchors(text, line_cfg, timeframe):
-    pair = anchor_pair_text(line_cfg, timeframe)
+def _with_anchors(text, line_cfg, timeframe, zone=None):
+    pair = anchor_pair_text(line_cfg, timeframe, zone)
     return "%s (%s)" % (text, pair) if pair else text
+
+
+def read_display_timezone(path):
+    """The display timezone from the synced config
+    (display-timezone.json beside bitunix-defaults.json,
+    {"timezone": "<IANA name>"}). Missing/unparseable/unknown
+    is America/Los_Angeles: display config never breaks the
+    journal. One config change redisplays every anchor."""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return ZoneInfo(data["timezone"])
+    except Exception:
+        return PT_ZONE
 
 
 def waiting_entry_line(setup):
@@ -414,7 +436,7 @@ def never_entered(setup):
     return setup.get("entry_price") is None
 
 
-def exit_description(setup, include_anchors=False):
+def exit_description(setup, include_anchors=False, zone=None):
     """Human-readable exit: "1d close over 45" (short) or
     "1d close below 0.9605" (long); a line exit reads "1d close
     over the line". Returns "" when the setup has no exit.
@@ -431,7 +453,7 @@ def exit_description(setup, include_anchors=False):
         text = ("%s close %s the line" % (tf, word) if tf
                 else "close %s the line" % word)
         if include_anchors:
-            text = _with_anchors(text, ex.get("line"), tf)
+            text = _with_anchors(text, ex.get("line"), tf, zone)
         return text
     price = ex.get("price")
     word = "over" if direction == "short" else "below"

@@ -160,6 +160,18 @@ class ValidCreationTests(CreateCase):
         saved = store.load_setup(out["path"])
         self.assertEqual(saved["line_limit"]["buffer_pct"], 0.3)
 
+    def test_time_pt_accepted_never_written(self):
+        # Legacy/derived (Dec 18, 2026): intent may carry it,
+        # the written file never does; UTC + display config win.
+        setup = intent("line")
+        setup["line"]["anchor1"]["time_pt"] = "2026-12-09 00:00"
+        code, out = self.create(setup, place=False)
+        self.assertEqual((code, out["result"]), (0, "created"), out)
+        with open(self.path(setup)) as f:
+            saved = json.load(f)
+        self.assertNotIn("time_pt", saved["line"]["anchor1"])
+        self.assertEqual(saved["line"]["anchor_kind"], "low")
+
     def test_line_limit_buffer_explicit_zero_kept(self):
         setup = intent("line_limit")
         setup["line_limit"]["buffer_pct"] = 0
@@ -252,6 +264,10 @@ class InvalidIntentTests(CreateCase):
             exit={"price": 46000.0}), "exit.timeframe")
         case("nested unknown", lambda s: s["line"].update(
             anchor3={}), "line.anchor3", entry="line")
+        case("missing anchor kind", lambda s: s["line"].pop(
+            "anchor_kind"), "line.anchor_kind", entry="line")
+        case("bad anchor kind", lambda s: s["line"].update(
+            anchor_kind="middle"), "line.anchor_kind", entry="line")
         case("path traversal id", lambda s: s.update(id="../escape"),
              "id")
         for field in ("status", "created", "order_id", "position_id",

@@ -334,28 +334,43 @@ def main():
 
     # Anchor-pair nomenclature (Dec 18, 2026): IDENTICAL vectors
     # to execution/tests/test_anchor_nomenclature.py.
-    def _aline(p1, t1, p2, t2, slope):
-        return {"kind": "ray", "scale": "log",
-                "anchor1": {"price": p1, "time_utc": t1},
-                "anchor2": {"price": p2, "time_utc": t2},
-                "log_slope_per_bar": slope}
+    def _aline(p1, t1, p2, t2, slope, kind=None):
+        cfg = {"kind": "ray", "scale": "log",
+               "anchor1": {"price": p1, "time_utc": t1},
+               "anchor2": {"price": p2, "time_utc": t2},
+               "log_slope_per_bar": slope}
+        if kind is not None:
+            cfg["anchor_kind"] = kind
+        return cfg
     for cfg, tf, want in (
+        (_aline(31.16, "2026-12-05 00:00", 39.69, "2026-12-17 00:00", 0.02, "low"),
+         "1d", "2026-12-05 -> 2026-12-17 L+"),
+        (_aline(72.28, "2026-10-04 00:00", 42.93, "2026-12-16 00:00", -0.01, "high"),
+         "1d", "2026-10-04 -> 2026-12-16 H-"),
+        (_aline(90.0, "2026-12-05 00:00", 100.0, "2026-12-17 00:00", 0.01, "high"),
+         "1d", "2026-12-05 -> 2026-12-17 H+"),
+        (_aline(100.0, "2026-12-05 00:00", 90.0, "2026-12-17 00:00", -0.01, "low"),
+         "1d", "2026-12-05 -> 2026-12-17 L-"),
+        (_aline(31.16, "2026-12-05 00:00", 39.69, "2026-12-17 00:00", 0.02, "low"),
+         "1w", "2026-12-05 -> 2026-12-17 L+"),
         (_aline(31.16, "2026-12-05 00:00", 39.69, "2026-12-17 00:00", 0.02),
-         "1d", "2026-12-05 -> 2026-12-17 L UTC"),
+         "1d", "2026-12-05 -> 2026-12-17 +"),
         (_aline(72.28, "2026-10-04 00:00", 42.93, "2026-12-16 00:00", -0.01),
-         "1d", "2026-10-04 -> 2026-12-16 H UTC"),
-        (_aline(31.16, "2026-12-05 00:00", 39.69, "2026-12-17 00:00", 0.02),
-         "1w", "2026-12-05 -> 2026-12-17 L UTC"),
-        (_aline(100.0, "2026-12-05 12:00", 90.0, "2026-12-06 04:00", -0.01),
-         "4h", "2026-12-05:04 -> 2026-12-05:20 H PST"),
-        (_aline(90.0, "2026-07-05 12:00", 100.0, "2026-07-06 04:00", 0.01),
-         "1h", "2026-07-05:05 -> 2026-07-05:21 L PDT"),
-        (_aline(100.0, "2026-03-08 08:00", 90.0, "2026-03-08 12:00", -0.01),
-         "1h", "2026-03-08:00 -> 2026-03-08:05 H PST/PDT"),
-        (_aline(90.0, "2026-11-01 07:00", 100.0, "2026-11-01 11:00", 0.01),
-         "30m", "2026-11-01:00 -> 2026-11-01:03 L PDT/PST"),
+         "1d", "2026-10-04 -> 2026-12-16 -"),
+        (_aline(40.0, "2026-12-05 00:00", 40.0, "2026-12-17 00:00", 0.0, "low"),
+         "1d", "2026-12-05 -> 2026-12-17 L"),
         (_aline(40.0, "2026-12-05 00:00", 40.0, "2026-12-17 00:00", 0.0),
-         "1d", "2026-12-05 -> 2026-12-17 UTC"),
+         "1d", "2026-12-05 -> 2026-12-17"),
+        (_aline(100.0, "2026-12-05 12:00", 90.0, "2026-12-06 04:00", -0.01, "high"),
+         "4h", "2026-12-05:04 -> 2026-12-05:20 H- PST"),
+        (_aline(90.0, "2026-07-05 12:00", 100.0, "2026-07-06 04:00", 0.01, "low"),
+         "1h", "2026-07-05:05 -> 2026-07-05:21 L+ PDT"),
+        (_aline(100.0, "2026-03-08 08:00", 90.0, "2026-03-08 12:00", -0.01, "high"),
+         "1h", "2026-03-08:00 -> 2026-03-08:05 H- PST/PDT"),
+        (_aline(90.0, "2026-11-01 07:00", 100.0, "2026-11-01 11:00", 0.01, "low"),
+         "30m", "2026-11-01:00 -> 2026-11-01:03 L+ PDT/PST"),
+        (_aline(100.0, "2026-12-05 12:00", 90.0, "2026-12-06 04:00", -0.01),
+         "4h", "2026-12-05:04 -> 2026-12-05:20 - PST"),
         ({"anchor1": {"price": 1.0},
           "anchor2": {"price": 2.0, "time_utc": "2026-12-17 00:00"},
           "log_slope_per_bar": 0.01}, "1d", None),
@@ -364,24 +379,37 @@ def main():
     ):
         check("anchor pair %s %s" % (tf, want),
               lib.anchor_pair_text(cfg, tf), want)
+    # Display-zone config redisplays intraday anchors.
+    from zoneinfo import ZoneInfo as _ZI
+    check("anchor pair zone redisplay",
+          lib.anchor_pair_text(
+              _aline(100.0, "2026-12-05 12:00", 90.0,
+                     "2026-12-06 04:00", -0.01, "high"),
+              "4h", _ZI("America/New_York")),
+          "2026-12-05:07 -> 2026-12-05:23 H- EST")
     # Journal Terms show the pair; published bodies do not.
     from journal import render as _render
     _line_setup = {"id": "ltc-short", "status": "watching",
                    "category": "thesis", "direction": "short",
                    "timeframe": "1d", "line_timeframe": "1d",
                    "line": _aline(31.16, "2026-12-05 00:00",
-                                  39.69, "2026-12-17 00:00", 0.02),
+                                  39.69, "2026-12-17 00:00", 0.02,
+                                  "low"),
                    "exit": {"line": _aline(72.28, "2026-10-04 00:00",
                                            42.93, "2026-12-16 00:00",
-                                           -0.01),
+                                           -0.01, "high"),
                             "timeframe": "1d"},
                    "target": 38.5, "size": 24.14, "size_unit": "LTC"}
     check("journal trigger term anchors",
-          "2026-12-05 -> 2026-12-17 L UTC" in _render.trigger_term(_line_setup),
+          "2026-12-05 -> 2026-12-17 L+" in _render.trigger_term(_line_setup),
           True)
     check("journal exit term anchors",
           dict(_render.terms_for(_line_setup))["Exit"],
-          "1d close over the line (2026-10-04 -> 2026-12-16 H UTC)")
+          "1d close over the line (2026-10-04 -> 2026-12-16 H-)")
+    check("journal authored trigger keeps pair",
+          _render.trigger_term(
+              dict(_line_setup, trigger="1d close under uptrend")),
+          "1d close under uptrend (2026-12-05 -> 2026-12-17 L+)")
     check("published exit description no anchors",
           lib.exit_description(_line_setup), "1d close over the line")
     check("digest waiting line no anchors",

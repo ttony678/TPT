@@ -114,7 +114,7 @@ REQUIRED_FIELDS = (
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _LINE_KEYS = {"kind", "scale", "anchor1", "anchor2",
-              "log_slope_per_bar"}
+              "log_slope_per_bar", "anchor_kind"}
 _LINE_LIMIT_KEYS = _LINE_KEYS | {"buffer_pct"}
 _ANCHOR_KEYS = {"price", "time_utc", "time_pt"}
 _EXIT_KEYS = {"price", "line", "timeframe"}
@@ -141,7 +141,7 @@ def _validate_line_shape(cfg, field, err):
         err("%s.%s" % (field, key), "unknown field; refusing to "
             "write it (typo protection)")
     for key in ("kind", "scale", "anchor1", "anchor2",
-                "log_slope_per_bar"):
+                "log_slope_per_bar", "anchor_kind"):
         if key not in cfg:
             err("%s.%s" % (field, key), "is required at creation")
     if cfg.get("scale") is not None and cfg["scale"] != "log":
@@ -304,6 +304,18 @@ def _validate_intent(intent, now):
                 "reference %r for a %s setup" % (reference, direction))
 
     setup = copy.deepcopy(intent)
+    # time_pt is legacy/derived (Dec 18, 2026): accepted in
+    # intent for compatibility, never written. Stored UTC is
+    # the source of truth; display converts through the
+    # display-timezone config. No reader depends on time_pt
+    # (verified: only this shape check ever read it).
+    for _cfg in (setup.get("line"), setup.get("line_limit"),
+                 (setup.get("exit") or {}).get("line")
+                 if isinstance(setup.get("exit"), dict) else None):
+        if isinstance(_cfg, dict):
+            for _anchor in ("anchor1", "anchor2"):
+                if isinstance(_cfg.get(_anchor), dict):
+                    _cfg[_anchor].pop("time_pt", None)
     # Canonicalize the case-insensitive enums validate_setup
     # accepts, so the file the monitor trades is exact.
     for field in ("direction", "timeframe", "line_timeframe"):

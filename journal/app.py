@@ -51,6 +51,7 @@ class Journal:
         return {
             "defaults": defaults,
             "defaults_mtime": defaults_mtime,
+            "display_zone": store.load_display_timezone(self.data_dir),
             "trades": trades,
             "messages": messages,
             "synced": synced,
@@ -139,7 +140,8 @@ def make_handler(journal):
                 shown = store.shown_trades(data["trades"])
                 self._page("Trading journal - %s" % t["id"], "trades",
                            render.view_detail(t, shown, data["defaults"],
-                                              data["defaults_mtime"]))
+                                              data["defaults_mtime"],
+                                              data["display_zone"]))
                 return
             if path == "/messages":
                 data = j.load()

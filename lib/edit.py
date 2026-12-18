@@ -158,6 +158,10 @@ def _validate_line(cfg, field):
     if cfg.get("scale") is not None and cfg["scale"] != "log":
         raise EditRefused("%s.scale is always log, got %r"
                           % (field, cfg["scale"]))
+    if cfg.get("anchor_kind") is not None \
+            and cfg["anchor_kind"] not in ("high", "low"):
+        raise EditRefused("%s.anchor_kind must be high|low, got %r"
+                          % (field, cfg["anchor_kind"]))
     for anchor in ("anchor1", "anchor2"):
         a = cfg.get(anchor)
         if not isinstance(a, dict):
@@ -394,7 +398,15 @@ def apply_edits(setup, sets, unsets, current_price=None):
         if len(parts) > 1 and root not in NESTED_ROOTS:
             raise EditRefused(
                 "%s is edited whole, not by dotted path (%s)" % (root, path))
-        if terminal and root not in TERMINAL_EDITABLE_FIELDS:
+        # anchor_kind is display metadata with no venue side
+        # (like origin): backfilling it is allowed on terminal
+        # and in-trade setups, nested path only. Whole-line
+        # replacement keeps every state restriction.
+        anchor_kind_only = path in (
+            "line.anchor_kind", "line_limit.anchor_kind",
+            "exit.line.anchor_kind")
+        if terminal and root not in TERMINAL_EDITABLE_FIELDS \
+                and not anchor_kind_only:
             raise EditRefused(
                 "setup is %s (terminal); only %s may change on a closed "
                 "record" % (status, "/".join(sorted(TERMINAL_EDITABLE_FIELDS))))
@@ -410,7 +422,7 @@ def apply_edits(setup, sets, unsets, current_price=None):
                 raise EditRefused(
                     "setup has no %s; adding one switches the entry "
                     "type, which is a new setup, not an edit" % root)
-            if status == "in_trade":
+            if status == "in_trade" and not anchor_kind_only:
                 raise EditRefused(
                     "%s cannot change while in_trade; the entry already "
                     "happened" % root)
@@ -467,6 +479,17 @@ def apply_edits(setup, sets, unsets, current_price=None):
         new_setup.pop(path, None)
         changes.append({"field": path, "old": copy.deepcopy(old),
                         "new": None})
+    # time_pt is legacy/derived (Dec 18, 2026): an edited line
+    # is rewritten without it; stored UTC plus the display
+    # timezone config replace it. Unedited lines keep theirs.
+    for root in set(roots):
+        _cfg = new_setup.get(root)
+        if root == "exit" and isinstance(_cfg, dict):
+            _cfg = _cfg.get("line")
+        if isinstance(_cfg, dict):
+            for _anchor in ("anchor1", "anchor2"):
+                if isinstance(_cfg.get(_anchor), dict):
+                    _cfg[_anchor].pop("time_pt", None)
     # Whole-setup validation of every edited root (nested edits are
     # validated through their root's shape), plus the entry-type
     # invariant: an edit never changes which entry type the setup is.
