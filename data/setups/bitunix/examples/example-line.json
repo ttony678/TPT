@@ -45,7 +45,7 @@
   "symbol": "BTCUSDT",
   "target": 45000,
   "timeframe": "4h",
-  "trigger": "4h close above the line",
+  "trigger": "4h close over uptrend",
   "venue": "bitunix",
   "watermarks": {}
 }

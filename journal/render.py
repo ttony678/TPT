@@ -198,8 +198,8 @@ def trigger_term(setup):
 
 
 def terms_for(setup, defaults=None, defaults_mtime=None):
-    """Terms rows for the trade detail: Trigger, Target, Exit, Stop,
-    Size, Leverage, Note."""
+    """Terms rows for the trade detail: From (AI setups only),
+    Trigger, Target, Exit, Stop, Size, Leverage, Note."""
     lev = lib.effective_leverage(setup, defaults, defaults_mtime)
     mm = setup.get("margin_mode")
     if lev is not None:
@@ -214,7 +214,12 @@ def terms_for(setup, defaults=None, defaults_mtime=None):
     stop = setup.get("stop")
     stop_s = "none" if stop is None or stop == "none" else lib.format_price(stop)
     target = setup.get("target")
-    return [
+    rows = []
+    # Origin (Dec 18, 2026): only a suggested (AI) setup shows
+    # where it came from; user setups (absent/user) show nothing.
+    if setup.get("origin") == "ai":
+        rows.append(("From", "AI"))
+    return rows + [
         ("Trigger", trigger_term(setup)),
         ("Target", lib.format_price(target) if target is not None else "none"),
         ("Exit", lib.exit_description(setup) or "none"),
@@ -266,6 +271,10 @@ def chips_for(t):
     cat = t.get("category")
     h += '<span class="chip %s">category: %s</span>' % (
         "" if cat else "muted", esc(cat or "none"))
+    # Origin (Dec 18, 2026): "From: AI" chip only on a suggested
+    # setup; user setups carry no origin chip.
+    if t.get("origin") == "ai":
+        h += '<span class="chip">From: AI</span>'
     return h
 
 

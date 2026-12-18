@@ -8,7 +8,7 @@ mostly the same except trigger is 'close under trend'?"
 The fix (Nov 28): a line setup in watching gets a WAIT state line and
 waiting block, mostly the same as a price entry, except the trigger is
 the line condition instead of a price. The state line reads
-`**WAIT:** BTC short — 4h close below the line` (no @price; there is
+`**WAIT:** BTC short — 4h close under uptrend` (no @price; there is
 no single price for a line). The waiting block shows Trigger (the line
 condition), Current, and TP/Exit only when present. No Status line, no
 line-value line. A setup that already has an ERROR item this run
@@ -52,7 +52,7 @@ def line_wait(**overrides):
     entry = {
         "ticker": "BTC", "direction": "short", "venue": "Bitunix",
         "setup_id": "btc-short-20261128", "wait_kind": "line",
-        "trigger": "4h close below the line", "tp": None, "exit": None,
+        "trigger": "4h close under uptrend", "tp": None, "exit": None,
         "now_price": 58831.12,
     }
     entry.update(overrides)
@@ -76,7 +76,7 @@ class TestLineWaitStateLine(unittest.TestCase):
         # A line setup's WAIT item carries the trigger text, not @price.
         ctx = fake_ctx(utc(2026, 11, 28, 18, 1), waiting=[line_wait()])
         report = reporter.render_report(ctx)
-        self.assertIn("**WAIT:** BTC short — 4h close below the line",
+        self.assertIn("**WAIT:** BTC short — 4h close under uptrend",
                       report)
         wait_line = report.split("**WAIT:**")[1].split("\n")[0]
         self.assertNotIn("@", wait_line)
@@ -93,7 +93,7 @@ class TestLineWaitStateLine(unittest.TestCase):
                        waiting=[price_wait(), line_wait()])
         report = reporter.render_report(ctx)
         self.assertIn(
-            "**WAIT:** LTCUSDT long @45.57, BTC short — 4h close below the line",
+            "**WAIT:** LTCUSDT long @45.57, BTC short — 4h close under uptrend",
             report)
 
 
@@ -104,7 +104,7 @@ class TestLineWaitBlock(unittest.TestCase):
         block = reporter.render_block(line_wait(), "wait")
         lines = block.splitlines()
         self.assertEqual(lines[0], "**BTC short — Bitunix (waiting)**")
-        self.assertEqual(lines[1], "Trigger: 4h close below the line")
+        self.assertEqual(lines[1], "Trigger: 4h close under uptrend")
         self.assertEqual(lines[2], "Current: 58831.12")
         self.assertEqual(len(lines), 3)
         self.assertNotIn("Limit:", block)
@@ -116,7 +116,7 @@ class TestLineWaitBlock(unittest.TestCase):
             line_wait(tp=41.08, exit="1h close above 44.5"), "wait")
         lines = block.splitlines()
         self.assertEqual(lines[0], "**BTC short — Bitunix (waiting)**")
-        self.assertEqual(lines[1], "Trigger: 4h close below the line")
+        self.assertEqual(lines[1], "Trigger: 4h close under uptrend")
         self.assertEqual(lines[2], "Current: 58831.12")
         self.assertEqual(lines[3], "TP: 41.08")
         self.assertEqual(lines[4], "Exit: 1h close above 44.5")
@@ -164,7 +164,7 @@ class TestLineWaitErrorGuard(unittest.TestCase):
                                  "time_utc": "2026-11-25 12:00"},
                      "log_slope_per_bar": 0.0014649687315064432},
             "chart_feed": "BITUNIX:BTCUSDT", "status": "watching",
-            "trigger": "4h close below the line",
+            "trigger": "4h close under uptrend",
             "target": None, "exit": None, "stop": "none",
             "size": 0.017, "size_unit": "BTC",
             "created": "2026-11-28T10:07:52-08:00",

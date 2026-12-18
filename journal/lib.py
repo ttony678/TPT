@@ -280,6 +280,44 @@ def is_waiting_setup(setup):
     return setup.get("status") in ("watching", "trigger_retry")
 
 
+def line_trend_word(line_cfg):
+    """The trend word for a line: "uptrend" when the line rises,
+    "downtrend" when it falls, "the line" when it is flat (slope
+    exactly 0) or its slope cannot be read (Dec 18, 2026, Tony's
+    succinct trigger wording). The stored log_slope_per_bar
+    decides; the anchor prices are the fallback for a dict
+    without one.
+
+    NOTE: lib/report.py carries an identical copy for the monitor
+    report. The trading core must not import the journal package
+    and the journal is standalone, so the two copies are pinned
+    by identical test vectors in journal/tests/test_lib.py and
+    execution/tests/test_origin_trigger_wording.py. Change both
+    or neither.
+    """
+    slope = None
+    if isinstance(line_cfg, dict):
+        raw = line_cfg.get("log_slope_per_bar")
+        if isinstance(raw, (int, float)) \
+                and not isinstance(raw, bool):
+            slope = float(raw)
+        if slope is None or slope != slope:  # missing or NaN
+            a1 = line_cfg.get("anchor1")
+            a2 = line_cfg.get("anchor2")
+            a1 = a1.get("price") if isinstance(a1, dict) else None
+            a2 = a2.get("price") if isinstance(a2, dict) else None
+            if isinstance(a1, (int, float)) \
+                    and isinstance(a2, (int, float)) \
+                    and not isinstance(a1, bool) \
+                    and not isinstance(a2, bool):
+                slope = float(a2) - float(a1)
+            else:
+                slope = None
+    if slope is None or slope == 0:
+        return "the line"
+    return "uptrend" if slope > 0 else "downtrend"
+
+
 def waiting_entry_line(setup):
     """The entry-condition line for a waiting setup, or None when the
     setup has no entry condition to show: a market entry (it places
@@ -290,8 +328,12 @@ def waiting_entry_line(setup):
     value at the current forming bar; it moves with the line). Plain
     limit: "Limit: <limit_price>". Price trigger: "Trigger: close
     above/below <trigger_price>" by direction. Line trigger: the
-    setup's own trigger wording, or the derived "close above/below
-    the line" when it has none.
+    computed succinct wording (Dec 18, 2026), "Trigger: 1d close
+    under uptrend" / "1d close over downtrend", trend word from
+    the line slope, a flat line reading "close over/under the
+    line". The authored `trigger` text stays in the file as the
+    human description the journal terms show; it no longer
+    overrides the waiting line, matching the monitor report.
     """
     if setup.get("line_limit") is not None:
         price = setup.get("line_limit_price")
@@ -299,14 +341,12 @@ def waiting_entry_line(setup):
             return None
         return "Line limit: %s" % format_price(price)
     if setup.get("line") is not None:
-        trigger = setup.get("trigger")
-        if trigger:
-            return "Trigger: %s" % trigger
         direction = (setup.get("direction") or "").lower()
-        word = "above" if direction == "long" else "below"
+        word = "over" if direction == "long" else "under"
         tf = setup.get("timeframe") or ""
-        text = ("%s close %s the line" % (tf, word) if tf
-                else "close %s the line" % word)
+        trend = line_trend_word(setup.get("line"))
+        text = ("%s close %s %s" % (tf, word, trend) if tf
+                else "close %s %s" % (word, trend))
         return "Trigger: %s" % text
     if setup.get("limit_price") is not None:
         return "Limit: %s" % format_price(setup["limit_price"])
