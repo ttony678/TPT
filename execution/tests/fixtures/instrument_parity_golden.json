@@ -301,6 +301,10 @@
    "exit_hit": false,
    "exit_price": 87000.0,
    "exit_timeframe": "4h",
+   "line_limit_buffer_pct": 0.0,
+   "line_limit_line_value": 87794.82446307987,
+   "line_limit_near_miss_bar": "2026-12-09T12:00:00Z",
+   "line_limit_near_miss_pct": 2.3978982016313033,
    "line_limit_price": 87794.8,
    "missed_bars": [
     {

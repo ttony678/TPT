@@ -115,6 +115,7 @@ REQUIRED_FIELDS = (
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _LINE_KEYS = {"kind", "scale", "anchor1", "anchor2",
               "log_slope_per_bar"}
+_LINE_LIMIT_KEYS = _LINE_KEYS | {"buffer_pct"}
 _ANCHOR_KEYS = {"price", "time_utc", "time_pt"}
 _EXIT_KEYS = {"price", "line", "timeframe"}
 
@@ -135,7 +136,8 @@ def _validate_line_shape(cfg, field, err):
     for legacy files: missing kind/scale and typo'd extra keys."""
     if not isinstance(cfg, dict):
         return  # validate_setup names it
-    for key in sorted(set(cfg) - _LINE_KEYS):
+    allowed = _LINE_LIMIT_KEYS if field == "line_limit" else _LINE_KEYS
+    for key in sorted(set(cfg) - allowed):
         err("%s.%s" % (field, key), "unknown field; refusing to "
             "write it (typo protection)")
     for key in ("kind", "scale", "anchor1", "anchor2",
@@ -310,6 +312,14 @@ def _validate_intent(intent, now):
     if isinstance(setup.get("exit"), dict) and isinstance(
             setup["exit"].get("timeframe"), str):
         setup["exit"]["timeframe"] = setup["exit"]["timeframe"].lower()
+    # Line-limit buffer default (Tony Dec 17, 2026): stamp 0.3%
+    # at creation when intent omits it; explicit value (incl. 0)
+    # wins. Legacy files without the field read as 0 in the
+    # checker, so existing setups are unaffected.
+    if isinstance(setup.get("line_limit"), dict) \
+            and setup["line_limit"].get("buffer_pct") is None:
+        setup["line_limit"]["buffer_pct"] = \
+            store.DEFAULT_LINE_LIMIT_BUFFER_PCT
     setup["status"] = "watching"
     setup["created"] = now.astimezone(store.PT).isoformat(
         timespec="seconds")

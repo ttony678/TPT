@@ -349,6 +349,19 @@ INSTRUMENT_CLASSES = ("crypto", "cme_futures", "us_equity", "us_option")
 # no instrument can evaluate (skill scope: stocks/options not built).
 SUPPORTED_INSTRUMENT_CLASSES = ("crypto", "cme_futures")
 ANCHOR_CHECK_STATUSES = ("ok", "verified", "not_applicable")
+# Line-limit buffer (Tony Dec 17, 2026): new line-limit setups rest
+# offset inside the line by this percent (short below, long above),
+# stamped into line_limit.buffer_pct by the create CLI. Absent field
+# means 0 (legacy setups keep exact-line behavior, unaffected).
+DEFAULT_LINE_LIMIT_BUFFER_PCT = 0.3
+
+
+def line_limit_buffer_pct(setup):
+    """Buffer percent for a line-limit setup; absent = 0 (legacy)."""
+    cfg = setup.get("line_limit") if isinstance(setup, dict) else None
+    if isinstance(cfg, dict) and _is_number(cfg.get("buffer_pct")):
+        return float(cfg["buffer_pct"])
+    return 0.0
 
 
 def _is_number(value):
@@ -411,6 +424,15 @@ def validate_setup(setup):
             err(field + ".log_slope_per_bar",
                 "must be a finite number, got %r"
                 % (cfg.get("log_slope_per_bar"),))
+        if cfg.get("buffer_pct") is not None:
+            if field != "line_limit":
+                err(field + ".buffer_pct",
+                    "belongs to a line_limit entry only")
+            elif not _is_number(cfg["buffer_pct"]) \
+                    or not 0 <= cfg["buffer_pct"] < 100:
+                err(field + ".buffer_pct",
+                    "must be a finite percent in [0, 100), got %r"
+                    % (cfg["buffer_pct"],))
 
     if not isinstance(setup, dict):
         return [{"field": "setup",

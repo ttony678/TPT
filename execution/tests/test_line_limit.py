@@ -1138,5 +1138,83 @@ class TestQuotePrecisionRounding(unittest.TestCase):
         self.assertIn("quotePrecision", str(out))
 
 
+class TestLineLimitBuffer(unittest.TestCase):
+    """Dec 17, 2026: buffer_pct offsets the resting limit inside
+    the line (short below, long above); absent = 0 legacy."""
+
+    def buffered(self, direction, buffer_pct=0.3):
+        setup = line_limit_setup(direction=direction)
+        setup["line_limit"]["buffer_pct"] = buffer_pct
+        return setup
+
+    def test_long_rests_above_line(self):
+        out = run_checker(self.buffered("long"), std_patches())
+        self.assertEqual(out["line_limit_price"],
+                         round(47000.0 * 1.003, 1))
+        self.assertEqual(out["line_limit_line_value"], 47000.0)
+        self.assertEqual(out["line_limit_buffer_pct"], 0.3)
+
+    def test_short_rests_below_line(self):
+        out = run_checker(self.buffered("short"), std_patches())
+        self.assertEqual(out["line_limit_price"],
+                         round(47000.0 * 0.997, 1))
+
+    def test_buffer_zero_is_old_behavior(self):
+        out = run_checker(self.buffered("short", 0), std_patches())
+        self.assertEqual(out["line_limit_price"], 47000.0)
+
+    def test_absent_buffer_is_legacy_zero(self):
+        out = run_checker(line_limit_setup(direction="short"),
+                          std_patches())
+        self.assertEqual(out["line_limit_price"], 47000.0)
+        self.assertEqual(out["line_limit_buffer_pct"], 0.0)
+
+    def test_rounding_after_offset(self):
+        # LTC precision 2: offset first, then round nearest.
+        setup = line_limit_setup(symbol="LTCUSDT",
+                                 chart_feed="BITUNIX:LTCUSDT",
+                                 direction="short", target=50,
+                                 exit={"price": 36, "timeframe": "1d"})
+        for anchor in ("anchor1", "anchor2"):
+            setup["line_limit"][anchor]["price"] = 41.42
+        setup["line_limit"]["buffer_pct"] = 0.3
+        out = run_checker(setup, std_patches())
+        self.assertEqual(out["line_limit_price"],
+                         round(41.42 * 0.997, 2))
+
+    def test_move_recomputes_offset_on_bar_roll(self):
+        setup = self.buffered("long")
+        setup["line_limit"]["log_slope_per_bar"] = 0.001
+        patches = std_patches()
+        patches["_utcnow"] = lambda: utc(2026, 12, 9, 20, 0)
+        out = run_checker(setup, patches)
+        self.assertEqual(
+            out["line_limit_price"],
+            round(47000.0 * math.exp(0.004) * 1.003, 1))
+
+    def test_near_miss_signed_distance(self):
+        # Bars close 48000, high 48100, low 47900 vs flat 47000:
+        # long approaches from above, low is 900 over the line.
+        out = run_checker(self.buffered("long"), std_patches())
+        self.assertAlmostEqual(out["line_limit_near_miss_pct"],
+                               900.0 / 47000.0 * 100.0)
+        self.assertIn("line_limit_near_miss_bar", out)
+
+    def test_invalid_buffer_refused(self):
+        out = run_checker_error(self.buffered("long", -0.1),
+                                std_patches())
+        self.assertEqual(out["status"], "error")
+        self.assertIn("buffer_pct", str(out))
+
+    def test_validation_rejects_buffer_on_plain_line(self):
+        setup = line_limit_setup()
+        setup["line"] = dict(setup.pop("line_limit"),
+                             buffer_pct=0.3)
+        errors = store.validate_setup(setup)
+        self.assertTrue(any(e["field"] == "line.buffer_pct"
+                            for e in errors), errors)
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

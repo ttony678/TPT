@@ -73,6 +73,8 @@ MONITOR_OWNED_FIELDS = {
     "order_id", "tp_order_id", "stop_order_id",
     "position_id", "position_leverage", "position_margin_mode",
     "position_margin_usd", "line_limit_price", "filled_qty",
+    "line_limit_near_miss_pct", "line_limit_near_miss_bar",
+    "line_limit_fill_distance_pct", "line_limit_fill_line_value",
     "filled_qty_base",
     "entry_price", "entry_price_unverified",
     "close_price", "realized_pnl", "closed_at", "close_reason",
@@ -168,6 +170,15 @@ def _validate_line(cfg, field):
         raise EditRefused(
             "%s.log_slope_per_bar must be a number (recomputed from the "
             "anchors), got %r" % (field, cfg.get("log_slope_per_bar")))
+    if cfg.get("buffer_pct") is not None:
+        if field != "line_limit":
+            raise EditRefused(
+                "%s.buffer_pct belongs to a line_limit entry only" % field)
+        if not _is_number(cfg["buffer_pct"]) \
+                or not 0 <= cfg["buffer_pct"] < 100:
+            raise EditRefused(
+                "%s.buffer_pct must be a finite percent in [0, 100), "
+                "got %r" % (field, cfg["buffer_pct"]))
 
 
 def _validate_exit(value):

@@ -100,7 +100,9 @@ are never both present; both present is an error.
 Line-limit entry (Dec 9, corrected): a setup with `line_limit` (a line
 config, same shape as `line`) is a line-limit entry. There is no
 close-based trigger to evaluate; the entry is a limit order sitting
-exactly on the line's value at the current (forming) bar, so the
+inside the line's value at the current (forming) bar by
+buffer_pct (default 0.3% stamped at creation, absent = 0 legacy;
+short below, long above), so the
 checker reports `no_trigger` and `line_limit_price` (the ray value at
 the current bar's open, rounded magnitude-aware: 4 decimals at/above
 $0.01, more below it so sub-cent prices keep precision), and still
@@ -868,14 +870,59 @@ def evaluate_entry(config, bars, now_price, now):
                 "cannot read quotePrecision for %s (%s); refusing "
                 "to guess line-limit price precision"
                 % (config.symbol, e), config.setup_id)
+        line_value = line_level.current_value(
+            {"open_utc": bar_open}, chronological_bars)
+        # Buffer (Tony Dec 17, 2026): rest offset INSIDE the line
+        # by buffer_pct (short below, long above), trading a
+        # sliver of entry price for fill probability; exact line
+        # misses wick rejections that stop just short. Absent
+        # field = 0 (legacy exact-line, unaffected); create CLI
+        # stamps the 0.3% default on new setups. Offset first,
+        # then round nearest quotePrecision as before.
+        buffer_pct = config.line_limit.get("buffer_pct")
+        if buffer_pct is None:
+            buffer_pct = 0.0
+        if (not isinstance(buffer_pct, (int, float))
+                or isinstance(buffer_pct, bool)
+                or not math.isfinite(buffer_pct)
+                or not 0 <= buffer_pct < 100):
+            raise CheckerError(
+                "line_limit.buffer_pct must be a finite percent "
+                "in [0, 100), got %r" % (buffer_pct,),
+                config.setup_id)
+        sign = -1.0 if config.direction == "short" else 1.0
         ll_price = round(
-            line_level.current_value({"open_utc": bar_open},
-                                     chronological_bars),
+            line_value * (1.0 + sign * buffer_pct / 100.0),
             precision)
         out = base_output(config, "no_trigger", last_closed_start, close,
                           now_price, bars)
         out["note"] = "line-limit entry; no trigger to evaluate"
         out["line_limit_price"] = ll_price
+        out["line_limit_line_value"] = line_value
+        out["line_limit_buffer_pct"] = float(buffer_pct)
+        # Near-miss grading (0.1% counterfactual): signed distance
+        # percent from the newest CLOSED bar's extreme toward the
+        # line to the line value at that bar's open. Positive =
+        # stopped short of the line by that percent; negative =
+        # crossed it. Short approaches from below (bar high),
+        # long from above (bar low).
+        closed_line_value = line_level.current_value(
+            {"open_utc": last_closed_start}, chronological_bars)
+        if closed_line_value:
+            if config.direction == "short":
+                extreme = last.get("high")
+                gap = (closed_line_value - extreme) \
+                    / closed_line_value * 100.0 \
+                    if extreme is not None else None
+            else:
+                extreme = last.get("low")
+                gap = (extreme - closed_line_value) \
+                    / closed_line_value * 100.0 \
+                    if extreme is not None else None
+            if gap is not None and math.isfinite(gap):
+                out["line_limit_near_miss_pct"] = gap
+                out["line_limit_near_miss_bar"] = \
+                    last_closed_start.strftime("%Y-%m-%dT%H:%M:%SZ")
         return out, entry_ctx
 
     if config.line is None and config.trigger_price is None:
