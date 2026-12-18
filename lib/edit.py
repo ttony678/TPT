@@ -57,7 +57,7 @@ EDITABLE_FIELDS = {
     # The trade's terms the user owns.
     "target", "stop", "exit",
     "line", "line_limit", "trigger_price", "limit_price",
-    "category", "note", "trigger", "images", "max_wait",
+    "category", "origin", "note", "trigger", "images", "max_wait",
     # Pre-placement only (see PRE_PLACEMENT_ONLY_FIELDS).
     "size", "size_unit", "leverage", "margin_mode",
     # Closed setups only (see TERMINAL_EDITABLE_FIELDS).
@@ -100,6 +100,8 @@ IDENTITY_FIELDS = {
 UNSETTABLE_FIELDS = {
     "target", "stop", "exit", "note", "trigger", "images",
     "max_wait", "leverage", "margin_mode", "review",
+    # Unsetting origin restores the absent = user default.
+    "origin",
 }
 
 # Editable only before an order exists: once an order rests (or a
@@ -108,9 +110,11 @@ UNSETTABLE_FIELDS = {
 PRE_PLACEMENT_ONLY_FIELDS = {"size", "size_unit", "leverage", "margin_mode"}
 
 # On a terminal setup the record is history: only decoration fields
-# may change, through this CLI (review/note by --set, images by the
-# --image flags; no direct-write exception remains, ADR-0017).
-TERMINAL_EDITABLE_FIELDS = {"review", "images", "note"}
+# may change, through this CLI (review/note/origin by --set, images
+# by the --image flags; no direct-write exception remains,
+# ADR-0017). Origin is attribution decoration with no venue side,
+# so a closed suggested trade can still be tagged (Dec 18, 2026).
+TERMINAL_EDITABLE_FIELDS = {"review", "images", "note", "origin"}
 
 # Nested edits (dotted paths) are allowed only under these roots;
 # everything else is replaced whole or not at all.
@@ -265,6 +269,12 @@ def _validate_value(root, value, setup):
     elif root == "category":
         if value not in ("thesis", "reps"):
             raise EditRefused("category must be thesis|reps, got %r"
+                              % (value,))
+    elif root == "origin":
+        # Null is the absent = user default spelled out; any
+        # other non-enum value refuses, never defaults.
+        if value is not None and value not in store.ORIGINS:
+            raise EditRefused("origin must be user|ai, got %r"
                               % (value,))
     elif root in ("note", "trigger"):
         if value is not None and not isinstance(value, str):

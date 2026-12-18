@@ -42,7 +42,7 @@
   "symbol": "MES",
   "target": 7200,
   "timeframe": "1h",
-  "trigger": "1h close above the line",
+  "trigger": "1h close over uptrend",
   "venue": "ibkr",
   "watermarks": {}
 }

@@ -102,21 +102,27 @@ def trigger_already_evaluated(setup, timeframe, newest_open_utc):
 
 
 CATEGORIES = ("thesis", "reps")
+ORIGINS = ("user", "ai")
 REVIEW_DIRECTIONS = ("right", "wrong")
 REVIEW_EXITS = ("too_tight", "right", "too_wide")
 IMAGE_ROLES = ("creation", "entry", "close", "review")
 
 
 def validate_category_review(setup):
-    """Validate the category/review fields (Dec 3): `category` is
-    "thesis" or "reps" when present; `review` (closed setups only) is
-    an object with direction right|wrong, exit too_tight|right|
-    too_wide, and an optional string note. Missing fields are fine:
-    old files are uncategorized and unreviewed, no error. Returns the
-    error string, or None when valid."""
+    """Validate the category/review/origin fields (Dec 3; origin
+    Dec 18, 2026): `category` is "thesis" or "reps" when present;
+    `origin` is "user" or "ai" when present (absent means user);
+    `review` (closed setups only) is an object with direction
+    right|wrong, exit too_tight|right|too_wide, and an optional
+    string note. Missing fields are fine: old files are
+    uncategorized, unreviewed, and user-origin, no error. Returns
+    the error string, or None when valid."""
     cat = setup.get("category")
     if cat is not None and cat not in CATEGORIES:
         return "category must be thesis or reps, not %r" % (cat,)
+    origin = setup.get("origin")
+    if origin is not None and origin not in ORIGINS:
+        return "origin must be user or ai, not %r" % (origin,)
     review = setup.get("review")
     if review is None:
         return None

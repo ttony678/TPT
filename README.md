@@ -94,6 +94,7 @@ One JSON file per trade. Active setups live in `data/setups/<venue>/`; finished 
 | `target`, `stop`, `exit` | TP (optional: no TP is normal), SL (optional), close-based exit (optional). |
 | `max_wait` | From the timeframe: 1W 2 months, 1D 2 weeks, 4H/1H/30m 2 days. |
 | `category` | `thesis` or `reps`, asked at creation, never defaulted. |
+| `origin` | `user` (default; absent means user, legacy files unaffected) or `ai` for a suggested trade being tried (Dec 18, 2026). Display shows `From: AI` only when `ai`. |
 | `created` | Full ISO-8601 timestamp, stamped by the create CLI. |
 | `review` | On closed setups only: direction right/wrong, exit too_tight/right/too_wide, optional note. |
 | `images` | Chart screenshots, filename only, sitting next to the setup file. |
@@ -110,7 +111,7 @@ Entry types, exactly one per setup:
 
 #### Validation
 
-Every setup file is validated against the schema at load (`lib/setup.py` `validate_setup`, one pure validator the create/validate CLI reuses): required fields present, `direction`/`venue`/`timeframe`/`category` enums, `instrument_class`/`chart_feed`/`anchor_check`/`bar_source`/`max_wait` checked when present (a line setup must carry a chart feed), exactly one entry type, finite positive size and prices, line anchors priced, exit exactly one of price or line. Presence of `instrument_class`/`chart_feed`/`anchor_check` is enforced at creation, not retroactively at load, so a legacy active file that predates a field is not bricked mid-trade; a wrong value fails closed everywhere.
+Every setup file is validated against the schema at load (`lib/setup.py` `validate_setup`, one pure validator the create/validate CLI reuses): required fields present, `direction`/`venue`/`timeframe`/`category` enums, `origin` checked when present (`user`/`ai` only, absent is the user default), `instrument_class`/`chart_feed`/`anchor_check`/`bar_source`/`max_wait` checked when present (a line setup must carry a chart feed), exactly one entry type, finite positive size and prices, line anchors priced, exit exactly one of price or line. Presence of `instrument_class`/`chart_feed`/`anchor_check` is enforced at creation, not retroactively at load, so a legacy active file that predates a field is not bricked mid-trade; a wrong value fails closed everywhere.
 
 NaN/Infinity literals are rejected at JSON parse. An invalid setup fails closed: the monitor flags it NEEDS AGENT naming every bad field, leaves the file unchanged, and never trades it; no field is ever silently defaulted into a trade (an unknown direction is an error in the store, the broker, and both checkers, never a default side). State-reading scans (cap baseline, same-direction sibling check, health probe selection) read raw state so an invalid in-trade setup still counts and claims; the edit CLI is the repair path: it may fix an invalid file, and refuses any edit whose result would still be invalid.
 
@@ -200,7 +201,7 @@ A SQLite database on the agent VM, two tables: `messages` (one row per publishab
 
 ### Journal app (the read-only mirror)
 
-A web app on the journal host, public URL, no login. The public URL is a deployment setting (nginx + DNS on the journal host), not something in this repo, so a mirror serves its journal under its own domain. Four tabs: Trades (active and closed, with "Never entered" for setups that never filled), Trade detail (terms, images, review, entry and exit events), Message log (the outbox: log cards with reason and realized P&L, published text, per-channel delivery state; no schema is shown), Stats (win rate and P&L by thesis vs reps). Read-only in every sense: no edit controls, no retry buttons, no write endpoints.
+A web app on the journal host, public URL, no login. The public URL is a deployment setting (nginx + DNS on the journal host), not something in this repo, so a mirror serves its journal under its own domain. Four tabs: Trades (active and closed, with "Never entered" for setups that never filled), Trade detail (terms, images, review, entry and exit events), Message log (the outbox: log cards with reason and realized P&L, published text, per-channel delivery state; no schema is shown), Stats (win rate and P&L by thesis vs reps). A suggested setup (`origin: "ai"`) shows a `From: AI` chip on its card and a `From: AI` terms row; user setups show neither. The 8pm digest waiting line uses the same succinct line-trigger wording as the report. Read-only in every sense: no edit controls, no retry buttons, no write endpoints.
 
 Decisions baked into the design: test trades (anything under $20 margin) are hidden, not counted; only the $20-margin trades are backfilled with categories and reviews; the outcome is price-based (entry vs exit, scratch within ±0.10% direction-adjusted price move; fees and net realized P&L never decide W/L/S and stay separate fields; [ADR-0018](docs/adr/0018-price-based-outcome-classification.md)); entry and exit prices are shown; size and P&L do not go out in published messages, but they stay visible in the journal itself; the published exit headline carries the outcome tag with the direction-adjusted percentage move, e.g. `BTC short closed (W +1.2%)` (no tag when the recorded prices cannot support it, never a net-based fallback).
 
@@ -325,7 +326,7 @@ IBKR paused · Bitunix ok
 
 **EXIT:** BTC long (W +1.4%), SOLUSDT long (W +1.4%)
 **LIVE:** XRPUSDT short, BTC short (unverified)
-**WAIT:** ETHUSDT long @3100.5, BTC short — 4h close below the line, LTCUSDT long @45.57
+**WAIT:** ETHUSDT long @3100.5, BTC short — 4h close under uptrend, LTCUSDT long @45.57
 **SKIP:** LTCUSDT long
 **ERROR:** ADAUSDT long
 
@@ -365,7 +366,7 @@ TP: 3400
 Exit: 1h close below 3000
 
 **BTC short — Bitunix (waiting)**
-Trigger: 4h close below the line
+Trigger: 4h close under uptrend
 Current: 3150.25
 TP: 3400
 Exit: 1h close below 3000
@@ -403,7 +404,7 @@ A venue that is both unreachable and stale reads as `offline`. Known limitation:
 
 `**EXIT:**` lists each position that closed this run as `Ticker direction (W +1.2%)`: the letter and the percentage both from the direction-adjusted price move entry to close (above +0.10% W, below -0.10% L, within the inclusive ±0.10% band S; a short exiting lower is positive; raw price move, never the leveraged return; two significant digits, exact zero as unsigned `0.0%`). Fees and net realized P&L never decide the letter ([ADR-0018](docs/adr/0018-price-based-outcome-classification.md)), and a close whose recorded entry/close prices are missing or invalid carries no marker, never a net-based fallback. The same tag renders in the closed block header and in the published exit headline (`BTC short closed (W +1.2%)`).
 
-`**LIVE:**` lists each in-progress position as `Ticker long` or `Ticker short`. `**WAIT:**` lists each waiting setup: a limit entry with a live limit order as `Ticker direction @LIMIT`, a price entry waiting for a trigger close as `Ticker direction @TRIGGER`, and a line entry waiting for a trigger close as `Ticker direction — {trigger}` (no @price, there is no single price for a line). `**SKIP:**` lists each setup that met its trigger this run but was not entered because a guard failed. `**ERROR:**` lists each setup with a retryable failure or attention item. Direction is lowercase in the state lines.
+`**LIVE:**` lists each in-progress position as `Ticker long` or `Ticker short`. `**WAIT:**` lists each waiting setup: a limit entry with a live limit order as `Ticker direction @LIMIT`, a price entry waiting for a trigger close as `Ticker direction @TRIGGER`, and a line entry waiting for a trigger close as `Ticker direction — {trigger}` (no @price, there is no single price for a line). A line trigger renders succinctly (Dec 18, 2026, the user's requested wording): `{timeframe} close under uptrend` / `{timeframe} close over downtrend`, the trend word from the line slope (rising is uptrend, falling is downtrend; a flat line reads `close over/under the line`), computed from the setup, never the authored `trigger` text. The exit line keeps its `close above/below the line` wording; the change is trigger phrasing only. `**SKIP:**` lists each setup that met its trigger this run but was not entered because a guard failed. `**ERROR:**` lists each setup with a retryable failure or attention item. Direction is lowercase in the state lines.
 
 If none of the state lines has anything, the monitor stays silent, except that the health-line rule still applies: a run with no positions but a down venue still produces a report.
 
@@ -411,7 +412,7 @@ If none of the state lines has anything, the monitor stays silent, except that t
 
 A closed block is `**Ticker direction closed (W +1.2%) — Venue**` (tag omitted when the price move cannot be known from the recorded entry/close prices) with Entry, Close on its own line below Entry, and Realized. A live block is `**Ticker direction — Venue, {leverage}x**` with Entry, Current (right under Entry, omitted when no live price), TP and SL (plain level in waiting blocks; with a signed-distance parenthetical only in live blocks, and only when there is a current price to measure from), Exit (omitted when the setup has no exit), and Unrealized (USDT for Bitunix, paper dollars for IBKR). The header leverage is the position's actual leverage on the exchange, from the live position payload, never the setup's declared leverage and never a guessed value; when it is not known the header is the plain form.
 
-A waiting block is `**Ticker direction — Venue (waiting)**` with a Limit line (limit entries) or a Trigger line (price and line entries), a Current line right under it, a TP line (plain level, no signed distance), and an Exit line. A skip block is `**Ticker direction — Venue**` with Trigger, Target if any, Current if any, and Reason. An error block is `**Ticker direction — Venue (error)**` in the same shape as a skip block, rendered after the skip blocks. No block carries a Bar line; the Bar is a run-level section. A setup that enters this run renders as a LIVE block on the entry run, not just from the next run.
+A waiting block is `**Ticker direction — Venue (waiting)**` with a Limit line (limit entries) or a Trigger line (price and line entries), a Current line right under it, a TP line (plain level, no signed distance), and an Exit line. A suggested setup (`origin: "ai"`, Dec 18, 2026) carries a `From: AI` line right under its block header, every block kind; a user setup shows nothing. A skip block is `**Ticker direction — Venue**` with Trigger, Target if any, Current if any, and Reason. An error block is `**Ticker direction — Venue (error)**` in the same shape as a skip block, rendered after the skip blocks. No block carries a Bar line; the Bar is a run-level section. A setup that enters this run renders as a LIVE block on the entry run, not just from the next run.
 
 #### SKIP reasons
 

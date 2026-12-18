@@ -139,7 +139,7 @@ BLOCK_CASES = {
         _wait(wait_kind="price", trigger="4h close above 45.57", limit=45.57,
               exit=None), "wait"),
     "block_wait_line": (
-        _wait(wait_kind="line", trigger="4h close below the line",
+        _wait(wait_kind="line", trigger="4h close over downtrend",
               tp=None, now_price=None), "wait"),
     "block_skip_full": (_skip(), "skip"),
     "block_skip_minimal": (
@@ -176,7 +176,7 @@ def report_cases():
             live=[_live(), _live(ticker="BTC", unverified=True)],
             waiting=[_wait(),
                      _wait(ticker="BTC", direction="SHORT", wait_kind="line",
-                           trigger="4h close below the line"),
+                           trigger="4h close under uptrend"),
                      _wait(ticker="LTCUSDT", wait_kind="price", limit=45.57,
                            trigger="4h close above 45.57")],
             skipped=[_skip()],

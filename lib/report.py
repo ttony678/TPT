@@ -222,20 +222,65 @@ def exit_text(setup):
     return None
 
 
+def line_trend_word(line_cfg):
+    """The trend word for a line: "uptrend" when the line rises,
+    "downtrend" when it falls, "the line" when it is flat (slope
+    exactly 0, e.g. a horizontal line) or its slope cannot be
+    read (Dec 18, 2026, Tony's succinct trigger wording). The
+    stored log_slope_per_bar decides; the anchor prices are the
+    fallback for a raw dict without one. Display only: a slope
+    the system cannot interpret still fails load validation
+    before any trade, it just never invents a trend here.
+
+    NOTE: journal/lib.py carries an identical copy for the
+    digest waiting line. The trading core must not import the
+    journal package and the journal is standalone, so the two
+    copies are pinned by identical test vectors in
+    execution/tests/test_origin_trigger_wording.py and
+    journal/tests/test_lib.py. Change both or neither."""
+    slope = None
+    if isinstance(line_cfg, dict):
+        raw = line_cfg.get("log_slope_per_bar")
+        if isinstance(raw, (int, float)) \
+                and not isinstance(raw, bool):
+            slope = float(raw)
+        if slope is None or slope != slope:  # missing or NaN
+            a1 = line_cfg.get("anchor1")
+            a2 = line_cfg.get("anchor2")
+            a1 = a1.get("price") if isinstance(a1, dict) else None
+            a2 = a2.get("price") if isinstance(a2, dict) else None
+            if isinstance(a1, (int, float)) \
+                    and isinstance(a2, (int, float)) \
+                    and not isinstance(a1, bool) \
+                    and not isinstance(a2, bool):
+                slope = float(a2) - float(a1)
+            else:
+                slope = None
+    if slope is None or slope == 0:
+        return "the line"
+    return "uptrend" if slope > 0 else "downtrend"
+
+
 def skip_trigger_text(setup):
     """The Trigger line for a SKIP block (§4 SKIP): the setup's trigger
     wording. Price entries reuse trigger_text; line entries read
-    '{timeframe} close {above/below} the line'; a market entry (no
-    trigger condition) reads 'Market entry'."""
+    '{timeframe} close {over/under} {uptrend/downtrend}' (Dec 18,
+    2026: Tony's succinct wording, trend word from the line slope;
+    a flat line reads 'close {over/under} the line'); a market
+    entry (no trigger condition) reads 'Market entry'. The exit
+    line keeps its own 'close {above/below} the line' wording
+    (exit_text); this change is trigger phrasing only."""
     etype = store.entry_type(setup)
     if etype == "price":
         return trigger_text(setup)
     if etype == "line":
         direction = store.direction_of(setup)
-        word = "above" if direction == "long" else "below"
+        word = "over" if direction == "long" else "under"
         if not setup.get("timeframe"):
             raise store.SetupError("trigger text needs a timeframe")
-        return "%s close %s the line" % (setup["timeframe"], word)
+        return "%s close %s %s" % (
+            setup["timeframe"], word,
+            line_trend_word(setup.get("line")))
     if etype == "line_limit":
         if not setup.get("timeframe"):
             raise store.SetupError("trigger text needs a timeframe")
@@ -675,6 +720,12 @@ def render_block(entry, kind):
             lines.append("TP: %s" % fmt_num(entry["tp"]))
         if entry.get("exit") is not None:
             lines.append("Exit: %s" % entry["exit"])
+    # Origin (Dec 18, 2026): a suggested (AI) setup carries a
+    # "From: AI" line right under its block header, every block
+    # kind; a user setup (origin absent/user) shows nothing, so
+    # existing blocks render byte-identical.
+    if entry.get("origin") == "ai":
+        lines.insert(1, "From: AI")
     return "\n".join(lines)
 
 
@@ -715,8 +766,8 @@ def render_report(ctx):
     if ctx.waiting:
         # A line setup has no single price, so its WAIT item carries
         # the trigger text instead of @price (Nov 28): 'BTC short
-        # — 4h close below the line'. Price and limit entries keep
-        # @price as before.
+        # — 4h close under uptrend' (succinct wording Dec 18,
+        # 2026). Price and limit entries keep @price as before.
         def _wait_item(w):
             if w.get("wait_kind") == "line":
                 return "%s %s — %s" % (w["ticker"],
@@ -801,6 +852,7 @@ def collect_error(ctx, setup, reason, current=None):
         "target": setup.get("target"),
         "current": current,
         "reason": reason,
+        "origin": setup.get("origin"),
     })
 
 
@@ -823,6 +875,7 @@ def collect_skip(ctx, setup, reason, current=None):
         "target": setup.get("target"),
         "current": current,
         "reason": reason,
+        "origin": setup.get("origin"),
     })
 
 
@@ -862,6 +915,7 @@ def collect_live(ctx, setup, venue, checker_out, unrealized, position=None):
         entry["leverage"] = position.get("leverage")
         entry["margin_mode"] = position.get("marginMode")
     entry["category"] = setup.get("category")
+    entry["origin"] = setup.get("origin")
     ctx.live.append(entry)
 
 
@@ -881,6 +935,7 @@ def collect_exit(ctx, setup, close_price, realized, checker_out,
         "basis": checker_out.get("basis"),
         "status": new_status,
         "review": setup.get("review"),
+        "origin": setup.get("origin"),
     })
 
 
@@ -914,6 +969,7 @@ def collect_unverified_live(ctx, st, venue, path):
         "leverage": st.get("position_leverage"),
         "margin_mode": st.get("position_margin_mode"),
         "category": st.get("category"),
+        "origin": st.get("origin"),
     })
 
 
@@ -954,8 +1010,14 @@ def collect_waiting(ctx, setup, venue, path):
         entry = dict(base, limit=setup.get("trigger_price"),
                      wait_kind="price", trigger=trigger_text(setup))
     elif etype == "line":
+        # The waiting trigger wording is computed (Dec 18, 2026:
+        # "1d close under uptrend"), never the authored `trigger`
+        # text, which stays in the file as the human description
+        # the journal terms show. SKIP/ERROR already computed
+        # theirs; WAIT now matches, so a verbose authored string
+        # cannot keep the old wording alive.
         entry = dict(base, wait_kind="line",
-                     trigger=setup.get("trigger") or skip_trigger_text(setup))
+                     trigger=skip_trigger_text(setup))
     else:
         return
     if entry.get("wait_kind") != "line" \
@@ -971,6 +1033,7 @@ def collect_waiting(ctx, setup, venue, path):
         "exit": exit_text(setup),
         "now_price": now_price,
         "category": setup.get("category"),
+        "origin": setup.get("origin"),
     })
     ctx.waiting.append(entry)
 
@@ -998,4 +1061,5 @@ def collect_entered(ctx, setup, venue, path):
         "leverage": setup.get("position_leverage"),
         "margin_mode": setup.get("position_margin_mode"),
         "category": setup.get("category"),
+        "origin": setup.get("origin"),
     })

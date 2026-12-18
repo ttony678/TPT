@@ -237,7 +237,7 @@ def main():
     check("waiting price trigger short",
           lib.waiting_entry_line(w_price_short), "Trigger: close below 142.3")
     check("waiting line trigger line",
-          lib.waiting_entry_line(w_line), "Trigger: 4h close above the line")
+          lib.waiting_entry_line(w_line), "Trigger: 4h close over uptrend")
     check("waiting market no line", lib.waiting_entry_line(w_market), None)
     check("waiting unplaced line limit no line",
           lib.waiting_entry_line(w_line_limit_unplaced), None)
@@ -249,7 +249,7 @@ def main():
         "XRP short", "Line limit: 0.7832", "Target: 0.767", "",
         "ETH long", "Trigger: close above 3850", "Target: 4100",
         "Exit: 1d close below 3600", "",
-        "BTC long", "Trigger: 4h close above the line", "Target: 45000",
+        "BTC long", "Trigger: 4h close over uptrend", "Target: 45000",
         "Exit: 1d close below 38000", "",
         "BTC long", "Target: 45000", "Exit: 1d close below 42000"])
     check("waiting-only body no holdings header",
@@ -277,6 +277,60 @@ def main():
     check("waiting body no current without price",
           "Current:" not in "\n".join(lib.build_digest_body([], waiting)), True)
     check("empty digest body", lib.build_digest_body([], []), [])
+
+    # Origin + succinct trigger wording (Dec 18, 2026). The
+    # trend-word vectors are IDENTICAL to the monitor copy in
+    # execution/tests/test_origin_trigger_wording.py.
+    rising = {"anchor1": {"price": 31.16},
+              "anchor2": {"price": 39.69},
+              "log_slope_per_bar": 0.02}
+    falling = {"anchor1": {"price": 72.28},
+               "anchor2": {"price": 42.93},
+               "log_slope_per_bar": -0.01}
+    flat = {"anchor1": {"price": 40.0}, "anchor2": {"price": 40.0},
+            "log_slope_per_bar": 0.0}
+    for direction, line, want in (
+            ("short", rising, "Trigger: 1d close under uptrend"),
+            ("long", falling, "Trigger: 1d close over downtrend"),
+            ("long", rising, "Trigger: 1d close over uptrend"),
+            ("short", falling, "Trigger: 1d close under downtrend"),
+            ("short", flat, "Trigger: 1d close under the line"),
+            ("long", flat, "Trigger: 1d close over the line")):
+        check("waiting line wording %s" % want,
+              lib.waiting_entry_line(
+                  {"direction": direction, "timeframe": "1d",
+                   "line": line,
+                   # Authored text no longer overrides the
+                   # waiting line.
+                   "trigger": "1d close under the trend line"}),
+              want)
+    check("trend word anchor fallback",
+          lib.line_trend_word({"anchor1": {"price": 10.0},
+                               "anchor2": {"price": 12.0}}),
+          "uptrend")
+    check("trend word unreadable",
+          lib.line_trend_word(None), "the line")
+    # Journal display: From: AI chip + terms row only when ai.
+    from journal import render
+    ai_trade = {"id": "eth-long", "status": "in_trade",
+                "category": "reps", "origin": "ai",
+                "direction": "long", "timeframe": "1d",
+                "trigger_price": 1430, "target": 1490,
+                "size": 0.017, "size_unit": "ETH"}
+    check("origin chip shown for ai",
+          "From: AI" in render.chips_for(ai_trade), True)
+    check("origin terms row for ai",
+          render.terms_for(ai_trade)[0], ("From", "AI"))
+    for origin in (None, "user"):
+        t = dict(ai_trade, origin=origin)
+        check("origin chip hidden %r" % origin,
+              "From:" in render.chips_for(t), False)
+        check("origin terms hidden %r" % origin,
+              ("From", "AI") in render.terms_for(t), False)
+    t = dict(ai_trade)
+    del t["origin"]
+    check("origin chip hidden absent",
+          "From:" in render.chips_for(t), False)
 
     print("\n%d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0

@@ -342,6 +342,12 @@ DIRECTIONS = ("long", "short")
 VENUES = ("bitunix", "ibkr")
 TIMEFRAMES = ("30m", "1h", "4h", "1d", "1w")
 CATEGORIES = ("thesis", "reps")
+# Origin (Tony Dec 18, 2026): who proposed the setup. "user" is
+# the default and an absent field means user, so legacy setups
+# are unaffected; "ai" marks a suggested trade being tried and
+# is the only value display surfaces show ("From: AI").
+ORIGINS = ("user", "ai")
+DEFAULT_ORIGIN = "user"
 INSTRUMENT_CLASSES = ("crypto", "cme_futures", "us_equity", "us_option")
 # Instrument classes with a built checker/order flow today. The
 # schema names us_equity/us_option so a future build has a place to
@@ -459,6 +465,13 @@ def validate_setup(setup):
     if setup.get("category") not in CATEGORIES:
         err("category", "must be thesis|reps, got %r"
             % (setup.get("category"),))
+    # Origin (Dec 18, 2026): absent/null is the user default
+    # (legacy files unaffected); a present value must be exact,
+    # never case-folded or defaulted into an attribution.
+    if setup.get("origin") is not None \
+            and setup.get("origin") not in ORIGINS:
+        err("origin", "must be user|ai, got %r"
+            % (setup.get("origin"),))
     created = setup.get("created")
     if not isinstance(created, str) or "T" not in created:
         err("created", "is required and must be a full ISO-8601 "
@@ -680,6 +693,21 @@ def direction_of(setup):
         raise SetupError("direction must be long|short, got %r"
                          % (direction,))
     return direction.lower()
+
+
+def origin_of(setup):
+    """The setup's origin: "ai" for a suggested trade, else
+    "user". Absent/null is user (the Dec 18, 2026 default, so
+    legacy files need no backfill). Any other value raises
+    SetupError, never a silent attribution either way;
+    load_setup validation catches it first, this is the
+    defense-in-depth check for dicts from anywhere else."""
+    origin = setup.get("origin")
+    if origin is None:
+        return DEFAULT_ORIGIN
+    if origin not in ORIGINS:
+        raise SetupError("origin must be user|ai, got %r" % (origin,))
+    return origin
 
 
 def stop_of(setup):
