@@ -153,6 +153,21 @@ class ValidCreationTests(CreateCase):
         self.assertEqual((saved["order_id"], saved["line_limit_price"]),
                          ("ord-ll-1", 47123.5))
 
+    def test_line_limit_buffer_default_stamped(self):
+        setup = intent("line_limit")
+        code, out = self.create(setup, place=False)
+        self.assertEqual(code, 0, out)
+        saved = store.load_setup(out["path"])
+        self.assertEqual(saved["line_limit"]["buffer_pct"], 0.3)
+
+    def test_line_limit_buffer_explicit_zero_kept(self):
+        setup = intent("line_limit")
+        setup["line_limit"]["buffer_pct"] = 0
+        code, out = self.create(setup, place=False)
+        self.assertEqual(code, 0, out)
+        saved = store.load_setup(out["path"])
+        self.assertEqual(saved["line_limit"]["buffer_pct"], 0)
+
     def test_placement_failure_keeps_created_setup(self):
         setup = intent("limit")
         fb = FakeBroker(place_error="exchange down")

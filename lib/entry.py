@@ -204,10 +204,46 @@ class LineLimitEntry(Entry):
         if not setup.get("order_id"):
             return self.place(ctx, setup, checker_out)
         status = self.detect_fill(ctx, setup, checker_out)
+        if status == "in_trade":
+            self._record_fill_distance(setup, checker_out)
+            return status
         if status != "watching":
             return status
+        self._record_near_miss(setup, checker_out)
         # Still open: move the limit when the line moved.
         return self.adjust(ctx, setup, checker_out) or "watching"
+
+    @staticmethod
+    def _record_near_miss(setup, checker_out):
+        """Grading record (buffer hypothesis): keep the smallest
+        signed near-miss distance percent seen while resting
+        unfilled, with its bar. Positive = stopped short of the
+        line; a 0.1% counterfactual fills iff this is <= 0.1
+        (and the order was resting that bar)."""
+        gap = checker_out.get("line_limit_near_miss_pct")
+        if not isinstance(gap, (int, float)) or isinstance(gap, bool):
+            return
+        current = setup.get("line_limit_near_miss_pct")
+        if not isinstance(current, (int, float)) or gap < current:
+            setup["line_limit_near_miss_pct"] = float(gap)
+            setup["line_limit_near_miss_bar"] = \
+                checker_out.get("line_limit_near_miss_bar")
+
+    @staticmethod
+    def _record_fill_distance(setup, checker_out):
+        """Grading record: signed distance percent from fill price
+        to the line value at detection (short: fill below line is
+        positive distance given up; long: fill above line)."""
+        line_value = checker_out.get("line_limit_line_value")
+        fill = setup.get("entry_price")
+        if not line_value or not isinstance(fill, (int, float)):
+            return
+        if str(setup.get("direction", "")).lower() == "short":
+            distance = (line_value - fill) / line_value * 100.0
+        else:
+            distance = (fill - line_value) / line_value * 100.0
+        setup["line_limit_fill_distance_pct"] = float(distance)
+        setup["line_limit_fill_line_value"] = float(line_value)
 
     def _checker_error(self, ctx, setup, reason):
         """A checker error on a line-limit run (audit item 13).

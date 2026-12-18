@@ -103,7 +103,7 @@ Entry types, exactly one per setup:
 | Entry type | Field | How it enters |
 |---|---|---|
 | Line trigger | `line` | Candle close beyond the trend line. |
-| Line limit | `line_limit` | Limit order at the line's current value, moved per bar. Bitunix only. |
+| Line limit | `line_limit` | Limit order offset inside the line's current value by `buffer_pct` (default 0.3%, stamped at creation; absent = 0 legacy), moved per bar. Bitunix only. |
 | Limit | `limit_price` | Limit order placed at creation. |
 | Price trigger | `trigger_price` | Candle close beyond the price. |
 | Market | none | Placed by the monitor on the first evaluating run. |
@@ -270,7 +270,7 @@ A limit setup with no `order_id` yet (creation-time placement failed) is retried
 
 #### Line-limit entries
 
-The checker reports the line's value at the current (forming) bar (`line_limit_price`, the ray value at the bar's open). The monitor moves the limit there when a new bar opens, by cancel plus re-place (there is no modify endpoint), and only when the value changes, so polls inside a bar never move it. The move runs the line-limit replacement guards: pairing re-verifies the line, and the TP guard measures the new limit price, not the current price; the old order's state is verified first (a filled order means `in_trade`, a gone order means place from scratch); there is no cap check, since a move opens no new position.
+The checker reports the buffered limit price at the current (forming) bar (`line_limit_price`: ray value at the bar's open offset inside the line by `line_limit.buffer_pct`, short below and long above, then rounded nearest quotePrecision; absent buffer = 0, legacy exact-line). It also reports the raw line value and signed near-miss distance percent (newest closed bar extreme vs line) for buffer grading; the monitor records the smallest near-miss while resting and the fill distance from the line. The monitor moves the limit there when a new bar opens, by cancel plus re-place (there is no modify endpoint), and only when the value changes, so polls inside a bar never move it. The move runs the line-limit replacement guards: pairing re-verifies the line, and the TP guard measures the new limit price, not the current price; the old order's state is verified first (a filled order means `in_trade`, a gone order means place from scratch); there is no cap check, since a move opens no new position.
 
 If the new price is past the target, the setup closes past-target and the old order is cancelled with it. A partially filled order moves at the unfilled remainder only, with the filled quantity accumulated across replaced orders (`filled_qty` total, `filled_qty_base` for prior orders), so repeated partial fills never re-place quantity already held. If the re-place fails after a successful cancel, the order id and stored price are cleared so the next run retries from scratch at the remainder. A cancel that keeps failing never archives the setup while the old order still rests: exhaustion flags NEEDS AGENT and keeps it watching. Bitunix only.
 
