@@ -463,12 +463,13 @@ def make_client_id(setup_id, seq):
     return base[:CLIENT_ID_MAX - len(suffix)] + suffix
 
 
-def _persist_setup(ctx, setup):
+def persist_setup(ctx, setup):
     """Atomically persist the setup dict mid-flow (the write-ahead
-    half of placement intent). Production callers (monitor,
-    place.py, edit repair) always register the setup's path on
-    ctx.setup_paths; a direct unit-test call without a path logs
-    instead of writing, so the intent still rides the dict."""
+    half of placement intent and of Position's close intent).
+    Production callers (monitor, place.py, edit repair) always
+    register the setup's path on ctx.setup_paths; a direct
+    unit-test call without a path logs instead of writing, so the
+    intent still rides the dict."""
     if ctx.dry_run:
         return
     paths = getattr(ctx, "setup_paths", None) or {}
@@ -476,8 +477,11 @@ def _persist_setup(ctx, setup):
     if path:
         store.save_setup(path, setup, False)
     else:
-        ctx.log("%s: no setup path registered; placement intent "
+        ctx.log("%s: no setup path registered; write-ahead intent "
                 "not persisted" % setup.get("id"))
+
+
+_persist_setup = persist_setup
 
 
 def placement_intent(setup):
@@ -1607,6 +1611,9 @@ def record_placement_failure(ctx, setup, err, label, retry_status,
         next_step = "giving up; re-arm to retry"
     else:
         next_step = "retrying next run"
+    ctx.log("%s: %s submission failed (attempt %d of %d): %s; %s"
+            % (sid, label, attempts, MAX_ENTRY_ATTEMPTS,
+               str(err)[:300], next_step))
     ctx.main_notes.append("%s %s failed (attempt %d of %d)"
                           % (sid, label, attempts, MAX_ENTRY_ATTEMPTS))
     if exhausted and not orphan_risk:
@@ -1896,6 +1903,8 @@ def place(ctx, setup, checker_out, price=None):
         return PlacementResult(False, status, current=current)
     _clear_placement_intent(setup)
     setup["order_id"] = entry_id
+    ctx.log("%s: entry order submitted and recorded, venue order "
+            "id %s (%s)" % (sid, entry_id, label))
     # This run's placement claims the (venue, symbol, direction)
     # slot (Item 6): a same-direction setup processed later in this
     # run sees it even before this setup's file is saved.
@@ -2208,6 +2217,8 @@ def move_limit(ctx, setup, price, label="line-limit",
         return PlacementResult(False, status)
     _clear_placement_intent(setup)
     setup["order_id"] = entry_id
+    ctx.log("%s: %s re-place submitted and recorded, venue order "
+            "id %s @ %s" % (sid, label, entry_id, price))
     # Bracket leg ids (IBKR) are recorded, never discarded
     # (Batch F item 18); Bitunix returns None for both.
     _record_bracket_legs(ctx, setup, tp_id, stop_id)
@@ -2358,6 +2369,8 @@ def replace_limit(ctx, setup, checker_out):
         return PlacementResult(False, status)
     _clear_placement_intent(setup)
     setup["order_id"] = entry_id
+    ctx.log("%s: limit re-place submitted and recorded, venue "
+            "order id %s @ %s" % (sid, entry_id, price))
     _record_bracket_legs(ctx, setup, tp_id, stop_id)
     tp_id = setup.get("tp_order_id")
     stop_id = setup.get("stop_order_id")

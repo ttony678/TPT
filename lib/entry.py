@@ -66,6 +66,15 @@ class TriggerEntry(Entry):
         sid = setup["id"]
         status = setup.get("status")
         cstatus = checker_out.get("status")
+        # Per-action run logging (Dec 18, 2026): every trigger
+        # evaluation records its verdict and the close/level it
+        # judged, hit or not.
+        ctx.log("%s: trigger evaluation: %s (type %s, close %s, "
+                "line %s, trigger_price %s, now_price %s)"
+                % (sid, cstatus, store.entry_type(setup),
+                   checker_out.get("close"), checker_out.get("line"),
+                   setup.get("trigger_price"),
+                   checker_out.get("now_price")))
         if store.entry_type(setup) == "market" \
                 and cstatus in ("no_trigger", "trigger"):
             # Market entry (Batch G item 23): no trigger condition
@@ -146,6 +155,9 @@ class PlainLimitEntry(Entry):
     entry_type = "limit"
 
     def watch(self, ctx, setup, checker_out=None):
+        ctx.log("%s: entry evaluation: plain limit %s, order %s"
+                % (setup["id"], setup.get("limit_price"),
+                   setup.get("order_id") or "not placed yet"))
         if not setup.get("order_id"):
             return self.place(ctx, setup, checker_out)
         return self.detect_fill(ctx, setup, checker_out)
@@ -196,6 +208,11 @@ class LineLimitEntry(Entry):
         if checker_out.get("line_limit_price") is None:
             return self._checker_error(
                 ctx, setup, "checker gave no line_limit_price")
+        ctx.log("%s: entry evaluation: line limit %s (line value "
+                "%s), order %s"
+                % (setup["id"], checker_out.get("line_limit_price"),
+                   checker_out.get("line_limit_line_value"),
+                   setup.get("order_id") or "not placed yet"))
         # A good checker run resets the consecutive-error streak
         # (audit item 13). Keep the key at 0 so the run loop saves
         # the reset even when the status does not change.

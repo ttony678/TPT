@@ -331,6 +331,32 @@ def main():
     del t["origin"]
     check("origin chip hidden absent",
           "From:" in render.chips_for(t), False)
+    # Published entry/exit bodies (Dec 18, 2026): From: AI under
+    # the headline only when ai, so Discord/Telegram attribution
+    # matches the monitor and journal.
+    ai_entry = dict(ai_trade, symbol="ETHUSDT", entry_price=1490,
+                    exit={"line": {"anchor1": {"price": 1845.23},
+                                   "anchor2": {"price": 1508.06}},
+                          "timeframe": "1d"})
+    check("published entry From: AI",
+          lib.build_entry_body(ai_entry)[:3],
+          ["ETH long opened", "From: AI", ""])
+    ai_exit = dict(ai_entry, direction="short", status="closed_exit",
+                   close_price=1517.23)
+    check("published exit From: AI",
+          lib.build_exit_body(ai_exit)[:3],
+          ["ETH short closed (L -1.8%)", "From: AI", ""])
+    for origin in (None, "user"):
+        e = dict(ai_entry, origin=origin)
+        check("published entry no origin %r" % origin,
+              "From: AI" in lib.build_entry_body(e), False)
+        x = dict(ai_exit, origin=origin)
+        check("published exit no origin %r" % origin,
+              "From: AI" in lib.build_exit_body(x), False)
+    e = dict(ai_entry)
+    del e["origin"]
+    check("published entry no origin absent",
+          "From: AI" in lib.build_entry_body(e), False)
 
     # Anchor-pair nomenclature (Dec 18, 2026): IDENTICAL vectors
     # to execution/tests/test_anchor_nomenclature.py.

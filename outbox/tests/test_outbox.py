@@ -104,6 +104,18 @@ def main():
               "plain &amp; &lt;text&gt;")
         check("telegram nested markers valid html",
               th("**a **b** c**"), "<b>a </b>b<b> c</b>")
+        # Anchor-pair indent (Dec 18, 2026): Telegram HTML collapses
+        # leading spaces, so they become non-breaking spaces; inner
+        # spaces and wording stay untouched.
+        check("telegram indent preserved via nbsp",
+              th("Trigger: 1d close under uptrend\n"
+                 "         2026-12-05 -> 2026-12-17 L+"),
+              "Trigger: 1d close under uptrend\n"
+              + "&nbsp;" * 9 + "2026-12-05 -&gt; 2026-12-17 L+")
+        check("telegram indent before bold",
+              th("  **LIVE:** x"), "&nbsp;&nbsp;<b>LIVE:</b> x")
+        check("telegram inner spaces unchanged",
+              th("a  b\nc   d"), "a  b\nc   d")
 
         sent = []
         orig_post = publishers._post_json

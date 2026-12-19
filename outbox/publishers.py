@@ -78,6 +78,7 @@ class DiscordPublisher(Publisher):
 
 
 _BOLD = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
+_LEADING_SPACES = re.compile(r"^ +", re.MULTILINE)
 
 
 def telegram_html(body):
@@ -85,10 +86,15 @@ def telegram_html(body):
 
     Escape first, so &, <, > in the body can never become markup, then
     convert each non-empty **...** pair to <b>...</b>. An unmatched or
-    empty marker has no pair and stays literal text. Wording is never
-    altered; only the bold markers become tags.
+    empty marker has no pair and stays literal text. Leading spaces
+    become non-breaking spaces: Telegram HTML collapses ordinary
+    leading whitespace, which ate the anchor-pair indent under the
+    Trigger/Exit lines (Dec 18, 2026). Wording is never altered; only
+    the bold markers become tags and the indent is preserved.
     """
-    return _BOLD.sub(r"<b>\1</b>", html.escape(body, quote=False))
+    rendered = _BOLD.sub(r"<b>\1</b>", html.escape(body, quote=False))
+    return _LEADING_SPACES.sub(
+        lambda m: "&nbsp;" * len(m.group(0)), rendered)
 
 
 class TelegramPublisher(Publisher):

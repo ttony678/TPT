@@ -422,8 +422,12 @@ class FakeBroker:
         self.calls.append(("pending_tpsl", symbol))
         return list(self.pending)
 
-    def history_positions(self, symbol):
+    def history_positions(self, symbol, ctx=None, setup_id=None):
         self.calls.append(("history_positions", symbol))
+        if ctx is not None:
+            ctx.log("%s: history reconcile %s: %d rows returned, "
+                    "reported total absent (pagination unverified)"
+                    % (setup_id, symbol, len(self.history)))
         return list(self.history)
 
     def ledger(self, ctx):

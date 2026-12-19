@@ -435,7 +435,7 @@ class BitunixBroker(Broker):
                         params={"symbol": symbol})
         return self._rows(d, "tpsl/get_pending_orders")
 
-    def history_positions(self, symbol):
+    def history_positions(self, symbol, ctx=None, setup_id=None):
         """Closed positions for a symbol (the reconcile source): each with
         positionId, closePrice, realizedPNL (venue-reported, net
         of fees and funding: gross - fee + funding, live-verified
@@ -452,7 +452,15 @@ class BitunixBroker(Broker):
         earlier int-only check silently passed a string total.
         Duplicate rows for
         one positionId with differing closePrice/realizedPNL are
-        ambiguous and raise; identical duplicates pass."""
+        ambiguous and raise; identical duplicates pass.
+
+        With ctx, the attempt is logged with the row count and the
+        reported total (Dec 18, 2026): the 16:01 ETH close missed
+        history at 9 rows and reconciled next run, and only the
+        total distinguishes API lag (total equals rows, the close
+        not yet in history) from truncation (total above rows,
+        which _check_total already wedges on). An absent total
+        logs as pagination unverified, never as proof."""
         d = self.signer("GET",
                         "/api/v1/futures/position/get_history_positions",
                         params={"symbol": symbol})
@@ -460,9 +468,23 @@ class BitunixBroker(Broker):
         lst = data.get("positionList") if isinstance(data, dict) else None
         if not isinstance(lst, list) \
                 or not all(isinstance(r, dict) for r in lst):
+            if ctx is not None:
+                ctx.log("%s: history reconcile %s: unexpected shape, "
+                        "no rows readable" % (setup_id, symbol))
             raise RuntimeError(
                 "get_history_positions returned unexpected shape: %s"
                 % json.dumps(d)[:200])
+        reported = None
+        for field in ("total", "count", "totalCount", "total_count"):
+            if data.get(field) is not None:
+                reported = data[field]
+                break
+        if ctx is not None:
+            ctx.log("%s: history reconcile %s: %d rows returned, "
+                    "reported total %s"
+                    % (setup_id, symbol, len(lst),
+                       repr(reported) if reported is not None
+                       else "absent (pagination unverified)"))
         self._check_total(
             data, lst, "get_history_positions",
             fields=("total", "count", "totalCount", "total_count"))
@@ -532,13 +554,26 @@ class BitunixBroker(Broker):
 
     # --- orders ---
     def _place(self, ctx, setup, data, desc, what="place_order"):
+        """Submit one order and log the action (Dec 18, 2026): the
+        submission line lands before the venue call and the response
+        line names the venue order id, so a close whose fill read
+        then fails is still accountable from the run log alone (the
+        Dec 18 16:01 ETH exit close was indistinguishable from
+        arriving to find the position flat)."""
         if ctx.dry_run:
             ctx.would(setup["id"], desc)
             return None
+        sid = setup.get("id")
+        ctx.log("%s: submitting %s%s" % (
+            sid, desc,
+            ", clientId %s" % data["clientId"]
+            if data.get("clientId") else ""))
         try:
             resp = self.signer("POST", "/api/v1/futures/trade/place_order",
                                data=data)
         except RuntimeError as e:
+            ctx.log("%s: %s submission failed: %s"
+                    % (sid, what, str(e)[:300]))
             if venue_error_code(e) == DuplicateClientOrderError.code:
                 raise DuplicateClientOrderError(
                     "duplicate clientId %s: %s"
@@ -547,14 +582,20 @@ class BitunixBroker(Broker):
         if isinstance(resp, dict) \
                 and venue_error_code(resp.get("code")) == \
                 DuplicateClientOrderError.code:
+            ctx.log("%s: %s submission returned duplicate clientId %s"
+                    % (sid, what, data.get("clientId")))
             raise DuplicateClientOrderError(
                 "duplicate clientId %s: %s"
                 % (data.get("clientId"), json.dumps(resp)[:200]))
         data_out = resp.get("data") if isinstance(resp, dict) else None
         oid = (data_out or {}).get("orderId") if isinstance(data_out, dict) else None
         if not oid:
+            ctx.log("%s: %s submission returned no orderId: %s"
+                    % (sid, what, json.dumps(resp)[:300]))
             raise RuntimeError("%s returned no orderId: %s"
                                % (what, json.dumps(resp)[:300]))
+        ctx.log("%s: %s accepted by venue, order id %s"
+                % (sid, what, oid))
         return str(oid)
 
     def _attach_tpsl(self, setup, data):
@@ -756,9 +797,18 @@ class BitunixBroker(Broker):
             fill = None
         realized = None
         if setup.get("position_id"):
+            ctx.log("%s: reading close fill for close order %s, "
+                    "position %s"
+                    % (setup.get("id"), close_order_id,
+                       setup.get("position_id")))
             try:
-                hist = self.history_positions(setup["symbol"])
+                hist = self.history_positions(
+                    setup["symbol"], ctx=ctx,
+                    setup_id=setup.get("id"))
             except RuntimeError as e:
+                ctx.log("%s: history reconcile failed for close "
+                        "order %s: %s"
+                        % (setup.get("id"), close_order_id, e))
                 raise self.ops.SetupError(
                     "could not read history for close order %s "
                     "(%s); close NOT recorded, will reconcile from "
@@ -767,12 +817,22 @@ class BitunixBroker(Broker):
             rec = self.ops.find_by_position_id(
                 hist, setup.get("position_id"))
             if rec is None:
+                ctx.log("%s: history reconcile: position %s not "
+                        "found in %d rows; close order %s fill "
+                        "unrecorded, reconcile next run"
+                        % (setup.get("id"), setup.get("position_id"),
+                           len(hist), close_order_id))
                 raise self.ops.SetupError(
                     "position %s not in history yet (%d rows "
                     "returned; a truncated page is possible, "
                     "pagination unverified); close NOT recorded, "
                     "will reconcile next run (NEEDS AGENT)"
                     % (setup.get("position_id"), len(hist)))
+            ctx.log("%s: history reconcile: position %s found in "
+                    "%d rows, closePrice %s, realizedPNL %s"
+                    % (setup.get("id"), setup.get("position_id"),
+                       len(hist), rec.get("closePrice"),
+                       rec.get("realizedPNL")))
             if rec.get("closePrice") is None \
                     or rec.get("realizedPNL") is None:
                 raise self.ops.SetupError(
@@ -1242,6 +1302,7 @@ class IBKRBroker(Broker):
         if ctx.dry_run:
             ctx.would(setup["id"], desc)
             return ("dry-run-entry", "dry-run-tp", "dry-run-stop")
+        ctx.log("%s: submitting %s" % (setup.get("id"), desc))
         resp = self.post_with_reply(
             "/iserver/account/%s/orders" % self.account_id(ctx),
             {"orders": orders})
@@ -1278,8 +1339,14 @@ class IBKRBroker(Broker):
                 tp_id = tp_id or r_tp
                 stop_id = stop_id or r_stop
         if not entry_id:
+            ctx.log("%s: bracket submission returned no entry order "
+                    "id: %s" % (setup.get("id"),
+                                json.dumps(resp)[:300]))
             raise RuntimeError("bracket POST returned no entry order id: %s"
                                % json.dumps(resp)[:300])
+        ctx.log("%s: bracket accepted by venue, entry order id %s, "
+                "TP order id %s, stop order id %s"
+                % (setup.get("id"), entry_id, tp_id, stop_id))
         return (str(entry_id), str(tp_id) if tp_id else None,
                 str(stop_id) if stop_id else None)
 
@@ -1324,6 +1391,8 @@ class IBKRBroker(Broker):
             ctx.would(setup["id"], desc)
             return "dry-run-close"
         self._refuse_if_paused(ctx, "close a position")
+        ctx.log("%s: submitting %s, cOID %s"
+                % (setup.get("id"), desc, coid))
         resp = self.post_with_reply(
             "/iserver/account/%s/orders" % self.account_id(ctx),
             {"orders": [order]})
@@ -1334,8 +1403,13 @@ class IBKRBroker(Broker):
         elif isinstance(resp, dict):
             oid = resp.get("order_id") or resp.get("orderId")
         if not oid:
+            ctx.log("%s: close order submission returned no order "
+                    "id: %s" % (setup.get("id"),
+                                json.dumps(resp)[:300]))
             raise RuntimeError("close order returned no order id: %s"
                                % json.dumps(resp)[:300])
+        ctx.log("%s: close order accepted by venue, order id %s"
+                % (setup.get("id"), oid))
         return str(oid)
 
     def cancel_order(self, ctx, setup, order_id, reason):
