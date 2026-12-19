@@ -194,7 +194,7 @@ class TestMonitorDisplay(unittest.TestCase):
             "Trigger: 1d close under uptrend\n"
             "         2026-12-05 -> 2026-12-17 L+", block)
         self.assertIn(
-            "Exit: 1d close above the line\n"
+            "Exit: 1d close above downtrend\n"
             "      2026-10-04 -> 2026-12-16 H-", block)
 
     def test_condition_text_carries_no_pair(self):

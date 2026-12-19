@@ -91,7 +91,7 @@ def _exit(**kw):
 def _live(**kw):
     e = {"ticker": "XRPUSDT", "direction": "SHORT", "venue": "Bitunix",
          "setup_id": "xrp-short", "entry": 2.1534, "tp": 1.95, "sl": 2.3,
-         "exit": "30m close above the line", "unrealized": -1.5,
+         "exit": "30m close above downtrend", "unrealized": -1.5,
          "unrealized_unit": "USDT", "now_price": 2.1701,
          "report_bar": None, "basis": None, "unverified": False,
          "leverage": 50, "margin_mode": "CROSS", "category": None}

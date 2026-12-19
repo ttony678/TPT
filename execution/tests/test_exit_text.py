@@ -1,12 +1,14 @@
-"""Unit tests for exit_text line-exit wording (Nov 30).
+"""Unit tests for exit_text line-exit wording.
 
-The user (Nov 30 10:38 PT), on the monitor report reading
-"Exit: 1d close beyond the line": '"above" is better than "beyond"'.
-
-The fix: a line exit renders with the direction word, mirroring the
-price exit ("1d close above 60250" for a short, "1h close below 58750"
-for a long). Short -> "above the line", long -> "below the line".
-Price exits are unchanged.
+Nov 30, 2026: a line exit renders with the direction word,
+mirroring the price exit. Dec 18, 2026, 11:21 PM PT: the noun
+is the trend from the exit line's slope, matching the trigger
+wording: short over a falling line reads "above downtrend",
+long under a rising line reads "below uptrend" (the other two
+slope/direction pairs likewise). A flat or unreadable slope
+keeps "the line" rather than inventing a trend. Price exits
+are unchanged. The journal copy is pinned by identical vectors
+in journal/tests/test_lib.py.
 
 Run from the trading goal dir:
     python3 tests/test_exit_text.py
@@ -26,13 +28,36 @@ def setup(direction, exit_cfg):
     return {"direction": direction, "exit": exit_cfg}
 
 
+RISING = {"anchor1": {"price": 31.16}, "anchor2": {"price": 39.69},
+          "log_slope_per_bar": 0.02}
+FALLING = {"anchor1": {"price": 72.28}, "anchor2": {"price": 42.93},
+           "log_slope_per_bar": -0.01}
+FLAT = {"anchor1": {"price": 40.0}, "anchor2": {"price": 40.0},
+        "log_slope_per_bar": 0.0}
+
+
 class TestExitText(unittest.TestCase):
-    def test_line_exit_short_reads_above(self):
+    def test_line_exit_trend_word_vectors(self):
+        # IDENTICAL vectors pin journal/lib.py exit_description
+        # in journal/tests/test_lib.py.
+        for direction, line, want in (
+                ("short", FALLING, "1d close above downtrend"),
+                ("long", RISING, "1d close below uptrend"),
+                ("short", RISING, "1d close above uptrend"),
+                ("long", FALLING, "1d close below downtrend"),
+                ("short", FLAT, "1d close above the line"),
+                ("long", FLAT, "1d close below the line")):
+            with self.subTest(direction=direction, want=want):
+                self.assertEqual(
+                    report.exit_text(setup(
+                        direction,
+                        {"line": dict(line), "timeframe": "1d"})),
+                    want)
+
+    def test_line_exit_unreadable_slope_keeps_the_line(self):
         self.assertEqual(
             report.exit_text(setup("short", {"line": {"anchor1": {}, "anchor2": {}}, "timeframe": "1d"})),
             "1d close above the line")
-
-    def test_line_exit_long_reads_below(self):
         self.assertEqual(
             report.exit_text(setup("long", {"line": {"anchor1": {}, "anchor2": {}}, "timeframe": "4h"})),
             "4h close below the line")
