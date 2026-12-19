@@ -276,7 +276,8 @@ INCIDENTS = [
         "revert": [(
             "outbox/publishers.py",
             "    return _LEADING_SPACES.sub(\n"
-            "        lambda m: \"&#160;\" * len(m.group(0)), rendered)",
+            "        lambda m: \"&#8195;\" * max(1, round(len(m.group(0)) * 4 / 9)),\n"
+            "        rendered)",
             "    return rendered",
         )],
         "tests": ["outbox/tests/test_outbox.py"],
@@ -293,8 +294,26 @@ INCIDENTS = [
                        "as the numeric &#160; entity.",
         "revert": [(
             "outbox/publishers.py",
-            "        lambda m: \"&#160;\" * len(m.group(0)), rendered)",
-            "        lambda m: \"&nbsp;\" * len(m.group(0)), rendered)",
+            "        lambda m: \"&#8195;\" * max(1, round(len(m.group(0)) * 4 / 9)),",
+            "        lambda m: \"&nbsp;\" * len(m.group(0)),",
+        )],
+        "tests": ["outbox/tests/test_outbox.py"],
+    },
+    {
+        "id": "telegram-indent-too-shallow",
+        "date": "2026-12-18",
+        "fix": "Dec 18, 2026 telegram em-space indent",
+        "description": "One non-breaking space per leading space "
+                       "rendered the anchor-pair indent too shallow "
+                       "on Telegram; the owner picked em spaces "
+                       "(option 1). Leading spaces now render as "
+                       "numeric em-space entities scaled "
+                       "max(1, round(n * 4 / 9)): 9 spaces to 4 em, "
+                       "6 spaces to 3 em.",
+        "revert": [(
+            "outbox/publishers.py",
+            "        lambda m: \"&#8195;\" * max(1, round(len(m.group(0)) * 4 / 9)),",
+            "        lambda m: \"&#160;\" * len(m.group(0)),",
         )],
         "tests": ["outbox/tests/test_outbox.py"],
     },
