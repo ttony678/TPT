@@ -78,7 +78,7 @@ class DiscordPublisher(Publisher):
 
 
 _BOLD = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
-_LEADING_SPACES = re.compile(r"^ +", re.MULTILINE)
+_LEADING_INDENT = re.compile(r"^[ \t]+", re.MULTILINE)
 # An indented anchor-pair line (the pair under a Trigger/Exit
 # condition) longer than this many characters, indent included,
 # breaks before the arrow with a hanging indent at send time
@@ -91,7 +91,7 @@ _LEADING_SPACES = re.compile(r"^ +", re.MULTILINE)
 # or not, is untouched.
 _ANCHOR_LINE_MAX = 40
 _ANCHOR_PAIR_LINE = re.compile(
-    r"^( +)(\d{4}-\d{2}-\d{2}(?:T\d{2}(?::\d{2})?)?) -> "
+    r"^([ \t]+)(\d{4}-\d{2}-\d{2}(?:T\d{2}(?::\d{2})?)?) -> "
     r"(\d{4}-\d{2}-\d{2}(?:T\d{2}(?::\d{2})?)?"
     r"(?: [HL]?[+-])?(?: [A-Z]{2,5}(?:/[A-Z]{2,5})?)?)$")
 
@@ -114,30 +114,30 @@ def telegram_html(body):
 
     Escape first, so &, <, > in the body can never become markup, then
     convert each non-empty **...** pair to <b>...</b>. An unmatched or
-    empty marker has no pair and stays literal text. Leading spaces
-    become numeric em-space entities (&#8195;): Telegram HTML
-    supports only &lt; &gt; &amp; &quot; and numeric entities, so
-    named entities are rejected, and it collapses ordinary leading
-    whitespace, which ate the anchor-pair indent under the
-    Trigger/Exit lines (Dec 18, 2026). One em space is far wider
-    than one ordinary space, so the count scales down
-    proportionally, max(1, round(n / 3)): the 9-space Trigger
-    indent renders 3 em spaces and the 6-space Exit indent 2
-    (owner, Dec 18, 2026, 9:22 PM PT: proportional, and narrow
-    enough that the anchor line is not forced to wrap; the
-    earlier 4/3 em scaling read too deep). An indented anchor-pair
-    line over _ANCHOR_LINE_MAX characters breaks before the arrow
-    with the same indent on the continuation (hanging indent), so
-    the pair never wraps mid-line in the bubble; daily pairs stay
-    on one line and no other line breaks. Wording is never
+    empty marker has no pair and stays literal text. Any leading
+    indent becomes a constant tab of 3 numeric em-space entities
+    (&#8195;), regardless of the source indent depth: Telegram
+    HTML supports only &lt; &gt; &amp; &quot; and numeric
+    entities, so named entities are rejected, and it collapses
+    ordinary leading whitespace, which ate the anchor-pair indent
+    under the Trigger/Exit lines (Dec 18, 2026). The 9-space
+    Trigger indent and the 6-space Exit indent both render the
+    same 3 em spaces (owner, Dec 18, 2026, 10:51 PM PT: constant
+    tab, superseding the proportional scaling from earlier that
+    evening). An indented anchor-pair line over
+    _ANCHOR_LINE_MAX characters breaks before the arrow with the
+    same indent on the continuation (hanging indent, unchanged),
+    so the pair never wraps mid-line in the bubble and the
+    continuation also renders the constant 3 em; daily pairs
+    stay on one line and no other line breaks. Wording is never
     altered; only the bold markers become tags and the indent is
-    preserved.
+    preserved as the constant tab.
     """
     body = "\n".join(
         _hang_anchor_line(line) for line in body.split("\n"))
     rendered = _BOLD.sub(r"<b>\1</b>", html.escape(body, quote=False))
-    return _LEADING_SPACES.sub(
-        lambda m: "&#8195;" * max(1, round(len(m.group(0)) / 3)),
+    return _LEADING_INDENT.sub(
+        lambda m: "&#8195;" * 3,
         rendered)
 
 

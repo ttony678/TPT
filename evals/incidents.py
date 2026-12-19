@@ -275,8 +275,8 @@ INCIDENTS = [
                        "time; wording unchanged.",
         "revert": [(
             "outbox/publishers.py",
-            "    return _LEADING_SPACES.sub(\n"
-            "        lambda m: \"&#8195;\" * max(1, round(len(m.group(0)) / 3)),\n"
+            "    return _LEADING_INDENT.sub(\n"
+            "        lambda m: \"&#8195;\" * 3,\n"
             "        rendered)",
             "    return rendered",
         )],
@@ -294,7 +294,7 @@ INCIDENTS = [
                        "as the numeric &#160; entity.",
         "revert": [(
             "outbox/publishers.py",
-            "        lambda m: \"&#8195;\" * max(1, round(len(m.group(0)) / 3)),",
+            "        lambda m: \"&#8195;\" * 3,",
             "        lambda m: \"&nbsp;\" * len(m.group(0)),",
         )],
         "tests": ["outbox/tests/test_outbox.py"],
@@ -307,14 +307,14 @@ INCIDENTS = [
                        "rendered the anchor-pair indent too shallow "
                        "on Telegram; the owner picked em spaces "
                        "(option 1). Leading spaces now render as "
-                       "numeric em-space entities scaled "
-                       "max(1, round(n / 3)): 9 spaces to 3 em, "
-                       "6 spaces to 2 em (rescaled from 4/3 the "
-                       "same evening, proportional, no forced "
-                       "wrap).",
+                       "numeric em-space entities, a constant "
+                       "tab of 3 em for any indented line "
+                       "(rescaled proportionally earlier the "
+                       "same evening, then made constant at "
+                       "10:51 PM PT).",
         "revert": [(
             "outbox/publishers.py",
-            "        lambda m: \"&#8195;\" * max(1, round(len(m.group(0)) / 3)),",
+            "        lambda m: \"&#8195;\" * 3,",
             "        lambda m: \"&#160;\" * len(m.group(0)),",
         )],
         "tests": ["outbox/tests/test_outbox.py"],
@@ -336,6 +336,27 @@ INCIDENTS = [
             "    body = \"\\n\".join(\n"
             "        _hang_anchor_line(line) for line in body.split(\"\\n\"))",
             "    pass  # hanging indent reverted",
+        )],
+        "tests": ["outbox/tests/test_outbox.py"],
+    },
+    {
+        "id": "telegram-indent-not-constant-tab",
+        "date": "2026-12-18",
+        "fix": "Dec 18, 2026 telegram constant 3 em tab",
+        "description": "Proportional em-space scaling "
+                       "(max(1, round(n / 3))) rendered the "
+                       "6-space Exit indent shallower (2 em) "
+                       "than the 9-space Trigger indent (3 em), "
+                       "and shallow indents at 1 em. The owner "
+                       "directed a constant tab (Dec 18, 2026, "
+                       "10:51 PM PT): any indented line renders "
+                       "3 em spaces, hanging continuation "
+                       "included. Reverting to the scaled count "
+                       "reproduces the uneven tab.",
+        "revert": [(
+            "outbox/publishers.py",
+            "        lambda m: \"&#8195;\" * 3,",
+            "        lambda m: \"&#8195;\" * max(1, round(len(m.group(0)) / 3)),",
         )],
         "tests": ["outbox/tests/test_outbox.py"],
     },
