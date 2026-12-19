@@ -379,4 +379,39 @@ INCIDENTS = [
         )],
         "tests": ["outbox/tests/test_outbox.py"],
     },
+    {
+        "id": "exit-wording-missing-trend",
+        "date": "2026-12-18",
+        "fix": "Dec 18, 2026 exit trend wording",
+        "description": "Line exits read 'close above/below the "
+                       "line' in the monitor report and 'close "
+                       "over the line' in journal/digest/published "
+                       "text, while triggers named the trend. The "
+                       "owner directed (Dec 18, 2026, 11:21 PM "
+                       "PT) the exit noun to be the trend from "
+                       "the exit-line slope everywhere: 'above "
+                       "downtrend' / 'below uptrend', flat or "
+                       "unreadable keeping 'the line'. Reverting "
+                       "either helper reproduces the old wording "
+                       "on that surface.",
+        "revert": [(
+            "lib/report.py",
+            "        return \"%s close %s %s\" % (\n"
+            "            store.exit_timeframe(setup), word,\n"
+            "            line_trend_word(ex.get(\"line\")))",
+            "        return \"%s close %s the line\" % (\n"
+            "            store.exit_timeframe(setup), word)",
+        ), (
+            "journal/lib.py",
+            "        word = \"above\" if direction == \"short\" else \"below\"\n"
+            "        trend = line_trend_word(ex.get(\"line\"))\n"
+            "        text = (\"%s close %s %s\" % (tf, word, trend) if tf\n"
+            "                else \"close %s %s\" % (word, trend))",
+            "        word = \"over\" if direction == \"short\" else \"below\"\n"
+            "        text = (\"%s close %s the line\" % (tf, word) if tf\n"
+            "                else \"close %s the line\" % word)",
+        )],
+        "tests": ["execution/tests/test_exit_text.py",
+                  "journal/tests/test_lib.py"],
+    },
 ]

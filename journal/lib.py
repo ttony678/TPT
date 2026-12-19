@@ -439,20 +439,25 @@ def never_entered(setup):
 
 def exit_description(setup, include_anchors=False, zone=None):
     """Human-readable exit: "1d close over 45" (short) or
-    "1d close below 0.9605" (long); a line exit reads "1d close
-    over the line". Returns "" when the setup has no exit.
-    include_anchors appends the compact anchor pair (journal
-    Terms only; published entry/digest bodies keep the frozen
-    text, anchors were never shown there)."""
+    "1d close below 0.9605" (long); a line exit names the trend
+    from the exit line's slope (Dec 18, 2026), matching the
+    monitor report: "1d close above downtrend" for a short over
+    a falling line, "1d close below uptrend" for a long under a
+    rising line, flat/unreadable keeping "the line". Returns ""
+    when the setup has no exit. include_anchors appends the
+    compact anchor pair (journal Terms only; published
+    entry/digest bodies carry the same wording without anchors,
+    which were never shown there)."""
     ex = setup.get("exit")
     if not ex:
         return ""
     tf = ex.get("timeframe") or setup.get("timeframe") or ""
     direction = (setup.get("direction") or "").lower()
     if ex.get("line") is not None:
-        word = "over" if direction == "short" else "below"
-        text = ("%s close %s the line" % (tf, word) if tf
-                else "close %s the line" % word)
+        word = "above" if direction == "short" else "below"
+        trend = line_trend_word(ex.get("line"))
+        text = ("%s close %s %s" % (tf, word, trend) if tf
+                else "close %s %s" % (word, trend))
         if include_anchors:
             text = _with_anchors(text, ex.get("line"), tf, zone)
         return text

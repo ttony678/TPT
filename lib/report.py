@@ -218,7 +218,11 @@ def trigger_text(setup):
 def exit_text(setup):
     """The Exit line for a waiting block (§4 Details). A missing
     exit timeframe means the setup timeframe (exit_timeframe's
-    rule), never a rendered '?' that hides which bars fire it."""
+    rule), never a rendered '?' that hides which bars fire it.
+    A line exit names the trend from the exit line's slope
+    (Dec 18, 2026): "1d close above downtrend" for a short over
+    a falling line, "1d close below uptrend" for a long under a
+    rising line; a flat or unreadable slope keeps "the line"."""
     ex = setup.get("exit") or {}
     if ex.get("price") is not None:
         direction = store.direction_of(setup)
@@ -228,8 +232,9 @@ def exit_text(setup):
     if ex.get("line") is not None:
         direction = store.direction_of(setup)
         word = "below" if direction == "long" else "above"
-        return "%s close %s the line" % (store.exit_timeframe(setup),
-                                         word)
+        return "%s close %s %s" % (
+            store.exit_timeframe(setup), word,
+            line_trend_word(ex.get("line")))
     return None
 
 
@@ -361,8 +366,8 @@ def skip_trigger_text(setup):
     2026: Tony's succinct wording, trend word from the line slope;
     a flat line reads 'close {over/under} the line'); a market
     entry (no trigger condition) reads 'Market entry'. The exit
-    line keeps its own 'close {above/below} the line' wording
-    (exit_text); this change is trigger phrasing only."""
+    line uses the same trend word with its own direction word
+    (exit_text): 'close {above/below} {uptrend/downtrend}'."""
     etype = store.entry_type(setup)
     if etype == "price":
         return trigger_text(setup)

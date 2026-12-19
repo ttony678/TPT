@@ -118,9 +118,9 @@ def main():
               "Trigger: 1d close under uptrend\n"
               + "&#8195;" * 2 + "2026-12-05 -&gt; 2026-12-17 L+")
         check("telegram exit indent 6 spaces to constant 2 em",
-              th("Exit: 1d close above the line\n"
+              th("Exit: 1d close above downtrend\n"
                  "      2026-10-04 -> 2026-12-16 H-"),
-              "Exit: 1d close above the line\n"
+              "Exit: 1d close above downtrend\n"
               + "&#8195;" * 2 + "2026-10-04 -&gt; 2026-12-16 H-")
         # Hanging indent (owner Dec 18, 2026, 10:26 PM PT): an
         # indented anchor-pair line over 40 chars breaks before
@@ -136,9 +136,9 @@ def main():
               + "&#8195;" * 2 + "2026-12-17T12\n"
               + "&#8195;" * 2 + "-&gt; 2026-12-18T08 L+ PST")
         check("telegram intraday exit anchor hangs, minutes kept",
-              th("Exit: 4h close above the line\n"
+              th("Exit: 4h close above downtrend\n"
                  "      2026-12-17T12:30 -> 2026-12-18T08:30 H- PST"),
-              "Exit: 4h close above the line\n"
+              "Exit: 4h close above downtrend\n"
               + "&#8195;" * 2 + "2026-12-17T12:30\n"
               + "&#8195;" * 2 + "-&gt; 2026-12-18T08:30 H- PST")
         check("telegram legacy sign-only anchor hangs",

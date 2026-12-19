@@ -310,6 +310,34 @@ def main():
           "uptrend")
     check("trend word unreadable",
           lib.line_trend_word(None), "the line")
+    # Exit trend wording (Dec 18, 2026, 11:21 PM PT): IDENTICAL
+    # vectors to execution/tests/test_exit_text.py. Direction
+    # picks above/below, exit-line slope picks the trend noun,
+    # flat keeps "the line". This one helper feeds journal
+    # Terms, the digest, and the published entry body.
+    for direction, line, want in (
+            ("short", falling, "1d close above downtrend"),
+            ("long", rising, "1d close below uptrend"),
+            ("short", rising, "1d close above uptrend"),
+            ("long", falling, "1d close below downtrend"),
+            ("short", flat, "1d close above the line"),
+            ("long", flat, "1d close below the line")):
+        check("exit wording %s" % want,
+              lib.exit_description(
+                  {"direction": direction, "timeframe": "1d",
+                   "exit": {"line": line, "timeframe": "1d"}}),
+              want)
+    _exit_setup = {"id": "ltc-short", "symbol": "LTCUSDT",
+                   "direction": "short", "timeframe": "1d",
+                   "status": "in_trade", "entry_price": 41.42,
+                   "target": 38.5,
+                   "exit": {"line": falling, "timeframe": "1d"}}
+    check("digest exit trend wording",
+          "Exit: 1d close above downtrend"
+          in lib.build_digest_body([_exit_setup]), True)
+    check("published entry exit trend wording",
+          "Exit: 1d close above downtrend"
+          in lib.build_entry_body(_exit_setup), True)
     # Journal display: From: AI chip + terms row only when ai.
     from journal import render
     ai_trade = {"id": "eth-long", "status": "in_trade",
@@ -435,13 +463,13 @@ def main():
           True)
     check("journal exit term anchors",
           dict(_render.terms_for(_line_setup))["Exit"],
-          "1d close over the line (2026-10-04 -> 2026-12-16 H-)")
+          "1d close above downtrend (2026-10-04 -> 2026-12-16 H-)")
     check("journal authored trigger keeps pair",
           _render.trigger_term(
               dict(_line_setup, trigger="1d close under uptrend")),
           "1d close under uptrend (2026-12-05 -> 2026-12-17 L+)")
     check("published exit description no anchors",
-          lib.exit_description(_line_setup), "1d close over the line")
+          lib.exit_description(_line_setup), "1d close above downtrend")
     check("digest waiting line no anchors",
           lib.waiting_entry_line(_line_setup),
           "Trigger: 1d close under uptrend")
