@@ -105,27 +105,30 @@ def main():
         check("telegram nested markers valid html",
               th("**a **b** c**"), "<b>a </b>b<b> c</b>")
         # Anchor-pair indent (Dec 18, 2026): Telegram HTML collapses
-        # leading spaces, so they become numeric em-space entities
-        # (&#8195;; named entities are not supported by Telegram
-        # HTML), scaled max(1, round(n / 3)), proportional and
-        # narrow enough not to force a wrap (owner Dec 18, 2026,
-        # 9:22 PM PT): 9 spaces -> 3 em, 6 -> 2.
-        # Inner spaces and wording stay untouched.
+        # leading indent, so any indented line becomes a constant
+        # tab of 3 numeric em-space entities (&#8195;; named
+        # entities are not supported by Telegram HTML), regardless
+        # of source depth (owner Dec 18, 2026, 10:51 PM PT,
+        # superseding proportional scaling): 9 spaces -> 3 em,
+        # 6 -> 3 em, 1 -> 3 em. Inner spaces and wording stay
+        # untouched.
         check("telegram trigger indent 9 spaces to 3 em",
               th("Trigger: 1d close under uptrend\n"
                  "         2026-12-05 -> 2026-12-17 L+"),
               "Trigger: 1d close under uptrend\n"
               + "&#8195;" * 3 + "2026-12-05 -&gt; 2026-12-17 L+")
-        check("telegram exit indent 6 spaces to 2 em",
+        check("telegram exit indent 6 spaces to constant 3 em",
               th("Exit: 1d close above the line\n"
                  "      2026-10-04 -> 2026-12-16 H-"),
               "Exit: 1d close above the line\n"
-              + "&#8195;" * 2 + "2026-10-04 -&gt; 2026-12-16 H-")
+              + "&#8195;" * 3 + "2026-10-04 -&gt; 2026-12-16 H-")
         # Hanging indent (owner Dec 18, 2026, 10:26 PM PT): an
         # indented anchor-pair line over 40 chars breaks before
         # the arrow, continuation at the same indent, so the
-        # intraday pair never wraps mid-line in the bubble.
-        # Daily pairs stay one line; other long lines untouched.
+        # intraday pair never wraps mid-line in the bubble; the
+        # continuation renders the same constant 3 em tab
+        # (10:51 PM PT), Trigger and Exit alike. Daily pairs
+        # stay one line; other long lines untouched.
         check("telegram intraday anchor hangs before arrow",
               th("Trigger: 4h close under uptrend\n"
                  "         2026-12-17T12 -> 2026-12-18T08 L+ PST"),
@@ -136,8 +139,8 @@ def main():
               th("Exit: 4h close above the line\n"
                  "      2026-12-17T12:30 -> 2026-12-18T08:30 H- PST"),
               "Exit: 4h close above the line\n"
-              + "&#8195;" * 2 + "2026-12-17T12:30\n"
-              + "&#8195;" * 2 + "-&gt; 2026-12-18T08:30 H- PST")
+              + "&#8195;" * 3 + "2026-12-17T12:30\n"
+              + "&#8195;" * 3 + "-&gt; 2026-12-18T08:30 H- PST")
         check("telegram legacy sign-only anchor hangs",
               th("         2026-12-17T12 -> 2026-12-18T08 + PST"),
               "&#8195;" * 3 + "2026-12-17T12\n"
@@ -151,9 +154,13 @@ def main():
               th("2026-12-17T12 -> 2026-12-18T08 L+ PST"),
               "2026-12-17T12 -&gt; 2026-12-18T08 L+ PST")
         check("telegram indent before bold",
-              th("  **LIVE:** x"), "&#8195;<b>LIVE:</b> x")
-        check("telegram single space indent kept",
-              th(" x"), "&#8195;x")
+              th("  **LIVE:** x"), "&#8195;" * 3 + "<b>LIVE:</b> x")
+        check("telegram single space indent to constant 3 em",
+              th(" x"), "&#8195;" * 3 + "x")
+        check("telegram deep indent to constant 3 em",
+              th("                    x"), "&#8195;" * 3 + "x")
+        check("telegram tab indent to constant 3 em",
+              th("\tx"), "&#8195;" * 3 + "x")
         check("telegram inner spaces unchanged",
               th("a  b\nc   d"), "a  b\nc   d")
 
