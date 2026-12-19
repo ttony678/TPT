@@ -82,6 +82,9 @@ MONITOR_OWNED_FIELDS = {
     # Batch D placement intent: write-ahead clientId record,
     # reconciled by placement paths only.
     "placement_intent", "placement_seq",
+    # Exit-close intent: write-ahead record the monitor persists
+    # before an exit close so a history reconcile attributes it.
+    "close_intent",
     # Batch E item 16: last unfilled-order check (fill bound).
     "order_checked_at",
 }

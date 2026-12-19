@@ -518,17 +518,27 @@ def exit_reason_short(setup):
     return "closed"
 
 
+def _origin_lines(setup):
+    """The published origin line: "From: AI" under the headline for a
+    suggested setup (origin "ai", Dec 18, 2026), nothing for the
+    user's own (absent or "user"). Mirrors the monitor block and the
+    journal chip; entry and exit bodies both carry it, so a published
+    close is attributable the same way its entry was."""
+    return ["From: AI"] if setup.get("origin") == "ai" else []
+
+
 def build_entry_body(setup):
     """Published entry text, as a list of lines (blank lines are "").
 
     No size and no P&L go out. The text carries the outcome, instrument,
     reason (via the entry/TP/exit lines), entry and target prices, and
-    leverage only. No venue line.
+    leverage only. No venue line. A suggested setup carries
+    "From: AI" under the headline.
     """
     sym = base_symbol(setup.get("symbol"))
     direction = (setup.get("direction") or "").lower()
-    lines = ["%s %s opened" % (sym, direction), "",
-             "Entry: %s" % format_price(setup.get("entry_price"))]
+    lines = ["%s %s opened" % (sym, direction)] + _origin_lines(setup) + [
+             "", "Entry: %s" % format_price(setup.get("entry_price"))]
     if setup.get("target") is not None:
         lines.append("Target: %s" % format_price(setup.get("target")))
     ex = exit_description(setup)
@@ -552,8 +562,8 @@ def build_exit_body(setup):
     head = "%s %s closed" % (sym, direction)
     if tag:
         head += " (%s)" % tag
-    lines = [head, "",
-             "Entry: %s" % format_price(setup.get("entry_price")),
+    lines = [head] + _origin_lines(setup) + [
+             "", "Entry: %s" % format_price(setup.get("entry_price")),
              "Close: %s" % format_price(setup.get("close_price")),
              "Reason: %s" % exit_reason_short(setup)]
     return lines

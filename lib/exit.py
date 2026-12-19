@@ -70,6 +70,14 @@ def exit_kind(setup):
     return None
 
 
+def _log(ctx, line):
+    # Production callers always pass the run context; direct unit
+    # calls may pass None, and evaluation must not depend on logging.
+    log = getattr(ctx, "log", None)
+    if log is not None:
+        log(line)
+
+
 def evaluate_exit(ctx, setup, checker_out, position=None):
     """The close-based exit (price exit or line exit) for an in-trade
     setup: hit when the checker reported `exit_hit` for this run's
@@ -77,11 +85,23 @@ def evaluate_exit(ctx, setup, checker_out, position=None):
     (IBKR); it is not needed for the verdict, which is the checker's,
     and is accepted so every caller asks the same question the same
     way. Returns an ExitResult (leg "exit", status "closed_exit" on a
-    hit)."""
-    if not checker_out.get("exit_hit"):
-        return NO_EXIT
+    hit).
+
+    Every evaluation logs its verdict (Dec 18, 2026): hit or no hit,
+    the exit kind, and the checker close it judged, so the run log
+    shows the exit was evaluated even when nothing closed."""
     kind = exit_kind(setup)
     level = (setup.get("exit") or {}).get("price") if kind == "price" else None
+    close = checker_out.get("exit_close")
+    if close is None:
+        close = checker_out.get("close")
+    hit = bool(checker_out.get("exit_hit"))
+    _log(ctx, "%s: exit evaluation: %s (kind %s, level %s, "
+            "checker close %s)"
+            % (setup.get("id"), "HIT" if hit else "no hit",
+               kind or "none", level, close))
+    if not hit:
+        return NO_EXIT
     return ExitResult(True, leg="exit", status="closed_exit", kind=kind,
                       level=level)
 
@@ -97,6 +117,8 @@ def evaluate_legs(ctx, setup, brk):
     tp_id = setup.get("tp_order_id")
     if tp_id:
         st = brk.order_detail(tp_id)
+        _log(ctx, "%s: exit evaluation: TP leg %s status %s"
+                % (setup.get("id"), tp_id, st.get("status")))
         if (st.get("status") or "").lower() == "filled":
             return ExitResult(True, leg="tp", status="closed_tp",
                               price=st.get("average_price"),
@@ -104,9 +126,14 @@ def evaluate_legs(ctx, setup, brk):
     stop_id = setup.get("stop_order_id")
     if stop_id:
         st = brk.order_detail(stop_id)
+        _log(ctx, "%s: exit evaluation: stop leg %s status %s"
+                % (setup.get("id"), stop_id, st.get("status")))
         if (st.get("status") or "").lower() == "filled":
             stop = setup.get("stop")
             return ExitResult(True, leg="sl", status="closed_other",
                               price=st.get("average_price"),
                               level=None if stop in (None, "none") else stop)
+    if tp_id or stop_id:
+        _log(ctx, "%s: exit evaluation: no bracket leg filled"
+                % setup.get("id"))
     return NO_EXIT

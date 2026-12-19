@@ -241,4 +241,44 @@ INCIDENTS = [
         )],
         "tests": ["execution/tests/test_line_limit.py"],
     },
+    {
+        "id": "exit-close-reconciled-closed-other",
+        "date": "2026-12-18",
+        "fix": "Dec 18, 2026 close-intent fix (ADR-0022)",
+        "description": "The 16:01 PT exit close submitted, the "
+                       "history read missed the just-closed ETH "
+                       "position (9 rows), and the 16:31 reconcile "
+                       "recorded closed_other instead of an exit "
+                       "close (1517.23, -0.48) because nothing on "
+                       "file said the monitor had fired the exit. "
+                       "A persisted close_intent now attributes "
+                       "the reconcile; reverting its classification "
+                       "branch reproduces closed_other.",
+        "revert": [(
+            "lib/position.py",
+            "    intent = close_intent(setup)\n"
+            "    if intent is not None:",
+            "    intent = close_intent(setup)\n"
+            "    if False:",
+        )],
+        "tests": ["execution/tests/test_evening_queue_20261218.py"],
+    },
+    {
+        "id": "telegram-indent-collapsed",
+        "date": "2026-12-18",
+        "fix": "Dec 18, 2026 telegram nbsp indent",
+        "description": "Telegram HTML collapsed the anchor-pair "
+                       "indent under Trigger/Exit lines, so the "
+                       "tabbing the owner approved in the report "
+                       "never showed on Telegram. Leading spaces "
+                       "now render as non-breaking spaces at send "
+                       "time; wording unchanged.",
+        "revert": [(
+            "outbox/publishers.py",
+            "    return _LEADING_SPACES.sub(\n"
+            "        lambda m: \"&nbsp;\" * len(m.group(0)), rendered)",
+            "    return rendered",
+        )],
+        "tests": ["outbox/tests/test_outbox.py"],
+    },
 ]
