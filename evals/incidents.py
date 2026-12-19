@@ -276,7 +276,7 @@ INCIDENTS = [
         "revert": [(
             "outbox/publishers.py",
             "    return _LEADING_SPACES.sub(\n"
-            "        lambda m: \"&#8195;\" * max(1, round(len(m.group(0)) * 4 / 9)),\n"
+            "        lambda m: \"&#8195;\" * max(1, round(len(m.group(0)) / 3)),\n"
             "        rendered)",
             "    return rendered",
         )],
@@ -294,7 +294,7 @@ INCIDENTS = [
                        "as the numeric &#160; entity.",
         "revert": [(
             "outbox/publishers.py",
-            "        lambda m: \"&#8195;\" * max(1, round(len(m.group(0)) * 4 / 9)),",
+            "        lambda m: \"&#8195;\" * max(1, round(len(m.group(0)) / 3)),",
             "        lambda m: \"&nbsp;\" * len(m.group(0)),",
         )],
         "tests": ["outbox/tests/test_outbox.py"],
@@ -308,11 +308,13 @@ INCIDENTS = [
                        "on Telegram; the owner picked em spaces "
                        "(option 1). Leading spaces now render as "
                        "numeric em-space entities scaled "
-                       "max(1, round(n * 4 / 9)): 9 spaces to 4 em, "
-                       "6 spaces to 3 em.",
+                       "max(1, round(n / 3)): 9 spaces to 3 em, "
+                       "6 spaces to 2 em (rescaled from 4/3 the "
+                       "same evening, proportional, no forced "
+                       "wrap).",
         "revert": [(
             "outbox/publishers.py",
-            "        lambda m: \"&#8195;\" * max(1, round(len(m.group(0)) * 4 / 9)),",
+            "        lambda m: \"&#8195;\" * max(1, round(len(m.group(0)) / 3)),",
             "        lambda m: \"&#160;\" * len(m.group(0)),",
         )],
         "tests": ["outbox/tests/test_outbox.py"],

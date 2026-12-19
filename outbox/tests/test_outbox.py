@@ -107,19 +107,20 @@ def main():
         # Anchor-pair indent (Dec 18, 2026): Telegram HTML collapses
         # leading spaces, so they become numeric em-space entities
         # (&#8195;; named entities are not supported by Telegram
-        # HTML), scaled max(1, round(n * 4 / 9)) so the indent reads
-        # deeper than one nbsp per space: 9 spaces -> 4 em, 6 -> 3.
+        # HTML), scaled max(1, round(n / 3)), proportional and
+        # narrow enough not to force a wrap (owner Dec 18, 2026,
+        # 9:22 PM PT): 9 spaces -> 3 em, 6 -> 2.
         # Inner spaces and wording stay untouched.
-        check("telegram trigger indent 9 spaces to 4 em",
+        check("telegram trigger indent 9 spaces to 3 em",
               th("Trigger: 1d close under uptrend\n"
                  "         2026-12-05 -> 2026-12-17 L+"),
               "Trigger: 1d close under uptrend\n"
-              + "&#8195;" * 4 + "2026-12-05 -&gt; 2026-12-17 L+")
-        check("telegram exit indent 6 spaces to 3 em",
+              + "&#8195;" * 3 + "2026-12-05 -&gt; 2026-12-17 L+")
+        check("telegram exit indent 6 spaces to 2 em",
               th("Exit: 1d close above the line\n"
                  "      2026-10-04 -> 2026-12-16 H-"),
               "Exit: 1d close above the line\n"
-              + "&#8195;" * 3 + "2026-10-04 -&gt; 2026-12-16 H-")
+              + "&#8195;" * 2 + "2026-10-04 -&gt; 2026-12-16 H-")
         check("telegram indent before bold",
               th("  **LIVE:** x"), "&#8195;<b>LIVE:</b> x")
         check("telegram single space indent kept",
