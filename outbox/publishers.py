@@ -79,6 +79,34 @@ class DiscordPublisher(Publisher):
 
 _BOLD = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
 _LEADING_SPACES = re.compile(r"^ +", re.MULTILINE)
+# An indented anchor-pair line (the pair under a Trigger/Exit
+# condition) longer than this many characters, indent included,
+# breaks before the arrow with a hanging indent at send time
+# (owner, Dec 18, 2026, 10:26 PM PT): the intraday form
+# "2026-12-17T12 -> 2026-12-18T08 L+ PST" wrapped mid-pair in the
+# Telegram bubble. 40 keeps every daily pair on one line (the
+# 9-space Trigger indent plus "2026-12-05 -> 2026-12-17 L+" is
+# 36) and breaks every intraday pair (43+ with indent). Only
+# indented anchor-pair lines break; any other long line, indented
+# or not, is untouched.
+_ANCHOR_LINE_MAX = 40
+_ANCHOR_PAIR_LINE = re.compile(
+    r"^( +)(\d{4}-\d{2}-\d{2}(?:T\d{2}(?::\d{2})?)?) -> "
+    r"(\d{4}-\d{2}-\d{2}(?:T\d{2}(?::\d{2})?)?"
+    r"(?: [HL]?[+-])?(?: [A-Z]{2,5}(?:/[A-Z]{2,5})?)?)$")
+
+
+def _hang_anchor_line(line):
+    """Break an over-long indented anchor-pair line before its
+    arrow, continuation at the same indent. Anything else,
+    including a long non-anchor line, returns unchanged."""
+    if len(line) <= _ANCHOR_LINE_MAX:
+        return line
+    m = _ANCHOR_PAIR_LINE.match(line)
+    if not m:
+        return line
+    indent, first, rest = m.groups()
+    return "%s%s\n%s-> %s" % (indent, first, indent, rest)
 
 
 def telegram_html(body):
@@ -97,10 +125,16 @@ def telegram_html(body):
     indent renders 3 em spaces and the 6-space Exit indent 2
     (owner, Dec 18, 2026, 9:22 PM PT: proportional, and narrow
     enough that the anchor line is not forced to wrap; the
-    earlier 4/3 em scaling read too deep). Wording is never
+    earlier 4/3 em scaling read too deep). An indented anchor-pair
+    line over _ANCHOR_LINE_MAX characters breaks before the arrow
+    with the same indent on the continuation (hanging indent), so
+    the pair never wraps mid-line in the bubble; daily pairs stay
+    on one line and no other line breaks. Wording is never
     altered; only the bold markers become tags and the indent is
     preserved.
     """
+    body = "\n".join(
+        _hang_anchor_line(line) for line in body.split("\n"))
     rendered = _BOLD.sub(r"<b>\1</b>", html.escape(body, quote=False))
     return _LEADING_SPACES.sub(
         lambda m: "&#8195;" * max(1, round(len(m.group(0)) / 3)),

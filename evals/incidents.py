@@ -319,4 +319,24 @@ INCIDENTS = [
         )],
         "tests": ["outbox/tests/test_outbox.py"],
     },
+    {
+        "id": "telegram-anchor-pair-wrap",
+        "date": "2026-12-18",
+        "fix": "Dec 18, 2026 telegram hanging anchor indent",
+        "description": "The intraday anchor pair "
+                       "(2026-12-17T12 -> 2026-12-18T08 L+ PST) "
+                       "was too long for the Telegram bubble and "
+                       "wrapped mid-pair. An indented anchor-pair "
+                       "line over 40 characters now breaks before "
+                       "the arrow with a hanging indent at send "
+                       "time; daily pairs stay on one line and no "
+                       "other long line breaks.",
+        "revert": [(
+            "outbox/publishers.py",
+            "    body = \"\\n\".join(\n"
+            "        _hang_anchor_line(line) for line in body.split(\"\\n\"))",
+            "    pass  # hanging indent reverted",
+        )],
+        "tests": ["outbox/tests/test_outbox.py"],
+    },
 ]

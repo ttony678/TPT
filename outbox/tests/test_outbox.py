@@ -121,6 +121,35 @@ def main():
                  "      2026-10-04 -> 2026-12-16 H-"),
               "Exit: 1d close above the line\n"
               + "&#8195;" * 2 + "2026-10-04 -&gt; 2026-12-16 H-")
+        # Hanging indent (owner Dec 18, 2026, 10:26 PM PT): an
+        # indented anchor-pair line over 40 chars breaks before
+        # the arrow, continuation at the same indent, so the
+        # intraday pair never wraps mid-line in the bubble.
+        # Daily pairs stay one line; other long lines untouched.
+        check("telegram intraday anchor hangs before arrow",
+              th("Trigger: 4h close under uptrend\n"
+                 "         2026-12-17T12 -> 2026-12-18T08 L+ PST"),
+              "Trigger: 4h close under uptrend\n"
+              + "&#8195;" * 3 + "2026-12-17T12\n"
+              + "&#8195;" * 3 + "-&gt; 2026-12-18T08 L+ PST")
+        check("telegram intraday exit anchor hangs, minutes kept",
+              th("Exit: 4h close above the line\n"
+                 "      2026-12-17T12:30 -> 2026-12-18T08:30 H- PST"),
+              "Exit: 4h close above the line\n"
+              + "&#8195;" * 2 + "2026-12-17T12:30\n"
+              + "&#8195;" * 2 + "-&gt; 2026-12-18T08:30 H- PST")
+        check("telegram legacy sign-only anchor hangs",
+              th("         2026-12-17T12 -> 2026-12-18T08 + PST"),
+              "&#8195;" * 3 + "2026-12-17T12\n"
+              + "&#8195;" * 3 + "-&gt; 2026-12-18T08 + PST")
+        check("telegram long non-anchor line untouched",
+              th("         a very long indented note that is not "
+                 "an anchor pair at all"),
+              "&#8195;" * 3 + "a very long indented note that is "
+              "not an anchor pair at all")
+        check("telegram unindented anchor line untouched",
+              th("2026-12-17T12 -> 2026-12-18T08 L+ PST"),
+              "2026-12-17T12 -&gt; 2026-12-18T08 L+ PST")
         check("telegram indent before bold",
               th("  **LIVE:** x"), "&#8195;<b>LIVE:</b> x")
         check("telegram single space indent kept",
