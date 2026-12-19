@@ -93,16 +93,17 @@ def telegram_html(body):
     whitespace, which ate the anchor-pair indent under the
     Trigger/Exit lines (Dec 18, 2026). One em space is far wider
     than one ordinary space, so the count scales down
-    proportionally, max(1, round(n * 4 / 9)): the 9-space Trigger
-    indent renders 4 em spaces and the 6-space Exit indent 3,
-    deeper than the earlier one-nbsp-per-space rendering the owner
-    found too shallow (Dec 18, 2026, option 1). Wording is never
+    proportionally, max(1, round(n / 3)): the 9-space Trigger
+    indent renders 3 em spaces and the 6-space Exit indent 2
+    (owner, Dec 18, 2026, 9:22 PM PT: proportional, and narrow
+    enough that the anchor line is not forced to wrap; the
+    earlier 4/3 em scaling read too deep). Wording is never
     altered; only the bold markers become tags and the indent is
-    preserved, deepened.
+    preserved.
     """
     rendered = _BOLD.sub(r"<b>\1</b>", html.escape(body, quote=False))
     return _LEADING_SPACES.sub(
-        lambda m: "&#8195;" * max(1, round(len(m.group(0)) * 4 / 9)),
+        lambda m: "&#8195;" * max(1, round(len(m.group(0)) / 3)),
         rendered)
 
 
