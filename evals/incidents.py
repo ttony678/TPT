@@ -276,8 +276,25 @@ INCIDENTS = [
         "revert": [(
             "outbox/publishers.py",
             "    return _LEADING_SPACES.sub(\n"
-            "        lambda m: \"&nbsp;\" * len(m.group(0)), rendered)",
+            "        lambda m: \"&#160;\" * len(m.group(0)), rendered)",
             "    return rendered",
+        )],
+        "tests": ["outbox/tests/test_outbox.py"],
+    },
+    {
+        "id": "telegram-named-nbsp-entity",
+        "date": "2026-12-18",
+        "fix": "Dec 18, 2026 telegram numeric nbsp entity",
+        "description": "The indent fix shipped the named &nbsp; "
+                       "entity, which Telegram HTML does not "
+                       "support (only &lt; &gt; &amp; &quot; and "
+                       "numeric entities), so indented reports "
+                       "failed to send. Leading spaces now render "
+                       "as the numeric &#160; entity.",
+        "revert": [(
+            "outbox/publishers.py",
+            "        lambda m: \"&#160;\" * len(m.group(0)), rendered)",
+            "        lambda m: \"&nbsp;\" * len(m.group(0)), rendered)",
         )],
         "tests": ["outbox/tests/test_outbox.py"],
     },
