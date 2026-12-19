@@ -115,20 +115,20 @@ def telegram_html(body):
     Escape first, so &, <, > in the body can never become markup, then
     convert each non-empty **...** pair to <b>...</b>. An unmatched or
     empty marker has no pair and stays literal text. Any leading
-    indent becomes a constant tab of 3 numeric em-space entities
+    indent becomes a constant tab of 2 numeric em-space entities
     (&#8195;), regardless of the source indent depth: Telegram
     HTML supports only &lt; &gt; &amp; &quot; and numeric
     entities, so named entities are rejected, and it collapses
     ordinary leading whitespace, which ate the anchor-pair indent
     under the Trigger/Exit lines (Dec 18, 2026). The 9-space
     Trigger indent and the 6-space Exit indent both render the
-    same 3 em spaces (owner, Dec 18, 2026, 10:51 PM PT: constant
-    tab, superseding the proportional scaling from earlier that
-    evening). An indented anchor-pair line over
+    same 2 em spaces (owner, Dec 18, 2026, 11:17 PM PT: constant
+    tab, superseding the 3 em constant tab and the proportional
+    scaling from earlier that evening). An indented anchor-pair line over
     _ANCHOR_LINE_MAX characters breaks before the arrow with the
     same indent on the continuation (hanging indent, unchanged),
     so the pair never wraps mid-line in the bubble and the
-    continuation also renders the constant 3 em; daily pairs
+    continuation also renders the constant 2 em; daily pairs
     stay on one line and no other line breaks. Wording is never
     altered; only the bold markers become tags and the indent is
     preserved as the constant tab.
@@ -137,7 +137,7 @@ def telegram_html(body):
         _hang_anchor_line(line) for line in body.split("\n"))
     rendered = _BOLD.sub(r"<b>\1</b>", html.escape(body, quote=False))
     return _LEADING_INDENT.sub(
-        lambda m: "&#8195;" * 3,
+        lambda m: "&#8195;" * 2,
         rendered)
 
 

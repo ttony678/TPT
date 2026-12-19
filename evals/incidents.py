@@ -276,7 +276,7 @@ INCIDENTS = [
         "revert": [(
             "outbox/publishers.py",
             "    return _LEADING_INDENT.sub(\n"
-            "        lambda m: \"&#8195;\" * 3,\n"
+            "        lambda m: \"&#8195;\" * 2,\n"
             "        rendered)",
             "    return rendered",
         )],
@@ -294,7 +294,7 @@ INCIDENTS = [
                        "as the numeric &#160; entity.",
         "revert": [(
             "outbox/publishers.py",
-            "        lambda m: \"&#8195;\" * 3,",
+            "        lambda m: \"&#8195;\" * 2,",
             "        lambda m: \"&nbsp;\" * len(m.group(0)),",
         )],
         "tests": ["outbox/tests/test_outbox.py"],
@@ -308,13 +308,14 @@ INCIDENTS = [
                        "on Telegram; the owner picked em spaces "
                        "(option 1). Leading spaces now render as "
                        "numeric em-space entities, a constant "
-                       "tab of 3 em for any indented line "
+                       "tab of 2 em for any indented line "
                        "(rescaled proportionally earlier the "
                        "same evening, then made constant at "
-                       "10:51 PM PT).",
+                       "10:51 PM PT and narrowed to 2 em at "
+                       "11:17 PM PT).",
         "revert": [(
             "outbox/publishers.py",
-            "        lambda m: \"&#8195;\" * 3,",
+            "        lambda m: \"&#8195;\" * 2,",
             "        lambda m: \"&#160;\" * len(m.group(0)),",
         )],
         "tests": ["outbox/tests/test_outbox.py"],
@@ -342,7 +343,7 @@ INCIDENTS = [
     {
         "id": "telegram-indent-not-constant-tab",
         "date": "2026-12-18",
-        "fix": "Dec 18, 2026 telegram constant 3 em tab",
+        "fix": "Dec 18, 2026 telegram constant tab",
         "description": "Proportional em-space scaling "
                        "(max(1, round(n / 3))) rendered the "
                        "6-space Exit indent shallower (2 em) "
@@ -350,13 +351,31 @@ INCIDENTS = [
                        "and shallow indents at 1 em. The owner "
                        "directed a constant tab (Dec 18, 2026, "
                        "10:51 PM PT): any indented line renders "
-                       "3 em spaces, hanging continuation "
+                       "2 em spaces, hanging continuation "
                        "included. Reverting to the scaled count "
                        "reproduces the uneven tab.",
         "revert": [(
             "outbox/publishers.py",
-            "        lambda m: \"&#8195;\" * 3,",
+            "        lambda m: \"&#8195;\" * 2,",
             "        lambda m: \"&#8195;\" * max(1, round(len(m.group(0)) / 3)),",
+        )],
+        "tests": ["outbox/tests/test_outbox.py"],
+    },
+    {
+        "id": "telegram-tab-too-deep",
+        "date": "2026-12-18",
+        "fix": "Dec 18, 2026 telegram constant 2 em tab",
+        "description": "The constant 3 em tab rendered the "
+                       "anchor-pair indent deeper than the owner "
+                       "wanted; he directed a switch to a "
+                       "constant 2 em tab (Dec 18, 2026, "
+                       "11:17 PM PT), any indented line and "
+                       "hanging continuation alike. Reverting "
+                       "to 3 em reproduces the too-deep tab.",
+        "revert": [(
+            "outbox/publishers.py",
+            "        lambda m: \"&#8195;\" * 2,",
+            "        lambda m: \"&#8195;\" * 3,",
         )],
         "tests": ["outbox/tests/test_outbox.py"],
     },
