@@ -48,3 +48,4 @@ Keep records short and concrete. Engineering reasoning only: no hostnames, accou
 | [0021](0021-incident-revert-eval.md) | Incident/revert eval replays production bugs against the suite | 2026-12-14 | accepted |
 | [0022](0022-close-intent-per-action-logging.md) | Exit-close intent for attribution; per-action run logging | 2026-12-18 | accepted |
 | [0023](0023-stated-price-tick-rounding.md) | User-stated order prices tick-round favorable-side at create/edit | 2026-12-20 | accepted |
+| [0024](0024-manual-market-close-cli.md) | Single-setup manual market close is a CLI, closed_manual | 2026-12-20 | accepted |

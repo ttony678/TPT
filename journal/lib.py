@@ -37,7 +37,8 @@ TEST_MARGIN_THRESHOLD_USD = 10.0
 PRE_DEFAULT_LEVERAGE = 50
 
 # Statuses that mean a position was actually opened and then closed.
-CLOSED_WITH_POSITION = ("closed_tp", "closed_exit", "closed_other")
+CLOSED_WITH_POSITION = ("closed_tp", "closed_exit", "closed_other",
+                        "closed_manual")
 # Terminal statuses where no position was ever opened.
 NEVER_ENTERED_STATUSES = ("expired", "discarded", "closed_past_target")
 
@@ -527,6 +528,9 @@ def exit_reason(setup):
     if status == "closed_exit":
         ex = exit_description(setup)
         return "Exit condition - %s" % ex if ex else "Exit condition"
+    if status == "closed_manual":
+        cr = setup.get("close_reason")
+        return "Manual close - %s" % cr if cr else "Manual close"
     if status == "closed_other":
         cr = setup.get("close_reason")
         return "Closed - %s" % cr if cr else "Closed"
@@ -540,6 +544,8 @@ def exit_reason_short(setup):
         return "take profit hit"
     if status == "closed_exit":
         return "exit condition hit"
+    if status == "closed_manual":
+        return "manual close"
     return "closed"
 
 

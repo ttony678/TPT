@@ -124,6 +124,7 @@ def require_finite_realized(value, what="close"):
 
 TERMINAL_STATUSES = {
     "closed_past_target", "closed_exit", "closed_tp", "closed_other",
+    "closed_manual",
     "trigger_failed", "expired", "discarded",
 }
 

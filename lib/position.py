@@ -62,11 +62,11 @@ def tp_price_matches(tp_price, target):
 
 
 def close_intent(setup):
-    """The setup's write-ahead exit-close intent, or None. Only a
-    well-formed exit intent counts; anything else is ignored (and
-    never attributes a close)."""
+    """The setup's write-ahead close intent, or None. Only a
+    well-formed exit or manual intent counts; anything else is
+    ignored (and never attributes a close)."""
     intent = setup.get("close_intent")
-    if isinstance(intent, dict) and intent.get("kind") == "exit":
+    if isinstance(intent, dict) and intent.get("kind") in ("exit", "manual"):
         return intent
     return None
 
@@ -84,10 +84,13 @@ def _persist_close_intent(ctx, setup):
         ctx.log("%s: close intent persist FAILED (%s); intent "
                 "kept in memory only, close proceeds"
                 % (setup.get("id"), e))
+        return False
+    return True
 
 
-def _begin_close_intent(ctx, setup, position_id, qty):
-    """Persist exit-close intent before the cancel/close sequence
+def _begin_close_intent(ctx, setup, position_id, qty, kind="exit",
+                        reason=None):
+    """Persist close intent (exit or manual) before the cancel/close sequence
     (Bitunix only, never dry-run). ADR-0016 left closes without an
     intent because a lost-response close reconciles from history
     before any second close; Dec 18, 2026 proved the missing half
@@ -103,29 +106,41 @@ def _begin_close_intent(ctx, setup, position_id, qty):
         submitted = ctx.now.astimezone(PT).isoformat()
     except Exception:
         submitted = str(getattr(ctx, "now", ""))
-    intent = {"kind": "exit",
+    intent = {"kind": kind,
               "position_id": (str(position_id)
                               if position_id is not None else None),
               "qty": qty,
               "submitted_at": submitted}
+    if reason:
+        intent["reason"] = reason
     setup["close_intent"] = intent
-    _persist_close_intent(ctx, setup)
-    ctx.log("%s: exit close intent recorded (position %s, qty %s); "
+    persisted = _persist_close_intent(ctx, setup)
+    if kind == "manual" and not persisted:
+        # A manual close is the owner's discretionary action, not a
+        # risk-reducing exit that must proceed: without the
+        # write-ahead record a lost response could be re-submitted
+        # blind, so refuse before any venue call.
+        setup.pop("close_intent", None)
+        raise SetupError(
+            "manual close intent could not be persisted; close NOT "
+            "attempted (NEEDS AGENT)")
+    ctx.log("%s: %s close intent recorded (position %s, qty %s); "
             "cancelling TP/SL, then closing at market"
-            % (setup.get("id"), position_id, qty))
+            % (setup.get("id"), kind, position_id, qty))
     return intent
 
 
 def _clear_close_intent(ctx, setup, why):
     if setup.pop("close_intent", None) is not None:
         _persist_close_intent(ctx, setup)
-        ctx.log("%s: exit close intent cleared (%s)"
+        ctx.log("%s: close intent cleared (%s)"
                 % (setup.get("id"), why))
 
 
 def _cancel_then_close(ctx, setup, brk, position_id, qty,
-                       remainder_cancelled=False):
-    """Exit-close sequence: cancel TP/SL, then close at market.
+                       remainder_cancelled=False, kind="exit",
+                       reason=None):
+    """Close sequence (exit or manual): cancel TP/SL, then close at market.
 
     The order is intentional and must not flip (IBKR TP/stop are
     not OCA-linked to a separate market close; closing first
@@ -145,14 +160,15 @@ def _cancel_then_close(ctx, setup, brk, position_id, qty,
     when the close is recorded (close()) or definitively did not
     happen (cancel failure, definitive venue rejection). An
     ambiguous submission failure keeps it, so the next run's
-    history reconcile attributes the close to the exit."""
+    history reconcile attributes the close to its kind."""
     # Partial-close guard (Dec 16 audit): a bracket-leg venue
     # close ignores qty and closes full size. Refuse before
     # cancelling TP/SL so protection stays in place.
     placement.require_close_qty_safe(setup, qty)
     prefix = ("remainder already cancelled; "
               if remainder_cancelled else "")
-    intent = _begin_close_intent(ctx, setup, position_id, qty)
+    intent = _begin_close_intent(ctx, setup, position_id, qty,
+                                 kind=kind, reason=reason)
     try:
         brk.cancel_tpsl(ctx, setup)
     except Exception as e:
@@ -160,13 +176,13 @@ def _cancel_then_close(ctx, setup, brk, position_id, qty,
             _clear_close_intent(
                 ctx, setup, "TP/SL cancel failed, close not attempted")
         raise SetupError(
-            "exit hit; %sTP/SL cancel failed partway, some legs "
+            "%s close; %sTP/SL cancel failed partway, some legs "
             "may already be stripped and the close was NOT "
             "attempted; position protection unknown (NEEDS "
-            "AGENT): %s" % (prefix, e))
-    ctx.log("%s: TP/SL cancelled for exit close; submitting market "
+            "AGENT): %s" % (kind, prefix, e))
+    ctx.log("%s: TP/SL cancelled for %s close; submitting market "
             "close (position %s, qty %s)"
-            % (setup.get("id"), position_id, qty))
+            % (setup.get("id"), kind, position_id, qty))
     try:
         close_oid = brk.close_market(ctx, setup, position_id, qty)
     except Exception as e:
@@ -176,21 +192,21 @@ def _cancel_then_close(ctx, setup, brk, position_id, qty,
                     ctx, setup,
                     "venue definitively rejected the close")
             else:
-                ctx.log("%s: exit close submission outcome "
+                ctx.log("%s: %s close submission outcome "
                         "ambiguous; close intent kept for history "
-                        "reconcile" % setup.get("id"))
+                        "reconcile" % (setup.get("id"), kind))
         raise SetupError(
-            "exit close FAILED after TP/SL cancelled (%starget "
+            "%s close FAILED after TP/SL cancelled (%starget "
             "%s, stop %s stripped); position may be UNPROTECTED "
             "and the close is unconfirmed (it may still have "
             "filled); re-arm or close manually (NEEDS AGENT): %s"
-            % (prefix, fmt_num(setup.get("target")),
+            % (kind, prefix, fmt_num(setup.get("target")),
                fmt_num(store.stop_of(setup)), e))
     if intent is not None:
         intent["order_id"] = str(close_oid)
         _persist_close_intent(ctx, setup)
-        ctx.log("%s: exit close submitted, venue order id %s; "
-                "reading fill" % (setup.get("id"), close_oid))
+        ctx.log("%s: %s close submitted, venue order id %s; "
+                "reading fill" % (setup.get("id"), kind, close_oid))
     return close_oid
 
 
@@ -254,6 +270,19 @@ def classify_bitunix_close(setup, fill, checker_out=None):
         except (TypeError, ValueError):
             return None
 
+    intent = close_intent(setup)
+    if intent is not None and intent.get("kind") == "manual":
+        # Proof the close CLI submitted this close on the owner's
+        # word; it wins over TP/SL proximity, which would otherwise
+        # re-attribute a manual fill near a level to the leg.
+        source = ("manual close intent reconciled from history"
+                  + (", close order %s" % intent["order_id"]
+                     if intent.get("order_id") else ""))
+        reason = intent.get("reason")
+        return ("closed_manual",
+                "Manual close at %s (%s)%s"
+                % (fmt_num(fill), source,
+                   ": " + reason if reason else ""))
     d_tp = dist(target)
     d_sl = dist(stop)
     win = is_win()
@@ -273,7 +302,6 @@ def classify_bitunix_close(setup, fill, checker_out=None):
                     % (fmt_num(target), fmt_num(fill)))
         return ("closed_other", "SL %s filled at %s"
                 % (fmt_num(stop), fmt_num(fill)))
-    intent = close_intent(setup)
     if intent is not None:
         source = ("exit close intent reconciled from history"
                   + (", close order %s" % intent["order_id"]
@@ -773,6 +801,9 @@ def close(ctx, setup, new_status, close_price, checker_out,
         if new_status == "closed_tp":
             reason = "TP %s filled at %s" % (fmt_num(setup.get("target")),
                                              fmt_num(close_price))
+        elif new_status == "closed_manual":
+            reason = "Manual close at %s (owner's word)" % fmt_num(
+                close_price)
         elif new_status == "closed_exit":
             ex = setup.get("exit") or {}
             reason = "Exit %s (%s) hit at %s" % (fmt_num(ex.get("price")),
