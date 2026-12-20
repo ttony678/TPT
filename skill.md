@@ -78,6 +78,10 @@ One JSON file per setup, in `data/setups/bitunix/` (crypto) or `data/setups/ibkr
 | `origin` | `"user"` \| `"ai"` (Dec 18, 2026). Who proposed the setup: absent means user (the default, legacy files unaffected); `"ai"` marks a suggested trade being tried. Create intent accepts it; the edit CLI sets/unsets it (closed setups included, attribution decoration). Display shows `From: AI` only when ai: monitor report block line under the header, journal chip + terms row, published entry/exit body line under the headline (Discord and Telegram). Any other value fails validation loudly |
 | `review` | Object on closed setups only: `{"direction": "right"\|"wrong", "exit": "too_tight"\|"right"\|"too_wide", "note": optional string}`. Written by the Trader agent from the user's words in chat after the close, never by the monitor. Missing on a closed file is fine (the nightly reminder asks him to decorate it). |
 | `note` | Why the setup exists, optional |
+
+**Test trades carry no review tags (approved Dec 17, 2026).** A setup created as a live-verification or test trade is marked as such at creation (category `reps`, note naming it a test) and is automatically exempt from direction/exit review tags and the nightly decoration reminder. Never ask Tony to tag a test trade at close; the exemption is decided at creation, not re-litigated after. Tony, Dec 13, 2026: "No tags. That was a test trade through and through."
+
+**"Keep track" means log only (approved Dec 17, 2026).** When Tony says to keep track of a bug, or accepts a discrepancy as fine, log it on the tracked list with no fix ordered and do not raise it again in monitor reports or chat unless it worsens or he asks. No unsolicited fix proposals for tracked-only bugs.
 | `created` | Full ISO-8601 timestamp, required (e.g. `2026-11-24T15:01:33-08:00`). `max_wait` is measured from it. Setup files with a date-only `created` must be backfilled from the file's birth time |
 
 **Entry-type dispatch — the setup's entry type is expressed by which fields are present (the shape of the fields is the strategy; there is no separate "strategy" flag), in this order:**
