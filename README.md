@@ -127,6 +127,10 @@ Wrong-side target/stop edits are refused; in trade a stop edit validates against
 
 **Line anchor edits.** Line anchor edits keep the slope honest: on Bitunix (gapless bars) `log_slope_per_bar` is recomputed from the anchors and a supplied slope that disagrees is refused; on IBKR (CME bars skip halts/weekends) an anchor edit must carry the recomputed slope in the same invocation.
 
+#### Manual close CLI
+
+Closing one live setup at market on the user's word goes through `execution/close_setup.py <setup file> [--reason "..."]`, never hand-driven broker calls (Dec 20, 2026; ADR-0024): it takes the monitor run lock before reading the setup, validates the exact venue position (positionId, symbol, side, filled quantity) and the pending TP/SL rows scoped to that position (unattributed rows, level or quantity drift, and a declared leg with no resting row all refuse; the opposite hedge leg is never touched), persists a `close_intent` of kind `manual` (refusing if it cannot persist), cancels the scoped TP/SL, market-closes the exact quantity bound to the positionId, verifies the position is gone, reads fill and venue realized from history, records `closed_manual` with the reason, archives to `completed/`, and queues the outbox transition so the exit publishes like a monitor close. A failure after submission (history lag, ambiguous response) keeps the intent and reports `pending_reconciliation`: re-running the CLI or the next monitor run reconciles from history as `closed_manual`, and no second close is submitted blind. Dry-run reads venue state and reports the exact actions, sending and writing nothing. Bitunix only in v1 (IBKR paused/paper, bracket close unproven live, refused loudly); a watching partial refuses (resting remainder, ambiguous quantity); the multi-position kill switch stays separate and unbuilt.
+
 #### Creation CLI
 
 Creation goes through `execution/create_setup.py`, never a direct file write: the assistant passes setup intent as JSON (stdin or a file), the CLI refuses runtime and unknown fields, validates all-or-nothing with every bad field named, tick-rounds stated plain limit/TP/SL prices favorable-side before the wrong-side checks (so a placed SL rounding across the entry reference refuses at creation), duplicate-checks both venue dirs and `completed/`, stamps `created`/`status`, writes atomically, and places a limit/line-limit entry through `execution/place.py`, all under the run lock (ADR-0017). The result's `price_adjustments` and notes show every stated -> placed move. `--dry-run` validates (tick rounding included, so the preview shows the placed price) and reports WOULD without writing or placing (placement guards are not simulated).
@@ -580,7 +584,7 @@ The gateway history includes the forming bar; the checker filters it out and eva
 | `close ibkr` | Close every open position on **IBKR** only |
 | `close bitunix` | Close every open position on **Bitunix** only |
 
-After a kill-switch close, the monitor reconciles each closed setup from history on its next run: the position is gone, so it reports the close price and realized P&L and sets `closed_other`. Implementation status: the close-all execution path is not yet built. The semantics above are the spec the build follows.
+After a kill-switch close, the monitor reconciles each closed setup from history on its next run: the position is gone, so it reports the close price and realized P&L and sets `closed_other`. Implementation status: the close-all execution path is not yet built; the semantics above are the spec the build follows. Closing ONE named setup is built: `execution/close_setup.py` (see Manual close CLI), recording `closed_manual`; it is not the kill switch and never closes more than the named setup.
 
 ## What is deterministic, what is the assistant
 

@@ -256,10 +256,10 @@ INCIDENTS = [
                        "branch reproduces closed_other.",
         "revert": [(
             "lib/position.py",
-            "    intent = close_intent(setup)\n"
-            "    if intent is not None:",
-            "    intent = close_intent(setup)\n"
-            "    if False:",
+            "    if intent is not None:\n"
+            "        source = (\"exit close intent reconciled from history\"",
+            "    if False:\n"
+            "        source = (\"exit close intent reconciled from history\"",
         )],
         "tests": ["execution/tests/test_evening_queue_20261218.py"],
     },
@@ -464,5 +464,31 @@ INCIDENTS = [
             "    placed = stated_d  # tick rounding reverted",
         )],
         "tests": ["execution/tests/test_stated_price_tick.py"],
+    },
+    {
+        "id": "manual-close-no-sanctioned-path",
+        "date": "2026-12-20",
+        "fix": "Dec 20, 2026 manual market-close CLI (ADR-0024)",
+        "description": "Market entry had a sanctioned create/place "
+                       "path; manual market exit did not. Manual "
+                       "closes were hand-driven broker calls "
+                       "(XRP Dec 10/14, LTC Dec 16, BTC Dec 20 "
+                       "closed 46500 reconciled closed_other). "
+                       "The close CLI locks, validates the exact "
+                       "position and scoped TP/SL, persists a "
+                       "manual close_intent, closes exact qty, "
+                       "verifies, records closed_manual, archives, "
+                       "queues the published exit; history lag "
+                       "keeps the intent and reconcile attributes "
+                       "closed_manual ahead of TP/SL proximity. "
+                       "Reverting the manual attribution "
+                       "reproduces closed_other/closed_tp for a "
+                       "manual fill.",
+        "revert": [(
+            "lib/position.py",
+            '    if intent is not None and intent.get("kind") == "manual":',
+            '    if False:  # manual attribution reverted',
+        )],
+        "tests": ["execution/tests/test_close_cli.py"],
     },
 ]
