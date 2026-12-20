@@ -23,7 +23,7 @@ from _harness import FakeBroker, load_lib, load_monitor  # noqa: E402
 import test_entry_refactor as ter  # noqa: E402
 
 monitor = load_monitor()
-import close_setup  # noqa: E402
+import close  # noqa: E402
 import position as position_mgr  # noqa: E402
 import runlock  # noqa: E402
 
@@ -122,7 +122,7 @@ class CloseCliCase(unittest.TestCase):
         kw.setdefault("now", NOW)
         kw.setdefault("brokers", {"bitunix": self.broker})
         kw.setdefault("lock_dir", self.lock_dir)
-        return close_setup.close_setup(self.path, **kw)
+        return close.close(self.path, **kw)
 
     def writes(self):
         return [c for c in self.broker.calls

@@ -7,8 +7,8 @@ LTC Dec 16; BTC Dec 20 closed 46500, +1.64 USDT, reconciled
 closed_other), each time hand-driving broker calls under the lock.
 This CLI is the one sanctioned path for closing ONE setup:
 
-  python3 execution/close_setup.py <setup file> [--reason "..."]
-  python3 execution/close_setup.py <setup file> --dry-run
+  python3 execution/close.py <setup file> [--reason "..."]
+  python3 execution/close.py <setup file> --dry-run
 
 It takes the monitor run lock before reading the setup and holds it
 across validate, venue close, verify, writeback, and archive.
@@ -106,12 +106,12 @@ def _queue_transition(lock_dir, setup, now):
         "dry_run": False,
         "dry_run_actions": [],
         "venue_status": {},
-        "source": "close_setup_cli",
+        "source": "close_cli",
     })
     return queue_path
 
 
-def close_setup(path, reason=None, now=None, dry_run=False,
+def close(path, reason=None, now=None, dry_run=False,
                 brokers=None, lock_dir=None, lock_timeout=None):
     """Close one in-trade Bitunix setup at market. Returns
     (exit_code, result_dict). `brokers` (testing only) seeds
@@ -521,7 +521,7 @@ def main(argv=None):
             indent=2))
         return 1
     now = store.parse_iso(args.now) if args.now else None
-    code, out = close_setup(
+    code, out = close(
         args.setup_path, reason=args.reason, now=now,
         dry_run=args.dry_run, lock_dir=args.lock_dir,
         lock_timeout=args.lock_timeout)
