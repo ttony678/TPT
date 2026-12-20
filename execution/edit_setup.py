@@ -28,6 +28,22 @@ no edit: the result says so and nothing is touched. Dry-run takes
 the lock too, validates, and reports what would change without
 writing or calling the venue.
 
+User-stated plain limit / TP / SL prices tick-round favorable-side
+(Tony Dec 20, 2026; lib/instrument.py normalize_stated_prices):
+buy-side floors, sell-side ceils, at most one tick, never worse
+across the stated level. The edit validates as stated first (so a
+classification/state refusal keeps its own reason and no tick
+lookup runs for a refused edit), then normalizes the edited
+fields and re-validates with the placed prices, so the stored
+setup, the pending_op fragments, and the venue move all carry the
+placed price and reconcile never drifts. The result reports every
+move in price_adjustments and notes (stated -> placed); an unknown
+or unreadable tick, or a move over one tick, refuses and asks,
+nothing applied. Dry-run normalizes too (a public precision read,
+no order call), so the preview shows the placed price apply would
+store. Computed line-limit prices and close-based trigger/exit
+levels are never tick-rounded here.
+
 Venue execution: target/stop edits move the resting orders, never
 just the file.
   - in_trade (Bitunix): write-ahead pending_op in the setup file,
@@ -69,9 +85,12 @@ setup (review by --set, images by flag) goes through this CLI;
 no direct-write exception remains for setup files or images.
 
 Prints one JSON object: setup_id, result (edited | refused | error),
-status, changes [{field, old, new}], images (entries attached by
+status, changes [{field, old, new}] (new is the placed price for a
+tick-rounded stated price), price_adjustments [{field, stated,
+placed, tick}], images (entries attached by
 this invocation), reason, saved, pending_op,
-notes, main_notes, dry_run_actions, log. Exit code 0 when edited
+notes (each adjustment also as a stated -> placed line),
+main_notes, dry_run_actions, log. Exit code 0 when edited
 (in dry-run: would edit), 1 when refused, 2 on an error.
 """
 
@@ -140,20 +159,23 @@ def _position_current_price(ctx, setup):
 
 def edit_setup(path, sets, unsets, now=None, dry_run=False,
                venue_mock=None, brokers=None, lock_dir=None,
-               lock_timeout=None, images=None):
+               lock_timeout=None, images=None,
+               quote_precision_fn=None):
     """Edit one setup. `sets` is [(dotted_path, value)], `unsets` is
     [dotted_path], `images` is [{"source", "label", "role"}] to
     attach (the CLI copies the bytes; any status, all-or-nothing
     with the field edits). Returns (exit_code, result_dict).
     `brokers` (testing only) seeds ctx.brokers with fake Brokers,
-    like place_setup. The run lock is acquired before the setup
+    like place_setup; `quote_precision_fn` (testing only) fakes
+    the Bitunix tick source for stated-price rounding. The run
+    lock is acquired before the setup
     file is read and held across the whole sequence; released on
     every path.
     """
     now = now or dt.datetime.now(dt.timezone.utc)
     out = {"setup_id": None, "path": path, "dry_run": dry_run,
            "result": None, "status": None, "changes": [],
-           "images": [],
+           "price_adjustments": [], "images": [],
            "reason": None, "saved": False, "pending_op": None,
            "notes": [], "main_notes": [], "dry_run_actions": [],
            "log": []}
@@ -191,13 +213,14 @@ def edit_setup(path, sets, unsets, now=None, dry_run=False,
     try:
         return _edit_setup_locked(path, sets, unsets, images, now,
                                   dry_run, venue_mock, brokers, out,
-                                  finish)
+                                  finish, quote_precision_fn)
     finally:
         runlock.release(lock_fd)
 
 
 def _edit_setup_locked(path, sets, unsets, images, now, dry_run,
-                       venue_mock, brokers, out, finish):
+                       venue_mock, brokers, out, finish,
+                       quote_precision_fn=None):
     """The edit itself. Runs only with the run lock held."""
     # Load unvalidated: this CLI is the repair path for a file that
     # fails schema validation (audit item 6). The edited result must
@@ -318,6 +341,48 @@ def _edit_setup_locked(path, sets, unsets, images, now, dry_run,
     except edit_ops.EditRefused as e:
         out["pending_op"] = setup.get("pending_op")
         return finish(1, "refused", str(e), ctx)
+    # Tick-round the edited stated prices (Dec 20, 2026), then
+    # re-validate with the placed prices: apply_edits stays pure,
+    # the second pass is the same validation the stated values
+    # just passed, now against what will actually rest on the
+    # venue (a placed SL rounding across entry/current refuses
+    # here). Only fields this invocation sets are normalized; an
+    # unedited legacy off-tick level is left for its own edit.
+    stated_fields = [p for p, _v in sets
+                     if p in instrument.STATED_PRICE_FIELDS]
+    if stated_fields:
+        probe = {"venue": setup.get("venue"),
+                 "symbol": setup.get("symbol"),
+                 "direction": setup.get("direction")}
+        for field in stated_fields:
+            probe[field] = new_setup.get(field)
+        try:
+            adjustments = instrument.normalize_stated_prices(
+                probe, fields=stated_fields,
+                quote_precision_fn=quote_precision_fn)
+        except instrument.StatedPriceError as e:
+            out["pending_op"] = setup.get("pending_op")
+            return finish(1, "refused",
+                          "%s; edit not applied" % e, ctx)
+        if adjustments:
+            out["price_adjustments"] = adjustments
+            for adj in adjustments:
+                out["notes"].append(
+                    "%s stated %s -> placed %s (tick %s, "
+                    "favorable-side rounding; stored setup "
+                    "carries the placed price)"
+                    % (adj["field"], adj["stated"], adj["placed"],
+                       adj["tick"]))
+            placed_sets = [
+                (p, probe[p] if p in stated_fields else v)
+                for p, v in sets]
+            try:
+                new_setup, changes = edit_ops.apply_edits(
+                    setup, placed_sets, unsets,
+                    current_price=current_price)
+            except edit_ops.EditRefused as e:
+                out["pending_op"] = setup.get("pending_op")
+                return finish(1, "refused", str(e), ctx)
     if planned_images:
         old_images = copy.deepcopy(setup.get("images") or [])
         entries = [p["entry"] for p in planned_images]
@@ -431,7 +496,10 @@ def _edit_setup_locked(path, sets, unsets, images, now, dry_run,
                 "WOULD copy image %s -> %s"
                 % (planned["source"], os.path.join(
                     dest_dir, planned["entry"]["file"])))
-        out["notes"].append("dry-run: nothing written, no venue calls")
+        out["notes"].append(
+            "dry-run: nothing written, no venue order calls "
+            "(stated prices still tick-round, so the preview "
+            "shows the placed price)")
         return finish(0, "edited", None, ctx)
 
     # Copies land before any venue action or save, so a copy
@@ -631,6 +699,11 @@ def main(argv=None):
     ap.add_argument("--mock-venue", default=None,
                     help="JSON file mapping 'METHOD path' -> canned venue "
                          "response (testing only)")
+    ap.add_argument("--mock-quote-precision", action="append",
+                    default=[], metavar="SYMBOL=DECIMALS",
+                    help="canned Bitunix quotePrecision for stated-"
+                         "price tick rounding, repeatable "
+                         "(testing only)")
     ap.add_argument("--lock-dir", default=None,
                     help="directory holding the monitor run lock "
                          "(testing only; default data/state)")
@@ -688,11 +761,23 @@ def main(argv=None):
         return 1
     now = store.parse_iso(args.now) if args.now else None
     venue_mock = monitor.load_mock(args.mock_venue) if args.mock_venue else None
+    try:
+        quote_precision_fn = (
+            instrument.mock_quote_precision_fn(
+                args.mock_quote_precision)
+            if args.mock_quote_precision else None)
+    except ValueError as e:
+        print(json.dumps({
+            "setup_id": os.path.basename(args.setup_path)[:-5],
+            "path": args.setup_path, "result": "refused",
+            "reason": str(e), "saved": False, "images": [],
+            "price_adjustments": []}, indent=2))
+        return 1
     code, out = edit_setup(
         args.setup_path, args.set, args.unset, now=now,
         dry_run=args.dry_run, venue_mock=venue_mock,
         lock_dir=args.lock_dir, lock_timeout=args.lock_timeout,
-        images=images)
+        images=images, quote_precision_fn=quote_precision_fn)
     print(json.dumps(out, indent=2))
     return code
 

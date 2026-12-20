@@ -52,6 +52,7 @@ import os
 import subprocess
 import urllib.parse
 import urllib.request
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/New_York")
@@ -238,6 +239,249 @@ def quote_precision(symbol, get=http_get_json):
             return precision
     raise RuntimeError("trading_pairs: no quotePrecision for %s"
                        % symbol)
+
+
+# --- User-stated price tick rounding (Dec 20, 2026) -------------------------
+#
+# Tony's rule, superseding "user-stated prices are exact levels and
+# are not rounded": a user-stated plain limit / TP / SL price that
+# sits off the venue tick grid rounds to the grid on the favorable
+# side, at most one tick, never worse across the stated level.
+# Buy-side prices floor, sell-side prices ceil:
+#   plain limit  long=buy floor    short=sell ceil
+#   TP           long=sell ceil    short=buy floor
+#   SL           long=sell ceil    short=buy floor
+# (Dec 19, 2026: a BTC long TP stated 47442.56, tick 0.1 at
+# quotePrecision 1, places and stores 47442.6.) Computed line-limit
+# prices are unchanged: nearest quotePrecision in the checker
+# (PR #52). Close-based levels (trigger_price, exit.price, line
+# anchors) are not order prices and are never tick-rounded.
+#
+# Normalization happens in the create/edit CLIs, so the stored
+# setup equals the placed price and reconcile never drifts. There
+# is deliberately no broker/monitor backstop for a legacy off-tick
+# file: rounding at placement without rewriting the file would
+# make the venue level disagree with the file every reconcile,
+# pending_op fragment, placement guard, and close classification
+# reads. A legacy off-tick level is fixed by editing it through
+# the edit CLI, which normalizes and moves the resting order.
+
+STATED_PRICE_FIELDS = ("limit_price", "target", "stop")
+
+
+class StatedPriceError(ValueError):
+    """A stated price cannot be tick-rounded safely: unknown tick,
+    unreadable precision, a move over one tick, or a placed price
+    that is not positive. `field` names the setup field at fault;
+    callers refuse loudly and ask, never guess."""
+
+    def __init__(self, field, message):
+        super().__init__(message)
+        self.field = field
+
+
+def _price_decimal(field, value):
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise StatedPriceError(
+            field, "%s stated price %r is not a number; refusing "
+            "to tick-round it" % (field, value))
+    if not number.is_finite() or number <= 0:
+        raise StatedPriceError(
+            field, "%s stated price %r is not a positive finite "
+            "price; refusing to tick-round it" % (field, value))
+    return number
+
+
+def _format_decimal(number):
+    """Plain decimal text without exponent or trailing zeros, for
+    error messages (47442.6, 0.1, 0.25)."""
+    return format(number.normalize(), "f")
+
+
+def check_tick_move(field, stated, placed, tick):
+    """The one-tick guard: a favorable grid move is mathematically
+    under one tick on a true tick grid, so this is defensive. It
+    exists so a wrong tick source or grid assumption fails loud,
+    naming the stated price, the tick, and the would-be placed
+    price, instead of silently moving Tony's level further."""
+    stated_d = _price_decimal(field, stated)
+    placed_d = Decimal(str(placed))
+    tick_d = Decimal(str(tick))
+    if abs(placed_d - stated_d) > tick_d:
+        raise StatedPriceError(
+            field,
+            "%s stated %s would move to %s, more than one tick "
+            "(%s); refusing, ask Tony for the intended price"
+            % (field, _format_decimal(stated_d),
+               _format_decimal(placed_d), _format_decimal(tick_d)))
+
+
+def round_stated_price(field, stated, tick, side):
+    """Round one stated order price to the tick grid on the
+    favorable side: buy floors, sell ceils, so the placed price
+    is never worse across the stated level. Returns a float.
+    Decimal math throughout: 47442.56 at tick 0.1 is exactly
+    47442.6, never a binary-float neighbour."""
+    if side not in ("buy", "sell"):
+        raise StatedPriceError(
+            field, "%s tick-rounding side %r is not buy|sell; "
+            "refusing to guess" % (field, side))
+    stated_d = _price_decimal(field, stated)
+    try:
+        tick_d = Decimal(str(tick))
+    except (InvalidOperation, ValueError):
+        tick_d = Decimal(0)
+    if not tick_d.is_finite() or tick_d <= 0:
+        raise StatedPriceError(
+            field, "tick %r for %s is not a positive number; "
+            "refusing to guess the venue tick" % (tick, field))
+    rounding = ROUND_FLOOR if side == "buy" else ROUND_CEILING
+    units = stated_d / tick_d
+    placed = (units.to_integral_value(rounding=rounding) * tick_d)
+    check_tick_move(field, stated_d, placed, tick_d)
+    if placed <= 0:
+        raise StatedPriceError(
+            field,
+            "%s stated %s would place at %s on tick %s, not a "
+            "positive price; refusing, ask Tony for the intended "
+            "price" % (field, _format_decimal(stated_d),
+                       _format_decimal(placed),
+                       _format_decimal(tick_d)))
+    return float(placed)
+
+
+def stated_price_side(field, direction):
+    """Which side of the market a stated price rests on: a plain
+    limit opens (long buys, short sells); TP/SL close (long
+    sells, short buys)."""
+    long = direction == "long"
+    if field == "limit_price":
+        return "buy" if long else "sell"
+    return "sell" if long else "buy"
+
+
+def _stated_tick(setup, fields, quote_precision_fn=None):
+    """The venue tick (Decimal) for the stated prices in `fields`,
+    or None when no lookup is needed. Bitunix: tick is
+    10^-quotePrecision (cached, fail-loud); an all-integral set of
+    stated prices sits on every decimal tick grid
+    (quotePrecision >= 0 is enforced by quote_precision), so it
+    needs no lookup and never fails on a trading_pairs outage.
+    IBKR: the known CME instrument tick; an unknown symbol fails
+    loud rather than guessing (paused paths included: a file-only
+    edit still stores the placed price)."""
+    venue = setup.get("venue")
+    symbol = setup.get("symbol")
+    if venue == "bitunix":
+        values = [_price_decimal(f, setup[f]) for f in fields]
+        if all(v == v.to_integral_value() for v in values):
+            return None
+        fn = quote_precision_fn or quote_precision
+        try:
+            precision = fn(symbol)
+        except Exception as e:
+            raise StatedPriceError(
+                fields[0],
+                "cannot read quotePrecision for %s (%s); refusing "
+                "to guess the tick for stated %s"
+                % (symbol, e, "/".join(fields)))
+        if not isinstance(precision, int) \
+                or isinstance(precision, bool) or precision < 0:
+            raise StatedPriceError(
+                fields[0],
+                "quotePrecision %r for %s is not a non-negative "
+                "integer; refusing to guess the tick for stated %s"
+                % (precision, symbol, "/".join(fields)))
+        return Decimal(1).scaleb(-precision)
+    if venue == "ibkr":
+        spec = CME_FUTURES.get(symbol)
+        if spec is None:
+            raise StatedPriceError(
+                fields[0],
+                "no known tick for IBKR symbol %r; refusing to "
+                "guess the tick for stated %s (known: %s)"
+                % (symbol, "/".join(fields),
+                   ", ".join(sorted(CME_FUTURES))))
+        return Decimal(str(spec["tick_size"]))
+    raise StatedPriceError(
+        fields[0],
+        "no known tick for venue %r; refusing to guess the tick "
+        "for stated %s" % (venue, "/".join(fields)))
+
+
+def normalize_stated_prices(setup, fields=None,
+                            quote_precision_fn=None):
+    """Tick-round the stated plain limit / TP / SL prices named
+    in `fields` (default: every such field present in `setup`)
+    in place, favorable side per field and direction. Only
+    numeric positive values are touched; anything else is left
+    for schema validation to name. Returns the adjustments
+    [{field, stated, placed, tick}] for prices that moved, in
+    field order; an on-tick price is stored exactly as stated.
+    Raises StatedPriceError (nothing is mutated) when the tick
+    is unknown/unreadable or a move would exceed one tick."""
+    if fields is None:
+        fields = [f for f in STATED_PRICE_FIELDS
+                  if setup.get(f) is not None]
+    fields = [f for f in fields
+              if isinstance(setup.get(f), (int, float))
+              and not isinstance(setup.get(f), bool)
+              and math.isfinite(setup[f]) and setup[f] > 0]
+    if not fields:
+        return []
+    direction = str(setup.get("direction") or "").lower()
+    if direction not in ("long", "short"):
+        raise StatedPriceError(
+            fields[0],
+            "direction %r is not long|short; refusing to guess "
+            "the favorable side for stated %s"
+            % (setup.get("direction"), "/".join(fields)))
+    tick = _stated_tick(setup, fields, quote_precision_fn)
+    if tick is None:
+        return []
+    # Compute every placed price before mutating any field, so a
+    # refusal leaves the setup exactly as stated.
+    placed = {}
+    adjustments = []
+    for field in fields:
+        value = round_stated_price(
+            field, setup[field], tick,
+            stated_price_side(field, direction))
+        placed[field] = value
+        if value != float(setup[field]):
+            adjustments.append({
+                "field": field, "stated": setup[field],
+                "placed": value, "tick": float(tick)})
+    for field, value in placed.items():
+        setup[field] = value
+    return adjustments
+
+
+def mock_quote_precision_fn(pairs):
+    """Testing-only precision source for the create/edit CLIs'
+    --mock-quote-precision SYMBOL=DECIMALS flags (repeatable):
+    returns a quote_precision(symbol) callable over the given
+    map, raising for an unlisted symbol exactly like the real
+    fail-loud source. Tests never hit the network for a tick."""
+    precisions = {}
+    for pair in pairs or []:
+        symbol, sep, decimals = str(pair).partition("=")
+        if not sep or not symbol:
+            raise ValueError(
+                "--mock-quote-precision needs SYMBOL=DECIMALS, "
+                "got %r" % (pair,))
+        precisions[symbol] = int(decimals)
+
+    def fn(symbol):
+        if symbol not in precisions:
+            raise RuntimeError(
+                "trading_pairs: no quotePrecision for %s (mock)"
+                % symbol)
+        return precisions[symbol]
+
+    return fn
 
 
 def perp_last_price(symbol, get=http_get_json):
@@ -748,7 +992,9 @@ class CryptoInstrument(Instrument):
     def tick_size(self):
         # Nominal only; the real tick is 10^-quote_precision per
         # symbol (BTC 0.1, LTC 0.01, XRP 0.0001). Kept for display
-        # callers; order prices round via quote_precision.
+        # callers; computed order prices round nearest via
+        # quote_precision, stated order prices favorable-side via
+        # normalize_stated_prices.
         return 0.0001
 
 

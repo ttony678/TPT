@@ -437,4 +437,32 @@ INCIDENTS = [
         )],
         "tests": ["execution/tests/test_anchor_nomenclature.py"],
     },
+    {
+        "id": "stated-tp-off-tick",
+        "date": "2026-12-19",
+        "fix": "Dec 20, 2026 stated-price tick rounding (ADR-0023)",
+        "description": "User-stated plain limit/TP/SL prices were "
+                       "exact levels and never rounded, while "
+                       "computed line-limit prices rounded "
+                       "nearest quotePrecision. The Dec 19, 2026 "
+                       "BTC long TP stated 47442.56 sits off the "
+                       "BTCUSDT tick grid (quotePrecision 1, tick "
+                       "0.1), so it could not rest as stated. "
+                       "Tony decided Dec 20, 2026: stated prices "
+                       "tick-round favorable-side at create/edit "
+                       "(buy floor, sell ceil, at most one tick, "
+                       "never worse across the level), stored "
+                       "setup equals placed price (47442.6), "
+                       "confirmation shows stated -> placed, "
+                       "over one tick or an unknown tick fails "
+                       "loud and asks. Reverting the grid "
+                       "rounding reproduces the off-tick stated "
+                       "price flowing to storage and placement.",
+        "revert": [(
+            "lib/instrument.py",
+            "    placed = (units.to_integral_value(rounding=rounding) * tick_d)",
+            "    placed = stated_d  # tick rounding reverted",
+        )],
+        "tests": ["execution/tests/test_stated_price_tick.py"],
+    },
 ]

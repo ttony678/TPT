@@ -857,9 +857,11 @@ def evaluate_entry(config, bars, now_price, now):
         # it, code 10002. Nearest keeps the limit within half a tick
         # of the line either direction. Precision unreadable raises
         # (checker error, fail loud) rather than guessing. This is an
-        # order price, not a display value. User-stated plain limit /
-        # TP / SL prices are Tony's exact levels and are NOT rounded
-        # here; only computed (line-derived) prices are.
+        # order price, not a display value. Only computed
+        # (line-derived) prices round here, nearest. User-stated
+        # plain limit / TP / SL prices tick-round favorable-side
+        # in the create/edit CLIs (Dec 20, 2026), so the stored
+        # setup already carries the placed price.
         bar_open = current_bar_open(now, config.line_tf)
         line_level = level_lib.TrendLineLevel.timestamp(
             config.line_limit, config.line_tf_secs)
