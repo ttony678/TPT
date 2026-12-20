@@ -141,6 +141,15 @@ BLOCK_CASES = {
     "block_wait_line": (
         _wait(wait_kind="line", trigger="4h close over downtrend",
               tp=None, now_price=None), "wait"),
+    # Waiting line limit (Dec 19, 2026): Entry above Limit,
+    # anchors indented under Entry.
+    "block_wait_line_limit": (
+        _wait(wait_kind="line_limit",
+              entry_text="1d line-limit uptrend",
+              entry_anchors="2026-12-05 -> 2026-12-18 L+",
+              limit=41.84, now_price=42.0, tp=44.28,
+              exit="1d close below uptrend",
+              exit_anchors="2026-12-05 -> 2026-12-18 L+"), "wait"),
     "block_skip_full": (_skip(), "skip"),
     "block_skip_minimal": (
         _skip(target=None, current=None, reason="Expired",

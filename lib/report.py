@@ -349,6 +349,25 @@ def trigger_anchor_pair(setup, zone=None):
         zone)
 
 
+def line_limit_entry_text(setup):
+    """Entry condition for a waiting line-limit setup (Tony,
+    Dec 19, 2026): "{line timeframe} line-limit {trend}", trend
+    word from the line slope; a flat/unreadable line reads
+    "{timeframe} line-limit on the line". The anchor pair
+    renders indented under it, above the Limit line.
+
+    NOTE: journal/lib.py carries an identical copy for the
+    digest waiting line and journal Terms; pinned by identical
+    vectors. Change both or neither."""
+    tf = setup.get("line_timeframe") or setup.get("timeframe")
+    if not tf:
+        raise store.SetupError("line-limit entry text needs a timeframe")
+    trend = line_trend_word(setup.get("line_limit"))
+    if trend == "the line":
+        return "%s line-limit on the line" % tf
+    return "%s line-limit %s" % (tf, trend)
+
+
 def exit_anchor_pair(setup, zone=None):
     """The anchor pair for a line exit, rendered as the
     indented line under Exit, or None."""
@@ -808,6 +827,18 @@ def render_block(entry, kind):
             lines.append("Trigger: %s" % entry.get("trigger"))
             if entry.get("trigger_anchors"):
                 lines.append("         " + entry["trigger_anchors"])
+        elif entry.get("wait_kind") == "line_limit":
+            # Waiting line limit (Tony, Dec 19, 2026): the Entry
+            # line names the line (timeframe, line-limit, trend
+            # by slope) above the Limit price, anchors indented
+            # under it aligned with the condition text (7
+            # spaces; Telegram renders any indent as the
+            # constant 2 em tab, hanging long pairs before the
+            # arrow). Plain limits and triggers are unchanged.
+            lines.append("Entry: %s" % entry.get("entry_text"))
+            if entry.get("entry_anchors"):
+                lines.append("       " + entry["entry_anchors"])
+            lines.append("Limit: %s" % fmt_num(entry.get("limit")))
         else:
             lines.append("Limit: %s" % fmt_num(entry.get("limit")))
         # Current price, right under the trigger/limit (Nov 26):
@@ -1116,9 +1147,13 @@ def collect_waiting(ctx, setup, venue, path):
     if etype == "limit" and setup.get("order_id"):
         entry = dict(base, limit=setup.get("limit_price"))
     elif etype == "line_limit" and setup.get("order_id"):
-        # Rendered as a limit, with the stored line_limit_price (the
-        # current limit) as the @price (Dec 9).
-        entry = dict(base, limit=setup.get("line_limit_price"))
+        # Entry line above Limit (Tony, Dec 19, 2026), stored
+        # line_limit_price as the @price / Limit value (Dec 9).
+        entry = dict(base, limit=setup.get("line_limit_price"),
+                     wait_kind="line_limit",
+                     entry_text=line_limit_entry_text(setup),
+                     entry_anchors=trigger_anchor_pair(
+                         setup, _ctx_zone(ctx)))
     elif etype == "price":
         entry = dict(base, limit=setup.get("trigger_price"),
                      wait_kind="price", trigger=trigger_text(setup))

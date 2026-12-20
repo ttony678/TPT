@@ -414,4 +414,27 @@ INCIDENTS = [
         "tests": ["execution/tests/test_exit_text.py",
                   "journal/tests/test_lib.py"],
     },
+    {
+        "id": "waiting-line-limit-no-entry-line",
+        "date": "2026-12-19",
+        "fix": "Dec 19, 2026 waiting line-limit Entry line",
+        "description": "A waiting line-limit block showed only "
+                       "'Limit: <price>', naming neither the "
+                       "line timeframe/trend nor its anchors, "
+                       "unlike Trigger/Exit blocks. The owner "
+                       "directed (Dec 19, 2026, 11:21 PM PT) "
+                       "an Entry line above Limit ('1d "
+                       "line-limit uptrend') with the anchor "
+                       "pair indented under it; plain limits "
+                       "and triggers unchanged, journal Terms "
+                       "and digest wording matching (digest "
+                       "anchor-free). Reverting the waiting "
+                       "branch reproduces the bare Limit.",
+        "revert": [(
+            "lib/report.py",
+            "        elif entry.get(\"wait_kind\") == \"line_limit\":",
+            "        elif False:  # Entry line reverted",
+        )],
+        "tests": ["execution/tests/test_anchor_nomenclature.py"],
+    },
 ]

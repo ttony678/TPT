@@ -204,6 +204,47 @@ class TestMonitorDisplay(unittest.TestCase):
         self.assertEqual(reporter.skip_trigger_text(setup),
                          "1d close under uptrend")
 
+    def test_waiting_line_limit_entry_above_limit(self):
+        # Tony, Dec 19, 2026: Entry names timeframe/line-limit/
+        # trend above Limit, anchors indented under Entry.
+        setup = self.setup(
+            direction="long", order_id="o1", line_limit_price=41.84,
+            line_limit=line(31.16, "2026-12-05 00:00", 40.12,
+                            "2026-12-18 00:00", 0.02, "low"))
+        self.assertEqual(reporter.line_limit_entry_text(setup),
+                         "1d line-limit uptrend")
+        entry = {"ticker": "LTCUSDT", "direction": "LONG",
+                 "venue": "Bitunix", "wait_kind": "line_limit",
+                 "entry_text": reporter.line_limit_entry_text(setup),
+                 "entry_anchors": reporter.trigger_anchor_pair(setup),
+                 "limit": 41.84, "now_price": 42.0, "tp": 44.28}
+        self.assertEqual(
+            reporter.render_block(entry, "wait"),
+            "**LTCUSDT long — Bitunix (waiting)**\n"
+            "Entry: 1d line-limit uptrend\n"
+            "       2026-12-05 -> 2026-12-18 L+\n"
+            "Limit: 41.84\nCurrent: 42\nTP: 44.28")
+        # Downtrend and flat wording; line timeframe wins.
+        down = self.setup(timeframe="30m", line_timeframe="4h",
+                          line_limit=line(100.0, "2026-12-05 12:00",
+                                          90.0, "2026-12-06 04:00",
+                                          -0.01, "high"))
+        self.assertEqual(reporter.line_limit_entry_text(down),
+                         "4h line-limit downtrend")
+        flat = self.setup(line_limit=line(
+            40.0, "2026-12-05 00:00", 40.0, "2026-12-17 00:00", 0.0))
+        self.assertEqual(reporter.line_limit_entry_text(flat),
+                         "1d line-limit on the line")
+        # Plain limit and trigger blocks unchanged.
+        plain = dict(entry, wait_kind=None)
+        self.assertNotIn("Entry:", reporter.render_block(plain, "wait"))
+        trig = dict(entry, wait_kind="line",
+                    trigger="1d close over uptrend",
+                    trigger_anchors=entry["entry_anchors"])
+        self.assertIn("Trigger: 1d close over uptrend\n"
+                      "         2026-12-05",
+                      reporter.render_block(trig, "wait"))
+
     def test_line_limit_pair_and_timeframe(self):
         cfg = line(100.0, "2026-12-05 12:00", 90.0,
                    "2026-12-06 04:00", -0.01, "high")
