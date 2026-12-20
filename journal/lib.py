@@ -392,14 +392,33 @@ def read_display_timezone(path):
         return PT_ZONE
 
 
+def line_limit_entry_text(setup):
+    """Entry condition for a waiting line-limit setup (Tony,
+    Dec 19, 2026): "{line timeframe} line-limit {trend}", trend
+    word from the line slope; flat/unreadable reads
+    "{timeframe} line-limit on the line".
+
+    NOTE: lib/report.py carries an identical copy; pinned by
+    identical vectors. Change both or neither."""
+    tf = setup.get("line_timeframe") or setup.get("timeframe") or ""
+    trend = line_trend_word(setup.get("line_limit"))
+    if trend == "the line":
+        return ("%s line-limit on the line" % tf if tf
+                else "line-limit on the line")
+    return ("%s line-limit %s" % (tf, trend) if tf
+            else "line-limit %s" % trend)
+
+
 def waiting_entry_line(setup):
     """The entry-condition line for a waiting setup, or None when the
     setup has no entry condition to show: a market entry (it places
     immediately, so there is no trigger), or a line limit whose price
     has not been placed yet (no stored line_limit_price).
 
-    Line limit: "Line limit: <stored line_limit_price>" (the line's
-    value at the current forming bar; it moves with the line). Plain
+    Line limit: "Entry: <line timeframe> line-limit <trend>"
+    above "Line limit: <stored line_limit_price>" (Tony,
+    Dec 19, 2026, matching the monitor waiting block; no
+    anchor pair, digest bodies never carried anchors). Plain
     limit: "Limit: <limit_price>". Price trigger: "Trigger: close
     above/below <trigger_price>" by direction. Line trigger: the
     computed succinct wording (Dec 18, 2026), "Trigger: 1d close
@@ -413,7 +432,8 @@ def waiting_entry_line(setup):
         price = setup.get("line_limit_price")
         if price is None:
             return None
-        return "Line limit: %s" % format_price(price)
+        return "Entry: %s\nLine limit: %s" % (
+            line_limit_entry_text(setup), format_price(price))
     if setup.get("line") is not None:
         direction = (setup.get("direction") or "").lower()
         word = "over" if direction == "long" else "under"

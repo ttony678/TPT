@@ -229,7 +229,8 @@ def main():
     w_line_limit_unplaced = dict(w_line_limit)
     w_line_limit_unplaced["line_limit_price"] = None
     check("waiting line limit line",
-          lib.waiting_entry_line(w_line_limit), "Line limit: 0.7832")
+          lib.waiting_entry_line(w_line_limit),
+          "Entry: 30m line-limit downtrend\nLine limit: 0.7832")
     check("waiting limit line",
           lib.waiting_entry_line(w_limit), "Limit: 40000")
     check("waiting price trigger long",
@@ -246,7 +247,9 @@ def main():
         "Waiting", "",
         "BTC long", "Limit: 40000", "Target: 45000",
         "Exit: 1d close below 38000", "",
-        "XRP short", "Line limit: 0.7832", "Target: 0.767", "",
+        "XRP short",
+        "Entry: 30m line-limit downtrend\nLine limit: 0.7832",
+        "Target: 0.767", "",
         "ETH long", "Trigger: close above 3850", "Target: 4100",
         "Exit: 1d close below 3600", "",
         "BTC long", "Trigger: 4h close over uptrend", "Target: 45000",
@@ -265,7 +268,8 @@ def main():
           both.index("Waiting") > both.index("XAG short"), True)
     check("both body blank line before waiting",
           both[both.index("Waiting") - 1], "")
-    check("both body has line limit", "Line limit: 0.7832" in both, True)
+    check("both body has line limit",
+          "Entry: 30m line-limit downtrend\nLine limit: 0.7832" in both, True)
     w_price_now = dict(w_price)
     w_price_now["current_price"] = 3821.5
     both_now = lib.build_digest_body([xag], [w_price_now])
@@ -473,6 +477,25 @@ def main():
     check("digest waiting line no anchors",
           lib.waiting_entry_line(_line_setup),
           "Trigger: 1d close under uptrend")
+    # Line-limit Entry wording (Dec 19, 2026): IDENTICAL
+    # vectors to execution/tests/test_anchor_nomenclature.py.
+    _ll_setup = {"id": "ltc-long", "status": "watching",
+                 "category": "thesis", "direction": "long",
+                 "timeframe": "1d", "line_timeframe": "1d",
+                 "line_limit": _aline(31.16, "2026-12-05 00:00",
+                                      40.12, "2026-12-18 00:00",
+                                      0.02, "low"),
+                 "line_limit_price": 41.84,
+                 "target": 44.28, "size": 26.45, "size_unit": "LTC"}
+    check("line-limit entry text",
+          lib.line_limit_entry_text(_ll_setup),
+          "1d line-limit uptrend")
+    check("digest line-limit entry above limit, no anchors",
+          lib.waiting_entry_line(_ll_setup),
+          "Entry: 1d line-limit uptrend\nLine limit: 41.84")
+    check("journal line-limit term entry wording + anchors",
+          _render.trigger_term(_ll_setup),
+          "1d line-limit uptrend (2026-12-05 -> 2026-12-18 L+)")
 
     print("\n%d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0

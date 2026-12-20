@@ -200,7 +200,7 @@ def trigger_term(setup, zone=None):
     if setup.get("line_limit"):
         line = setup["line_limit"]
         tf = setup.get("line_timeframe") or setup.get("timeframe") or ""
-        desc = "%s limit on the line" % tf if tf else "limit on the line"
+        desc = lib.line_limit_entry_text(setup)
         pair = lib.anchor_pair_text(line, tf, zone)
         if pair:
             desc += " (%s)" % pair
