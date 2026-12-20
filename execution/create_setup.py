@@ -28,6 +28,17 @@ is present, nested line/exit objects carry no unknown keys, and
 unsupported instrument classes (us_equity/us_option, not built)
 refuse loudly instead of writing an untradeable setup.
 
+User-stated plain limit / TP / SL prices tick-round favorable-side
+at creation (Tony Dec 20, 2026; lib/instrument.py
+normalize_stated_prices): buy-side floors, sell-side ceils, at most
+one tick, never worse across the stated level, so the stored setup
+equals the placed price. The result reports every move in
+price_adjustments and notes (stated -> placed); an unknown or
+unreadable tick, or a move over one tick, refuses and asks.
+Computed line-limit prices keep nearest-quotePrecision rounding in
+the checker; trigger/exit/anchor levels are not order prices and
+are never tick-rounded.
+
 The duplicate-id scan (both venue dirs and completed/, Batch G
 semantics), the atomic write into data/setups/<venue>/<id>.json,
 and creation placement for limit/line-limit setups all run under
@@ -62,7 +73,10 @@ Prints one JSON object: setup_id, path, result (created |
 would_create | refused | error), status, entry_type, saved,
 errors [{field, error}], reason, placement (the place.py result
 object, or a not_applicable / not_requested / would_place stub),
-images (the recorded entries), notes. Exit code 0 when created (for a limit/line-limit setup:
+images (the recorded entries), price_adjustments [{field, stated,
+placed, tick}] for stated prices tick-rounded favorable-side,
+notes (each adjustment also as a stated -> placed line, so the
+confirmation shows the placed price). Exit code 0 when created (for a limit/line-limit setup:
 placed at creation, or placement not requested) or when a dry-run
 validates; 1 when refused before writing, or created but placement
 was not placed/refused (the setup exists and the monitor retries);
@@ -85,6 +99,7 @@ import monitor  # noqa: E402  (puts lib/ on sys.path)
 import atomic  # noqa: E402  (lib/atomic.py)
 import edit as edit_ops  # noqa: E402  (field classification)
 import image_ingest  # noqa: E402  (lib/image_ingest.py, shared ingest)
+import instrument  # noqa: E402  (lib/instrument.py, tick rounding)
 import place as placement_cli  # noqa: E402  (execution/place.py)
 import runlock  # noqa: E402  (lib/runlock.py, the run lock)
 import setup as store  # noqa: E402  (lib/setup.py)
@@ -166,11 +181,19 @@ def _validate_line_shape(cfg, field, err):
                     % (a["time_pt"],))
 
 
-def _validate_intent(intent, now):
+def _validate_intent(intent, now, quote_precision_fn=None):
     """Validate creation intent and stamp runtime fields. Returns
-    (setup, errors): setup is the complete file dict when errors
-    is empty, else None and errors names every bad field."""
+    (setup, errors, price_adjustments): setup is the complete file
+    dict when errors is empty, else None and errors names every
+    bad field. Stated plain limit / TP / SL prices are
+    tick-rounded favorable-side on a copy (the caller's intent is
+    never mutated) before the wrong-side checks, so every later
+    check and the written file carry the placed price;
+    price_adjustments names each stated -> placed move.
+    `quote_precision_fn` (testing only) fakes the Bitunix
+    precision source so tests never hit the network."""
     errors = []
+    price_adjustments = []
 
     def err(field, message):
         item = {"field": field, "error": message}
@@ -180,7 +203,8 @@ def _validate_intent(intent, now):
     if not isinstance(intent, dict):
         return None, [{"field": "setup",
                        "error": "intent must be a JSON object, got %r"
-                                % (intent,)}]
+                                % (intent,)}], []
+    intent = copy.deepcopy(intent)
 
     for key in sorted(intent):
         if key == "created" or key in edit_ops.MONITOR_OWNED_FIELDS:
@@ -274,6 +298,19 @@ def _validate_intent(intent, now):
             err("anchor_check", "must be not_applicable when no "
                 "line is present; got status %r" % (status,))
 
+    # Tick-round stated order prices (Dec 20, 2026) once the
+    # intent is otherwise clean: a shape error refuses on its own
+    # terms, never masked by a tick lookup, and no lookup runs
+    # for an intent that will be refused anyway. Normalizing
+    # before the wrong-side checks means a placed SL that rounds
+    # across the entry reference refuses here, not on the venue.
+    if not errors:
+        try:
+            price_adjustments = instrument.normalize_stated_prices(
+                intent, quote_precision_fn=quote_precision_fn)
+        except instrument.StatedPriceError as e:
+            err(e.field, str(e))
+
     # Wrong-side levels against a fixed entry reference refuse at
     # creation, like the edit CLI refuses them on edit. A line
     # entry has no fixed reference; the placement guard and
@@ -347,8 +384,8 @@ def _validate_intent(intent, now):
             continue
         err(item["field"], item["error"])
     if errors:
-        return None, errors
-    return setup, []
+        return None, errors, price_adjustments
+    return setup, [], price_adjustments
 
 
 def _duplicate_path(setups_root, sid):
@@ -382,11 +419,13 @@ def create_setup(intent, now=None, dry_run=False, place=True,
                  checker_mock=None, venue_mock=None, brokers=None,
                  repo_root=None, lock_dir=None, lock_timeout=None,
                  ignore_ibkr_file=None, bitunix_defaults_file=None,
-                 images=None):
+                 images=None, quote_precision_fn=None):
     """Create one setup from intent, optionally ingesting creation
     images ([{"source", "role", "label"}]; the CLI copies bytes).
     Returns (exit_code, result). `brokers` (testing only) seeds
-    placement's fake Brokers, like place_setup. The run lock covers
+    placement's fake Brokers, like place_setup;
+    `quote_precision_fn` (testing only) fakes the Bitunix tick
+    source for stated-price rounding. The run lock covers
     duplicate scan, image copy, write, and placement; released on
     every path."""
     now = now or dt.datetime.now(dt.timezone.utc)
@@ -400,7 +439,8 @@ def create_setup(intent, now=None, dry_run=False, place=True,
     out = {"setup_id": None, "path": None, "dry_run": dry_run,
            "result": None, "status": None, "entry_type": None,
            "saved": False, "errors": [], "reason": None,
-           "placement": None, "images": [], "notes": []}
+           "placement": None, "images": [], "price_adjustments": [],
+           "notes": []}
 
     def finish(code, result, reason=None):
         out["result"] = result
@@ -408,7 +448,15 @@ def create_setup(intent, now=None, dry_run=False, place=True,
             out["reason"] = reason
         return code, out
 
-    setup, errors = _validate_intent(intent, now)
+    setup, errors, price_adjustments = _validate_intent(
+        intent, now, quote_precision_fn=quote_precision_fn)
+    out["price_adjustments"] = price_adjustments
+    for adj in price_adjustments:
+        out["notes"].append(
+            "%s stated %s -> placed %s (tick %s, favorable-side "
+            "rounding; stored setup carries the placed price)"
+            % (adj["field"], adj["stated"], adj["placed"],
+               adj["tick"]))
     if isinstance(intent, dict) and isinstance(intent.get("id"), str):
         out["setup_id"] = intent["id"]
     # Images validate with intent, all-or-nothing, every bad field
@@ -633,6 +681,11 @@ def main(argv=None):
     ap.add_argument("--mock-venue", default=None,
                     help="JSON file mapping 'METHOD path' -> canned "
                          "venue response (testing only)")
+    ap.add_argument("--mock-quote-precision", action="append",
+                    default=[], metavar="SYMBOL=DECIMALS",
+                    help="canned Bitunix quotePrecision for stated-"
+                         "price tick rounding, repeatable "
+                         "(testing only)")
     ap.add_argument("--ignore-ibkr-file", default=None,
                     help="path of the IBKR skip flag file (testing "
                          "only)")
@@ -662,6 +715,10 @@ def main(argv=None):
                         if args.mock_checker else None)
         venue_mock = (monitor.load_mock(args.mock_venue)
                       if args.mock_venue else None)
+        quote_precision_fn = (
+            instrument.mock_quote_precision_fn(
+                args.mock_quote_precision)
+            if args.mock_quote_precision else None)
     except (OSError, ValueError) as e:
         print(json.dumps({
             "setup_id": None, "path": None, "dry_run": args.dry_run,
@@ -669,7 +726,8 @@ def main(argv=None):
             "saved": False,
             "errors": [{"field": "input", "error": str(e)[:300]}],
             "reason": "creation intent unreadable: %s" % str(e)[:300],
-            "placement": None, "images": [], "notes": []},
+            "placement": None, "images": [],
+            "price_adjustments": [], "notes": []},
             indent=2))
         return 2
     # Flag pairing is part of the contract: labels pair with
@@ -690,7 +748,8 @@ def main(argv=None):
                         % (len(args.image), len(args.image_label),
                            len(args.image_role))}],
             "reason": "image flags do not pair up; nothing written",
-            "placement": None, "images": [], "notes": []}, indent=2))
+            "placement": None, "images": [],
+            "price_adjustments": [], "notes": []}, indent=2))
         return 1
     images = [{"source": source,
                "role": (args.image_role[i] if args.image_role
@@ -704,7 +763,7 @@ def main(argv=None):
         lock_dir=args.lock_dir, lock_timeout=args.lock_timeout,
         ignore_ibkr_file=args.ignore_ibkr_file,
         bitunix_defaults_file=args.bitunix_defaults_file,
-        images=images)
+        images=images, quote_precision_fn=quote_precision_fn)
     print(json.dumps(out, indent=2))
     return code
 
