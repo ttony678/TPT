@@ -13,7 +13,7 @@ multi-position kill switch (ADR-0003) remains unbuilt; this is
 the one-setup case only.
 
 ## Decision
-`execution/close_setup.py` closes one in-trade Bitunix setup at
+`execution/close.py` closes one in-trade Bitunix setup at
 market on the owner's word. It takes the monitor run lock
 before reading the setup and holds it across validate, venue
 close, verify, writeback, and archive. Guards fail closed
