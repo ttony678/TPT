@@ -99,7 +99,8 @@ def entry_message(setup, run_time):
         "realized_pnl": None,
         "created_at": run_time,
         "reason": lib.entry_reason(setup),
-        "body": lib.body_text(lib.build_entry_body(setup)),
+        "body": lib.body_text(lib.build_entry_body(
+            setup, lib.read_display_timezone(config.DISPLAY_TIMEZONE))),
     }
 
 
@@ -116,7 +117,8 @@ def exit_message(setup, run_time):
         "realized_pnl": setup.get("realized_pnl"),
         "created_at": setup.get("closed_at") or run_time,
         "reason": lib.exit_reason(setup),
-        "body": lib.body_text(lib.build_exit_body(setup)),
+        "body": lib.body_text(lib.build_exit_body(
+            setup, lib.read_display_timezone(config.DISPLAY_TIMEZONE))),
     }
 
 

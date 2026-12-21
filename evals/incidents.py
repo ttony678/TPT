@@ -334,9 +334,9 @@ INCIDENTS = [
                        "other long line breaks.",
         "revert": [(
             "outbox/publishers.py",
-            "    body = \"\\n\".join(\n"
+            "    return \"\\n\".join(\n"
             "        _hang_anchor_line(line) for line in body.split(\"\\n\"))",
-            "    pass  # hanging indent reverted",
+            "    return body  # hanging indent reverted",
         )],
         "tests": ["outbox/tests/test_outbox.py"],
     },
@@ -550,5 +550,31 @@ INCIDENTS = [
             '        "state": "watching",  # overlay state reverted',
         )],
         "tests": ["execution/tests/test_setup_overlay.py"],
+    },
+    {
+        "id": "published-bodies-no-anchors",
+        "date": "2026-12-20",
+        "fix": "Dec 20, 2026 published anchor pairs (ADR-0030)",
+        "description": "Anchor pairs rendered in the monitor "
+                       "report and journal Terms but published "
+                       "entry, exit, and digest bodies omitted "
+                       "them, so Discord/Telegram readers could "
+                       "not see which line a Trigger/Entry/Exit "
+                       "named. Tony asked Dec 20, 2026, 10:35 PM "
+                       "PT for the pair indented under the "
+                       "condition in published bodies (daily UTC, "
+                       "intraday PT, no venue/size/P&L), with the "
+                       "indent surviving Discord markdown as a "
+                       "constant 2 em tab at send time, matching "
+                       "Telegram. Reverting the published entry "
+                       "condition lines reproduces the anchor-free "
+                       "published body.",
+        "revert": [(
+            "journal/lib.py",
+            "    lines += published_entry_condition_lines(setup, zone)\n"
+            "    lines.append(\"Entry: %s\" % format_price(setup.get(\"entry_price\")))",
+            "    lines.append(\"Entry: %s\" % format_price(setup.get(\"entry_price\")))",
+        )],
+        "tests": ["journal/tests/test_lib.py"],
     },
 ]

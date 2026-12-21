@@ -22,7 +22,10 @@ only reads the monitor's handoff.
   records sent/failed per channel. Never resends. Retry is from chat only.
 - `publishers.py` — Discord (webhook POST) and Telegram (bot sendMessage)
   behind one interface. Off without credentials; credentials come from
-  the environment only.
+  the environment only. Published entry/exit/digest bodies carry the
+  anchor pair indented under Trigger/Entry/Exit (Dec 20, 2026); both
+  channels render any leading indent as a constant tab of 2 em spaces
+  at send time so the pair indent survives (ADR-0030).
 - `sync.py` — copies setups, images, the Bitunix defaults, and the
   outbox mirror (via the SQLite backup API) to the journal host, plus
   `synced.json`. `--dest DIR` syncs to a local dir for testing.

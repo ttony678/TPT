@@ -54,3 +54,4 @@ Keep records short and concrete. Engineering reasoning only: no hostnames, accou
 | [0027](0027-bootstrap-ai-brief.md) | Whole-system bootstrap CLI and generated AI setup brief | 2026-12-20 | accepted |
 | [0028](0028-setup-mirror-auto-refresh.md) | Setup mirror auto-refresh; stale is labeled, never silent | 2026-12-20 | accepted |
 | [0029](0029-setup-overlay-import.md) | TPT setups auto-overlay the chart; stale labeled on-chart | 2026-12-20 | accepted |
+| [0030](0030-published-anchor-pairs.md) | Published bodies carry anchor pairs; Discord indent survives | 2026-12-20 | accepted |

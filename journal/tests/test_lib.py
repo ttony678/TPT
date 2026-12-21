@@ -457,7 +457,9 @@ def main():
                      "2026-12-06 04:00", -0.01, "high"),
               "4h", _ZI("America/New_York")),
           "2026-12-05T07 -> 2026-12-05T23 H- EST")
-    # Journal Terms show the pair; published bodies do not.
+    # Journal Terms show the pair in parentheses; published
+    # bodies show it indented under the condition (Dec 20,
+    # 2026, 10:35 PM PT).
     from journal import render as _render
     _line_setup = {"id": "ltc-short", "status": "watching",
                    "category": "thesis", "direction": "short",
@@ -482,9 +484,10 @@ def main():
           "1d close under uptrend (2026-12-05 -> 2026-12-17 L+)")
     check("published exit description no anchors",
           lib.exit_description(_line_setup), "1d close above downtrend")
-    check("digest waiting line no anchors",
+    check("digest waiting trigger anchors indented",
           lib.waiting_entry_line(_line_setup),
-          "Trigger: 1d close under uptrend")
+          "Trigger: 1d close under uptrend\n"
+          "         2026-12-05 -> 2026-12-17 L+")
     # Line-limit Entry wording (Dec 19, 2026): IDENTICAL
     # vectors to execution/tests/test_anchor_nomenclature.py.
     _ll_setup = {"id": "ltc-long", "status": "watching",
@@ -498,12 +501,100 @@ def main():
     check("line-limit entry text",
           lib.line_limit_entry_text(_ll_setup),
           "1d line-limit uptrend")
-    check("digest line-limit entry above limit, no anchors",
+    check("digest line-limit entry anchors above limit",
           lib.waiting_entry_line(_ll_setup),
-          "Entry: 1d line-limit uptrend\nLine limit: 41.84")
+          "Entry: 1d line-limit uptrend\n"
+          "       2026-12-05 -> 2026-12-18 L+\n"
+          "Line limit: 41.84")
     check("journal line-limit term entry wording + anchors",
           _render.trigger_term(_ll_setup),
           "1d line-limit uptrend (2026-12-05 -> 2026-12-18 L+)")
+
+    # Published anchors (Tony, Dec 20, 2026, 10:35 PM PT):
+    # entry, exit, and digest bodies carry the pair indented
+    # under Trigger/Entry/Exit, daily UTC dates and intraday
+    # PT, with no venue, size, or P&L. Exact bodies are the
+    # goldens for this format change.
+    _pub = dict(_ll_setup, symbol="LTCUSDT", venue="bitunix",
+                status="in_trade",
+                entry_price=41.84, leverage=50, realized_pnl=12.34,
+                exit={"line": _aline(31.16, "2026-12-05 00:00",
+                                     40.12, "2026-12-18 00:00",
+                                     0.02, "low"),
+                      "timeframe": "1d"})
+    check("published entry body line-limit + exit anchors",
+          lib.build_entry_body(_pub),
+          ["LTC long opened", "",
+           "Entry: 1d line-limit uptrend",
+           "       2026-12-05 -> 2026-12-18 L+",
+           "Entry: 41.84", "Target: 44.28",
+           "Exit: 1d close below uptrend",
+           "      2026-12-05 -> 2026-12-18 L+",
+           "Leverage: 50x"])
+    _pub_exit = dict(_pub, status="closed_exit", close_price=42.5)
+    check("published exit body line-limit + exit anchors",
+          lib.build_exit_body(_pub_exit),
+          ["LTC long closed (W +1.6%)", "",
+           "Entry: 1d line-limit uptrend",
+           "       2026-12-05 -> 2026-12-18 L+",
+           "Entry: 41.84", "Close: 42.5",
+           "Reason: exit condition hit",
+           "Exit: 1d close below uptrend",
+           "      2026-12-05 -> 2026-12-18 L+"])
+    for _body in (lib.build_entry_body(_pub),
+                  lib.build_exit_body(_pub_exit)):
+        _text = "\n".join(_body)
+        check("published anchors body no venue/size/pnl",
+              ("bitunix" in _text.lower(), "26.45" in _text,
+               "12.34" in _text),
+              (False, False, False))
+    _intra = {"symbol": "LTCUSDT", "venue": "bitunix",
+              "direction": "long", "timeframe": "30m",
+              "line_timeframe": "30m", "status": "closed_exit",
+              "entry_price": 41.84, "close_price": 42.5,
+              "size": 26.45, "realized_pnl": 12.34,
+              "line": _aline(90.0, "2026-12-18 21:00",
+                             100.0, "2026-12-18 22:30",
+                             0.01, "low"),
+              "exit": {"line": _aline(100.0, "2026-12-18 21:00",
+                                      90.0, "2026-12-18 22:30",
+                                      -0.01, "high"),
+                       "timeframe": "30m"}}
+    check("published exit body trigger + exit anchors intraday PT",
+          lib.build_exit_body(_intra),
+          ["LTC long closed (W +1.6%)", "",
+           "Trigger: 30m close over uptrend",
+           "         2026-12-18T13 -> 2026-12-18T14:30 L+ PST",
+           "Entry: 41.84", "Close: 42.5",
+           "Reason: exit condition hit",
+           "Exit: 30m close below downtrend",
+           "      2026-12-18T13 -> 2026-12-18T14:30 H- PST"])
+    check("digest holding + waiting anchors",
+          lib.build_digest_body([_pub], [dict(_ll_setup, symbol="LTCUSDT", exit=_pub["exit"])]),
+          ["Holding at 8:00 PM PT", "", "LTC long",
+           "Entry: 1d line-limit uptrend",
+           "       2026-12-05 -> 2026-12-18 L+",
+           "Entry: 41.84", "Target: 44.28",
+           "Exit: 1d close below uptrend",
+           "      2026-12-05 -> 2026-12-18 L+",
+           "", "Waiting", "", "LTC long",
+           "Entry: 1d line-limit uptrend\n"
+           "       2026-12-05 -> 2026-12-18 L+\n"
+           "Line limit: 41.84", "Target: 44.28",
+           "Exit: 1d close below uptrend",
+           "      2026-12-05 -> 2026-12-18 L+"])
+    check("published plain limit no condition anchors",
+          lib.published_entry_condition_lines(
+              {"direction": "long", "timeframe": "1d",
+               "limit_price": 40.0}),
+          [])
+    check("published unreadable anchors omitted, condition kept",
+          lib.published_entry_condition_lines(
+              {"direction": "short", "timeframe": "1d",
+               "line": {"anchor1": {"price": 1.0},
+                        "anchor2": {"price": 2.0},
+                        "log_slope_per_bar": 0.01}}),
+          ["Trigger: 1d close under uptrend"])
 
     print("\n%d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0

@@ -2,8 +2,10 @@
 
 Each publisher posts one message's exact body text to one channel and
 returns nothing on success, raising PublisherError on failure. The body
-is stored exactly as built; Discord sends it as-is (its markdown renders
-the bold markers), Telegram converts the same markers to HTML bold at
+is stored exactly as built; Discord sends the wording as-is (its markdown
+renders the bold markers) with any leading indent rendered as a constant
+tab of 2 em spaces so the anchor-pair indent survives markdown whitespace
+collapsing (Dec 20, 2026), Telegram converts the same markers to HTML bold at
 send time only (ADR-0020), wording unchanged. No size and no realized
 P&L are ever in the body; the watcher builds the body that way.
 
@@ -74,7 +76,7 @@ class DiscordPublisher(Publisher):
         self.webhook_url = webhook_url
 
     def send(self, body):
-        _post_json(self.webhook_url, {"content": body})
+        _post_json(self.webhook_url, {"content": discord_text(body)})
 
 
 _BOLD = re.compile(r"\*\*(.+?)\*\*", re.DOTALL)
@@ -109,6 +111,29 @@ def _hang_anchor_line(line):
     return "%s%s\n%s-> %s" % (indent, first, indent, rest)
 
 
+def _hang_anchor_lines(body):
+    return "\n".join(
+        _hang_anchor_line(line) for line in body.split("\n"))
+
+
+def discord_text(body):
+    """Render a stored body for Discord markdown.
+
+    Wording and bold markers stay exactly as stored. Any leading
+    indent becomes a constant tab of 2 em spaces (U+2003),
+    regardless of source depth, matching Telegram's rendered
+    tab: Discord markdown collapses ordinary leading spaces, which
+    would eat the anchor-pair indent under Trigger/Entry/Exit in
+    published entry/exit/digest bodies (Dec 20, 2026, 10:35 PM
+    PT). An indented anchor-pair line over _ANCHOR_LINE_MAX
+    characters breaks before the arrow with the same hanging
+    indent, as on Telegram, so an intraday pair never wraps
+    mid-line; daily pairs stay one line and no other line breaks.
+    """
+    return _LEADING_INDENT.sub(
+        lambda m: "\u2003" * 2, _hang_anchor_lines(body))
+
+
 def telegram_html(body):
     """Render a stored body for Telegram HTML parse mode.
 
@@ -133,9 +158,9 @@ def telegram_html(body):
     altered; only the bold markers become tags and the indent is
     preserved as the constant tab.
     """
-    body = "\n".join(
-        _hang_anchor_line(line) for line in body.split("\n"))
-    rendered = _BOLD.sub(r"<b>\1</b>", html.escape(body, quote=False))
+    rendered = _BOLD.sub(
+        r"<b>\1</b>",
+        html.escape(_hang_anchor_lines(body), quote=False))
     return _LEADING_INDENT.sub(
         lambda m: "&#8195;" * 2,
         rendered)
