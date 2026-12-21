@@ -491,4 +491,35 @@ INCIDENTS = [
         )],
         "tests": ["execution/tests/test_close_cli.py"],
     },
+    {
+        "id": "setup-mirror-silent-stale",
+        "date": "2026-12-20",
+        "fix": "Dec 20, 2026 setup mirror auto-refresh (ADR-0028)",
+        "description": "The Chart Space Manage pane reads setup "
+                       "rows mirrored into the Space DB (separate "
+                       "host filesystem), but the mirror refreshed "
+                       "only on a manual Sync tap and was labeled "
+                       "with nothing but an import time, so setups "
+                       "created/edited/filled/closed after the "
+                       "last import silently did not show. The fix "
+                       "hashes the active setup files canonically "
+                       "(lib/setup_mirror.py), announces "
+                       "setup_mirror.refresh_needed in the monitor "
+                       "handoff and create/edit/close results "
+                       "against a recorded marker, carries "
+                       "generated_at/source_hash/trigger through "
+                       "rows/import/list, and labels a stale or "
+                       "unknown-age mirror STALE in the pane with "
+                       "an auto-requested sync. Reverting "
+                       "refresh_needed to always-False reproduces "
+                       "the silent stale: changes announce "
+                       "nothing and the mirror ages unlabeled by "
+                       "the announcement path.",
+        "revert": [(
+            "lib/setup_mirror.py",
+            '    info["refresh_needed"] = previous != current',
+            '    info["refresh_needed"] = False  # silent-stale reverted',
+        )],
+        "tests": ["execution/tests/test_setup_mirror.py"],
+    },
 ]

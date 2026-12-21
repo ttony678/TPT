@@ -127,3 +127,87 @@ export function fmtSetupDate(
   if (year !== nowYear) opts.year = "numeric";
   return d.toLocaleDateString("en-US", opts);
 }
+
+// Setup mirror freshness (ADR-0028): the Manage pane must never
+// present a stale mirror as current. The monitor runs every
+// 30 minutes and announces refresh_needed on change; a mirror
+// older than 35 minutes therefore missed at least one cycle.
+// Missing hash/generatedAt (a mirror imported before the
+// freshness contract) is unknown, which is stale, never fresh.
+// A direct files read is fresh by construction. Pure: the pane
+// renders the label and auto-requests one sync from this.
+export const MIRROR_STALE_AFTER_MS = 35 * 60 * 1000;
+
+export interface MirrorFreshnessInput {
+  source: "files" | "mirror" | "none";
+  generatedAt: string | null;
+  sourceHash: string | null;
+}
+
+export interface MirrorFreshness {
+  stale: boolean;
+  // Why stale, for the label; null when fresh.
+  reason: "age" | "unknown" | "none" | null;
+  // Short hash for display ("a1b2c3d4"), null when unknown.
+  hashShort: string | null;
+  // Age of the snapshot in ms, null when unknown/files.
+  ageMs: number | null;
+}
+
+export function mirrorFreshness(
+  input: MirrorFreshnessInput,
+  now: Date = new Date(),
+): MirrorFreshness {
+  const hashShort = input.sourceHash
+    ? input.sourceHash.slice(0, 8)
+    : null;
+  if (input.source === "files") {
+    return { stale: false, reason: null, hashShort, ageMs: null };
+  }
+  if (input.source === "none") {
+    return { stale: true, reason: "none", hashShort, ageMs: null };
+  }
+  const generatedMs = input.generatedAt
+    ? new Date(input.generatedAt).getTime()
+    : Number.NaN;
+  if (!input.sourceHash || Number.isNaN(generatedMs)) {
+    return { stale: true, reason: "unknown", hashShort, ageMs: null };
+  }
+  const ageMs = now.getTime() - generatedMs;
+  // A generatedAt in the future (clock skew between VM and
+  // phone) is not stale; only age past the threshold is.
+  if (ageMs > MIRROR_STALE_AFTER_MS) {
+    return { stale: true, reason: "age", hashShort, ageMs };
+  }
+  return { stale: false, reason: null, hashShort, ageMs };
+}
+
+// One-line freshness label for the pane header, e.g.
+// "mirrored 9:31 PM · a1b2c3d4" or "STALE mirrored 8:01 PM ·
+// a1b2c3d4" or "STALE mirrored (unknown age)". The STALE word
+// leads so it cannot be missed at a glance; the hash lets Tony
+// and the agent confirm they are looking at the same snapshot.
+export function mirrorFreshnessLabel(
+  input: MirrorFreshnessInput & { asOf: string },
+  now: Date = new Date(),
+): string {
+  const fresh = mirrorFreshness(input, now);
+  const time = new Date(input.generatedAt ?? input.asOf);
+  const timeLabel = Number.isNaN(time.getTime())
+    ? null
+    : time.toLocaleTimeString([], {
+        hour: "numeric",
+        minute: "2-digit",
+      });
+  const hash = fresh.hashShort ? ` · ${fresh.hashShort}` : "";
+  if (input.source === "files") {
+    return `as of ${timeLabel ?? "now"}${hash}`;
+  }
+  if (!fresh.stale) {
+    return `mirrored ${timeLabel ?? ""}${hash}`.trim();
+  }
+  if (fresh.reason === "unknown") {
+    return `STALE mirrored (unknown age)${hash}`;
+  }
+  return `STALE mirrored ${timeLabel ?? ""}${hash}`.trim();
+}

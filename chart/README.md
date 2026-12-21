@@ -133,6 +133,18 @@ source. A Chart Space is a lightweight wrapper, never a fork:
   conflict overwrites nothing). When hosting moves out of the
   Space, the app reads/writes `$TPT_HOME/chart` directly and the
   bridge + seed plumbing delete. See `docs/adr/chart-data-home.md`.
+- Setup mirror (Manage pane, ADR-0028): the Space host cannot
+  see VM `$TPT_HOME/setups`, so active setup rows cross via the
+  explicit bridge `scripts/tpt_setups_rows.py` (VM) ->
+  `importTptSetups` (Space DB) -> `listTptSetups`, carrying
+  `generated_at`/`source_hash`/`trigger` freshness metadata
+  (`lib/setup_mirror.py` canonical hash). The monitor handoff
+  and create/edit/close results announce `setup_mirror
+  .refresh_needed`; the agent re-mirrors the same turn and
+  verifies the imported hash matches. The pane labels a mirror
+  older than 35 minutes (or unknown hash/age) STALE and
+  auto-requests one sync on open. Display-only; setup files
+  stay truth.
 
 ## Tests
 

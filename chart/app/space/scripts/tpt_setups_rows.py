@@ -9,9 +9,16 @@ reads the real top-level setup files (bitunix/ibkr, completed/
 never included), formats rows with TPT's own journal helpers
 (trigger_term, exit_description, format_price) exactly as the
 host reader in server/src/privileged.ts does, and prints
-{"setups": [...], "unreadable": n} for the agent to pass
-verbatim to the chart Space action importTptSetups. The mirror
-is display-only; setup files stay truth and are never edited
+{"setups": [...], "unreadable": n, "generated_at": iso,
+"source_hash": sha256, "trigger": name} for the agent to pass
+verbatim to the chart Space action importTptSetups. The
+freshness metadata (lib/setup_mirror.py, ADR-0028) hashes the
+exact raw bytes formatted here, so the Manage pane can label
+the mirror STALE instead of silently aging, and the agent can
+verify the imported hash matches the monitor/CLI announcement.
+Pass --trigger monitor|create|edit|close|manual|auto naming
+what asked for the refresh (default manual). The mirror is
+display-only; setup files stay truth and are never edited
 here. Keep the formatter below in step with TPT_SCRIPT in
 privileged.ts (same rows either path).
 """
@@ -40,13 +47,23 @@ def setups_root():
     )
 
 
+trigger = "manual"
+args = sys.argv[1:]
+if args[:1] == ["--trigger"] and len(args) == 2 and args[1]:
+    trigger = args[1]
+elif args:
+    raise SystemExit(
+        "usage: tpt_setups_rows.py [--trigger NAME]")
+
 root = setups_root()
 os.environ["TPT_HOME"] = os.path.dirname(root)
+# Entries carry raw bytes: the source hash covers exactly the
+# bytes formatted below (no newline translation, no re-read).
 entries = []
 for venue in ("bitunix", "ibkr"):
     for path in sorted(glob.glob(os.path.join(root, venue, "*.json"))):
         try:
-            with open(path, encoding="utf-8") as fh:
+            with open(path, "rb") as fh:
                 entries.append((venue, os.path.basename(path), fh.read()))
         except Exception:
             entries.append((venue, os.path.basename(path), None))
@@ -56,6 +73,7 @@ sys.path.insert(0, TPT)
 from journal import lib
 from journal.render import trigger_term
 from setup import parse_max_wait, parse_iso
+import setup_mirror
 
 TERMINAL = {'closed_past_target', 'closed_exit', 'closed_tp',
             'closed_other', 'closed_manual', 'trigger_failed',
@@ -159,5 +177,8 @@ for venue, name, raw in entries:
         'note': text(s.get('note')),
     })
 
-json.dump({"setups": rows, "unreadable": unreadable}, sys.stdout)
+payload = {"setups": rows, "unreadable": unreadable}
+payload.update(setup_mirror.payload_metadata(
+    trigger, entries=entries))
+json.dump(payload, sys.stdout)
 sys.stdout.write("\n")

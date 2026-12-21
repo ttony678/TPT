@@ -157,6 +157,14 @@ export const privileged = definePrivilegedContracts({
         }),
       ),
       unreadable: z.number().int().nonnegative(),
+      // Freshness metadata (ADR-0028): when the snapshot was
+      // taken, the canonical hash of the exact active setup
+      // file bytes formatted, and what triggered the read.
+      // The Manage pane labels a mirror STALE from these
+      // instead of silently aging.
+      generatedAt: z.string(),
+      sourceHash: z.string(),
+      trigger: z.string(),
     }),
     timeoutMs: 15000,
   },

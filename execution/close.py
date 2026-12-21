@@ -40,7 +40,11 @@ run, reconciles from history and records closed_manual; no second
 close is ever submitted blind. Dry-run reads venue state and reports
 the exact actions, sending and writing nothing.
 
-Prints one JSON object. Exit 0 closed (or would_close in dry-run),
+Prints one JSON object, including setup_mirror {source_hash,
+generated_at, trigger, refresh_needed, previous_source_hash,
+marker_updated} (ADR-0028: the Chart Space Manage mirror refresh
+verdict; marker recorded only on a real close mutation, never on
+dry-run). Exit 0 closed (or would_close in dry-run),
 1 refused, 2 error / pending_reconciliation.
 """
 
@@ -60,6 +64,7 @@ import atomic  # noqa: E402  (lib/atomic.py)
 import position as position_mgr  # noqa: E402  (lib/position.py)
 import runlock  # noqa: E402  (lib/runlock.py)
 import setup as store  # noqa: E402  (lib/setup.py)
+import setup_mirror  # noqa: E402  (lib/setup_mirror.py, mirror freshness)
 
 LOCK_TIMEOUT_SECONDS = 120.0
 
@@ -80,7 +85,7 @@ def _row_pid(row):
     return None if pid is None or pid == "" else str(pid)
 
 
-def _queue_transition(lock_dir, setup, now):
+def _queue_transition(lock_dir, setup, now, out_path=None):
     """Queue the in_trade -> closed_manual handoff the outbox watcher
     drains, so a CLI close publishes its exit like a monitor close.
     Deduped downstream by the outbox UNIQUE constraint."""
@@ -94,8 +99,17 @@ def _queue_transition(lock_dir, setup, now):
         queue_path = os.path.join(
             queue_dir, "run-%s-%d-%d.json" % (stamp, os.getpid(), n))
         n += 1
+    _root = setup_mirror.setups_root_for(
+        path=out_path, state_dir=lock_dir)
+    _mirror = (setup_mirror.refresh_info(
+        "close", setups_root=_root, state_dir=lock_dir, now=now)
+        if _root is not None else setup_mirror.unknown_info(
+            "close",
+            "cannot derive setups root from %s; mirror hash "
+            "unknown" % out_path, now=now))
     atomic.atomic_write_json(queue_path, {
         "run_time": now.astimezone(store.PT).isoformat(),
+        "setup_mirror": _mirror,
         "report": None,
         "main_notes": ["%s closed (closed_manual)" % setup["id"]],
         "errors": [],
@@ -124,7 +138,8 @@ def close(path, reason=None, now=None, dry_run=False,
            "qty": None, "close_order_id": None, "close_price": None,
            "realized_pnl": None, "close_reason": None,
            "archived_to": None, "handoff_queued": None,
-           "actions": [], "reason": None, "notes": [], "log": []}
+           "actions": [], "reason": None, "notes": [], "log": [],
+           "setup_mirror": None}
 
     def finish(code, result, why=None, ctx=None):
         out["result"] = result
@@ -132,6 +147,29 @@ def close(path, reason=None, now=None, dry_run=False,
             out["reason"] = why
         if ctx is not None:
             out["log"] = list(ctx.log_lines)
+        # Setup mirror freshness (ADR-0028): verdict over the
+        # active setup files as they stand now (the closed setup
+        # archived out of the active set). The marker records
+        # only on a real mutation: closed, archived, a close
+        # order submitted, or pending_reconciliation (the intent
+        # persisted on the file). Dry-run/refusals mark nothing.
+        mutated = (not dry_run) and bool(
+            out["archived_to"] or out["close_order_id"]
+            or result in ("closed", "pending_reconciliation"))
+        root = setup_mirror.setups_root_for(
+            path=path, state_dir=lock_dir)
+        if root is None:
+            out["setup_mirror"] = setup_mirror.unknown_info(
+                "close",
+                "cannot derive setups root from %s; mirror hash "
+                "unknown, refresh the Chart Space mirror and "
+                "verify by hash" % path, now=now)
+        else:
+            out["setup_mirror"] = setup_mirror.refresh_info(
+                "close", setups_root=root,
+                state_dir=os.path.join(os.path.dirname(root),
+                                       "state"),
+                now=now, write_marker=mutated)
         return code, out
 
     timeout = LOCK_TIMEOUT_SECONDS if lock_timeout is None else lock_timeout
@@ -173,7 +211,8 @@ def _record_and_archive(ctx, setup, path, lock_dir, now, fill,
     dest = store.move_to_completed(path, False)
     out["archived_to"] = dest
     store.move_setup_images(path, setup, False, ctx, setup["id"])
-    out["handoff_queued"] = _queue_transition(lock_dir, setup, now)
+    out["handoff_queued"] = _queue_transition(
+        lock_dir, setup, now, out_path=path)
 
 
 def _close_locked(path, reason, now, dry_run, brokers, lock_dir,
@@ -503,6 +542,12 @@ def main(argv=None):
                     help="run as if the time were this ISO timestamp "
                          "(testing)")
     args = ap.parse_args(argv)
+    def _guard_mirror():
+        home = (os.path.abspath(os.path.expanduser(args.tpt_home))
+                if args.tpt_home else paths.tpt_home())
+        return setup_mirror.refresh_info(
+            "close", setups_root=paths.setups_dir(home=home),
+            state_dir=paths.state_dir(home=home))
     # Path restriction, mirroring the edit CLI: only the live
     # Bitunix setup file, never a backup, stray copy, or the
     # completed/ record (a duplicate invocation on the archived
@@ -520,7 +565,8 @@ def main(argv=None):
             "reason": "setup path %s is outside $TPT_HOME/setups/"
                       "bitunix/; the close CLI only closes the "
                       "live setup file, never a backup or the "
-                      "completed/ record" % args.setup_path},
+                      "completed/ record" % args.setup_path,
+            "setup_mirror": _guard_mirror()},
             indent=2))
         return 1
     now = store.parse_iso(args.now) if args.now else None

@@ -147,7 +147,10 @@ export const privileged = definePrivilegedContracts({
   // (future TPT-hosted chart); until then actions.ts falls
   // back to rows mirrored into the Space DB by the agent
   // (scripts/tpt_setups_rows.py formats on the VM with the
-  // same helpers; keep the two formatters in step).
+  // same helpers; keep the two formatters in step). Both
+  // paths carry generatedAt/sourceHash/trigger freshness
+  // metadata (lib/setup_mirror.py, ADR-0028): a mirror is
+  // labeled STALE in the pane, never silently old.
   tptSetups: {
     request: z.object({}),
     response: z.object({
@@ -176,6 +179,14 @@ export const privileged = definePrivilegedContracts({
         }),
       ),
       unreadable: z.number().int().nonnegative(),
+      // Freshness metadata (ADR-0028): when the snapshot was
+      // taken, the canonical hash of the exact active setup
+      // file bytes formatted, and what triggered the read.
+      // The Manage pane labels a mirror STALE from these
+      // instead of silently aging.
+      generatedAt: z.string(),
+      sourceHash: z.string(),
+      trigger: z.string(),
     }),
     timeoutMs: 15000,
   },
@@ -331,13 +342,15 @@ setups_root = os.path.join(tpt_home, 'setups')
 if not os.path.isdir(setups_root):
     raise SystemExit('setup files not found at ' + setups_root +
                      ' (TPT_HOME=' + tpt_home + ')')
-# Entries: (venue, filename, raw JSON text or None if unreadable).
+# Entries: (venue, filename, raw bytes or None if unreadable).
+# Bytes, not text: the source hash covers exactly what is
+# formatted here (ADR-0028), with no newline translation.
 entries = []
 for venue in ('bitunix', 'ibkr'):
     for path in sorted(glob.glob(
             os.path.join(setups_root, venue, '*.json'))):
         try:
-            with open(path, encoding='utf-8') as fh:
+            with open(path, 'rb') as fh:
                 entries.append((venue, os.path.basename(path),
                                 fh.read()))
         except Exception:
@@ -347,6 +360,7 @@ sys.path.insert(0, tpt)
 from journal import lib
 from journal.render import trigger_term
 from setup import parse_max_wait, parse_iso
+import setup_mirror
 
 TERMINAL = {'closed_past_target', 'closed_exit', 'closed_tp',
             'closed_other', 'closed_manual', 'trigger_failed',
@@ -449,7 +463,11 @@ for venue, name, raw in entries:
             'expiresAt': expires,
             'note': text(s.get('note')),
         })
-json.dump({'setups': rows, 'unreadable': unreadable}, sys.stdout)
+_meta = setup_mirror.payload_metadata('files', entries=entries)
+json.dump({'setups': rows, 'unreadable': unreadable,
+           'generatedAt': _meta['generated_at'],
+           'sourceHash': _meta['source_hash'],
+           'trigger': _meta['trigger']}, sys.stdout)
 `;
 
 function runTpt<T>(timeout: number): Promise<T> {

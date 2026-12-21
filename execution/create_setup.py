@@ -76,7 +76,11 @@ object, or a not_applicable / not_requested / would_place stub),
 images (the recorded entries), price_adjustments [{field, stated,
 placed, tick}] for stated prices tick-rounded favorable-side,
 notes (each adjustment also as a stated -> placed line, so the
-confirmation shows the placed price). Exit code 0 when created (for a limit/line-limit setup:
+confirmation shows the placed price), setup_mirror {source_hash,
+generated_at, trigger, refresh_needed, previous_source_hash,
+marker_updated} (ADR-0028: the Chart Space Manage mirror refresh
+verdict; marker recorded only when a setup was saved, never on
+dry-run). Exit code 0 when created (for a limit/line-limit setup:
 placed at creation, or placement not requested) or when a dry-run
 validates; 1 when refused before writing, or created but placement
 was not placed/refused (the setup exists and the monitor retries);
@@ -104,6 +108,7 @@ import paths  # noqa: E402  (lib/paths.py, TPT_HOME resolver)
 import place as placement_cli  # noqa: E402  (execution/place.py)
 import runlock  # noqa: E402  (lib/runlock.py, the run lock)
 import setup as store  # noqa: E402  (lib/setup.py)
+import setup_mirror  # noqa: E402  (lib/setup_mirror.py, mirror freshness)
 
 # Same bound and reasoning as creation placement / edits: a monitor
 # run normally takes seconds; 120s covers a slow run. Past the
@@ -442,12 +447,22 @@ def create_setup(intent, now=None, dry_run=False, place=True,
            "result": None, "status": None, "entry_type": None,
            "saved": False, "errors": [], "reason": None,
            "placement": None, "images": [], "price_adjustments": [],
-           "notes": []}
+           "notes": [], "setup_mirror": None}
 
     def finish(code, result, reason=None):
         out["result"] = result
         if reason is not None:
             out["reason"] = reason
+        # Setup mirror freshness (ADR-0028): every result carries
+        # the refresh verdict over the active setup files as they
+        # stand now; the marker is recorded only on a successful
+        # (saved, non-dry-run) creation, so a dry-run/refusal
+        # announces nothing and marks nothing. The agent refreshes
+        # the Chart Space mirror the same turn after a creation
+        # and verifies the imported hash matches source_hash.
+        out["setup_mirror"] = setup_mirror.refresh_info(
+            "create", setups_root=setups_root, state_dir=state_dir,
+            now=now, write_marker=bool(out["saved"]) and not dry_run)
         return code, out
 
     setup, errors, price_adjustments = _validate_intent(
@@ -705,6 +720,14 @@ def main(argv=None):
                          "(testing only; default %g)"
                          % LOCK_TIMEOUT_SECONDS)
     args = ap.parse_args(argv)
+    def _guard_mirror():
+        # Guard refusals mutate nothing and mark nothing, but
+        # still carry the mirror verdict (ADR-0028).
+        home = (os.path.abspath(os.path.expanduser(args.tpt_home))
+                if args.tpt_home else paths.tpt_home())
+        return setup_mirror.refresh_info(
+            "create", setups_root=paths.setups_dir(home=home),
+            state_dir=paths.state_dir(home=home))
     try:
         if args.input == "-":
             text = sys.stdin.read()
@@ -729,7 +752,8 @@ def main(argv=None):
             "errors": [{"field": "input", "error": str(e)[:300]}],
             "reason": "creation intent unreadable: %s" % str(e)[:300],
             "placement": None, "images": [],
-            "price_adjustments": [], "notes": []},
+            "price_adjustments": [], "notes": [],
+            "setup_mirror": _guard_mirror()},
             indent=2))
         return 2
     # Flag pairing is part of the contract: labels pair with
@@ -751,7 +775,8 @@ def main(argv=None):
                            len(args.image_role))}],
             "reason": "image flags do not pair up; nothing written",
             "placement": None, "images": [],
-            "price_adjustments": [], "notes": []}, indent=2))
+            "price_adjustments": [], "notes": [],
+            "setup_mirror": _guard_mirror()}, indent=2))
         return 1
     images = [{"source": source,
                "role": (args.image_role[i] if args.image_role
