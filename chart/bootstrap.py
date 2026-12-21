@@ -11,7 +11,9 @@ seed migration, which applies per file only while absent. It never
 overwrites or deletes anything, so re-running is a no-op.
 
 doctor is read-only. It verifies the packaged core (files present,
-theme parses, vendored library non-empty), reports the resolved
+theme parses, vendored library non-empty) and the chart/app
+wrapper template (manifest present, PORTED_FROM matches core
+render()), reports the resolved
 TPT_HOME (lib/paths.py, ADR-0025) and the state of $TPT_HOME/chart
 user files, refuses a repo chart/data dir (user files never live
 in the repo), and prints sha256 fingerprints of the core files
@@ -82,6 +84,7 @@ def init(home=None):
 
 def doctor(home=None, repo_root=REPO_ROOT):
     problems = []
+    app_template_files = 0
     core_dir = os.path.join(repo_root, "chart", "core")
     fingerprints = {}
     for rel in CORE_FILES:
@@ -101,6 +104,28 @@ def doctor(home=None, repo_root=REPO_ROOT):
         fingerprints["render()"] = render_sha(core_dir)
     except Exception as e:
         problems.append(str(e))
+    manifest_path = os.path.join(
+        repo_root, "chart", "app", "TEMPLATE.json")
+    if not os.path.isfile(manifest_path):
+        problems.append(
+            "chart/app/TEMPLATE.json missing: the Space wrapper "
+            "template is how a fresh clone recreates the Chart "
+            "Space (chart/app/README.md)")
+    else:
+        try:
+            with open(manifest_path) as f:
+                manifest = json.load(f)
+            app_template_files = len(manifest.get("files", {}))
+            if manifest.get("ported_from_render_sha256") != \
+                    fingerprints.get("render()"):
+                problems.append(
+                    "chart/app template PORTED_FROM %s != core "
+                    "render() %s: port/review, then re-package "
+                    "(chart/app/template.py package)"
+                    % (manifest.get("ported_from_render_sha256"),
+                       fingerprints.get("render()")))
+        except Exception as e:
+            problems.append("chart/app/TEMPLATE.json unreadable: %s" % e)
     if os.path.isdir(os.path.join(repo_root, "chart", "data")):
         problems.append(
             "chart/data exists in the repo: user files belong under "
@@ -128,6 +153,7 @@ def doctor(home=None, repo_root=REPO_ROOT):
         "chart_dir": chart,
         "user_files": user_files,
         "core_sha256": fingerprints,
+        "app_template_files": app_template_files,
         "problems": problems,
     }
 
@@ -165,6 +191,8 @@ def main(argv=None):
             print("  %s: %s" % (name, "present" if present else "absent"))
         for rel, sha in sorted(result["core_sha256"].items()):
             print("  sha256 %s %s" % (sha, rel))
+        print("  app template: %d files (chart/app/)"
+              % result["app_template_files"])
         for problem in result["problems"]:
             print("PROBLEM: " + problem)
         print("doctor: " + ("ok" if result["ok"] else "problems found"))

@@ -19,6 +19,10 @@ chart/
     vendor/             TradingView Lightweight Charts 4.2.0
                         (Apache-2.0, inlined into output, no CDN)
     ports/pine/         TradingView Pine port of midpoint/FVG
+  app/                  Space wrapper template (UI shell, panes,
+                        gestures, actions, sync bridges) +
+                        template.py package|install|check;
+                        chart/app/README.md is the copy sequence
   bootstrap.py          init | doctor (fresh-clone entry point)
   tests/                core tests + fixtures
   docs/adr/             chart decision records
@@ -74,6 +78,23 @@ export/import explicitly with hashes and conflict handling until a
 shared mount or hosted server exists. Setting the same `TPT_HOME`
 string in a Space does not share files.
 
+## Recreating the Space: install the app template
+
+Do not rebuild the wrapper from this spec: the Dec 20 2026
+fresh-clone POC did, and the chrome came back different with the
+make-setup pane missing. The reference wrapper ships as code in
+`chart/app/` (template source, manifest, reference screenshots).
+Create a TypeScript Space through the Muse builder, then
+`python3 chart/app/template.py install --target <space source>
+--force --tpt-dir <clone> --tpt-home <deployment home>
+--space-dir <space source>`, add the template's dependencies
+through the platform, run the installed `scripts/sync-core.sh`,
+build/audit, and compare against `chart/app/screenshots/`. Full
+sequence, placeholders, and bridge wiring: `chart/app/README.md`.
+Wrapper changes land in the live Space first, then re-package
+(`template.py package`) in the same PR; `template.py check` and
+doctor both gate the template's `PORTED_FROM` against core.
+
 ## One render source, Space wrapper sync
 
 `render()` in `chart/core/analysis_chart.py` is the only render
@@ -120,6 +141,7 @@ python3 chart/tests/test_analysis_chart.py   # engine + render
 python3 chart/tests/test_chart_store.py      # store rules
 python3 chart/tests/test_chart_sync.py       # mirror bridge
 python3 chart/tests/test_bootstrap.py        # init/doctor
+python3 chart/tests/test_app_template.py     # wrapper template
 ```
 
 The analysis tests fetch live Bitunix candles for a few symbols

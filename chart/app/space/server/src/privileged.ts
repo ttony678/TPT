@@ -1,0 +1,583 @@
+// Privileged host handler: the Space consumes the core chart engine
+// directly. No calculations are ported or duplicated here; this glue
+// only calls core functions and returns their output as JSON.
+// Core: {{TPT_DIR}}/chart/core/analysis_chart.py + theme.json
+// (packaged into the TPT repo Dec 20 2026, PR #71 / ADR-0026;
+// the old {{HOME}}/workspace/tools/chart tree is no longer read).
+// Changes land in core first; the Space picks them up on next fetch.
+// Chart user data (drawings/setups/prefs/cache) likewise lives in
+// core chart_store.py over $TPT_HOME/chart files (Dec 20 2026
+// unwind, ADR chart-data-home); this glue only forwards ops.
+// See SYNC.md at the artifact root.
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+definePrivilegedContracts,
+definePrivilegedHandlers,
+z,
+} from "@hatch/space-sdk";
+
+export const privileged = definePrivilegedContracts({
+  coreChart: {
+    request: z.object({
+      symbol: z.string().regex(/^[A-Z0-9!]{2,20}$/),
+      tf: z.enum(["30m", "1h", "4h", "1d", "1w"]),
+      limit: z.number().int().min(10).max(500),
+    }),
+    response: z.object({ dataset: z.object({
+  data: z.array(
+    z.object({
+      time: z.union([z.string(), z.number()]),
+      open: z.number(),
+      high: z.number(),
+      low: z.number(),
+      close: z.number(),
+    }),
+  ),
+  fvg: z.array(
+    z.object({
+      start: z.union([z.string(), z.number()]),
+      end: z.union([z.string(), z.number()]),
+      lo: z.number(),
+      hi: z.number(),
+      bull: z.boolean(),
+      mitigated: z.boolean(),
+    }),
+  ),
+  lines: z.array(
+    z.object({
+      kind: z.enum(["high", "low"]),
+      touches: z.number(),
+      broken: z.boolean(),
+      invalidated: z.boolean(),
+      x1: z.union([z.string(), z.number()]),
+      y1: z.number(),
+      x2: z.union([z.string(), z.number()]),
+      y2: z.number(),
+      slope: z.number(),
+    }),
+  ),
+  opens: z.array(
+    z.object({
+      start: z.union([z.string(), z.number()]),
+      idx: z.number(),
+      price: z.number(),
+      bull: z.boolean(),
+    }),
+  ),
+  color: z.string(),
+}), theme: z.record(
+  z.string(),
+  z.object({ hex: z.string(), opacity: z.number() }),
+), favorites: z.array(z.string()),
+    // Catalog quotePrecision for this symbol (spot wins), so
+    // tiny prices never render as 0.00. Core-owned.
+    precision: z.number().int().min(0).max(12) }),
+    timeoutMs: 35000,
+  },
+  // 1s live tick (Tony Dec 20 2026): core live_tick() is last
+  // price only (61B upstream); reconcile adds the single latest
+  // closed 30m bar once per 30m close for exact live high/low.
+  // Client pauses while hidden and backs off on errors.
+  coreLivePrice: {
+    request: z.object({
+      symbol: z.string().regex(/^[A-Z0-9!]{2,20}$/),
+      reconcile: z.boolean(),
+    }),
+    response: z.object({
+      price: z.number().positive(),
+      sub: z
+        .object({
+          time: z.union([z.string(), z.number()]),
+          open: z.number(),
+          high: z.number(),
+          low: z.number(),
+          close: z.number(),
+        })
+        .nullable(),
+    }),
+    timeoutMs: 15000,
+  },
+  // All Bitunix tickers (Tony Dec 20 2026): core catalog
+  // fetch/merge/cache/search/precision; the Space only forwards
+  // the query and renders core's ranked results, favorites
+  // pinned. Catalog cache is $TPT_HOME/chart/catalog.json,
+  // regenerable, stale served labeled on fetch failure.
+  coreSearch: {
+    request: z.object({ query: z.string().max(30) }),
+    response: z.object({
+      results: z.array(
+        z.object({
+          symbol: z.string(),
+          base: z.string(),
+          quote: z.string(),
+          name: z.string().nullable(),
+          precision: z.number().int().min(0).max(12),
+          spot: z.boolean(),
+          futures: z.boolean(),
+          favorite: z.boolean(),
+        }),
+      ),
+      total: z.number().int().nonnegative(),
+      favorites: z.array(z.string()),
+      count: z.number().int().nonnegative(),
+      stale: z.boolean(),
+      error: z.string().nullable(),
+      asOf: z.string().nullable(),
+    }),
+    timeoutMs: 30000,
+  },
+  // Ellipsis management pane, read-only v1 (Tony Dec 20 2026):
+  // active setups read straight from the TPT setup files (truth,
+  // not the chart's setup copies in the Space DB), under
+  // $TPT_HOME/setups since the Dec 20 2026 cutover (TPT ADR-0025;
+  // legacy repo data/ retained but never read). Top-level
+  // files only: completed/ never shows. Wording
+  // reuses TPT's own journal helpers (trigger_term,
+  // exit_description, format_price) and max-wait expiry, so the
+  // pane cannot drift from the monitor/journal language. No
+  // venue reads, no writes: edit/delete stay a separate decision.
+  // Bridge (Dec 20 2026): the host fs is not the VM fs, so
+  // $TPT_HOME/setups (and the TPT repo) do not exist on the
+  // host and the pane broke after the cutover/repoint. This
+  // reader still wins when real host setup files exist
+  // (future TPT-hosted chart); until then actions.ts falls
+  // back to rows mirrored into the Space DB by the agent
+  // (scripts/tpt_setups_rows.py formats on the VM with the
+  // same helpers; keep the two formatters in step).
+  tptSetups: {
+    request: z.object({}),
+    response: z.object({
+      setups: z.array(
+        z.object({
+          id: z.string(),
+          symbol: z.string(),
+          chartSymbol: z.string().nullable(),
+          venue: z.string(),
+          direction: z.string(),
+          status: z.string(),
+          timeframe: z.string().nullable(),
+          triggerText: z.string(),
+          entryPriceText: z.string().nullable(),
+          tpText: z.string().nullable(),
+          tpPct: z.number().nullable(),
+          slText: z.string().nullable(),
+          exitText: z.string().nullable(),
+          sizeText: z.string().nullable(),
+          leverageText: z.string().nullable(),
+          category: z.string().nullable(),
+          origin: z.string().nullable(),
+          createdAt: z.string().nullable(),
+          expiresAt: z.string().nullable(),
+          note: z.string().nullable(),
+        }),
+      ),
+      unreadable: z.number().int().nonnegative(),
+    }),
+    timeoutMs: 15000,
+  },
+  // Chart data store (Dec 20 2026 unwind): drawings, chart setup
+  // copies, prefs, and the candle cache live as user files under
+  // $TPT_HOME/chart (drawings.json/setups.json/prefs.json/cache.db),
+  // owned by core chart_store.py. The Space forwards one op plus
+  // boundary-validated args; business rules and file layout are
+  // core's. `seed` is the one-time Space DB snapshot, applied by
+  // the store per absent file only (migration until cutover is
+  // verified, then the seed plumbing comes out).
+  chartStore: {
+    request: z.object({
+      op: z.enum([
+        "getLastView",
+        "saveLastView",
+        "getIndicatorPrefs",
+        "saveIndicatorPrefs",
+        "listDrawings",
+        "createDrawing",
+        "updateDrawing",
+        "deleteDrawing",
+        "clearDrawings",
+        "listSetups",
+        "saveSetup",
+        "deleteSetup",
+        "importLiveTrade",
+        "closeLiveTrade",
+        "cacheGet",
+        "cachePut",
+        "status",
+        // Host/VM bridge (Dec 20 2026): host fs is not the VM fs,
+        // so mirror files cross as action payloads, hash-guarded
+        // in core. See chart_store.py / chart_sync.py.
+        "exportFiles",
+        "importFiles",
+      ]),
+      args: z.record(z.string(), z.unknown()),
+      seed: z.record(z.string(), z.unknown()).optional(),
+    }),
+    response: z.object({
+      result: z.record(z.string(), z.unknown()),
+    }),
+    timeoutMs: 15000,
+  },
+});
+
+// Core resolution: prefer the live core engine in the workspace, so
+// core changes reach the Space on next fetch with no sync step. Where
+// the workspace is not mounted (sandbox, shared copy), fall back to
+// the verbatim synced copy in server/src/core/ (scripts/sync-core.sh,
+// byte-identical, never edited by hand).
+function coreDir(): string {
+  const bundleDir = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    join("{{TPT_DIR}}", "chart", "core"),
+    join(bundleDir, "..", "src", "core"),
+    join(process.cwd(), "server", "src", "core"),
+    join(bundleDir, "core"),
+  ];
+  for (const dir of candidates) {
+    if (existsSync(join(dir, "analysis_chart.py"))) return dir;
+  }
+  throw new Error(
+    "Core chart engine not found in workspace or synced copy (server/src/core). Run scripts/sync-core.sh.",
+  );
+}
+
+// Glue only, minimum logic outside core: pass symbol/tf/limit into
+// core and return core's own dataset(), THEME, and FAVORITES. No
+// payload construction, favorites list, or error judgment is
+// mirrored here; core owns all three. The tick mode likewise
+// returns core live_tick() verbatim.
+const CORE_SCRIPT = `
+import sys, os, json
+req = json.load(sys.stdin)
+core = req['coreDir']
+if not os.path.isfile(os.path.join(core, 'analysis_chart.py')):
+    raise SystemExit('core chart engine not found at ' + core)
+sys.path.insert(0, core)
+import analysis_chart as ac
+if req.get('mode') == 'tick':
+    json.dump(ac.live_tick(req['symbol'], req['reconcile']), sys.stdout)
+elif req.get('mode') == 'search':
+    json.dump(ac.search_catalog(req['query']), sys.stdout)
+else:
+    json.dump(ac.chart_payload(req['symbol'], req['tf'], req['limit']),
+              sys.stdout)
+`;
+
+function runCore<T>(args: Record<string, unknown>, timeout: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      "python3",
+      ["-c", CORE_SCRIPT],
+      {
+        timeout,
+        maxBuffer: 8 * 1024 * 1024,
+        // Packaged core dropped the deployment-path guard
+        // (ADR-0026): catalog cache resolves $TPT_HOME/chart
+        // env-or-generic, so pin the deployment home like the
+        // store child below.
+        env: { ...process.env, TPT_HOME: deploymentHome() },
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          const detail = String(stderr || error.message)
+            .trim()
+            .split("\n")
+            .pop()
+            ?.replace(/^ValueError:\s*/, "");
+          reject(new Error(detail || "Core chart engine failed."));
+          return;
+        }
+        try {
+          resolve(JSON.parse(stdout) as T);
+        } catch {
+          reject(new Error("Core chart engine returned unreadable output."));
+        }
+      },
+    );
+    try {
+      child.stdin?.end(JSON.stringify({ ...args, coreDir: coreDir() }));
+    } catch (e) {
+      child.kill();
+      reject(e instanceof Error ? e : new Error(String(e)));
+    }
+  });
+}
+
+// TPT_HOME cutover (Dec 20 2026, TPT PR #70 / ADR-0025): setup
+// files live under $TPT_HOME/setups, never the legacy repo data/.
+// Resolution mirrors TPT lib/paths.py: env TPT_HOME when set and
+// non-empty (~ expands), else the generic ~/tpt_user_files. It is
+// inlined rather than imported because the privileged host's fs
+// view lagged the cutover (lib/paths.py not importable there,
+// verified Dec 20 2026); journal/setup imports below are the
+// pre-cutover ones. Crons export TPT_HOME; the Space host process
+// may not, so when the env var is unset the deployment home
+// ({{TPT_HOME}}) wins over the generic default.
+const TPT_SCRIPT = `
+import sys, os, json, glob
+req = json.load(sys.stdin)
+tpt = req['tptDir']
+tpt_home = (os.environ.get('TPT_HOME') or '').strip()
+if not tpt_home:
+    deployment_home = req.get('deploymentHome') or ''
+    tpt_home = (deployment_home if deployment_home and
+                os.path.isdir(deployment_home) else '~/tpt_user_files')
+tpt_home = os.path.abspath(os.path.expanduser(tpt_home))
+os.environ['TPT_HOME'] = tpt_home
+setups_root = os.path.join(tpt_home, 'setups')
+if not os.path.isdir(setups_root):
+    raise SystemExit('setup files not found at ' + setups_root +
+                     ' (TPT_HOME=' + tpt_home + ')')
+# Entries: (venue, filename, raw JSON text or None if unreadable).
+entries = []
+for venue in ('bitunix', 'ibkr'):
+    for path in sorted(glob.glob(
+            os.path.join(setups_root, venue, '*.json'))):
+        try:
+            with open(path, encoding='utf-8') as fh:
+                entries.append((venue, os.path.basename(path),
+                                fh.read()))
+        except Exception:
+            entries.append((venue, os.path.basename(path), None))
+sys.path.insert(0, os.path.join(tpt, 'lib'))
+sys.path.insert(0, tpt)
+from journal import lib
+from journal.render import trigger_term
+from setup import parse_max_wait, parse_iso
+
+TERMINAL = {'closed_past_target', 'closed_exit', 'closed_tp',
+            'closed_other', 'closed_manual', 'trigger_failed',
+            'expired', 'discarded'}
+
+def text(v):
+    return v if isinstance(v, str) and v else None
+
+def num(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return float(v)
+
+rows = []
+unreadable = 0
+for venue, name, raw in entries:
+        try:
+            s = json.loads(raw)
+            if not isinstance(s, dict):
+                raise ValueError('not an object')
+        except Exception:
+            unreadable += 1
+            continue
+        status = text(s.get('status')) or 'unknown'
+        if status in TERMINAL:
+            continue
+        symbol = text(s.get('symbol')) or os.path.splitext(name)[0].upper()
+        direction = (text(s.get('direction')) or '').lower()
+        target = num(s.get('target'))
+        stop = s.get('stop')
+        stop_num = num(stop)
+        # Entry reference for the TP percentage: the fill when
+        # live, else the resting/trigger price it was sized at.
+        ref = None
+        for key in ('entry_price', 'line_limit_price', 'limit_price',
+                    'trigger_price'):
+            ref = num(s.get(key))
+            if ref is not None:
+                break
+        tp_pct = None
+        if target is not None and ref:
+            tp_pct = (target - ref) / ref * 100
+            if direction == 'short':
+                tp_pct = -tp_pct
+        entry_price_text = None
+        if status == 'in_trade' and num(s.get('entry_price')) is not None:
+            entry_price_text = 'Entry ' + lib.format_price(s['entry_price'])
+        elif s.get('line_limit') is not None:
+            placed = num(s.get('line_limit_price'))
+            entry_price_text = ('Line limit ' + lib.format_price(placed)
+                                if placed is not None
+                                else 'Line limit not placed yet')
+        size = num(s.get('size'))
+        size_text = None
+        if size is not None:
+            unit = text(s.get('size_unit')) or lib.base_symbol(symbol)
+            size_text = lib.format_price(size) + (' ' + unit if unit else '')
+        lev = num(s.get('leverage'))
+        leverage_text = None
+        if lev is not None:
+            leverage_text = lib.format_price(lev) + 'x'
+            if text(s.get('margin_mode')):
+                leverage_text += ' ' + s['margin_mode']
+        created = text(s.get('created'))
+        expires = None
+        if status in ('watching', 'trigger_retry') and created:
+            try:
+                expires = (parse_iso(created) + parse_max_wait(
+                    s.get('max_wait'), s.get('timeframe'))).isoformat()
+            except Exception:
+                expires = None
+        try:
+            trigger_text = trigger_term(s)
+        except Exception:
+            trigger_text = text(s.get('trigger')) or 'Market entry'
+        try:
+            exit_text = lib.exit_description(s, include_anchors=True) or None
+        except Exception:
+            exit_text = None
+        rows.append({
+            'id': text(s.get('id')) or os.path.splitext(name)[0],
+            'symbol': symbol,
+            'chartSymbol': text(s.get('chart_symbol')),
+            'venue': text(s.get('venue')) or venue,
+            'direction': direction or 'unknown',
+            'status': status,
+            'timeframe': text(s.get('timeframe')),
+            'triggerText': trigger_text,
+            'entryPriceText': entry_price_text,
+            'tpText': lib.format_price(target) if target is not None else None,
+            'tpPct': tp_pct,
+            'slText': (lib.format_price(stop_num) if stop_num is not None
+                       else None),
+            'exitText': exit_text,
+            'sizeText': size_text,
+            'leverageText': leverage_text,
+            'category': text(s.get('category')),
+            'origin': text(s.get('origin')),
+            'createdAt': created,
+            'expiresAt': expires,
+            'note': text(s.get('note')),
+        })
+json.dump({'setups': rows, 'unreadable': unreadable}, sys.stdout)
+`;
+
+function runTpt<T>(timeout: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      "python3",
+      ["-c", TPT_SCRIPT],
+      {
+        timeout,
+        maxBuffer: 4 * 1024 * 1024,
+        env: { ...process.env, TPT_HOME: deploymentHome() },
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          const detail = String(stderr || error.message).trim().split("\n").pop();
+          reject(new Error(`Couldn't read TPT setup files: ${detail}`));
+          return;
+        }
+        try {
+          resolve(JSON.parse(stdout) as T);
+        } catch {
+          reject(new Error("TPT setup reader returned unreadable output."));
+        }
+      },
+    );
+    try {
+      child.stdin?.end(
+        JSON.stringify({
+          tptDir: "{{TPT_DIR}}",
+          deploymentHome: "{{TPT_HOME}}",
+        }),
+      );
+    } catch (e) {
+      child.kill();
+      reject(e instanceof Error ? e : new Error(String(e)));
+    }
+  });
+}
+
+// Deployment home for user files (Tony Dec 20 2026): this
+// deployment's TPT_HOME is {{TPT_HOME}}, beside the
+// repo, never the generic ~/tpt_user_files. The privileged host
+// process does not reliably inherit TPT_HOME (prod invoke resolved
+// chartDir to {{HOME}}/tpt_user_files/chart, Dec 20 2026), and
+// packaged core (PR #71 / ADR-0026) removed the deployment-path
+// guard entirely: a Space wrapper must set TPT_HOME explicitly.
+// So every core child (engine, catalog, setup reader, store) gets
+// TPT_HOME in its env: the host's own TPT_HOME when it exports
+// one, else this deployment's home pinned, never the generic
+// default core would fall back to.
+function deploymentHome(): string {
+  const host = (process.env.TPT_HOME ?? "").trim();
+  return host || "{{TPT_HOME}}";
+}
+
+// Chart store glue: run core chart_store.py (live core preferred,
+// synced fallback copy otherwise, same resolution as the engine)
+// with the op request on stdin. The store answers {ok, result} or
+// {ok: false, error} with a user-readable refusal; no store logic
+// is mirrored here.
+function runChartStore(args: {
+  op: string;
+  args: Record<string, unknown>;
+  seed?: Record<string, unknown>;
+}): Promise<{ result: Record<string, unknown> }> {
+  return new Promise((resolve, reject) => {
+    const script = join(coreDir(), "chart_store.py");
+    if (!existsSync(script)) {
+      reject(
+        new Error(
+          "Core chart store not found (chart_store.py). Run scripts/sync-core.sh.",
+        ),
+      );
+      return;
+    }
+    const child = execFile(
+      "python3",
+      [script],
+      {
+        timeout: 12000,
+        maxBuffer: 8 * 1024 * 1024,
+        env: { ...process.env, TPT_HOME: deploymentHome() },
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          const detail = String(stderr || error.message).trim().split("\n").pop();
+          reject(new Error(`Chart data store failed: ${detail}`));
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout) as {
+            ok: boolean;
+            result?: Record<string, unknown>;
+            error?: string;
+          };
+          if (!parsed.ok) {
+            reject(new Error(parsed.error || "Chart data store refused."));
+            return;
+          }
+          resolve({ result: parsed.result ?? {} });
+        } catch {
+          reject(new Error("Chart data store returned unreadable output."));
+        }
+      },
+    );
+    try {
+      child.stdin?.end(JSON.stringify(args));
+    } catch (e) {
+      child.kill();
+      reject(e instanceof Error ? e : new Error(String(e)));
+    }
+  });
+}
+
+export const privilegedHandlers = definePrivilegedHandlers(privileged, {
+  coreChart(args) {
+    return runCore(args, 30000);
+  },
+  coreLivePrice(args) {
+    return runCore({ ...args, mode: "tick" }, 12000);
+  },
+  coreSearch(args) {
+    return runCore({ ...args, mode: "search" }, 25000);
+  },
+  tptSetups() {
+    return runTpt(12000);
+  },
+  chartStore(args) {
+    return runChartStore(args);
+  },
+});

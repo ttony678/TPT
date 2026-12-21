@@ -1,0 +1,8258 @@
+// Chart Space client: lightweight wrapper over the core chart engine.
+// All calculations and theme come from core itself, consumed live via
+// the privileged host handler (server/src/privileged.ts). The overlay
+// + drawing layer below is the synced rendering snapshot of the JS
+// inside core render() ({{TPT_DIR}}/chart/core/analysis_chart.py v11).
+// Do not fork logic here: land changes in core first, then re-sync
+// rendering. See SYNC.md. Wrapper-only: symbol/timeframe selection,
+// server-persisted drawings, touch placement.
+// PORTED_FROM: render() sha256 d16377f1fba8fbf39eaffa14e8ed0eccfbec621da0ef11f933397265c99016aa
+// (sha256 of the render() source segment in core analysis_chart.py,
+// checked by scripts/sync-core.sh; update only after porting/reviewing
+// the render diff. Dec 18 2026: midpoint dots plain chosen color,
+// white ring removed in core and ported here; defended-open tick
+// lineWidth 2 -> 4 in core and ported here; ticker UI borrowed from
+// TradingView in core and ported here: single ticker in a search bar
+// top left, click opens a centered pane with hard-coded Favorites
+// BTCUSDT/ETHUSDT/LTCUSDT/XRPUSDT/MES1!, no ticker row. Wrapper
+// difference: in the Space a favorite actually loads that symbol
+// (core static HTML only relabels). All Bitunix tickers (Dec 20
+// 2026): core catalog fetch/merge/cache/search/precision landed
+// first; the pane searches core via searchSymbols (Favorites
+// pinned, futures-only badged, honest no-spot-candles error) and
+// every price label uses core precision via fmtPrice, ported
+// from render(). Principle:
+// minimum logic outside core, pass into core wherever possible.
+// Favorites, dataset construction, theme, and the no-candles error
+// all live in core and arrive in the getChart payload; the Space
+// re-declares none of them. What remains here is the render() JS
+// port (embedded in a Python f-string, cannot be consumed as a
+// component) plus wrapper concerns: selection state, persisted
+// drawings, stale cache, touch. Zoom-out sync (Dec 18 2026):
+// visible width caps at 500 bars instead of the data length, and
+// the data-extent boundary clamp is gone, so zooming/panning past
+// the data shows empty space (TradingView-style) instead of bars
+// pushing against the boundary and moving the ctrl+wheel anchor
+// bar. Ctrl+wheel also reads tracked Ctrl key state (S.ctrl),
+// because the panel can drop ctrlKey from the wheel event.
+// Indicator labels sync (Dec 18 2026): normal case no emoji (FVG,
+// Trends), failure cases emoji (FVG 🚫, Trends 💥 broken,
+// Trends 🚫 invalidated), landed in core render() first. Anchor
+// drag lock sync (Dec 18 2026): Tony found moving a trendline
+// anchor fought the chart and shifted the whole page. Core
+// render() landed it first: #chart touch-action:none, anchor
+// mousedown preventDefault + handleScroll/handleScale false for
+// the drag, mouseup restores both. Ported here on pointer
+// events; restore returns to the Space baseline (mouseWheel off,
+// custom wheel handler) instead of core's plain true, and
+// pointercancel restores too so the chart never stays locked.
+// Mobile shell sync (Dec 18 2026, steps 1-2): core render() body.m
+// moves controls to a bottom bar in thumb reach, OHLC becomes an
+// 11px single line on top, indicators hide behind an Indicators
+// button opening a sheet above the bar, tools join the bar as a
+// row, buttons min 40px, ticker 16px/92px so iOS does not zoom,
+// and the initial range is the last 60 bars (to n+2) instead of
+// fitContent. Ported here; wrapper differences: mobile is width
+// only (<=900px, core also requires pointer:coarse) because the
+// Muse panel is narrow on desktop too, and Refresh/as-of/remove-all
+// ride in the bar's horizontal scroll area after Indicators.
+// Mobile fixes sync (Dec 18 2026, Monitor round 1): core landed
+// OHLC box-sizing, sheet safe-area offset, pane search input 16px,
+// bar source span hidden, indicator label rows, ticker 72px +
+// tighter bar buttons, and reload on breakpoint flip. Ported with
+// two argued wrapper differences: rotate flips reactively instead
+// of reloading (symbol/TF/toggles/drawings survive; range resets
+// like initialRange), and the mobile bar uses a TV-style timeframe
+// pill opening a TF row, because ticker+5 TF+tools+Indicators
+// cannot fit a 390px bar and Indicators sat off-screen; the source
+// span hides like core, Refresh becomes an icon, stale shows by
+// the OHLC line, and the trash-count button is desktop-only
+// (mobile: tap a line for trash, remove-all in Indicators sheet). Also: sheet/TF
+// backdrop dismiss, long-press menu, 20px touch hit threshold,
+// pinch clamped to the wheel 10..500 bar bounds, canvas realloc
+// only on size/DPR change, OHLC deduped per candle and returning
+// to the live candle on pointer leave, landscape safe-area sides.)
+// TV gestures sync (Dec 18 2026): Tony wants TradingView behavior:
+// one finger scrolls, long-press (450ms still) gives an inspect
+// cursor following the finger with the chart locked, release
+// returns OHLC to the live candle; pinch zooms clamped 10..500.
+// Tap selects a drawing (trash menu), a moved touch is a scroll
+// never a tap, long-press is never the menu (mobile remove-all
+// moves into the Indicators sheet). Armed tool: touch-drag
+// previews the anchor, release places it; anchor grab 22px, line
+// hit 20px, snap 24px. Core render() landed first with pointer
+// events, DPR canvas, TF-switch bar-count preserve + active TF;
+// ported here (TF active already outlined; DPR already scaled).
+// Sticky cursor sync (Dec 18 2026): long-press places/moves the
+// inspect cursor, release stays anchored to time+price through
+// scroll/pinch/zoom/TF; tap elsewhere glides it there (180ms),
+// tap on it dismisses only, drawing tap still selects, pinch and
+// scroll never dismiss, Escape dismisses, OHLC stays on the
+// sticky candle. Core render() landed first; ported below.
+// Relative-glide-only fix (Dec 18 2026): cursor jumped on release
+// and on continue. Anchor is exact (fractional logical + unsnapped
+// price) so release stays put; with cursor up, touch captures
+// cursor pos + touch start and moves by delta, long-press never
+// re-places/snaps to finger (places only when no cursor).
+// Resume-exact fix (Dec 18 2026): still jumping on continue; the
+// glide origin now resets at the 10px threshold crossing (core
+// first), so the cursor resumes from exactly where it was left
+// instead of teleporting by the threshold distance.
+// Crosshair guard fix (Dec 18 2026): still not working; Claude
+// root cause: the library's subscribeCrosshairMove fires for
+// touch and overwrote the touch-owned cursor with the finger's
+// absolute point during inspect/glide and after release. Core
+// made the handler mouse-only (return while touchActive or
+// <800ms since last touch); ported below.
+// Armed-tool lock sync (Dec 18 2026): core chartBaseline() also
+// gates vertTouchDrag and pinch on !drawMode, so an armed tool
+// owns the touch entirely (no vertical pan or pinch fighting
+// anchor placement). Ported into applyBaseline below. Rotate:
+// core reloads on breakpoint flip with no persisted state; the
+// Space keeps its argued live re-layout, state survives.
+// Static drawings sync (Dec 18 2026): core static HTML now saves
+// drawings per symbol in localStorage (drawings:<symbol>, guarded
+// load, save on drawMids, anchor idx remap by time). Reviewed, no
+// port: the Space already persists drawings server-side per symbol
+// (listDrawings/createDrawing/updateDrawing/deleteDrawing/
+// clearDrawings, anchors time+price remapped by time), which syncs
+// across devices; a second localStorage copy would double-store.
+// Make setup sync (Dec 18 2026): right-click/tap a drawing offers
+// Make setup beside trash (core render() first). Form collects
+// direction, trigger, timeframe, TP, size, category (direction and
+// category never default silently); Copy produces a setup spec with
+// anchor nomenclature (H-/L+) for Trade Assistant confirmation.
+// Nothing is created here or in core.
+// Setup overlay sync (Dec 18 2026): core landed Save setup first
+// (chart-local watching/live setup tied to the drawing, watching
+// glow+badge, live entry ray green/red + fill marker + muted setup
+// line, TP/SL dotted, Positions toggle, P&L/qty hidden by default,
+// exit pick existing/draw/price/none, reanchor updates setup, no
+// auto trade). Ported below; wrapper difference: setups persist
+// server-side per symbol (listSetups/saveSetup) instead of core
+// localStorage, same model.
+// Make setup icon + pane clearance sync (Dec 18 2026, Tony
+// feedback): core landed first, drawing menu Make setup is now a
+// crosshair/target icon beside the trash icon (not text, name in
+// title/aria-label), and the setup pane carries bottom padding so
+// Save/Copy/Cancel scroll clear of the Muse bottom taskbar.
+// Ported below; Space clearance is a pb-safe-offset spacer inside
+// the scrollable pane (core: 82px + safe-area inset padding).
+// Compact setup pane (Dec 20 2026, Tony): caption text dropped
+// behind info icons beside labels (tap = small description
+// pane: line anchors, trigger, expiry, TP/SL, entry, exit);
+// Direction/Trigger, TP/SL, Instrument/Category paired side by
+// side, exit radios two columns, tighter buttons/inputs, so
+// most options fit with minimal scrolling. Dialog is a flex
+// column inside the safe-area-padded overlay: form scrolls in
+// the full remaining height, Save/Cancel/Copy pinned at the
+// true bottom above the taskbar (sticky footer + safe-offset
+// padding left the bottom third blank). Space-first; core
+// sync pending. Info-pane dismissal (Dec 20 2026, Tony): tapping
+// away from an open info pane dismisses it; on desktop the info
+// icon only shows while hovering its label/field (touch: always).
+// Live trade v1 (Dec 20 2026, Tony: start adding logic for a
+// live trade, BTC the example, anchor it on the 30m timeframe
+// as closely to when it was actually made): entry time is the
+// exact fill timestamp (pane datetime field, defaults now,
+// editable for a trade made earlier) instead of the start of
+// whatever candle was open at save; the fill marker/entry ray
+// paint at the fractional bar index (perf.fractionalIdx), so
+// the fill sits inside its bar on every timeframe, closest on
+// 30m. Trigger gains Market (already in position, requires
+// entry price+time; Close/Limit unchanged for watching).
+// importLiveTrade places an existing position chart-locally:
+// entry horizontal ray anchored at the 30m bar containing the
+// fill, exit ray reused when the identical line is already
+// drawn, idempotent per fill, never a venue trade. BTC long
+// placed from TPT btc-long-1d-20261219b (entry 46375.1 at
+// Dec 19 21:53:40 PT, TP 47442.6, $20 x50, exit 1d close
+// under Dec 4->9 downtrend). Space-first; core sync pending.
+// No LIVE LONG/SHORT badge (Dec 20 2026, Tony): the green
+// (long) / red (short) entry ray itself means live; it
+// paints only while the setup is live, so closing the
+// position removes it. Watching/expired badges unchanged;
+// the P&L/qty toggle still shows its numbers alone.
+// Entry label (Dec 20 2026, Tony): just the price on the
+// price axis at the entry level, no "ENTRY" word and no
+// in-chart label beside the fill point (that first placement
+// was wrong: "You didn't put the price in the right place");
+// direction stays on the ray color. It is a library price
+// line (Tony Dec 20 2026: "match the label design on the
+// current price... Reuse library objects when possible",
+// superseding the hand-painted 17px/12px copy, whose shading
+// filled the whole axis width instead of hugging the text
+// like the current-price label): blue background (#2962ff)
+// white text, line itself hidden, the green/red entry ray
+// still paints on the overlay. No anchor/fill dot at all
+// (Tony Dec 20 2026, superseding the solid-dot step): the
+// ray just starts at the exact fill point.
+// Axis labels stack (Dec 20 2026, Tony, TV screenshot): no
+// axis price may overlap another. The library labels (last
+// price, horizontal-ray, entry, and TP/SL price lines) align
+// among themselves; the labels we still paint (cursor/snap,
+// plus off-pane fallbacks for entry, live TP/SL, and the
+// TP/SL pick) collect during paint() and paint at
+// stackAxisLabels centers (axislabels.ts): flush stack in
+// price order, a label only passes another when its price
+// actually crosses, stacking around every library label as a
+// fixed obstacle. Their box copies the library label
+// geometry (text-hugging width, rounded right corners) so
+// shading matches the current price. Obstacles sit at the
+// library's aligned centers, not true price y (Dec 20 2026,
+// Tony: "It's overlapping the entry label" - alignLabels
+// displaces a colliding stack, and painted labels stacking
+// around true-price boxes could cover the displaced entry;
+// planLibraryLabels in axislabels.ts replicates the pass).
+// The library pass never checks the pair straddling the
+// pane center, so a label it leaves overlapping another
+// demotes to the painted stack for that paint (entry
+// protected over TP/SL/pick over ray, last price never),
+// slotting clear instead of covering the entry.
+// Space-first; core sync pending.
+// Horizontal Ray price label (Dec 20 2026, Tony): every
+// horizontal ray shows its price on the axis in its diagram
+// color, as a library price line so the design is the
+// current-price label's own. Diagram color is white:
+// hand-drawn rays stroke white and the axis label is white
+// background black text (selection is a state, not the
+// ray's color). Blue briefly replaced it the same day
+// and Tony reverted it: "I meant the cursor when placing
+// the drawings" - blue is the aim cursor below, not the
+// drawings. Trend rays none. Off-pane rays none. A live
+// entry at the ray's own price keeps only its blue label,
+// no duplicate white label.
+// Space-first; core sync pending.
+// TP/SL price labels (Dec 20 2026, Tony: "Apply to Tp sl
+// lines?"): TP/SL lines get the same library price-line axis
+// label as rays/entry, in the field color (TP green, SL red,
+// black text both - SL briefly copied the bearish current
+// price's white text, then Tony switched it back to black
+// to match TP, keeping the bearish-red background), price
+// only, no "TP"/"SL" word on the axis, the
+// color carries it like entry dropped its word. Watching and
+// live both; the watching in-chart label at the line start is
+// gone, the axis label replaces it (no duplicate, same rule
+// as live). The TP/SL pick cursor label is a price line too
+// while picking; its left label still reads TP/SL + snap
+// letter. Off-pane: live TP/SL and the pick fall back to the
+// painted label clamped to the nearest edge (a position /
+// candidate price stays readable, like entry); watching
+// TP/SL off-pane shows none, like a horizontal ray.
+// Space-first; core sync pending.
+// Center-seeded ray drawing REVERTED (Dec 20 2026, Tony:
+// cursor/scrolling broke; shared gesture state with the
+// TP/SL pick coupled an additive feature into fundamental
+// cursor/zoom/scroll). Ray drawing went back to tap-to-place
+// that night; superseded by the isolated retry below.
+// Center-seeded ray drawing, isolated retry (Dec 20 2026,
+// Tony: "revisit the drawing flow again with the cursor auto
+// placed in center then tap drag to move", "Tap should
+// confirm an anchor"): arm Horizontal/Trend Ray, the aim
+// cursor seeds in the pane center (snapped like a drag),
+// tap+drag past 10px moves it relative from where it stands
+// and release leaves it, a still tap confirms the anchor at
+// the cursor (tap point never applied, hold time irrelevant),
+// trend reseeds center for anchor 2, X pill / tool toggle /
+// Escape cancels, pinch zooms with the cursor kept and its
+// tail never confirms, mouse click confirms / click+drag
+// moves. Exit-ray Draw aims the same way; the context-bar
+// check still confirms the drawn candidate. Isolation is
+// the design: own state machine (drawaim.ts, unit-tested
+// sequences), own cursor + gesture owner (S.drawAim /
+// S.drawG), handlers route first and return like the TP/SL
+// pick, and NOTHING here reads or writes S.sticky, S.pickG,
+// glide, or inspect state, so normal cursor/scroll/pinch
+// cannot be coupled to drawing again (the revert's cause).
+// The old S.mode/S.pending tap-to-place state is gone.
+// Aim cursor color is blue (#2962ff, the app blue; Tony
+// Dec 20 2026: "I meant the cursor when placing the
+// drawings", correcting a brief blue-diagram change):
+// crosshair, preview ray, and the axis price label paint
+// blue while placing; exit-ray Draw keeps pick amber. The
+// anchor itself is just a solid blue dot, no inner color
+// (Tony Dec 20 2026: "Can the anchor just be a blue dot
+// with no inner color. Also after placing it turned green
+// then white. Don't need the green"): the aim cursor,
+// confirmed trend anchor 1, and a selected drawing's
+// anchors all paint as that solid dot, and selection no
+// longer greens the ray - a placed/selected ray stays
+// white, the blue anchor dot(s) are the selection mark.
+// Dot radius halved 6 -> 3 (Tony Dec 20 2026: "make the
+// anchor dot half as big"), all three paints alike.
+// Synced into core render() Dec 20 2026 (labels, center
+// drawing, blue cursor/dot; Tony: "1. Then 3"), PORTED_FROM
+// below is that core render(). ADR setup-visuals.
+// Drawing edit polish (Tony Dec 20 2026, item 3, core +
+// Space): drag the selected white ray by its body
+// (raydrag.ts: horizontal price only, trend translates both
+// anchors shape-kept, OHLC+M snap, Shift/Ctrl free; mouse
+// press selects then drags, touch drags the selected ray and
+// still tap keeps the menu, unselected touch still scrolls),
+// blue anchor dots mark selection, Delete/Backspace deletes
+// (already here, now core too), Ctrl/Cmd+Z undo +
+// Ctrl+Shift+Z/Ctrl+Y redo and undo/redo tool buttons for
+// create/delete/clear/move (undo.ts; delete restores its
+// setup + exit refs, recreated rays remap ids across both
+// stacks, restored setups keep createdAt/expiry).
+// UI polish (Dec 20 2026, Tony: "Ask Claude to do a UI
+// improvement pass. It's time for some polish. I dislike the
+// bottom icons scrolling"): mobile bottom bar never scrolls -
+// fitted flex shares the bar width across ticker (short symbol,
+// USDT suffix dropped, chevron marks it tappable), timeframe
+// pill, H/T/undo/redo, Indicators, Refresh, grouped by hairline
+// dividers on a flat bar surface; active states are a green
+// tint + inset ring instead of chunky boxes with outlines,
+// icons inherit button color. Same language on desktop header
+// (search-style ticker, segmented timeframe, refresh pill),
+// tool rail, TF/Indicators sheets, ticker pane (active favorite
+// green with check), drawing menu, setup dialog border. Core
+// render() mirrors the flat no-scroll bar (timeframe buttons
+// shrink, Indicators becomes the grid icon, short ticker) and
+// the tint active state; synced byte-identical, PORTED_FROM
+// updated. No behavior change: same controls, same order.
+// Ellipsis management pane (Tony Dec 20 2026, read-only v1):
+// ellipsis replaces Refresh in the bar/header (bar stays fitted
+// no-scroll), Refresh moves inside the pane as a tool row. Pane:
+// this ticker's TPT setups, then all active TPT setups grouped
+// by ticker/status, then tools (Refresh, drawings list/clear,
+// debug toggle). Setups read from the TPT files via
+// listTptSetups (truth), never the chart's setup copies; no
+// edit/delete, venue mutation is a separate decision. Space
+// wrapper only: core static HTML has no Refresh slot and cannot
+// read TPT files. Grouping/labels pure in manage.ts.
+// Segmented pickers + instrument sync (Dec 18 2026, Tony voice
+// feedback): core landed first, Make setup dropdowns are now
+// side-by-side one-tap buttons (Long green/Short red, trigger,
+// trigger timeframe 30m-1w, exit wrapping, category; no status
+// picker at all, system derives Watching/Live from the entry
+// price: filled = live/in position, blank = watching; exit-line
+// list stays a picker
+// because it is dynamic). Instrument Spot/Futures buttons are
+// polymorphic: Spot quantity only, Futures margin + leverage;
+// instrument starts unpicked like direction/category, legacy
+// setups are spot. Ported below (SegGroup); wrapper difference:
+// setups persist server-side, instrument/margin/leverage columns
+// added by migration 0004, size nullable.
+// Expiry + trigger names sync (Dec 18 2026, Tony voice): core
+// landed first, trigger options are Close trigger vs Limit, and
+// Make setup gains Expiry quick chips (Default/2 days/1 week/
+// 2 weeks/1 month/2 months) plus a calendar date-time picker.
+// Backend max_wait is a duration from created, so the calendar
+// converts a picked date to a whole-day duration and the spec
+// carries Max wait; Default stores null (timeframe default).
+// Watching badge shows exp date, past expiry reads EXPIRED grey
+// and stays for Tony to extend/delete. Ported below; wrapper
+// difference: max_wait column (migration 0005), created from the
+// setups table created_at instead of core localStorage createdAt.
+// Exit trigger radios sync (Dec 18 2026, Tony): core landed
+// first, the five exit options are a clean vertical radio list
+// instead of wrapping segmented buttons; values and the
+// existing-line/price subfields unchanged. Ported below
+// (RadioGroup).
+// OHLC readout sync (Dec 18 2026, Tony): core landed first, no
+// M midpoint value in the top readout (O/H/L/C + change only);
+// midpoint dots and OHLC/M anchor snap unchanged. Ported in
+// OhlcReadout below.
+// Pick exit ray on chart sync (Dec 18 2026, Tony): core landed
+// first. Existing ray / Draw trend ray / Draw horizontal ray
+// collapse the setup pane to a small horizontal context bar
+// (X cancel; check appears next to it once a ray is tapped or
+// drawn, and confirms either kind). Chart UI limits on purpose:
+// header/tools/bottom bar hide, indicators + setup overlay hide,
+// eligible rays glow amber, setup ray mutes, Draw auto-arms its
+// tool. Pane stays mounted hidden so state + scroll return;
+// cancel restores the prior exit and discards an unconfirmed
+// drawn ray (server row deleted too if its save lands after).
+// Exit dropdown gone, confirmed-ray summary under the radios;
+// exit drawing happens before Save now.
+// Sticky cursor tap fix (Dec 19 2026, Tony): a second tap was
+// gliding the cursor to the tap point; now a still tap (no
+// move) anywhere clears it, and tap+move moves it relative
+// from where it was left, never jumping to the finger
+// between taps. Glide-to-tap removed (supersedes the tap-
+// elsewhere-glides behavior above). Space-first; core
+// render() sync pending.
+// Pane clip + tighter margins + last view (Dec 19 2026, Tony):
+// dots/drawings crossed into the price axis scrolling left
+// because the full-width overlay was unclipped (only FVG was);
+// core drawMids landed first clipping the overlay ctx to the
+// pane (price axis + time-axis footer excluded), axis labels
+// unclip/re-clip, bar label clamps inside pane width, badges
+// clamp to pane height; ported into draw() below. Default
+// vertical margins scaleMargins 5%/5% (library 20%/10%) for
+// taller candles, wicks clear of header/footer, core + Space.
+// Last ticker/timeframe saves server-side (last_view) on every
+// pick and restores on open, no ETH 1d reset; wrapper concern.
+// ADR tpt/chart/docs/adr/pane-clip-margins-last-view.md.
+// TV zoom (Dec 19 2026, Tony: zoom in/out barely moves):
+// library pinch under-tracks fingers (zoomScale 5*delta of
+// distance ratio into spacing/10: halving finger distance
+// zoomed out only ~22%, doubling zoomed in ~65%), so pinch
+// is ours now, 1:1 like TV: visible width scales by
+// startDist/dist, anchored at the finger midpoint (midpoint
+// travel pans 1:1), clamped 10..500, works with sticky up
+// and during TP/SL pick (cursor kept), armed tool still
+// owns the touch. Library pinch off everywhere. Wheel is
+// delta-proportional like TV (100 wheel px = spacing x1.1,
+// per-event cap 100px, deltaMode line x32/page x120)
+// instead of a fixed 10% per event, so trackpad pinch
+// (ctrl+wheel, small deltas) and high-res wheels track
+// finger/wheel travel; a mouse notch is unchanged.
+// Ctrl/Cmd+Up/Down zooms right-anchored (TV keys).
+// Space-first; core sync pending. ADR wheel-navigation.
+// TP/SL pick (Dec 19 2026, Tony; centered-cursor paradigm,
+// supersedes tap-places / still-tap-clears): tapping the pane
+// TP/SL textbox collapses the pane to a context bar (editable
+// price, icon-X clear, magnet snap-override, X restores prior
+// + scroll, check/Enter confirms; nothing trades). TP always
+// green (profit), SL always red (loser), no direction gating.
+// The cursor always exists while picking: it IS the sticky
+// cursor object (S.sticky, borrowed), seeded centered in the
+// pane on collapse with the textbox BLANK (price not chosen,
+// check hidden, typing still possible), or centered-x at the
+// existing TP/SL price with the textbox carrying it. Rendered
+// as the cursor itself: vertical + horizontal in the field
+// color, left label TP/SL + snap letter, right-axis price
+// label in the field color (library price line, Dec 20
+// 2026). A still tap/hold anywhere is a NO-OP (never
+// places, never clears, hold time irrelevant); only tap+move
+// past 10px drags the cursor relative from where it stands
+// (RAW price + fractional logical, data space, re-projected +
+// pointer delta each move, so refetch autoscale / resize
+// cannot jump it; snap OHLC+M follows the cursor x, 24px
+// touch / 14px mouse, Shift/Ctrl/magnet frees it), and only
+// that movement writes the textbox (one mirror/frame).
+// Typing overrides (line follows typed price, blank/invalid
+// leaves the cursor standing); check confirms the TEXTBOX
+// value, so an unmoved centered cursor can never confirm.
+// One gesture owner, S.pickG (idle|pending|drag|pinch, pure
+// transitions in pick.ts, unit-tested sequences): pickDown/
+// pickMove/pickUp run FIRST in the generic pointer handlers
+// and return, so glide/inspect/downRef/stale-heal never run
+// during a pick; capture-phase touch stops before the library
+// (touchend preventDefault, passive:false) so its tracking
+// mode never sees the pick. Release/cancel NEVER applies its
+// coords; the only point filter is finite/non-zero. Pinch
+// zooms via shared beginPinch/pinchMove, cursor kept, pinch
+// runs until the last finger lifts. Mouse same paradigm:
+// hover no-op, click no-op, click+drag relative.
+// ?pickdebug=1 overlays pickG/owner/pointers/last event.
+// Space-first; core has no TP/SL pick yet, port after iPhone
+// pass. ADR setup-visuals + mobile-layout (centered cursor
+// supersedes TP/SL mechanics entries there).
+// Normal cursor hardening (Dec 19 2026, Tony: normal cursor
+// not working well anymore; TP/SL untouched): the sticky
+// glide origin is data space now (RAW price + fractional
+// logical, re-projected + finger delta each move, refetch
+// shifts it with the cursor) instead of pixels captured at
+// touch-down, which jumped on refetch autoscale/resize;
+// draw() derives the cursor from its anchor while inspecting
+// too, so a refetch between moves cannot leave it pixel-
+// frozen over rescaled candles; the stale-touch heal only
+// fires with no gesture owner (pinch tail re-grab and a
+// second finger after a long hold no longer heal into a
+// broken pinch; the 5s age heal is gone) and restores the
+// chart baseline; only the owning pointer finalizes
+// inspect/glide/anchor-drag or kills the long-press timer;
+// long-press places at the finger's current point, owner-
+// checked (cursor.ts, unit-tested sequences); glide/inspect
+// clamp to the pane excluding the time-axis footer too.
+// Space-first; core sync pending. ADR mobile-layout.
+// On-screen debug log (Dec 19 2026, Tony: show what's
+// happening): toggleable panel (Debug pill, top-left of the
+// chart, stays up during TP/SL pick) logging cursor gesture
+// events, state, and coords so a phone video / copied log
+// diagnoses a failure. Buffer always records (capped 400,
+// moves throttled, transitions never throttled), panel only
+// renders it; Copy/Clear/Hide in the panel header, toggle
+// persists in localStorage, ?debug=1 / ?pickdebug=1 start
+// on. Logging only: no gesture behavior changes. Supersedes
+// the one-line ?pickdebug overlay. Space-first; core sync
+// pending. ADR mobile-layout.
+// Debug log everything (Dec 19 2026, Tony: log everything,
+// tap duration, dragging, finger locations): touch/drag/
+// pick/raw-touch/crosshair-ignored/wheel streams log EVERY
+// event (throttle only mouse hover/range/scroll, with the
+// suppressed count reported, never silently sampled); every
+// pointer (chart, context bar, second finger, mouse) is
+// tracked down->up and releases with a gesture-summary line
+// (held ms, tap/hold/drag kind, move count, from/to, travel/
+// path/max excursion); snapshot ptr[] lists every finger's
+// location; lines carry +delta-ms since the previous line;
+// pointer detail adds pressure/contact size/primary/modifiers/
+// capture/coalesced sub-frame points; raw touch lists all
+// touches + changed with radius/force; compat mouse, click,
+// iOS gesture events, keys, focus/visibility/pageshow,
+// baseline lock/unlock, range, and session boot (view/DPR/UA)
+// all log. Cap 400 -> 3000 (~25s at full rate), panel renders
+// the last 100, re-render coalesced per animation frame so
+// logging itself does not jank the gesture it is diagnosing;
+// Copy takes the whole buffer. Logging only, no gesture
+// behavior change. Space-first; core sync pending.
+// ADR mobile-layout.
+// Debug log behind a config flag (Dec 19 2026, Tony: hide
+// these logs behind a config flag): DEBUG_LOG_ENABLED in
+// client/src/config.ts, default false. Off = no Debug pill,
+// no panel, no recording (debugLog/gesture tracking/detail
+// early-return; persisted toggle cannot resurrect it). Flip
+// the flag and rebuild to re-enable, or ?debug=1 /
+// ?pickdebug=1 for one load. Logging only, no gesture
+// behavior change either way. Space-first; core sync
+// pending. ADR mobile-layout.
+// Normal cursor jumps/labels (Dec 19 2026 video: cursor jumps
+// between bars, snap labels overlap OHLC, date labels
+// overlap; TP/SL untouched): root cause is the library:
+// lightweight-charts 4.2 coordinateToLogical returns
+// Math.ceil(floatIndex) and logicalToCoordinate returns 0
+// for non-integers, so the "fractional logical" sticky
+// anchor was always an integer and the derived cursor x
+// hopped bar-center to bar-center, hover/snap/OHLC/date
+// biased to the next bar. Normal cursor now interpolates a
+// true fractional logical from an integer reference bar +
+// spacing (cursor.ts logicalAtX/xAtLogical, exact inverses;
+// hover = nearest bar, changes at bar centers). Date pill
+// floats above the time axis inside the pane instead of
+// half-covering axis tick labels; snap label is an opaque
+// pill above the snap line flipping below it near the top
+// (clear of the OHLC readout), hidden off-pane; axis price
+// labels clamp inside the pane height. Space-first; core
+// sync pending. ADR mobile-layout.
+// Pull-to-refresh disabled completely (Dec 19 2026, Tony; debug
+// log showed iOS taking a vertical cursor glide over as page
+// scroll: pointercancel, then touchmove + window-scroll only,
+// cursor frozen): theme.css locks html/body + both host roots
+// (overflow hidden, height 100%) and sets overscroll-behavior
+// none on every descendant, and a document touchmove guard
+// (pullrefresh.ts, unit-tested) preventDefaults every move no
+// inner scroller can consume, edges included, multi-touch too.
+// Setup pane / debug log / bottom bar still scroll internally;
+// nothing chains out to the page or host refresh. Wrapper
+// concern (host webview), core HTML has no pull-to-refresh.
+// ADR mobile-layout.
+// Perf batches 1-4 (Dec 20 2026, Tony: fix 1-4; history is
+// 180 closed bars + live bar, unchanged). Core landed first:
+// (1) price-axis watch rAF loop while a pointer is down,
+// probing pane-top price, repaint only when it moved (axis
+// drag had no library event, overlays lagged/jumped);
+// (2) drawMids schedules, paintMids paints, one paint/frame;
+// (3) precompute per dataset: midpoint dots O(n) suffix scan
+// (was O(n^2)/paint), epochs + binary-search nearest,
+// spacing once, id maps, dirty-checked save; trendlines
+// pruned ~300ms -> ~25ms, identical output verified.
+// Ported here (draw schedules, paint paints; perf.ts pure
+// helpers + tests; live midpoint dot per paint since it
+// ticks). (4) dataset cache is Space wrapper: server serves
+// period-current contiguous cache unless Refresh forces
+// core, client staleTime to period end. ADR perf-batches.
+// Indicator prefs persist (Dec 20 2026, Tony: defaults liked,
+// but Trends off should stay off on restart): full toggle set
+// saves server-side on every flip (indicator_prefs singleton,
+// like last_view, syncs across devices, no push), restores on
+// open merged over core defaults; chart queries wait for the
+// restore so a turned-off indicator never flashes on. A flip
+// made before the restore lands wins; failed restore falls
+// through on defaults. Dataset cache capped at 50 rows
+// server-side, oldest-fetch eviction. Space-first; core sync
+// pending. ADR indicator-prefs.
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { OneScreen } from "@hatch/space-sdk/client";
+import {
+createChart,
+PriceScaleMode,
+TrackingModeExitMode,
+type IChartApi,
+type IPriceLine,
+type ISeriesApi,
+type Logical,
+type UTCTimestamp,
+} from "lightweight-charts";
+import { api, type ApiResponse } from "./api";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+
+const FIELDS = actionFields<typeof Actions>();
+import {
+  clampToPaneCoords,
+  pickDownTransition,
+  pickMoveTransition,
+  pickUpTransition,
+  snapLevel,
+  type PickG,
+} from "./pick";
+import {
+  dateLabelTop,
+  logicalAtX,
+  longPressCanPlace,
+  nearestBarIdx,
+  relativeGlideChartPoint,
+  shouldHealStaleTouch,
+  snapLabelTop,
+  xAtLogical,
+  type GlideOrigin,
+} from "./cursor";
+import {
+  appendDebugLine,
+  fmtDebugClock,
+  fmtDebugGestureSummary,
+  fmtDebugNum,
+  fmtDebugPointList,
+  fmtDebugXY,
+  moveDebugGesture,
+  resolveDebugLogEnabled,
+  shouldLogThrottled,
+  startDebugGesture,
+  type DebugGesture,
+} from "./debuglog";
+import { planLibraryLabels, stackAxisLabels } from "./axislabels";
+import {
+  anchorsEqual,
+  snapRayPrice,
+  translateRay,
+  type RayAnchors,
+} from "./raydrag";
+import {
+  dropCreateOp,
+  pushOp,
+  remapStackIds,
+  type UndoOp,
+} from "./undo";
+import {
+  aimAnchorOf,
+  aimNextStage,
+  drawDownTransition,
+  drawMoveTransition,
+  drawUpTransition,
+  type AimCursor,
+  type DrawG,
+  type DrawKind,
+} from "./drawaim";
+import { DEBUG_LOG_ENABLED } from "./config";
+import { touchMoveCanScroll, type ScrollBox } from "./pullrefresh";
+import {
+  applyTick,
+  msUntilNextPeriod,
+  needsFullRetry,
+  tickDelayMs,
+} from "./live";
+import { computeMidDots, exactIdx, fractionalIdx, nearestIdx, type MidDot } from "./perf";
+import { DEFAULT_TOGGLES, mergeToggles, type Toggles } from "./prefs";
+import {
+  fmtSetupDate,
+  fmtTpPct,
+  groupSetups,
+  setupsForTicker,
+  statusLabel,
+} from "./manage";
+
+// Debug log master gate (config.ts DEBUG_LOG_ENABLED, or
+// ?debug=1 / ?pickdebug=1 for one load): resolved once at
+// load. False hides the pill/panel and stops all recording.
+const DEBUG_LOG_ACTIVE = resolveDebugLogEnabled(
+  DEBUG_LOG_ENABLED,
+  typeof window === "undefined" ? "" : window.location.search,
+);
+
+type ChartPayload = ApiResponse<typeof api, "getChart">;
+type Dataset = ChartPayload["dataset"];
+type Candle = Dataset["data"][number];
+type Theme = ChartPayload["theme"];
+type Timeframe = ChartPayload["tf"];
+type ServerDrawing = ApiResponse<typeof api, "listDrawings">["drawings"][number];
+type Setup = ApiResponse<typeof api, "listSetups">["setups"][number];
+type TptSetup = ApiResponse<typeof api, "listTptSetups">["setups"][number];
+
+interface Anchor {
+  idx: number;
+  price: number;
+  time: number;
+}
+interface LocalDrawing {
+  id: number; // negative = unsaved temp
+  type: "h" | "t";
+  a: Anchor;
+  b?: Anchor;
+}
+// Toggles + core defaults + saved-prefs merge live in prefs.ts
+// (persisted server-side, restored on open).
+const TIMEFRAMES: Timeframe[] = ["30m", "1h", "4h", "1d", "1w"];
+// Favorites are core's list (analysis_chart.FAVORITES), delivered in
+// every getChart payload. No copy lives in the Space.
+
+// Pre-fetch fallback = core theme.json values; replaced by the served
+// theme (verbatim core copy) in the first getChart payload.
+const FALLBACK_THEME: Theme = {
+  background: { hex: "#05070a", opacity: 1 },
+  text: { hex: "#d1d4dc", opacity: 1 },
+  grid: { hex: "#1e222d", opacity: 1 },
+  border: { hex: "#2a2e39", opacity: 1 },
+  candle_bull: { hex: "#26a69a", opacity: 1 },
+  candle_bear: { hex: "#ef5350", opacity: 1 },
+  fvg_bull_live: { hex: "#089981", opacity: 0.45 },
+  fvg_bear_live: { hex: "#f23645", opacity: 0.45 },
+  fvg_bull_mitigated: { hex: "#a5d6a7", opacity: 0.15 },
+  fvg_bear_mitigated: { hex: "#f23645", opacity: 0.1 },
+  midpoint_bull: { hex: "#00e676", opacity: 1 },
+  midpoint_bear: { hex: "#FF8A65", opacity: 1 },
+  open_bull: { hex: "#00e676", opacity: 1 },
+  open_bear: { hex: "#FF8A65", opacity: 1 },
+  line_broken_bull: { hex: "#00e676", opacity: 0.5 },
+  line_broken_bear: { hex: "#ff5252", opacity: 0.5 },
+};
+
+function hex(theme: Theme, name: string): string {
+  return theme[name]?.hex ?? FALLBACK_THEME[name]?.hex ?? "#ffffff";
+}
+
+// Price precision (core catalog quotePrecision, spot wins;
+// Dec 20 2026 all-tickers): every price label goes through
+// fmtPrice so tiny prices (PEPE ~0.000004) never read 0.00.
+// Mirrors core render() fmtPrice/PRECISION.
+function fmtPrice(price: number, precision: number): string {
+  return price.toFixed(precision);
+}
+function rgba(theme: Theme, name: string): string {
+  const c = theme[name] ?? FALLBACK_THEME[name];
+  if (!c) return "#ffffff";
+  const h = c.hex.replace(/^#/, "");
+  const r = parseInt(h.slice(0, 2), 16);
+  const g = parseInt(h.slice(2, 4), 16);
+  const b = parseInt(h.slice(4, 6), 16);
+  return `rgba(${r},${g},${b},${c.opacity})`;
+}
+function candleEpoch(c: Candle): number {
+  return typeof c.time === "number" ? c.time : Date.parse(c.time) / 1000;
+}
+// Date formatters are expensive to construct; barLabel runs
+// per paint while the cursor is up (batch 3).
+const barFormatters: Record<string, Intl.DateTimeFormat> = {};
+
+// Make setup helpers, ported from core render() (anchorKind /
+// anchorLabel / fmtAnchor / buildSetupSpec).
+function anchorKind(data: Candle[], an: Anchor): string {
+  let best: Candle | null = null;
+  let bd = 1e18;
+  for (const r of data) {
+    const dd = Math.abs(candleEpoch(r) - an.time);
+    if (dd < bd) {
+      bd = dd;
+      best = r;
+    }
+  }
+  if (!best) return "?";
+  const levels: [string, number][] = [
+    ["H", best.high],
+    ["L", best.low],
+    ["O", best.open],
+    ["C", best.close],
+    ["M", (best.open + best.close) / 2],
+  ];
+  for (const [lab, pr] of levels) if (Math.abs(pr - an.price) < 1e-9) return lab;
+  return "?";
+}
+function anchorLabel(data: Candle[], d: LocalDrawing): string {
+  if (d.type === "h" || !d.b) return `${anchorKind(data, d.a)} level`;
+  const ka = anchorKind(data, d.a);
+  const kb = anchorKind(data, d.b);
+  const sign = d.b.price > d.a.price ? "+" : d.b.price < d.a.price ? "-" : "";
+  return `${ka === kb ? ka : `${ka}/${kb}`}${sign}`;
+}
+function fmtAnchor(an: Anchor, lineTf: Timeframe): string {
+  const d = new Date(an.time * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const date = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+  const time = `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+  return `${lineTf === "1d" || lineTf === "1w" ? date : `${date} ${time} UTC`} @ ${Number(an.price.toPrecision(8))}`;
+}
+
+// Expiry helpers, ported from core render() (maxWaitDays /
+// fmtMaxWait / expiryMs / fmtExpiry). Space createdAt is epoch
+// seconds from the setups table; core localStorage uses ms.
+function maxWaitDays(mw: string | null, tf: Timeframe): number {
+  if (mw) {
+    const m = /^(\d+)\s*(day|week|month)/.exec(mw);
+    if (m) return Number(m[1]) * (m[2] === "day" ? 1 : m[2] === "week" ? 7 : 30);
+  }
+  return tf === "1w" ? 60 : tf === "1d" ? 14 : 2;
+}
+function fmtMaxWait(days: number): string {
+  if (days % 30 === 0) return `${days / 30}${days === 30 ? " month" : " months"}`;
+  if (days % 7 === 0) return `${days / 7}${days === 7 ? " week" : " weeks"}`;
+  return `${days}${days === 1 ? " day" : " days"}`;
+}
+// Hour/minute precision (core fmtMaxWaitMs): a calendar pick
+// keeps its exact time, so max_wait can be composite
+// ("4 days 17 hours 5 minutes"); chips stay whole units.
+function maxWaitMs(mw: string | null, tf: Timeframe): number {
+  if (mw) {
+    let ms = 0;
+    let hit = false;
+    for (const m of mw.matchAll(/(\d+)\s*(month|week|day|hour|minute)/g)) {
+      hit = true;
+      ms +=
+        Number(m[1]) *
+        ({ month: 2592000000, week: 604800000, day: 86400000, hour: 3600000, minute: 60000 }[
+          m[2] as string
+        ] ?? 0);
+    }
+    if (hit) return ms;
+  }
+  return maxWaitDays(mw, tf) * 86400000;
+}
+function fmtMaxWaitMs(ms: number): string {
+  const mins = Math.max(1, Math.round(ms / 60000));
+  if (mins % 1440 === 0) return fmtMaxWait(mins / 1440);
+  const d = Math.floor(mins / 1440);
+  const h = Math.floor((mins % 1440) / 60);
+  const mi = mins % 60;
+  const parts: string[] = [];
+  if (d) parts.push(`${d}${d === 1 ? " day" : " days"}`);
+  if (h) parts.push(`${h}${h === 1 ? " hour" : " hours"}`);
+  if (mi) parts.push(`${mi}${mi === 1 ? " minute" : " minutes"}`);
+  return parts.join(" ");
+}
+function expiryMs(createdAtSec: number, mw: string | null, tf: Timeframe): number {
+  return createdAtSec * 1000 + maxWaitMs(mw, tf);
+}
+function fmtExpiry(ms: number): string {
+  return (
+    new Date(ms).toLocaleString("en-US", {
+      timeZone: "America/Los_Angeles",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    }) + " PT"
+  );
+}
+function fmtExpiryShort(ms: number): string {
+  return new Date(ms).toLocaleDateString("en-US", {
+    timeZone: "America/Los_Angeles",
+    month: "short",
+    day: "numeric",
+  });
+}
+function toLocalInput(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+interface Store {
+  chart: IChartApi | null;
+  series: ISeriesApi<"Candlestick"> | null;
+  // Library price lines carrying the horizontal-ray (white),
+  // live-entry (blue), and TP/SL (green/red) axis labels,
+  // keyed ray:<drawingId> / entry:<setupId> / tp:<setupId> /
+  // sl:<setupId> / pick:<field>, synced to the desired set
+  // each paint (create/remove/applyOptions only on change,
+  // so the 1s
+  // tick and gestures never spam the library). The applied
+  // price/colors ride along for the change check.
+  priceLines: Map<
+    string,
+    { line: IPriceLine; price: number; bg: string; fg: string }
+  >;
+  data: Candle[];
+  dataset: Dataset | null;
+  theme: Theme;
+  // Core catalog price precision for the loaded symbol.
+  precision: number;
+  toggles: Toggles;
+  drawings: LocalDrawing[];
+  setups: Setup[];
+  // Pick exit ray on chart (core exitPick): kind + candidate ray
+  // id (negative while a drawn ray still saves) + setup ray id.
+  exitPick: { kind: string; candidateId: number | null; setupId: number } | null;
+  // TP/SL pick on chart: field (line color by field: TP green
+  // profit, SL red loser) + setup ray id only. No separate
+  // candidate object (Tony Dec 19 2026): the cursor IS the
+  // sticky cursor object below, borrowed for the pick and
+  // always up while picking (centered blank, or seeded at the
+  // existing price), so there is no parallel copy to diverge.
+  // Cursor price = sticky.snapPrice ?? sticky.price, snap
+  // label = sticky.snapLabel, anchor = sticky.logical.
+  pricePick: { field: "tp" | "sl"; setupId: number } | null;
+  // Pick gesture owner (pick.ts): the single state machine
+  // pickDown/pickMove/pickUp drive; generic handlers return
+  // before touching shared glide/inspect state while picking.
+  pickG: PickG;
+  shift: boolean;
+  // Mobile snap override (magnet toggle): snap off = free
+  // price, the touch equivalent of holding Shift.
+  snapOverride: boolean;
+  lastClient: { x: number; y: number } | null;
+  pickHoverId: number | null;
+  selectedId: number | null;
+  // Center-seeded drawing aim (drawaim.ts): kind + stage +
+  // its OWN cursor (never S.sticky) + trend anchor 1 while
+  // aiming anchor 2. Null = not drawing. React mode/pending
+  // state mirrors kind/stage for the tool buttons and hint;
+  // this object is the only drawing state handlers read.
+  drawAim: {
+    kind: DrawKind;
+    stage: 1 | 2;
+    cursor: AimCursor | null;
+    first: Anchor | null;
+  } | null;
+  // Aim gesture owner (drawaim.ts transitions), separate
+  // from S.pickG: drawing and TP/SL pick never share an
+  // owner flag, so neither can strand the other's gesture.
+  drawG: DrawG;
+  drag: { id: number; key: "a" | "b" } | null;
+  // Anchor-drag origin anchors, for the undo move op.
+  dragBefore: { id: number; pointerId: number; before: RayAnchors } | null;
+  // Ray-body drag (raydrag.ts): selected ray grabbed by its
+  // body, relative from the drag-start anchors.
+  rayDrag: {
+    id: number;
+    pointerId: number;
+    x0: number;
+    y0: number;
+    at: number;
+    touch: boolean;
+    moved: boolean;
+    before: RayAnchors;
+  } | null;
+  hoverIdx: number | null;
+  snapPrice: number | null;
+  snapLabel: string;
+  cursorX: number | null;
+  cursorY: number | null;
+  ctrl: boolean;
+  inspecting: boolean;
+  sticky: {
+    idx: number;
+    logical: number;
+    time: number;
+    price: number;
+    snapLabel: string;
+    snapPrice: number | null;
+  } | null;
+  mouseCursor: boolean;
+  glideDrag: boolean;
+  // Data-space glide origin (cursor.ts): pointer crossing
+  // point + RAW cursor price/logical, re-projected each move.
+  glideFrom: GlideOrigin | null;
+  touchActive: boolean;
+  // State-based crosshair guard: set by any touch, cleared by
+  // the next mouse/pen pointer. While set, library crosshair
+  // events are touch replays (incl. refetch replays long after
+  // release), never a mouse hover. Replaces the 800ms window.
+  touchCrosshairGuard: boolean;
+  pinching: boolean;
+  lastClick: number;
+  lastPlaceKey: string;
+  axisW: number;
+  fitKey: string;
+  raf: number;
+  // Perf batch 3 precompute, rebuilt per dataset: midpoint
+  // defended dots (closed bars), bar epochs for binary-search
+  // nearest, FVG/trend anchor indexes parallel to the dataset
+  // arrays (-1 = anchor outside the loaded window).
+  midDots: MidDot[];
+  dataEpochs: number[];
+  fvgIdx: { start: number; end: number }[];
+  trendIdx: { x1: number; x2: number }[];
+}
+
+export function App() {
+  const queryClient = useQueryClient();
+  const [symbol, setSymbol] = useState("ETHUSDT");
+  const [paneOpen, setPaneOpen] = useState(false);
+  const [favorites, setFavorites] = useState<string[]>([]);
+  const [favFilter, setFavFilter] = useState("");
+  // All Bitunix tickers (Dec 20 2026): the pane searches the
+  // core catalog (searchSymbols -> core search_catalog, ranking
+  // and precision core-owned); typing debounces 150ms so a
+  // keystroke burst is one core call, Favorites pinned on empty.
+  const [tickerQuery, setTickerQuery] = useState("");
+  useEffect(() => {
+    const id = window.setTimeout(() => setTickerQuery(favFilter.trim()), 150);
+    return () => window.clearTimeout(id);
+  }, [favFilter]);
+  const tickerInputRef = useRef<HTMLInputElement | null>(null);
+  const [tf, setTf] = useState<Timeframe>("1d");
+  // Last ticker/timeframe (Tony Dec 19 2026): restored from the
+  // server on open instead of resetting to ETH 1d; chart queries
+  // wait for it so the saved view loads first, no ETH flash.
+  // A pick made before the restore lands wins (viewTouched).
+  const [viewReady, setViewReady] = useState(false);
+  const viewTouchedRef = useRef(false);
+  const [toggles, setToggles] = useState<Toggles>(DEFAULT_TOGGLES);
+  // Indicator prefs (Tony Dec 20 2026): restored from the
+  // server on open like lastView; chart queries wait for it
+  // so a turned-off indicator never flashes on. A flip made
+  // before the restore lands wins (togglesTouchedRef).
+  const [prefsReady, setPrefsReady] = useState(false);
+  const togglesTouchedRef = useRef(false);
+  const prefsAppliedRef = useRef(false);
+  const [mode, setModeState] = useState<"h" | "t" | null>(null);
+  const [pending, setPending] = useState(false);
+  const [ohlc, setOhlc] = useState<Candle | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; hitId: number | null } | null>(null);
+  // Make setup form (core setupPane): snapshot of the drawing plus
+  // the line timeframe it was opened on; fields never pre-pick
+  // direction or category.
+  const [setupFor, setSetupFor] = useState<{ drawing: LocalDrawing; lineTf: Timeframe } | null>(null);
+  const [suDirection, setSuDirection] = useState("");
+  const [suTrigger, setSuTrigger] = useState("");
+  const [suTf, setSuTf] = useState<Timeframe>("1d");
+  const [suTp, setSuTp] = useState("");
+  const [suSize, setSuSize] = useState("");
+  const [suInstrument, setSuInstrument] = useState("");
+  const [suMargin, setSuMargin] = useState("");
+  const [suLeverage, setSuLeverage] = useState("");
+  const [suCategory, setSuCategory] = useState("");
+  const [suSl, setSuSl] = useState("");
+  const [suEntry, setSuEntry] = useState("");
+  // Exact fill time (live trade v1): datetime-local value,
+  // defaults to now on open, editable for a trade made
+  // earlier; saved as epoch seconds, never a candle start.
+  const [suEntryTime, setSuEntryTime] = useState("");
+  const [suExit, setSuExit] = useState("none");
+  const [suExitLine, setSuExitLine] = useState("");
+  const [suExitPrice, setSuExitPrice] = useState("");
+  const [suMaxWait, setSuMaxWait] = useState("");
+  const [suExpiry, setSuExpiry] = useState("");
+  const [setupCreatedBase, setSetupCreatedBase] = useState(0);
+  const [suError, setSuError] = useState("");
+  // Pick exit ray on chart (core startExitPick): pane collapses
+  // to a context bar, prior exit snapshot restores on X cancel.
+  const [exitPick, setExitPick] = useState<{
+    kind: "existing" | "draw_t" | "draw_h";
+    candidateId: number | null;
+    priorExit: string;
+    priorLine: string;
+    setupId: number;
+  } | null>(null);
+  const exitPickRef = useRef(exitPick);
+  exitPickRef.current = exitPick;
+  // TP/SL pick on chart: same collapse, cursor price instead
+  // of a ray; prior typed value restores on X cancel.
+  // Textbox is the chosen value: blank while the centered
+  // cursor is unmoved (check hidden), written only by drag
+  // movement (scheduleMirror, once per frame) or typing. The
+  // cursor lives in S.sticky alone; no label copy here.
+  const [pricePick, setPricePick] = useState<{
+    field: "tp" | "sl";
+    text: string;
+    snapOff: boolean;
+    prior: string;
+    setupId: number;
+  } | null>(null);
+  // On-screen debug log (Tony Dec 19 2026): toggleable panel
+  // over the chart logging cursor gestures / events / state /
+  // coords, readable in a screen recording, with Copy/Clear.
+  // The buffer records even while hidden (capped 3000, touch/
+  // drag streams unthrottled) so turning it on after a glitch
+  // still shows what just happened; panel renders the buffer.
+  // ?debug=1 (or the old ?pickdebug=1) starts on; the toggle
+  // persists in localStorage. Logging only, never behavior.
+  // Behind DEBUG_LOG_ENABLED (config.ts): flag off and no
+  // ?debug=1 means no pill/panel/recording at all.
+  const [debugOn, setDebugOn] = useState(() => {
+    if (!DEBUG_LOG_ACTIVE || typeof window === "undefined") return false;
+    const q = new URLSearchParams(window.location.search);
+    if (q.get("debug") === "1" || q.get("pickdebug") === "1") return true;
+    try {
+      return window.localStorage.getItem("chart-debug-log") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const debugOnRef = useRef(debugOn);
+  debugOnRef.current = debugOn;
+  const [debugLines, setDebugLines] = useState<string[]>([]);
+  const [debugCount, setDebugCount] = useState(0);
+  const [debugCopyStatus, setDebugCopyStatus] = useState("");
+  const debugBufferRef = useRef<string[]>([]);
+  const debugSeqRef = useRef(0);
+  const debugThrottleRef = useRef<Map<string, number>>(new Map());
+  const debugSuppressedRef = useRef<Map<string, number>>(new Map());
+  const debugLastLineAtRef = useRef(0);
+  const debugRenderRafRef = useRef(0);
+  // Every pointer down->up, for the release summary (held ms,
+  // kind, travel/path): chart, context bar, second finger,
+  // mouse alike, including taps the app itself ignores.
+  const debugGesturesRef = useRef<Map<number, DebugGesture>>(new Map());
+  const debugPanelRef = useRef<HTMLDivElement | null>(null);
+  const mirrorRafRef = useRef(0);
+  const pricePickRef = useRef(pricePick);
+  pricePickRef.current = pricePick;
+  // Drawn candidate cancelled before its save returned: delete
+  // the server row when the create lands so it cannot reappear.
+  const cancelledTempRef = useRef<Set<number>>(new Set());
+  const [suSpec, setSuSpec] = useState("");
+  const [suDone, setSuDone] = useState("");
+  const [drawingCount, setDrawingCount] = useState(0);
+  // Drawing undo/redo (undo.ts): op stacks per symbol, counts
+  // mirror for the tool buttons. Busy guards async recreates.
+  const undoStackRef = useRef<UndoOp<LocalDrawing, Setup>[]>([]);
+  const redoStackRef = useRef<UndoOp<LocalDrawing, Setup>[]>([]);
+  const undoBusyRef = useRef(false);
+  const [undoCount, setUndoCount] = useState(0);
+  const [redoCount, setRedoCount] = useState(0);
+  const setupForRef = useRef(setupFor);
+  setupForRef.current = setupFor;
+  const [notice, setNotice] = useState("");
+  // Mobile shell (core body.m): bottom bar, 11px OHLC, indicators
+  // sheet, last-60-bars initial range. Width only in the Space;
+  // core also requires pointer:coarse (see header note).
+  const [isMobile, setIsMobile] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      window.matchMedia("(max-width: 900px)").matches,
+  );
+  const isMobileRef = useRef(isMobile);
+  const [indsOpen, setIndsOpen] = useState(false);
+  const [manageOpen, setManageOpen] = useState(false);
+  // Explicit migration trigger error (Dec 20 2026): the automatic
+  // post-submit export left $TPT_HOME/chart empty with no visible
+  // failure, so the Manage pane Chart data card carries a Migrate
+  // button whose result/error shows inline instead of silently
+  // falling back to the Space DB.
+  const [migrateError, setMigrateError] = useState("");
+  // Host/VM mirror sync (Dec 20 2026): host fs is not the VM fs,
+  // so the Chart data card states provenance plainly and carries
+  // a Sync button that asks the agent to export + hash-verify
+  // the mirror in {{TPT_HOME}}/chart. Result text
+  // shows inline; conflicts surface via the agent, never a
+  // silent overwrite either way.
+  const [mirrorSyncMsg, setMirrorSyncMsg] = useState("");
+  // TPT setups bridge (Dec 20 2026): host cannot see
+  // $TPT_HOME/setups, so the pane list is mirrored setup files
+  // labeled with import time; Sync asks the agent to re-mirror.
+  const [setupsSyncMsg, setSetupsSyncMsg] = useState("");
+  const [tfMenuOpen, setTfMenuOpen] = useState(false);
+  // 1s live tick pauses while hidden/backgrounded (Tony Dec 20
+  // 2026): visibilitychange covers tab switch and app
+  // background; pagehide/pageshow cover iOS bfcache-style
+  // suspends where visibility may not flip first.
+  const [pageVisible, setPageVisible] = useState(
+    () =>
+      typeof document === "undefined" ||
+      document.visibilityState === "visible",
+  );
+  useEffect(() => {
+    const sync = () => setPageVisible(document.visibilityState === "visible");
+    const hide = () => setPageVisible(false);
+    document.addEventListener("visibilitychange", sync);
+    window.addEventListener("pagehide", hide);
+    window.addEventListener("pageshow", sync);
+    sync();
+    return () => {
+      document.removeEventListener("visibilitychange", sync);
+      window.removeEventListener("pagehide", hide);
+      window.removeEventListener("pageshow", sync);
+    };
+  }, []);
+  const ohlcTimeRef = useRef<string | number | null>(null);
+  const lpTimerRef = useRef<number | null>(null);
+  const lpArmedAtRef = useRef(0);
+  // Touch pointers with positions: the pinch zoom below reads
+  // both fingers (library pinch under-tracks, see header).
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  // Owning pointer of the current generic gesture (declared
+  // here so the debug snapshot below can read it).
+  const downRef = useRef<{
+    x: number;
+    y: number;
+    // Current owner point: long-press places here, not at the
+    // touch-down point the finger may have drifted from.
+    cx: number;
+    cy: number;
+    at: number;
+    id: number;
+    moved: boolean;
+  } | null>(null);
+  const pinchRef = useRef<{
+    ids: [number, number];
+    dist: number;
+    midX: number;
+    from: number;
+    width: number;
+    anchor: number;
+    frac: number;
+  } | null>(null);
+  const lastTouchAtRef = useRef(0);
+  const prevKeyRef = useRef<{ symbol: string; tf: string } | null>(null);
+  function showOhlc(r: Candle | null) {
+    // Dedupe: pointermove/crosshair fire per pixel; re-rendering the
+    // readout only when the hovered candle changes keeps redraw lean.
+    if (r && ohlcTimeRef.current === r.time) return;
+    ohlcTimeRef.current = r ? r.time : null;
+    setOhlc(r);
+  }
+
+  const chartElRef = useRef<HTMLDivElement | null>(null);
+  const fvgCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayRef = useRef<HTMLCanvasElement | null>(null);
+  const chartWrapRef = useRef<HTMLDivElement | null>(null);
+  const storeRef = useRef<Store>({
+    chart: null,
+    series: null,
+    priceLines: new Map(),
+    data: [],
+    dataset: null,
+    theme: FALLBACK_THEME,
+    precision: 2,
+    toggles: DEFAULT_TOGGLES,
+    drawings: [],
+    setups: [],
+    exitPick: null,
+    pricePick: null,
+    pickG: { k: "idle" },
+    shift: false,
+    snapOverride: false,
+    lastClient: null,
+    pickHoverId: null,
+    selectedId: null,
+    drawAim: null,
+    drawG: { k: "idle" },
+    drag: null,
+    dragBefore: null,
+    rayDrag: null,
+    hoverIdx: null,
+    snapPrice: null,
+    snapLabel: "",
+    cursorX: null,
+    cursorY: null,
+    ctrl: false,
+    inspecting: false,
+    sticky: null,
+    mouseCursor: false,
+    glideDrag: false,
+    glideFrom: null,
+    touchActive: false,
+    touchCrosshairGuard: false,
+    pinching: false,
+    lastClick: 0,
+    lastPlaceKey: "",
+    axisW: 65,
+    fitKey: "",
+    raf: 0,
+    midDots: [],
+    dataEpochs: [],
+    fvgIdx: [],
+    trendIdx: [],
+  });
+  const S = storeRef.current;
+
+  // ---- on-screen debug log (Tony Dec 19 2026) ----
+  // One line per event: wall clock + seq, event, detail, then
+  // a compact state snapshot (gesture owners, cursor, sticky
+  // anchor, visible range) so a video frame or copied log
+  // shows exactly which state ate/moved the cursor. Buffer
+  // always records (cap in debuglog.ts); the panel re-renders
+  // only while visible. Never throws into a gesture handler.
+  function debugSnapshot(): string {
+    try {
+      const g = S.pickG;
+      const down = downRef.current;
+      const sticky = S.sticky;
+      let range = "-";
+      try {
+        const r = S.chart?.timeScale().getVisibleLogicalRange();
+        if (r)
+          range = `${fmtDebugNum(r.from, 1)}..${fmtDebugNum(r.to, 1)}`;
+      } catch {
+        range = "-";
+      }
+      const ptr = fmtDebugPointList(
+        [...pointersRef.current.entries()].map(([id, pt]) => ({
+          id,
+          x: pt.x,
+          y: pt.y,
+        })),
+      );
+      return [
+        `st[aim=${S.drawAim ? `${S.drawAim.kind}${S.drawAim.stage}` : "-"} dg=${S.drawG.k}${"id" in S.drawG ? `:${S.drawG.id}` : ""} pick=${S.pricePick ? S.pricePick.field : "-"} g=${g.k}${"id" in g ? `:${g.id}` : ""} insp=${S.inspecting ? 1 : 0} glide=${S.glideDrag ? 1 : 0}${S.glideFrom ? `@${fmtDebugXY(S.glideFrom.x, S.glideFrom.y)}/${fmtDebugNum(S.glideFrom.startPrice)}/${fmtDebugNum(S.glideFrom.startLogical, 2)}` : ""} pinch=${S.pinching ? 1 : 0} drag=${S.drag ? `${S.drag.id}${S.drag.key}` : "-"} sel=${S.selectedId ?? "-"} exit=${S.exitPick ? `${S.exitPick.kind}:${S.exitPick.candidateId ?? "-"}` : "-"} touch=${S.touchActive ? 1 : 0} guard=${S.touchCrosshairGuard ? 1 : 0}${S.pricePick ? ` snapOff=${S.snapOverride ? 1 : 0}` : ""}]`,
+        `cur[${fmtDebugXY(S.cursorX, S.cursorY)} snap=${S.snapPrice !== null ? `${S.snapLabel}${fmtDebugNum(S.snapPrice)}` : "-"} hover=${S.hoverIdx ?? "-"}]`,
+        sticky
+          ? `stk[idx=${sticky.idx} log=${fmtDebugNum(sticky.logical, 2)} px=${fmtDebugNum(sticky.price)} snap=${sticky.snapPrice !== null ? `${sticky.snapLabel}${fmtDebugNum(sticky.snapPrice)}` : "-"}]`
+          : "stk[-]",
+        `ptr[${ptr}]`,
+        down
+          ? `dn[id=${down.id} moved=${down.moved ? 1 : 0} held=${Date.now() - down.at}ms]`
+          : "dn[-]",
+        `rng[${range}]`,
+      ].join(" ");
+    } catch {
+      return "st[?]";
+    }
+  }
+  // Panel re-render coalesced per animation frame: at full
+  // rate a drag produces 100+ lines/s, and re-rendering 100
+  // lines per event would jank the very gesture being
+  // diagnosed. The buffer (and Copy) always has every line;
+  // the panel shows the last 100, at most one frame behind.
+  function flushDebugPanel() {
+    if (!debugOnRef.current) return;
+    setDebugLines(debugBufferRef.current.slice(-100));
+    setDebugCount(debugBufferRef.current.length);
+  }
+  function scheduleDebugPanel() {
+    if (!debugOnRef.current || debugRenderRafRef.current) return;
+    debugRenderRafRef.current = requestAnimationFrame(() => {
+      debugRenderRafRef.current = 0;
+      flushDebugPanel();
+    });
+  }
+  function debugLog(event: string, detail = "") {
+    if (!DEBUG_LOG_ACTIVE) return;
+    try {
+      debugSeqRef.current += 1;
+      const now = Date.now();
+      const delta =
+        debugLastLineAtRef.current > 0
+          ? ` +${now - debugLastLineAtRef.current}ms`
+          : "";
+      debugLastLineAtRef.current = now;
+      const line = `${fmtDebugClock(new Date(now))}${delta} #${debugSeqRef.current} ${event}${detail ? ` ${detail}` : ""} ${debugSnapshot()}`;
+      debugBufferRef.current = appendDebugLine(debugBufferRef.current, line);
+      scheduleDebugPanel();
+    } catch {
+      /* logging must never break a gesture */
+    }
+  }
+  // Throttled variant for mouse-hover-class streams only
+  // (hover moves, normal crosshair, visible range, window
+  // scroll): at most one line per interval per key, and the
+  // next line reports how many were suppressed, so nothing is
+  // silently sampled out. Touch/drag/pick/raw-touch streams
+  // never come through here; they log every event.
+  function debugLogThrottled(key: string, event: string, detail = "", ms = 120) {
+    if (!DEBUG_LOG_ACTIVE) return false;
+    const now = Date.now();
+    if (!shouldLogThrottled(debugThrottleRef.current.get(key), now, ms)) {
+      debugSuppressedRef.current.set(
+        key,
+        (debugSuppressedRef.current.get(key) ?? 0) + 1,
+      );
+      return false;
+    }
+    debugThrottleRef.current.set(key, now);
+    const suppressed = debugSuppressedRef.current.get(key) ?? 0;
+    debugSuppressedRef.current.set(key, 0);
+    debugLog(event, suppressed > 0 ? `${detail} supp=${suppressed}` : detail);
+    return true;
+  }
+  function debugEventDetail(e: PointerEvent): string {
+    // Callers build this detail before debugLog runs, so gate
+    // here too: flag off must not pay the layout read per event.
+    if (!DEBUG_LOG_ACTIVE) return "";
+    const rect = chartElRef.current?.getBoundingClientRect();
+    const rel = rect
+      ? fmtDebugXY(e.clientX - rect.left, e.clientY - rect.top)
+      : "-";
+    // Held-so-far + delta from touch-down for this finger,
+    // from the debug tracker (covers pick/second-finger/
+    // context-bar pointers downRef never sees).
+    const g = debugGesturesRef.current.get(e.pointerId);
+    const held = g
+      ? ` held=${Date.now() - g.startAt}ms d=${fmtDebugXY(e.clientX - g.startX, e.clientY - g.startY)} maxd=${fmtDebugNum(Math.max(g.maxDist, Math.hypot(e.clientX - g.startX, e.clientY - g.startY)), 0)}`
+      : "";
+    const mods = `${e.shiftKey ? "S" : ""}${e.ctrlKey ? "C" : ""}${e.altKey ? "A" : ""}${e.metaKey ? "M" : ""}`;
+    let capture = "";
+    try {
+      capture = chartWrapRef.current?.hasPointerCapture(e.pointerId)
+        ? " cap=1"
+        : "";
+    } catch {
+      capture = "";
+    }
+    // Sub-frame finger locations the browser coalesced into
+    // this move (where supported): the full drag path, not
+    // just the frame-rate samples.
+    let coalesced = "";
+    try {
+      const pts =
+        typeof e.getCoalescedEvents === "function"
+          ? e.getCoalescedEvents()
+          : [];
+      if (pts.length > 1)
+        coalesced = ` coal=${pts.length}[${pts.map((c) => fmtDebugXY(c.clientX, c.clientY)).join(" ")}]`;
+    } catch {
+      coalesced = "";
+    }
+    return `id=${e.pointerId} ${e.pointerType}${e.isPrimary ? "" : " nonprimary"} xy=${fmtDebugXY(e.clientX, e.clientY)} rel=${rel}${held} btn=${e.button} btns=${e.buttons} prs=${fmtDebugNum(e.pressure, 2)} sz=${fmtDebugNum(e.width, 0)}x${fmtDebugNum(e.height, 0)}${mods ? ` mods=${mods}` : ""}${capture}${coalesced}`;
+  }
+  // Debug-only per-pointer tracking for the release summary.
+  // Started on every pointerdown (chart or outside), updated
+  // on every move, summarized + dropped on up/cancel.
+  function debugGestureStart(e: PointerEvent) {
+    if (!DEBUG_LOG_ACTIVE) return;
+    debugGesturesRef.current.set(
+      e.pointerId,
+      startDebugGesture(
+        e.pointerId,
+        e.pointerType,
+        e.clientX,
+        e.clientY,
+        Date.now(),
+      ),
+    );
+  }
+  function debugGestureMove(e: PointerEvent) {
+    if (!DEBUG_LOG_ACTIVE) return;
+    const g = debugGesturesRef.current.get(e.pointerId);
+    if (g)
+      debugGesturesRef.current.set(
+        e.pointerId,
+        moveDebugGesture(g, e.clientX, e.clientY, Date.now()),
+      );
+  }
+  function debugGestureEnd(e: PointerEvent) {
+    if (!DEBUG_LOG_ACTIVE) return;
+    const g = debugGesturesRef.current.get(e.pointerId);
+    if (!g) {
+      debugLog(
+        "gesture-summary",
+        `id=${e.pointerId} ${e.pointerType} untracked xy=${fmtDebugXY(e.clientX, e.clientY)}`,
+      );
+      return;
+    }
+    debugGesturesRef.current.delete(e.pointerId);
+    debugLog(
+      "gesture-summary",
+      `${fmtDebugGestureSummary(g, e.clientX, e.clientY, Date.now())} end=${e.type}`,
+    );
+  }
+  // Signature of the gesture-owner state; a pointermove that
+  // changes it (threshold crossed, glide/inspect/pinch/pick
+  // transition, cursor placed/cleared) always logs, throttle
+  // or not, so the exact transition frame is never sampled out.
+  function debugGestureSignature(): string {
+    if (!DEBUG_LOG_ACTIVE) return "";
+    const g = S.pickG;
+    return [
+      S.drawAim ? `${S.drawAim.kind}${S.drawAim.stage}` : "-",
+      S.drawG.k,
+      S.pricePick?.field ?? "-",
+      g.k,
+      S.inspecting ? 1 : 0,
+      S.glideDrag ? 1 : 0,
+      S.pinching ? 1 : 0,
+      S.drag ? `${S.drag.id}${S.drag.key}` : "-",
+      S.sticky ? `s${S.sticky.snapLabel}` : "-",
+      downRef.current?.moved ? 1 : 0,
+      pointersRef.current.size,
+    ].join("|");
+  }
+  function toggleDebugLog(on: boolean) {
+    debugOnRef.current = on;
+    setDebugOn(on);
+    setDebugCopyStatus("");
+    try {
+      window.localStorage.setItem("chart-debug-log", on ? "1" : "0");
+    } catch {
+      /* persistence is best-effort */
+    }
+    debugLog(on ? "debug-on" : "debug-off", `${symbol} ${tf} view=${window.innerWidth}x${window.innerHeight} dpr=${window.devicePixelRatio} buffered=${debugBufferRef.current.length}`);
+    flushDebugPanel();
+  }
+  function clearDebugLog() {
+    debugBufferRef.current = [];
+    debugThrottleRef.current.clear();
+    debugSuppressedRef.current.clear();
+    debugLastLineAtRef.current = 0;
+    setDebugCopyStatus("");
+    // In-flight gesture records survive the clear, so a finger
+    // already down still gets its full duration summary.
+    debugLog("debug-clear", `${symbol} ${tf} view=${window.innerWidth}x${window.innerHeight} dpr=${window.devicePixelRatio}`);
+    flushDebugPanel();
+  }
+  async function copyDebugLog() {
+    const text = [
+      `Chart debug log ${symbol} ${tf} ${new Date().toISOString()} view=${window.innerWidth}x${window.innerHeight} dpr=${window.devicePixelRatio} lines=${debugBufferRef.current.length} ua=${navigator.userAgent}`,
+      ...debugBufferRef.current,
+    ].join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      setDebugCopyStatus(`Copied ${debugBufferRef.current.length} lines`);
+      debugLog("debug-copy", `lines=${debugBufferRef.current.length}`);
+    } catch {
+      // Clipboard can be blocked in the iframe; fall back to a
+      // temporary textarea + execCommand, else say so plainly.
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        ta.remove();
+        setDebugCopyStatus(
+          ok
+            ? `Copied ${debugBufferRef.current.length} lines`
+            : "Copy blocked here; screen-record the panel instead",
+        );
+        debugLog("debug-copy-fallback", `ok=${ok ? 1 : 0} lines=${debugBufferRef.current.length}`);
+      } catch {
+        setDebugCopyStatus("Copy blocked here; screen-record the panel instead");
+        debugLog("debug-copy-failed");
+      }
+    }
+    flushDebugPanel();
+  }
+  // Keep the newest line in view while recording.
+  useEffect(() => {
+    const el = debugPanelRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [debugLines, debugOn]);
+  useEffect(() => {
+    debugLog(
+      "session-start",
+      `${symbol} ${tf} view=${window.innerWidth}x${window.innerHeight} dpr=${window.devicePixelRatio} debug=${debugOnRef.current ? 1 : 0} ua=${navigator.userAgent}`,
+    );
+    flushDebugPanel();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Pull-to-refresh kill, JS half (CSS half in theme.css): hosts
+  // that ignore overscroll-behavior still get no page scroll,
+  // because every touchmove is preventDefaulted unless an inner
+  // scroller under the finger can consume it (pullrefresh.ts).
+  // Capture + passive:false so the block lands before the
+  // library's own touch handlers; preventDefault only, never
+  // stopPropagation, so chart pointer/touch handling is
+  // untouched. Scroller ancestors are collected once per touch
+  // (overflow from computed style), metrics read live per move
+  // so hitting a pane edge mid-drag blocks the rest of the pull.
+  useEffect(() => {
+    interface Tracked {
+      x: number;
+      y: number;
+      scrollers: { el: Element; overflowX: string; overflowY: string }[];
+    }
+    const tracked = new Map<number, Tracked>();
+    const start = (e: TouchEvent) => {
+      for (const t of Array.from(e.changedTouches)) {
+        const scrollers: Tracked["scrollers"] = [];
+        let el: Element | null =
+          e.target instanceof Element ? e.target : null;
+        while (el && !el.hasAttribute("data-generated-space-root")) {
+          const cs = getComputedStyle(el);
+          if (
+            cs.overflowX === "auto" ||
+            cs.overflowX === "scroll" ||
+            cs.overflowY === "auto" ||
+            cs.overflowY === "scroll"
+          ) {
+            scrollers.push({
+              el,
+              overflowX: cs.overflowX,
+              overflowY: cs.overflowY,
+            });
+          }
+          el = el.parentElement;
+        }
+        tracked.set(t.identifier, { x: t.clientX, y: t.clientY, scrollers });
+      }
+    };
+    const move = (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        // Pinch is ours via pointer events; never page zoom/scroll.
+        e.preventDefault();
+        return;
+      }
+      const t = e.changedTouches[0] ?? e.touches[0];
+      if (!t) return;
+      const s = tracked.get(t.identifier);
+      if (!s) {
+        e.preventDefault();
+        return;
+      }
+      const boxes: ScrollBox[] = s.scrollers.map((sc) => ({
+        overflowX: sc.overflowX,
+        overflowY: sc.overflowY,
+        scrollLeft: sc.el.scrollLeft,
+        scrollTop: sc.el.scrollTop,
+        scrollWidth: sc.el.scrollWidth,
+        scrollHeight: sc.el.scrollHeight,
+        clientWidth: sc.el.clientWidth,
+        clientHeight: sc.el.clientHeight,
+      }));
+      const dx = t.clientX - s.x;
+      const dy = t.clientY - s.y;
+      if (!touchMoveCanScroll(boxes, dx, dy)) {
+        e.preventDefault();
+        debugLogThrottled(
+          "pull-refresh-blocked",
+          "pull-refresh-blocked",
+          `dx=${fmtDebugNum(dx, 0)} dy=${fmtDebugNum(dy, 0)} scrollers=${boxes.length}`,
+          200,
+        );
+      }
+    };
+    const end = (e: TouchEvent) => {
+      for (const t of Array.from(e.changedTouches)) {
+        tracked.delete(t.identifier);
+      }
+    };
+    document.addEventListener("touchstart", start, {
+      capture: true,
+      passive: true,
+    });
+    document.addEventListener("touchmove", move, {
+      capture: true,
+      passive: false,
+    });
+    document.addEventListener("touchend", end, {
+      capture: true,
+      passive: true,
+    });
+    document.addEventListener("touchcancel", end, {
+      capture: true,
+      passive: true,
+    });
+    return () => {
+      document.removeEventListener("touchstart", start, { capture: true });
+      document.removeEventListener("touchmove", move, { capture: true });
+      document.removeEventListener("touchend", end, { capture: true });
+      document.removeEventListener("touchcancel", end, { capture: true });
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const lastViewQuery = useQuery({
+    queryKey: ["lastView"],
+    queryFn: () => api.getLastView({}),
+    staleTime: Infinity,
+  });
+  useEffect(() => {
+    if (viewReady) return;
+    if (lastViewQuery.data) {
+      if (!viewTouchedRef.current) {
+        setSymbol(lastViewQuery.data.symbol);
+        setTf(lastViewQuery.data.tf);
+      }
+      setViewReady(true);
+    } else if (lastViewQuery.isError) {
+      // Restore failed: fall through on the ETH 1d default rather
+      // than blocking the chart; picks still save.
+      setViewReady(true);
+    }
+  }, [lastViewQuery.data, lastViewQuery.isError, viewReady]);
+  const saveLastViewMut = useMutation({
+    mutationFn: (v: { symbol: string; tf: Timeframe }) => api.saveLastView(v),
+    onSuccess: (v) => queryClient.setQueryData(["lastView"], v),
+    onError: () => setNotice("Couldn't save last ticker/timeframe."),
+  });
+
+  const indicatorPrefsQuery = useQuery({
+    queryKey: ["indicatorPrefs"],
+    queryFn: () => api.getIndicatorPrefs({}),
+    staleTime: Infinity,
+  });
+  useEffect(() => {
+    if (prefsAppliedRef.current) return;
+    if (indicatorPrefsQuery.data) {
+      prefsAppliedRef.current = true;
+      if (!togglesTouchedRef.current) {
+        setToggles(mergeToggles(indicatorPrefsQuery.data.toggles));
+      }
+      setPrefsReady(true);
+    } else if (indicatorPrefsQuery.isError) {
+      // Restore failed: fall through on core defaults rather
+      // than blocking the chart; flips still save.
+      prefsAppliedRef.current = true;
+      setPrefsReady(true);
+    }
+  }, [indicatorPrefsQuery.data, indicatorPrefsQuery.isError]);
+  const saveIndicatorPrefsMut = useMutation({
+    mutationFn: (v: Toggles) => api.saveIndicatorPrefs(v),
+    onSuccess: (v) => queryClient.setQueryData(["indicatorPrefs"], v),
+    onError: () => setNotice("Couldn't save indicator choices."),
+  });
+  function flipToggle(key: keyof Toggles, checked: boolean) {
+    togglesTouchedRef.current = true;
+    const next = { ...toggles, [key]: checked };
+    setToggles(next);
+    saveIndicatorPrefsMut.mutate(next);
+  }
+
+  // 1s candles, minimal data (Tony Dec 20 2026): the full
+  // dataset cannot change inside a period (FVG/trends/opens
+  // decide on closed candles), so getChart fetches on open /
+  // symbol / TF / manual refresh / bar close (boundary timer +
+  // tick rollover below), and only retries on a 30s poll while
+  // serving the stale cache. The 1s tick is last price only,
+  // pauses while hidden/backgrounded, and backs off on errors.
+  // Dataset cache (batch 4): computed lines decide on closed
+  // candles, so a payload fetched inside the current period
+  // stays correct until bar close (live candle rides the 1s
+  // tick). staleTime to period end makes symbol/TF round
+  // trips instant with no refetch; bar-close/gap-retry
+  // invalidations and manual Refresh (force) still fetch,
+  // and the server likewise serves its period-current cache
+  // unless forced. Stale-cache payloads keep the 30s retry.
+  const forceChartRef = useRef(false);
+  const chartQuery = useQuery({
+    queryKey: ["chart", symbol, tf],
+    queryFn: () => {
+      const force = forceChartRef.current;
+      forceChartRef.current = false;
+      return api.getChart({ symbol, tf, force });
+    },
+    enabled: viewReady && prefsReady,
+    staleTime: () => msUntilNextPeriod(tf, Date.now()),
+    gcTime: 30 * 60_000,
+    refetchInterval: (query) =>
+      query.state.data?.stale ? 30_000 : false,
+    placeholderData: (prev) => prev,
+  });
+  const refreshChart = () => {
+    forceChartRef.current = true;
+    void chartQuery.refetch();
+  };
+  const reconcileBoundaryRef = useRef<number | null>(null);
+  const rolloverRef = useRef<number | null>(null);
+  const liveQuery = useQuery({
+    queryKey: ["livePrice", symbol],
+    queryFn: async () => {
+      // Reconcile once per 30m close (first tick included: it
+      // also exacts a stale-cache payload's live high/low).
+      const boundary = Math.floor(Date.now() / 1_800_000);
+      const reconcile = reconcileBoundaryRef.current !== boundary;
+      reconcileBoundaryRef.current = boundary;
+      const tick = await api.getLivePrice({ symbol, reconcile });
+      // A refused tick comes back price null (no server 500);
+      // throwing here keeps it a failed query, so the backoff
+      // below (fetchFailureCount) still applies.
+      if (tick.price === null) {
+        throw new Error(tick.error ?? "Live tick failed.");
+      }
+      return tick;
+    },
+    // Hidden/backgrounded: disabled outright (no tick requests
+    // at all); returning to visible re-enables and refetches
+    // immediately since the tick is stale. Interval is 1s
+    // healthy, doubling per consecutive failure to a 30s cap
+    // (fetchFailureCount resets on success); the observer
+    // recomputes it on every query update. In-background
+    // interval refetch stays off as a second guard.
+    enabled: viewReady && pageVisible && chartQuery.data?.symbol === symbol,
+    refetchInterval: (query) => tickDelayMs(query.state.fetchFailureCount),
+    refetchIntervalInBackground: false,
+    retry: false,
+  });
+  useEffect(() => {
+    const favs = chartQuery.data?.favorites;
+    if (favs && favs.length > 0) setFavorites(favs);
+  }, [chartQuery.data]);
+  const tickerSearchQuery = useQuery({
+    queryKey: ["tickerSearch", tickerQuery],
+    queryFn: () => api.searchSymbols({ query: tickerQuery }),
+    enabled: paneOpen,
+    staleTime: 60_000,
+    placeholderData: (prev) => prev,
+  });
+  const drawingsQuery = useQuery({
+    queryKey: ["drawings", symbol],
+    queryFn: () => api.listDrawings({ symbol }),
+    enabled: viewReady && prefsReady,
+  });
+  const setupsQuery = useQuery({
+    queryKey: ["setups", symbol],
+    queryFn: () => api.listSetups({ symbol }),
+    enabled: viewReady && prefsReady,
+  });
+  useEffect(() => {
+    if (setupsQuery.data) {
+      S.setups = setupsQuery.data.setups;
+      draw();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [setupsQuery.data]);
+
+  // TPT setups for the ellipsis pane: fetched on open (15s
+  // cache for close/reopen), never on chart load. Read-only.
+  const tptSetupsQuery = useQuery({
+    queryKey: ["tptSetups"],
+    queryFn: () => api.listTptSetups({}),
+    enabled: manageOpen,
+    staleTime: 15_000,
+  });
+
+  // Chart data store status for the pane Tools section: where the
+  // chart user files live ($TPT_HOME/chart) and their counts, so
+  // the Space DB cutover is verifiable at a glance.
+  const storeStatusQuery = useQuery({
+    queryKey: ["chartStoreStatus"],
+    queryFn: () => api.getChartStoreStatus({}),
+    enabled: manageOpen,
+    staleTime: 15_000,
+  });
+
+  // Run the Space DB -> $TPT_HOME/chart export on demand (same
+  // idempotent seed the post-submit action runs; per absent file
+  // only, so a second tap after cutover changes nothing). Success
+  // swaps in the returned status so the card flips to the migrated
+  // counts; failure stays inline on the card, never a silent
+  // DB-fallback.
+  const migrateMut = useMutation({
+    mutationFn: () => api.migrateChartStore({}),
+    onSuccess: ({ status }) => {
+      setMigrateError("");
+      queryClient.setQueryData(["chartStoreStatus"], {
+        status,
+        error: null,
+      });
+      queryClient.invalidateQueries({ queryKey: ["drawings", symbol] });
+      queryClient.invalidateQueries({ queryKey: ["setups", symbol] });
+    },
+    onError: (e) => {
+      setMigrateError(
+        `Migration failed. ${e instanceof Error ? e.message : ""}`.trim(),
+      );
+    },
+  });
+
+  const setupsSyncMut = useMutation({
+    mutationFn: () => api.requestTptSetupsSync({}),
+    onSuccess: ({ requested, error }) => {
+      setSetupsSyncMsg(
+        requested
+          ? "Sync requested. The agent mirrors the current setup files from the VM; reopen Manage to see them."
+          : `Sync not started. ${error ?? ""}`.trim(),
+      );
+    },
+    onError: (e) => {
+      setSetupsSyncMsg(
+        `Sync failed. ${e instanceof Error ? e.message : ""}`.trim(),
+      );
+    },
+  });
+
+  const mirrorSyncMut = useMutation({
+    mutationFn: () => api.requestChartMirrorSync({}),
+    onSuccess: ({ requested, error }) => {
+      setMirrorSyncMsg(
+        requested
+          ? "Sync requested. The agent exports the host files, verifies hashes, and writes the tpt_user_files mirror; a conflict stops it and gets reported."
+          : `Sync not started. ${error ?? ""}`.trim(),
+      );
+    },
+    onError: (e) => {
+      setMirrorSyncMsg(
+        `Sync failed. ${e instanceof Error ? e.message : ""}`.trim(),
+      );
+    },
+  });
+
+  // 1s tick -> forming candle in place (series.update, never
+  // setData): view, cursor, pane, and drawings are untouched.
+  // Rollover (bar closed) asks for the full dataset once; the
+  // boundary timer below is the backup if ticks are failing.
+  useEffect(() => {
+    const tick = liveQuery.data;
+    if (!tick || tick.price === null || tick.symbol !== symbol || !S.series)
+      return;
+    if (chartQuery.data?.symbol !== symbol || chartQuery.data?.tf !== tf)
+      return;
+    const last = S.data[S.data.length - 1];
+    if (!last) return;
+    const epoch = candleEpoch(last);
+    const decision = applyTick(
+      { epoch, open: last.open, high: last.high, low: last.low, close: last.close },
+      tf,
+      Date.now() / 1000,
+      tick.price,
+      tick.sub
+        ? {
+            epoch:
+              typeof tick.sub.time === "number"
+                ? tick.sub.time
+                : Date.parse(tick.sub.time) / 1000,
+            high: tick.sub.high,
+            low: tick.sub.low,
+          }
+        : null,
+    );
+    if (decision.kind === "rollover") {
+      if (rolloverRef.current !== epoch) {
+        rolloverRef.current = epoch;
+        debugLog("tick-rollover", `${symbol} ${tf} live=${epoch}`);
+        queryClient.invalidateQueries({ queryKey: ["chart", symbol, tf] });
+      }
+      return;
+    }
+    if (decision.kind !== "merge") return;
+    last.high = decision.high;
+    last.low = decision.low;
+    last.close = decision.close;
+    S.series.update({
+      time: last.time as unknown as UTCTimestamp,
+      open: last.open,
+      high: last.high,
+      low: last.low,
+      close: last.close,
+    });
+    // Readout follows when it is showing the live candle
+    // (showOhlc dedupes by time, so force the refresh).
+    if (ohlcTimeRef.current === last.time) {
+      ohlcTimeRef.current = null;
+      showOhlc({ ...last });
+    }
+    debugLogThrottled(
+      "tick",
+      "tick",
+      `${symbol} ${tf} price=${fmtDebugNum(tick.price)} sub=${tick.sub ? 1 : 0}`,
+      5000,
+    );
+    draw();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveQuery.data]);
+
+  // Bar close: full dataset once (new closed bar moves the
+  // computed lines and rolls the live candle). +2.5s so Bitunix
+  // has published the closed bar; the gap retry below covers a
+  // fetch that still races it.
+  useEffect(() => {
+    if (!viewReady) return;
+    const id = window.setTimeout(
+      () => {
+        debugLog("bar-close", `${symbol} ${tf}`);
+        queryClient.invalidateQueries({ queryKey: ["chart", symbol, tf] });
+      },
+      msUntilNextPeriod(tf, Date.now()) + 2_500,
+    );
+    return () => window.clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewReady, symbol, tf, chartQuery.data, chartQuery.dataUpdatedAt]);
+
+  // Boundary race: fresh payload missing the just-closed bar
+  // (synthesized live candle over a gap) retries the full fetch
+  // until contiguous, instead of waiting for the next close.
+  useEffect(() => {
+    const payload = chartQuery.data;
+    if (!payload || payload.stale) return;
+    if (payload.symbol !== symbol || payload.tf !== tf) return;
+    const epochs = payload.dataset.data.map(candleEpoch);
+    if (!needsFullRetry(epochs, tf, Date.now() / 1000)) return;
+    const id = window.setTimeout(() => {
+      debugLog("full-retry", `${symbol} ${tf} bars=${epochs.length}`);
+      queryClient.invalidateQueries({ queryKey: ["chart", symbol, tf] });
+    }, 15_000);
+    return () => window.clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chartQuery.data]);
+
+  const invalidateDrawings = () =>
+    queryClient.invalidateQueries({ queryKey: ["drawings", symbol] });
+
+  const createMut = useMutation({
+    mutationFn: (d: LocalDrawing) =>
+      api.createDrawing({
+        symbol,
+        type: d.type,
+        a: { time: d.a.time, price: d.a.price },
+        b: d.b ? { time: d.b.time, price: d.b.price } : null,
+      }),
+    onSuccess: ({ drawing }, d) => {
+      // Capture the temp id first: d is the same object as the
+      // local drawing, so assigning local.id rewrites d.id too
+      // and every temp-id comparison after it would miss.
+      const tempId = d.id;
+      if (cancelledTempRef.current.delete(tempId)) {
+        // Cancelled while saving: remove the server row too.
+        S.drawings = S.drawings.filter((x) => x.id !== tempId);
+        deleteMut.mutate(drawing.id);
+        syncCount();
+        draw();
+        return;
+      }
+      const local = S.drawings.find((x) => x.id === tempId);
+      if (local) local.id = drawing.id;
+      if (S.selectedId === tempId) S.selectedId = drawing.id;
+      // Drawn exit candidate / confirmed exit ray: temp id
+      // becomes the server id wherever it was recorded.
+      if (S.exitPick?.candidateId === tempId) S.exitPick.candidateId = drawing.id;
+      setExitPick((prev) =>
+        prev && prev.candidateId === tempId
+          ? { ...prev, candidateId: drawing.id }
+          : prev,
+      );
+      setSuExitLine((prev) => (prev === String(tempId) ? String(drawing.id) : prev));
+      // Undoable create (exit candidate included; discarding
+      // it on X drops the op in cancelExitPick).
+      if (local) recordUndo({ kind: "create", drawing: cloneDrawing(local) });
+      syncCount();
+      invalidateDrawings();
+      draw();
+    },
+    onError: (e, d) => {
+      S.drawings = S.drawings.filter((x) => x.id !== d.id);
+      if (S.selectedId === d.id) S.selectedId = null;
+      const pick = exitPickRef.current;
+      if (pick && pick.candidateId === d.id) {
+        // Drawn exit ray failed to save: clear candidate and
+        // re-arm the tool so it can be redrawn in place.
+        if (S.exitPick) S.exitPick.candidateId = null;
+        setExitPick({ ...pick, candidateId: null });
+        startDrawAim(pick.kind === "draw_t" ? "t" : "h");
+      }
+      setSuExitLine((prev) => (prev === String(d.id) ? "" : prev));
+      syncCount();
+      setNotice(`Couldn't save drawing. ${e instanceof Error ? e.message : ""}`);
+      draw();
+    },
+  });
+  const updateMut = useMutation({
+    mutationFn: (d: LocalDrawing) =>
+      api.updateDrawing({
+        id: d.id,
+        a: { time: d.a.time, price: d.a.price },
+        b: d.b ? { time: d.b.time, price: d.b.price } : null,
+      }),
+    // Drag end: refetch so a drawing pushed by Muse/another
+    // client mid-drag (merge skipped while S.drag) lands now.
+    onSuccess: invalidateDrawings,
+    onError: (e) => {
+      setNotice(`Couldn't save moved anchor. ${e instanceof Error ? e.message : ""}`);
+      invalidateDrawings();
+    },
+  });
+  const deleteMut = useMutation({
+    mutationFn: (id: number) => api.deleteDrawing({ id }),
+    onSuccess: invalidateDrawings,
+    onError: (e) => {
+      setNotice(`Couldn't delete drawing. ${e instanceof Error ? e.message : ""}`);
+      invalidateDrawings();
+    },
+  });
+  const clearMut = useMutation({
+    mutationFn: () => api.clearDrawings({ symbol }),
+    onSuccess: invalidateDrawings,
+    onError: (e) => {
+      setNotice(`Couldn't remove drawings. ${e instanceof Error ? e.message : ""}`);
+      invalidateDrawings();
+    },
+  });
+
+  const saveSetupMut = useMutation({
+    // Status is derived server-side from entryPrice; not sent.
+    mutationFn: ({ status: _derived, createdAt: _created, ...su }: Omit<Setup, "id" | "symbol">) =>
+      api.saveSetup({ symbol, ...su }),
+    onSuccess: ({ setup }) => {
+      const i = S.setups.findIndex((x) => x.drawingId === setup.drawingId);
+      if (i >= 0) S.setups[i] = setup;
+      else S.setups.push(setup);
+      queryClient.invalidateQueries({ queryKey: ["setups", symbol] });
+      draw();
+    },
+    onError: (e) => {
+      setSuError(
+        `Couldn't save setup. ${e instanceof Error ? e.message : ""}`,
+      );
+      setNotice(
+        `Couldn't save setup. ${e instanceof Error ? e.message : ""}`,
+      );
+    },
+  });
+
+  function syncCount() {
+    setDrawingCount(S.drawings.length);
+  }
+
+  // Core chartBaseline(): one-finger scroll, wheel custom;
+  // pan and vertical touch drag off while drawing aim or a
+  // TP/SL pick owns the touch (drag moves the cursor, never
+  // scrolls). Library pinch is off always: our pointer pinch
+  // (onPointerDown/Move) tracks finger distance 1:1 like TV,
+  // the library's barely moves; pinch zooms while aiming.
+  function applyBaseline() {
+    const scroll = !S.drawAim && !S.pricePick;
+    debugLog(
+      "baseline",
+      `aim=${S.drawAim ? `${S.drawAim.kind}${S.drawAim.stage}` : "-"} pick=${S.pricePick ? S.pricePick.field : "-"} scroll=${scroll ? 1 : 0} axis=${!S.pricePick ? 1 : 0}`,
+    );
+    S.chart?.applyOptions({
+      handleScroll: {
+        mouseWheel: false,
+        pressedMouseMove: scroll,
+        horzTouchDrag: scroll,
+        vertTouchDrag: scroll,
+      },
+      handleScale: {
+        mouseWheel: false,
+        pinch: false,
+        // Axis drag rescales price under a TP/SL drag; off
+        // while picking, back on after.
+        axisPressedMouseMove: !S.pricePick,
+        axisDoubleClickReset: true,
+      },
+    });
+  }
+
+  // ---- center-seeded drawing aim (drawaim.ts) ----
+  // Tool buttons arm/disarm aiming. Arming seeds the aim
+  // cursor in the pane center and touches NO normal-cursor
+  // or pick state: a sticky cursor up before arming is
+  // preserved untouched and returns when drawing ends, and
+  // the TP/SL pick machine never sees an aim gesture.
+  function toggleTool(kind: DrawKind) {
+    setMenu(null);
+    setIndsOpen(false);
+    setTfMenuOpen(false);
+    setNotice("");
+    if (mode === kind) endDrawAim();
+    else startDrawAim(kind);
+  }
+
+  function startDrawAim(kind: DrawKind) {
+    S.drawAim = { kind, stage: 1, cursor: null, first: null };
+    S.drawG = { k: "idle" };
+    // No finger is on the chart while tapping the tool
+    // button; dropping tracked touches keeps a stale id from
+    // reading as a pinch partner on the first aim touch
+    // (same guard as startPricePick, own state only).
+    pointersRef.current.clear();
+    pinchRef.current = null;
+    S.pinching = false;
+    clearLongPress();
+    seedAimCursor();
+    setPending(false);
+    setModeState(kind);
+    applyBaseline();
+    debugLog("draw-aim-start", `kind=${kind}`);
+    draw();
+  }
+
+  // End aiming (confirmed, X, tool toggle, Escape, symbol/TF
+  // change): clears ONLY aim state and restores the scroll
+  // baseline. Idempotent; safe to call when not aiming.
+  function endDrawAim() {
+    if (!S.drawAim && S.drawG.k === "idle") return;
+    debugLog(
+      "draw-aim-end",
+      `kind=${S.drawAim?.kind ?? "-"} stage=${S.drawAim?.stage ?? "-"}`,
+    );
+    S.drawAim = null;
+    S.drawG = { k: "idle" };
+    setPending(false);
+    setModeState(null);
+    applyBaseline();
+    draw();
+  }
+
+  // Seed (or reseed for trend anchor 2) the aim cursor in
+  // the pane center, snapped exactly like a drag move would
+  // leave it there, so an immediate tap confirms the same
+  // anchor the cursor shows. No data yet (still loading):
+  // cursor stays null and the dataset effect seeds it when
+  // bars land; taps before then confirm nothing.
+  function seedAimCursor() {
+    const aim = S.drawAim;
+    const chartEl = chartElRef.current;
+    if (!aim || !chartEl || S.data.length === 0) return;
+    const paneW = Math.max(0, chartEl.clientWidth - S.axisW);
+    const paneH = Math.max(0, chartEl.clientHeight - paneTimeH());
+    aim.cursor = aimSnapAt(paneW / 2, paneH / 2, isMobileRef.current);
+  }
+
+  // Aim snap geometry: chart coords clamped to the pane
+  // (price axis + time axis excluded), raw price + true
+  // fractional logical, snap to the candle-under-x OHLC+M
+  // within 24px touch / 14px mouse unless Shift/Ctrl frees
+  // it. Deliberately its own writer (not pick's snapAt):
+  // the only state it touches is the aim cursor it returns
+  // plus the OHLC readout.
+  function aimSnapAt(x: number, y: number, touch: boolean): AimCursor | null {
+    const candles = S.series;
+    const chartEl = chartElRef.current;
+    if (!candles || !chartEl || S.data.length === 0) return null;
+    const pt = clampToPaneCoords(
+      x,
+      y,
+      Math.max(0, chartEl.clientWidth - S.axisW),
+      Math.max(0, chartEl.clientHeight - paneTimeH()),
+    );
+    const logical = fractionalLogicalAt(pt.x);
+    if (logical === null) return null;
+    const idx = nearestBarIdx(logical, S.data.length);
+    const raw = candles.coordinateToPrice(pt.y) as number | null;
+    const r = S.data[idx];
+    if (raw === null || !(raw > 0) || !r) return null;
+    const levels = (
+      [
+        ["O", r.open],
+        ["H", r.high],
+        ["L", r.low],
+        ["C", r.close],
+        ["M", (r.open + r.close) / 2],
+      ] as [string, number][]
+    ).flatMap(([label, price]) => {
+      const ly = candles.priceToCoordinate(price);
+      return ly === null ? [] : [{ label, price, y: ly }];
+    });
+    const snap = snapLevel(levels, pt.y, touch ? 24 : 14, S.ctrl || S.shift);
+    showOhlc(r);
+    return {
+      idx,
+      logical,
+      time: candleEpoch(r),
+      price: raw,
+      snapLabel: snap.snapLabel,
+      snapPrice: snap.snapPrice,
+    };
+  }
+
+  // Still tap confirmed an anchor at the aim cursor. Trend
+  // anchor 1 stores and reseeds center for anchor 2; the
+  // final anchor creates the drawing (temp id, server save
+  // via createMut, exit candidate recorded when this aim is
+  // an exit-ray Draw) and ends aiming.
+  function confirmAimAnchor() {
+    const aim = S.drawAim;
+    if (!aim || !aim.cursor) return;
+    const anchor = aimAnchorOf(aim.cursor);
+    setNotice("");
+    debugLog(
+      "draw-aim-confirm",
+      `kind=${aim.kind} stage=${aim.stage} idx=${anchor.idx} px=${fmtDebugNum(anchor.price)}`,
+    );
+    if (aimNextStage(aim.kind, aim.stage) === "second") {
+      aim.first = anchor;
+      aim.stage = 2;
+      aim.cursor = null;
+      seedAimCursor();
+      setPending(true);
+      draw();
+      return;
+    }
+    const now = Date.now();
+    const d: LocalDrawing =
+      aim.kind === "h"
+        ? { id: -now, type: "h", a: anchor }
+        : { id: -now, type: "t", a: aim.first ?? anchor, b: anchor };
+    S.drawings.push(d);
+    S.selectedId = d.id;
+    syncCount();
+    if (S.exitPick) {
+      S.exitPick.candidateId = d.id;
+      setExitPick((prev) => (prev ? { ...prev, candidateId: d.id } : prev));
+    }
+    endDrawAim();
+    createMut.mutate(d);
+    draw();
+  }
+
+  // Aim gesture handlers: routed FIRST from the generic
+  // pointer handlers while aiming and return, so glide /
+  // inspect / anchor-drag / tap-select never run mid-aim.
+  function drawDown(e: PointerEvent) {
+    const touch = e.pointerType === "touch";
+    S.touchCrosshairGuard = touch;
+    S.ctrl = e.ctrlKey;
+    S.shift = e.shiftKey;
+    S.lastClient = { x: e.clientX, y: e.clientY };
+    if (touch) {
+      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      S.touchActive = true;
+      lastTouchAtRef.current = Date.now();
+    }
+    const t = drawDownTransition(S.drawG, {
+      id: e.pointerId,
+      touch,
+      button: e.button,
+      x: e.clientX,
+      y: e.clientY,
+      pointers: pointersRef.current.size,
+    });
+    S.drawG = t.g;
+    if (t.effect === "ignore") {
+      debugLog("draw-down-ignore", debugEventDetail(e));
+      return;
+    }
+    // The aim owns the chart: capture + full lock +
+    // preventDefault/stopPropagation, so neither the library
+    // nor compat mouse events compete with the gesture.
+    e.preventDefault();
+    e.stopPropagation();
+    S.chart?.applyOptions({ handleScroll: false, handleScale: false });
+    try {
+      chartWrapRef.current?.setPointerCapture(e.pointerId);
+    } catch {
+      /* capture is best-effort */
+    }
+    if (t.effect === "pinch") {
+      S.pinching = true;
+      beginPinch();
+    }
+    // "pending": down alone never moves the centered cursor
+    // and never confirms; release decides tap vs drag.
+    debugLog("draw-down", `${debugEventDetail(e)} effect=${t.effect}`);
+    draw();
+  }
+  function drawMove(e: PointerEvent) {
+    const touch = e.pointerType === "touch";
+    if (!touch) S.touchCrosshairGuard = false;
+    S.ctrl = e.ctrlKey;
+    S.shift = e.shiftKey;
+    S.lastClient = { x: e.clientX, y: e.clientY };
+    if (touch && pointersRef.current.has(e.pointerId))
+      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const aim = S.drawAim;
+    const t = drawMoveTransition(S.drawG, {
+      id: e.pointerId,
+      touch,
+      x: e.clientX,
+      y: e.clientY,
+      startPrice: aim?.cursor?.price ?? 0,
+      startLogical: aim?.cursor?.logical ?? 0,
+    });
+    S.drawG = t.g;
+    if (t.effect === "ignore") {
+      debugLog("draw-move-ignore", debugEventDetail(e));
+      return;
+    }
+    if (t.effect === "pinch") {
+      pinchMove(e);
+      debugLog("draw-move-pinch", debugEventDetail(e));
+      return;
+    }
+    e.preventDefault();
+    // Relative drag only: data-space origin re-projected
+    // every move + pointer delta, so refetch autoscale /
+    // resize cannot jump it and the cursor never jumps to
+    // the finger. Raw (unsnapped) start price: no dead zone
+    // then hop off the snapped level.
+    if (t.g.k === "drag" && aim && S.series) {
+      const sx = xAtFractionalLogical(t.g.startLogical);
+      const sy = S.series.priceToCoordinate(t.g.startPrice);
+      if (sx !== null && sy !== null) {
+        const hit = aimSnapAt(
+          sx + (e.clientX - t.g.ox),
+          sy + (e.clientY - t.g.oy),
+          touch,
+        );
+        if (hit) aim.cursor = hit;
+      }
+    }
+    debugLog("draw-move", `${debugEventDetail(e)} effect=${t.effect}`);
+    scheduleDraw();
+  }
+  function drawUp(e: PointerEvent) {
+    const touch = e.pointerType === "touch";
+    if (touch) {
+      pointersRef.current.delete(e.pointerId);
+      lastTouchAtRef.current = Date.now();
+      S.touchCrosshairGuard = true;
+      if (pointersRef.current.size === 0) {
+        S.touchActive = false;
+        S.chart?.clearCrosshairPosition();
+      }
+    }
+    const t = drawUpTransition(S.drawG, {
+      id: e.pointerId,
+      type: e.type === "pointercancel" ? "pointercancel" : "pointerup",
+      pointersLeft: pointersRef.current.size,
+    });
+    S.drawG = t.g;
+    debugLog(`draw-${e.type}`, `${debugEventDetail(e)} effect=${t.effect}`);
+    if (t.effect === "pinch-end") {
+      pinchRef.current = null;
+      S.pinching = false;
+      applyBaseline();
+    } else if (t.effect === "confirm") {
+      // Still tap: anchor at the cursor. Confirming the
+      // final anchor ends aiming (baseline restored there);
+      // trend anchor 1 reseeds and keeps the aim lock.
+      confirmAimAnchor();
+      if (S.drawAim) applyBaseline();
+    } else if (t.effect === "keep" || t.effect === "noop") {
+      // Drag release leaves the cursor standing; cancel
+      // confirms nothing. Baseline keeps scroll off while
+      // the aim is still up.
+      applyBaseline();
+    }
+    draw();
+  }
+
+  // ---- core overlay port (drawMids) ----
+  // Batch 2 coalesce: draw() schedules, paint() paints, one
+  // paint per frame max. The ~40 call sites (tick, range,
+  // crosshair, pointer, push) collapse into a single paint
+  // with the latest state instead of stacking full redraws.
+  function draw() {
+    if (S.raf) return;
+    S.raf = requestAnimationFrame(() => {
+      S.raf = 0;
+      paint();
+    });
+  }
+  function paint() {
+    const chart = S.chart;
+    const candles = S.series;
+    const chartEl = chartElRef.current;
+    const overlay = overlayRef.current;
+    const fvgCanvas = fvgCanvasRef.current;
+    if (!chart || !candles || !chartEl || !overlay || !fvgCanvas) return;
+    const data = S.data;
+    const ds = S.dataset;
+    const theme = S.theme;
+    const t = S.toggles;
+    const w = chartEl.clientWidth;
+    const h = chartEl.clientHeight;
+    if (w === 0 || h === 0) return;
+    let axisW = 65;
+    try {
+      axisW = chart.priceScale("right").width() || 65;
+    } catch {
+      axisW = 65;
+    }
+    S.axisW = axisW;
+    const dpr = window.devicePixelRatio || 1;
+    for (const cv of [overlay, fvgCanvas]) {
+      const cw = Math.round(w * dpr);
+      const chh = Math.round(h * dpr);
+      if (cv.width !== cw || cv.height !== chh) {
+        cv.width = cw;
+        cv.height = chh;
+      }
+    }
+    const ctx = overlay.getContext("2d");
+    const fctx = fvgCanvas.getContext("2d");
+    if (!ctx || !fctx) return;
+    // Theme strings once per paint, not per item (batch 3).
+    const C = {
+      bg: hex(theme, "background"),
+      border: hex(theme, "border"),
+      fvgBull: rgba(theme, "fvg_bull_live"),
+      fvgBullMit: rgba(theme, "fvg_bull_mitigated"),
+      fvgBear: rgba(theme, "fvg_bear_live"),
+      fvgBearMit: rgba(theme, "fvg_bear_mitigated"),
+      brokenBull: rgba(theme, "line_broken_bull"),
+      brokenBear: rgba(theme, "line_broken_bear"),
+      openBull: rgba(theme, "open_bull"),
+      openBear: rgba(theme, "open_bear"),
+      midBull: hex(theme, "midpoint_bull"),
+      midBear: hex(theme, "midpoint_bear"),
+      // The current bearish price label's own background
+      // (series downColor); the SL axis label copies it.
+      candleBear: hex(theme, "candle_bear"),
+    };
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    fctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    fctx.clearRect(0, 0, w, h);
+    fctx.fillStyle = C.bg;
+    fctx.fillRect(0, 0, w, h);
+    if (!ds || data.length === 0) return;
+    // Pane clip (Tony Dec 19 2026, core drawMids): chart content
+    // never paints over the price axis or the time-axis footer.
+    // Scrolling left pushes anchors past the pane's right edge,
+    // logicalToCoordinate still returns coordinates there, and
+    // the full-width overlay used to draw midpoint dots, hand
+    // drawings, trends, opens, and setup lines over the axis.
+    // Only axis labels restore/unclip to draw in their axis,
+    // then re-clip.
+    const paneW = Math.max(0, w - axisW);
+    let timeH = 0;
+    try {
+      timeH = chart.timeScale().height() || 0;
+    } catch {
+      timeH = 0;
+    }
+    const paneH = Math.max(0, h - timeH);
+    const clipPane = () => {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, paneW, paneH);
+      ctx.clip();
+    };
+    clipPane();
+    // Axis labels collect here and paint stacked after the
+    // cursor section (axislabels.ts): cursor/snap and the
+    // off-pane fallbacks may never overlap each other or a
+    // library label. Horizontal-ray, entry, and TP/SL labels
+    // are library price lines (libLabels, synced at the same
+    // point): the design is the current-price label's own,
+    // and the library aligns them against the last price.
+    const libLabels: {
+      key: string;
+      price: number;
+      y: number;
+      bg: string;
+      fg: string;
+    }[] = [];
+    const axisLabels: {
+      price: number;
+      y: number;
+      height: number;
+      bg: string;
+      fg: string;
+      text: string;
+      bold: boolean;
+      // Starting font size; paint shrinks to fit the axis.
+      // Default bold 11, plain 12 (cursor/snap, fallbacks).
+      fontSize?: number;
+    }[] = [];
+    // Sticky cursor derives from its time+price anchor each draw,
+    // so scroll/pinch/zoom/TF keep it on its candle (core drawMids).
+    // Inspecting derives too: the anchor is rewritten from the
+    // finger on every move, so derivation equals the finger
+    // point then, and a refetch autoscale/resize between moves
+    // keeps the cursor on its price instead of pixel-frozen
+    // over rescaled candles. During TP/SL pick this derivation
+    // is OFF: the pick branch below renders S.sticky directly,
+    // never through the inspecting/mouseCursor gating.
+    if (S.sticky && !S.pricePick && !S.drawAim && !S.drag && !S.mouseCursor) {
+      // True fractional x (cursor.ts): logicalToCoordinate
+      // alone returns 0 for a fractional logical and the
+      // integer anchor it forced hopped bar to bar.
+      S.cursorX = xAtFractionalLogical(S.sticky.logical);
+      S.cursorY = candles.priceToCoordinate(S.sticky.price);
+      S.hoverIdx = S.sticky.idx;
+      S.snapLabel = S.sticky.snapLabel;
+      S.snapPrice = S.sticky.snapPrice;
+    }
+
+    const spacing = () => {
+      if (data.length < 2) return 10;
+      const a = chart.timeScale().logicalToCoordinate((data.length - 1) as Logical);
+      const b = chart.timeScale().logicalToCoordinate((data.length - 2) as Logical);
+      return a !== null && b !== null ? Math.abs(a - b) : 10;
+    };
+    const sp = spacing();
+
+    // Pick exit ray / TP/SL price: purposely limited chart
+    // (core drawMids) — FVG, computed trends, opens, midpoints,
+    // setup overlay hide; only candles + hand rays remain.
+    const pick = S.exitPick;
+    const pp = S.pricePick;
+    const limited = pick !== null || pp !== null;
+    // FVG behind candles, clipped at price axis
+    if (!limited) {
+    fctx.save();
+    fctx.beginPath();
+    fctx.rect(0, 0, paneW, paneH);
+    fctx.clip();
+    for (let fi = 0; fi < ds.fvg.length; fi++) {
+      const b = ds.fvg[fi];
+      const idx = S.fvgIdx[fi];
+      if (!b || !idx) continue;
+      if (b.mitigated ? !t.fvgInvalidated : !t.fvg) continue;
+      if (idx.start < 0 || idx.end < 0) continue;
+      const x1 = chart.timeScale().logicalToCoordinate(idx.start as Logical);
+      const x2 = chart.timeScale().logicalToCoordinate(idx.end as Logical);
+      if (x1 === null || x2 === null) continue;
+      const y1 = candles.priceToCoordinate(b.hi);
+      const y2 = candles.priceToCoordinate(b.lo);
+      if (y1 === null || y2 === null) continue;
+      fctx.fillStyle = b.bull
+        ? b.mitigated
+          ? C.fvgBullMit
+          : C.fvgBull
+        : b.mitigated
+          ? C.fvgBearMit
+          : C.fvgBear;
+      fctx.fillRect(x1, y1, Math.max(x2 - x1, 2) + sp, y2 - y1);
+    }
+    fctx.restore();
+    }
+
+    // Computed trend candidates
+    for (let li = 0; li < (limited ? 0 : ds.lines.length); li++) {
+      const L = ds.lines[li];
+      const idx = S.trendIdx[li];
+      if (!L || !idx) continue;
+      if (L.broken ? !t.brokenTrends : L.invalidated ? !t.invalidatedTrends : !t.activeTrends)
+        continue;
+      if (idx.x1 < 0 || idx.x2 < 0) continue;
+      const x1 = chart.timeScale().logicalToCoordinate(idx.x1 as Logical);
+      const x2 = chart.timeScale().logicalToCoordinate(idx.x2 as Logical);
+      if (x1 === null || x2 === null) continue;
+      const y1 = candles.priceToCoordinate(L.y1);
+      const y2 = candles.priceToCoordinate(L.y2);
+      if (y1 === null || y2 === null) continue;
+      ctx.strokeStyle = L.broken
+        ? L.kind === "high"
+          ? C.brokenBull
+          : C.brokenBear
+        : L.invalidated
+          ? ds.color.replace("0.9", "0.35")
+          : ds.color;
+      ctx.setLineDash(L.invalidated ? [6, 5] : []);
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      const rightEdge = L.broken || L.invalidated ? x2 : w - axisW;
+      const barsBeyond = sp ? (rightEdge - x2) / sp : 0;
+      const yEdge = candles.priceToCoordinate(L.y2 * Math.exp(L.slope * barsBeyond));
+      ctx.lineTo(rightEdge, yEdge === null ? y2 : yEdge);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // Defended opens
+    if (t.opens && !limited) {
+      for (const o of ds.opens) {
+        const x1 = chart.timeScale().logicalToCoordinate(o.idx as Logical);
+        const y = candles.priceToCoordinate(o.price);
+        if (x1 === null || y === null) continue;
+        ctx.strokeStyle = o.bull ? C.openBull : C.openBear;
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(x1 - sp * 0.395, y);
+        ctx.lineTo(x1 + sp * 0.395, y);
+        ctx.stroke();
+      }
+    }
+
+    // Hand drawings
+    const suByDrawing = new Map(S.setups.map((x) => [x.drawingId, x]));
+    for (const d of S.drawings) {
+      const selected = d.id === S.selectedId;
+      const suForLine = suByDrawing.get(d.id);
+      // Pick mode (core): eligible rays glow amber, setup ray
+      // mutes (not pickable), candidate/hover brighter, other
+      // rays dim while drawing a fresh exit ray.
+      const isCand = pick?.candidateId === d.id;
+      const isSetupLine = pick?.setupId === d.id;
+      const eligible = pick?.kind === "existing" && !isSetupLine;
+      ctx.shadowColor = isCand || eligible ? "rgba(255,183,77,0.8)" : "transparent";
+      ctx.shadowBlur = isCand ? 10 : eligible ? (S.pickHoverId === d.id ? 10 : 6) : 0;
+      ctx.strokeStyle = pp
+        ? d.id === pp.setupId
+          ? "rgba(209,212,220,0.55)"
+          : "rgba(255,255,255,0.18)"
+        : pick
+          ? isCand
+            ? "#ffb74d"
+            : isSetupLine
+              ? "rgba(209,212,220,0.35)"
+              : eligible
+                ? S.pickHoverId === d.id
+                  ? "#ffb74d"
+                  : "rgba(255,183,77,0.85)"
+                : "rgba(255,255,255,0.35)"
+          : suForLine && suForLine.status === "live" && t.positions
+              ? "rgba(209,212,220,0.35)" // muted: line that put us in
+              : "#ffffff"; // diagram color: white (blue is the aim cursor)
+      ctx.lineWidth = isCand
+        ? 3
+        : eligible
+          ? S.pickHoverId === d.id
+            ? 3
+            : 2.5
+          : selected && !limited
+            ? 2
+            : 1.5;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      if (d.type === "h") {
+        const y = candles.priceToCoordinate(d.a.price);
+        if (y !== null) {
+          const x = chart.timeScale().logicalToCoordinate(d.a.idx as Logical);
+          ctx.moveTo(x === null ? 0 : x, y);
+          ctx.lineTo(w - axisW, y);
+        }
+      } else if (d.b) {
+        const x1 = chart.timeScale().logicalToCoordinate(d.a.idx as Logical);
+        const y1 = candles.priceToCoordinate(d.a.price);
+        const x2 = chart.timeScale().logicalToCoordinate(d.b.idx as Logical);
+        const y2 = candles.priceToCoordinate(d.b.price);
+        if (x1 !== null && y1 !== null && x2 !== null && y2 !== null) {
+          ctx.moveTo(x1, y1);
+          const rx = w - axisW;
+          const slope =
+            (Math.log(d.b.price) - Math.log(d.a.price)) / (d.b.idx - d.a.idx || 1);
+          const bars = (rx - x2) / Math.max(1, sp);
+          const yEdge = candles.priceToCoordinate(d.b.price * Math.exp(slope * bars));
+          ctx.lineTo(rx, yEdge === null ? y2 : yEdge);
+        }
+      }
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.shadowColor = "transparent";
+      // Horizontal Ray price label (Tony Dec 20 2026): every
+      // horizontal ray carries its price on the axis, in the
+      // ray's own diagram color, white background black text,
+      // as a library price line so the label design is the
+      // current-price label's own (Tony: "The padding or
+      // margin is off and shading extends further. Reuse
+      // library objects when possible"; the hand-painted
+      // copy filled the whole axis width). Blue briefly
+      // replaced white here and on the ray stroke; Tony
+      // reverted it same day ("I meant the cursor when
+      // placing the drawings") - blue is the aim cursor.
+      // Selection (blue anchor dots) and pick amber are states,
+      // not the ray's color, so the label stays white while
+      // selected. Trend rays get none, their price is not
+      // constant. The library aligns it against the
+      // last-price label; painted labels stack around it
+      // (axislabels.ts). Off-pane rays show no label (the
+      // line itself is not visible; TP/SL clamp instead
+      // because a position price must stay readable). A live
+      // setup whose entry price is this ray's price already
+      // shows the blue entry label there, so no duplicate
+      // white label stacks under it; with Positions off or
+      // in pick mode the entry label is not shown and the
+      // ray's own is.
+      if (d.type === "h") {
+        const y = candles.priceToCoordinate(d.a.price);
+        const entryDup =
+          !limited &&
+          suForLine?.status === "live" &&
+          t.positions &&
+          suForLine.entryPrice === d.a.price;
+        if (y !== null && y >= 0 && y <= paneH && !entryDup) {
+          libLabels.push({
+            key: `ray:${d.id}`,
+            price: d.a.price,
+            y,
+            bg: "#ffffff",
+            fg: "#000000",
+          });
+        }
+      }
+      if (isCand || (selected && !limited)) {
+        for (const a of d.type === "h" || !d.b ? [d.a] : [d.a, d.b]) {
+          const ax = chart.timeScale().logicalToCoordinate(a.idx as Logical);
+          const ay = candles.priceToCoordinate(a.price);
+          if (ax !== null && ay !== null) {
+            // Solid dot, no inner color (Tony Dec 20 2026):
+            // blue for a selected drawing, amber for the
+            // exit-pick candidate. No ring, no dark center.
+            // Radius 3, half the original 6 (Tony Dec 20
+            // 2026: "make the anchor dot half as big").
+            ctx.beginPath();
+            ctx.arc(ax, ay, 3, 0, 7);
+            ctx.fillStyle = isCand ? "#ffb74d" : "#2962ff";
+            ctx.fill();
+          }
+        }
+      }
+    }
+
+    // Setup overlay (core drawSetups): geometry derives from the
+    // drawing itself, so reanchoring updates watching/live/exit.
+    if (!limited) {
+      const rx = w - axisW;
+      const linePoints = (
+        d: LocalDrawing,
+        factor = 1,
+      ): [number, number, number, number] | null => {
+        if (d.type === "h" || !d.b) {
+          const y = candles.priceToCoordinate(d.a.price * factor);
+          if (y === null) return null;
+          const x = chart.timeScale().logicalToCoordinate(d.a.idx as Logical);
+          return [x === null ? 0 : x, y, rx, y];
+        }
+        const x1 = chart.timeScale().logicalToCoordinate(d.a.idx as Logical);
+        const y1 = candles.priceToCoordinate(d.a.price * factor);
+        const x2 = chart.timeScale().logicalToCoordinate(d.b.idx as Logical);
+        const y2 = candles.priceToCoordinate(d.b.price * factor);
+        if (x1 === null || y1 === null || x2 === null || y2 === null) return null;
+        const slope =
+          (Math.log(d.b.price) - Math.log(d.a.price)) / (d.b.idx - d.a.idx || 1);
+        const yEdge = candles.priceToCoordinate(
+          d.b.price * factor * Math.exp((slope * (rx - x2)) / Math.max(1, sp)),
+        );
+        return [x1, y1, rx, yEdge === null ? y2 : yEdge];
+      };
+      const badgeRects: { x: number; y: number; w: number }[] = [];
+      const badge = (text: string, x: number, y: number, color: string) => {
+        ctx.font = "bold 11px system-ui";
+        const bw = ctx.measureText(text).width + 14;
+        const bx = Math.max(4, Math.min(x - bw, rx - bw - 2));
+        let by = Math.max(2, Math.min(y - 9, paneH - 20));
+        // Stack badges that would overlap (WATCHING over EXIT).
+        for (let guard = 0; guard < 6; guard++) {
+          const hit = badgeRects.find(
+            (r) => bx < r.x + r.w && bx + bw > r.x && by < r.y + 18 && by + 18 > r.y,
+          );
+          if (!hit) break;
+          by = Math.max(2, hit.y - 20);
+        }
+        badgeRects.push({ x: bx, y: by, w: bw });
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        if (typeof ctx.roundRect === "function") ctx.roundRect(bx, by, bw, 18, 9);
+        else ctx.rect(bx, by, bw, 18);
+        ctx.fill();
+        ctx.fillStyle = "#05070a";
+        ctx.fillText(text, bx + 7, by + 13);
+      };
+      const drawingById = new Map(S.drawings.map((x) => [x.id, x]));
+      for (const su of S.setups) {
+        const d = drawingById.get(su.drawingId);
+        if (!d) continue;
+        const live = su.status === "live";
+        if (live && !t.positions) continue;
+        const dirColor = su.direction === "long" ? "#00e676" : "#ff5252";
+        const pts = linePoints(d);
+        if (!pts) continue;
+        const expired =
+          !live && Date.now() > expiryMs(su.createdAt, su.maxWait, su.tf);
+        if (!live) {
+          ctx.strokeStyle = expired
+            ? "rgba(120,123,134,0.35)"
+            : su.direction === "long"
+              ? "rgba(0,230,118,0.35)"
+              : "rgba(255,82,82,0.35)";
+          ctx.lineWidth = 6;
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(pts[0], pts[1]);
+          ctx.lineTo(pts[2], pts[3]);
+          ctx.stroke();
+          if (su.trigger === "line_limit") {
+            const twin = linePoints(d, su.direction === "long" ? 1.003 : 0.997);
+            if (twin) {
+              ctx.strokeStyle = "rgba(255,255,255,0.55)";
+              ctx.lineWidth = 1;
+              ctx.setLineDash([2, 4]);
+              ctx.beginPath();
+              ctx.moveTo(twin[0], twin[1]);
+              ctx.lineTo(twin[2], twin[3]);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            }
+          }
+        }
+        let startX = pts[0];
+        if (live && su.entryPrice) {
+          // Exact fill time paints inside its bar (fractional
+          // index), closest on 30m, never snapped to a bar start.
+          const fillIdx = fractionalIdx(S.dataEpochs, su.entryTime ?? 0);
+          // logicalToCoordinate returns 0 for fractional
+          // logicals; the fractional-x helper interpolates.
+          const fx = xAtFractionalLogical(fillIdx);
+          const ey = candles.priceToCoordinate(su.entryPrice);
+          if (fx !== null && ey !== null) {
+            startX = fx;
+            ctx.strokeStyle = dirColor;
+            ctx.lineWidth = 2;
+            ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.moveTo(fx, ey);
+            ctx.lineTo(rx, ey);
+            ctx.stroke();
+            // No anchor/fill dot (Tony Dec 20 2026: "The
+            // anchor dot is huge. I don't want any dot"):
+            // the ray just starts at the exact fill point,
+            // like a plain horizontal ray drawing.
+          }
+          if (ey !== null) {
+            // Entry price on the price axis only (Tony Dec 20
+            // 2026): just the price at the entry level on the
+            // right axis, no "ENTRY" word and no in-chart label
+            // beside the fill point. A library price line, blue
+            // background (#2962ff, the app blue) white text, so
+            // the label design is the current-price label's own
+            // (Tony Dec 20 2026: "match the label design on the
+            // current price... Reuse library objects when
+            // possible"). Shows even when the fill point is
+            // scrolled off-pane horizontally. Vertically
+            // off-pane (axis zoomed past the entry) the library
+            // label would paint off-canvas, so fall back to the
+            // painted label clamped to the nearest edge, same
+            // box geometry, stacked like the others
+            // (axislabels.ts): a position price stays readable.
+            if (ey >= 0 && ey <= paneH) {
+              libLabels.push({
+                key: `entry:${su.id}`,
+                price: su.entryPrice,
+                y: ey,
+                bg: "#2962ff",
+                fg: "#ffffff",
+              });
+            } else {
+              axisLabels.push({
+                price: su.entryPrice,
+                y: ey,
+                height: 17,
+                bg: "#2962ff",
+                fg: "#fff",
+                text: `${Number(su.entryPrice.toPrecision(8))}`,
+                bold: false,
+                fontSize: 12,
+              });
+            }
+          }
+        }
+        // TP always green (profit), SL always red (loser),
+        // whatever the position direction. Axis label colors
+        // ride along: TP green with black text, SL candle_bear
+        // red background with black text to match TP (Tony
+        // Dec 20 2026: SL briefly copied the bearish current
+        // price's white text, then "switch back sl to black
+        // text to match tp"; the bearish-red background
+        // stays). The SL line itself keeps its #ff5252 field
+        // color.
+        for (const [price, label, color, labelBg, labelFg] of [
+          [su.tp, "TP", "#00e676", "#00e676", "#05070a"],
+          [su.sl, "SL", "#ff5252", C.candleBear, "#05070a"],
+        ] as [number | null, string, string, string, string][]) {
+          if (!price) continue;
+          const y = candles.priceToCoordinate(price);
+          if (y === null) continue;
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1.5;
+          // Live line dashes longer (Tony Dec 20 2026): the
+          // active TP/SL reads as a dashed line, not dots.
+          ctx.setLineDash(live ? [9, 6] : [2, 4]);
+          ctx.beginPath();
+          ctx.moveTo(startX, y);
+          ctx.lineTo(rx, y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          // TP/SL price on the price axis only (Tony Dec 20
+          // 2026: live first, then "Apply to Tp sl lines?"):
+          // a library price line, TP green and SL bearish-red,
+          // black text both, price only, no
+          // "TP"/"SL" word and no
+          // duplicate label inside the chart (the watching
+          // in-chart label at the line start is gone). The
+          // design is the current-price label's own and the
+          // library aligns it against last price / entry /
+          // rays. Vertically off-pane the library label would
+          // paint off-canvas: live falls back to the painted
+          // label clamped to the nearest edge, stacked like
+          // the others (axislabels.ts), so a position price
+          // stays readable; watching shows none off-pane,
+          // like a horizontal ray.
+          if (y >= 0 && y <= paneH) {
+            libLabels.push({
+              key: `${label.toLowerCase()}:${su.id}`,
+              price,
+              y,
+              bg: labelBg,
+              fg: labelFg,
+            });
+          } else if (live) {
+            axisLabels.push({
+              price,
+              y,
+              height: 17,
+              bg: labelBg,
+              fg: labelFg,
+              text: `${Number(price.toPrecision(8))}`,
+              bold: false,
+              fontSize: 12,
+            });
+          }
+        }
+        const exitD = su.exitDrawingId
+          ? drawingById.get(su.exitDrawingId)
+          : undefined;
+        if (exitD) {
+          const ep = linePoints(exitD);
+          if (ep) {
+            ctx.strokeStyle = "rgba(255,183,77,0.9)";
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([7, 5]);
+            ctx.beginPath();
+            ctx.moveTo(ep[0], ep[1]);
+            ctx.lineTo(ep[2], ep[3]);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            // Condensed exit badge (Tony Dec 20 2026): C- =
+            // close under the line (long exit), C+ = close
+            // over it (short exit).
+            badge(
+              `Exit ${su.direction === "long" ? "C-" : "C+"}`,
+              ep[2],
+              ep[3],
+              "#ffb74d",
+            );
+          }
+        } else if (su.exitPrice) {
+          const y = candles.priceToCoordinate(su.exitPrice);
+          if (y !== null) {
+            ctx.strokeStyle = "rgba(255,183,77,0.9)";
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([2, 4]);
+            ctx.beginPath();
+            ctx.moveTo(startX, y);
+            ctx.lineTo(rx, y);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            badge(
+              `Exit ${su.direction === "long" ? "C-" : "C+"} ${Number(su.exitPrice.toPrecision(8))}`,
+              rx,
+              y,
+              "#ffb74d",
+            );
+          }
+        }
+        // No LIVE LONG/SHORT badge (Tony Dec 20 2026): the
+        // green (long) / red (short) entry ray itself means
+        // live, and it paints only while the setup is live,
+        // so closing the position (clearing the entry or
+        // deleting the line) takes the ray away with it.
+        // Watching/expired keep their badge; the explicit
+        // P&L / qty toggle still shows its numbers alone.
+        const parts: string[] = [];
+        if (!live)
+          parts.push(
+            `${expired ? "⌛ EXPIRED" : "👁 WATCHING"} ${su.direction.toUpperCase()} ${su.tf}`,
+            `exp ${fmtExpiryShort(expiryMs(su.createdAt, su.maxWait, su.tf))}`,
+          );
+        // Emotional control: P&L and quantity hidden by default;
+        // only the explicit P&L / qty toggle adds them.
+        if (t.pnlQty) {
+          parts.push(
+            su.instrument === "futures"
+              ? `${su.margin} USDT x${su.leverage}`
+              : `qty ${su.size}`,
+          );
+          const last = data[data.length - 1];
+          if (live && su.entryPrice && last) {
+            const pnl =
+              (last.close / su.entryPrice - 1) *
+              100 *
+              (su.direction === "long" ? 1 : -1);
+            parts.push(`${pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}%`);
+          }
+        }
+        if (parts.length)
+          badge(
+            parts.join(" · "),
+            pts[2],
+            pts[3],
+            live ? dirColor : expired ? "#b0bec5" : "#ffd54f",
+          );
+      }
+    }
+    // TP/SL cursor: dotted line in the field color (TP green
+    // profit, SL red loser), always up while picking (centered
+    // blank until moved/typed). Left label is TP/SL + snap
+    // letter only; the price numeral lives on the right axis
+    // label (Tony, Dec 19 2026: keep the price axis label).
+    if (pp) {
+      const rx = w - axisW;
+      const color = pp.field === "tp" ? "#00e676" : "#ff5252";
+      const name = pp.field.toUpperCase();
+      const priceLine = (
+        price: number,
+        label: string,
+        alpha: number,
+        width: number,
+      ) => {
+        const y = candles.priceToCoordinate(price);
+        if (y === null) return;
+        ctx.globalAlpha = alpha;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width;
+        ctx.setLineDash([2, 4]);
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(rx, y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.font = "bold 11px system-ui";
+        const lt = label ? `${name} ${label}` : name;
+        ctx.fillStyle = "rgba(5,7,10,0.8)";
+        ctx.fillRect(5, y - 18, ctx.measureText(lt).width + 6, 15);
+        ctx.fillStyle = color;
+        ctx.fillText(lt, 8, y - 6);
+        // Price axis label (Tony Dec 20 2026, "Apply to Tp
+        // sl lines?"): a library price line, price only like
+        // the saved TP/SL labels (TP green, SL bearish-red,
+        // black text both); the left label above still
+        // reads TP/SL + snap letter.
+        // The diff sync below moves it with applyOptions as
+        // the drag changes the price. Off-pane (snap level
+        // outside the visible range) it falls back to the
+        // painted label clamped to the nearest edge, stacked
+        // against the other axis labels (axislabels.ts) so
+        // dragging across entry/last price stacks instead of
+        // covering them.
+        if (y >= 0 && y <= paneH) {
+          libLabels.push({
+            key: `pick:${pp.field}`,
+            price,
+            y,
+            bg: pp.field === "tp" ? color : C.candleBear,
+            fg: "#05070a",
+          });
+        } else {
+          axisLabels.push({
+            price,
+            y,
+            height: 17,
+            bg: pp.field === "tp" ? color : C.candleBear,
+            fg: "#05070a",
+            text: `${Number(price.toPrecision(8))}`,
+            bold: false,
+            fontSize: 12,
+          });
+        }
+        ctx.globalAlpha = 1;
+      };
+      // The cursor renders as the sticky cursor itself:
+      // vertical at its logical + horizontal price line, both
+      // field color, always up, no preview/ghost beside it.
+      if (S.sticky) {
+        // Same fractional-x helper as the normal cursor;
+        // pick logicals are integers, so this renders
+        // exactly where logicalToCoordinate did.
+        const x = xAtFractionalLogical(S.sticky.logical);
+        if (x !== null) {
+          ctx.strokeStyle =
+            pp.field === "tp" ? "rgba(0,230,118,0.55)" : "rgba(255,82,82,0.55)";
+          ctx.setLineDash([4, 4]);
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(x, 0);
+          ctx.lineTo(x, paneH);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        priceLine(
+          S.sticky.snapPrice ?? S.sticky.price,
+          S.sticky.snapLabel,
+          1,
+          2.5,
+        );
+      }
+    }
+    // Drawing aim cursor (drawaim.ts): its own cursor, always
+    // up while aiming (center-seeded, drag moves it, tap
+    // confirms). Crosshair + solid dot at the cursor, preview ray
+    // for the would-be drawing (horizontal: from the cursor
+    // to the axis; trend anchor 2: through the cursor to the
+    // axis, same endpoint as a confirmed Trend Ray), snap
+    // pill + axis price label like the normal cursor. Blue
+    // (#2962ff, Tony Dec 20 2026: "I meant the cursor when
+    // placing the drawings") normally, amber while drawing
+    // an exit ray (pick state). The axis label carries the
+    // cursor color too; confirmed drawings stay white.
+    const aim = S.drawAim;
+    if (aim?.cursor) {
+      const cur = aim.cursor;
+      const color = pick ? "#ffb74d" : "#2962ff";
+      const cx = xAtFractionalLogical(cur.logical);
+      const price = cur.snapPrice ?? cur.price;
+      const cy = candles.priceToCoordinate(price);
+      const rx = w - axisW;
+      if (cx !== null) {
+        ctx.strokeStyle = pick
+          ? "rgba(255,183,77,0.55)"
+          : "rgba(41,98,255,0.55)";
+        ctx.setLineDash([4, 4]);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(cx, 0);
+        ctx.lineTo(cx, paneH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        const hover = data[cur.idx];
+        if (hover) {
+          const label = barLabel(hover);
+          ctx.font = "12px system-ui";
+          const lw = ctx.measureText(label).width + 16;
+          const lx = Math.max(0, Math.min(cx - lw / 2, paneW - lw));
+          const ly = dateLabelTop(paneH);
+          ctx.fillStyle = C.border;
+          ctx.fillRect(lx, ly, lw, 20);
+          ctx.fillStyle = "#fff";
+          ctx.fillText(label, lx + 8, ly + 14);
+        }
+      }
+      if (cy !== null) {
+        ctx.strokeStyle = pick
+          ? "rgba(255,183,77,0.55)"
+          : "rgba(41,98,255,0.55)";
+        ctx.setLineDash([4, 4]);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, cy);
+        ctx.lineTo(rx, cy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        axisLabels.push({
+          price,
+          y: cy,
+          height: 17,
+          bg: color,
+          fg: pick ? "#05070a" : "#ffffff",
+          text: fmtPrice(price, S.precision),
+          bold: false,
+        });
+        if (cur.snapPrice !== null) {
+          const snapText = `${cur.snapLabel} ${fmtPrice(cur.snapPrice, S.precision)}`;
+          ctx.font = "12px system-ui";
+          const snapTop = snapLabelTop(cy, paneH);
+          if (snapTop !== null) {
+            const sw = ctx.measureText(snapText).width + 12;
+            ctx.fillStyle = "rgba(19,23,34,0.92)";
+            ctx.fillRect(4, snapTop, sw, 18);
+            ctx.fillStyle = "#fff";
+            ctx.fillText(snapText, 10, snapTop + 13);
+          }
+        }
+      }
+      // Trend anchor 1 already confirmed: solid dot on it, preview
+      // the ray through the aim cursor to the axis.
+      if (aim.first) {
+        const ax = chart.timeScale().logicalToCoordinate(aim.first.idx as Logical);
+        const ay = candles.priceToCoordinate(aim.first.price);
+        if (ax !== null && ay !== null) {
+          ctx.beginPath();
+          ctx.arc(ax, ay, 3, 0, 7);
+          ctx.fillStyle = color;
+          ctx.fill();
+          if (cx !== null && cy !== null) {
+            const ey =
+              cx === ax ? cy : ay + ((cy - ay) * (rx - ax)) / (cx - ax);
+            ctx.beginPath();
+            ctx.moveTo(ax, ay);
+            ctx.lineTo(rx, ey);
+            ctx.strokeStyle = pick
+              ? "rgba(255,183,77,0.7)"
+              : "rgba(41,98,255,0.6)";
+            ctx.lineWidth = 2;
+            ctx.stroke();
+          }
+        }
+      }
+      // Horizontal preview: the ray as it would confirm,
+      // from the cursor to the price axis.
+      if (aim.kind === "h" && cx !== null && cy !== null) {
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(rx, cy);
+        ctx.strokeStyle = pick
+          ? "rgba(255,183,77,0.7)"
+          : "rgba(41,98,255,0.6)";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      if (cx !== null && cy !== null) {
+        // Just a solid blue dot, no inner color (amber in
+        // exit-ray Draw, like the rest of that cursor).
+        ctx.beginPath();
+        ctx.arc(cx, cy, 3, 0, 7);
+        ctx.fillStyle = color;
+        ctx.fill();
+      }
+    }
+    // Own crosshair: vertical + condensed bar label (hidden
+    // while tapping an existing exit ray; TP/SL pick and
+    // drawing aim render their own cursors above, generic
+    // skipped so a preserved sticky/hover cursor never
+    // paints beside the aim cursor)
+    const showCursor = !pp && !aim && (!pick || pick.kind !== "existing");
+    if (showCursor && S.cursorX !== null) {
+      ctx.strokeStyle = "rgba(255,255,255,0.35)";
+      ctx.setLineDash([4, 4]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(S.cursorX, 0);
+      ctx.lineTo(S.cursorX, paneH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const hover = S.hoverIdx !== null ? data[S.hoverIdx] : undefined;
+      if (hover) {
+        // Date pill floats above the time axis inside the
+        // pane (cursor.ts dateLabelTop): in the axis row it
+        // half-covered the tick labels at its edges.
+        const label = barLabel(hover);
+        ctx.font = "12px system-ui";
+        const lw = ctx.measureText(label).width + 16;
+        const lx = Math.max(0, Math.min(S.cursorX - lw / 2, paneW - lw));
+        const ly = dateLabelTop(paneH);
+        ctx.fillStyle = C.border;
+        ctx.fillRect(lx, ly, lw, 20);
+        ctx.fillStyle = "#fff";
+        ctx.fillText(label, lx + 8, ly + 14);
+      }
+    }
+    // Horizontal crosshair / snap line + axis price label
+    // (collected; painted stacked below).
+    if (showCursor && S.snapPrice === null && S.cursorY !== null) {
+      ctx.strokeStyle = "rgba(255,255,255,0.35)";
+      ctx.setLineDash([4, 4]);
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, S.cursorY);
+      ctx.lineTo(w - axisW, S.cursorY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const cp = candles.coordinateToPrice(S.cursorY);
+      if (cp !== null) {
+        axisLabels.push({
+          price: cp,
+          y: S.cursorY,
+          height: 17,
+          bg: C.border,
+          fg: "#fff",
+          text: fmtPrice(cp, S.precision),
+          bold: false,
+        });
+      }
+    }
+    if (showCursor && S.snapPrice !== null) {
+      const sy = candles.priceToCoordinate(S.snapPrice);
+      if (sy !== null) {
+        ctx.strokeStyle = "rgba(255,255,255,0.6)";
+        ctx.setLineDash([4, 4]);
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, sy);
+        ctx.lineTo(w - axisW, sy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        // Snap label: opaque pill above the line, flipping
+        // below it near the top so it never collides with
+        // the OHLC readout, hidden when the snap price is
+        // off-pane (cursor.ts snapLabelTop). Bare text at
+        // sy-4 overlapped OHLC/candles with no background.
+        const snapText = `${S.snapLabel} ${fmtPrice(S.snapPrice, S.precision)}`;
+        ctx.font = "12px system-ui";
+        const snapTop = snapLabelTop(sy, paneH);
+        if (snapTop !== null) {
+          const sw = ctx.measureText(snapText).width + 12;
+          ctx.fillStyle = "rgba(19,23,34,0.92)";
+          ctx.fillRect(4, snapTop, sw, 18);
+          ctx.fillStyle = "#fff";
+          ctx.fillText(snapText, 10, snapTop + 13);
+        }
+        axisLabels.push({
+          price: S.snapPrice,
+          y: sy,
+          height: 17,
+          bg: C.border,
+          fg: "#fff",
+          text: fmtPrice(S.snapPrice, S.precision),
+          bold: false,
+        });
+      }
+    }
+
+    // Library price-line labels sync (Tony Dec 20 2026,
+    // "reuse library objects when possible"): horizontal-ray,
+    // entry, and TP/SL labels are series price lines with the
+    // line hidden, so their design is the current-price
+    // label's own (padding, text-hugging shading, rounded
+    // corners) and the library aligns them against the last
+    // price. Diff against the applied set: create/remove on
+    // membership change, applyOptions only when the price or
+    // colors actually changed (dragging a ray, TP/SL pick
+    // drag), never per tick/frame.
+    //
+    // Overlap guard (Tony Dec 20 2026: "It's overlapping the
+    // entry label"): planLibraryLabels replicates the
+    // library align pass over last price + price lines.
+    // Painted labels below stack around the aligned centers
+    // (where the boxes really paint), not true price y, and
+    // a label the library leaves overlapping another (the
+    // pane-center straddle it never checks) demotes to the
+    // painted stack for this paint instead of covering the
+    // entry. Entry is protected over TP/SL/pick over ray;
+    // the last price never demotes. Only when the last price
+    // is on-pane does the library draw that label.
+    const lastBarForLabels = data[data.length - 1];
+    const lastYForLabels = lastBarForLabels
+      ? candles.priceToCoordinate(lastBarForLabels.close)
+      : null;
+    const labelPlan = planLibraryLabels(
+      [
+        ...(lastBarForLabels &&
+        lastYForLabels !== null &&
+        lastYForLabels >= 0 &&
+        lastYForLabels <= paneH
+          ? [
+              {
+                key: "last",
+                price: lastBarForLabels.close,
+                y: lastYForLabels,
+                height: 17,
+                demotable: false,
+                priority: 0,
+              },
+            ]
+          : []),
+        ...libLabels.map((l) => ({
+          key: l.key,
+          price: l.price,
+          y: l.y,
+          height: 17,
+          demotable: true,
+          priority: l.key.startsWith("entry:")
+            ? 1
+            : l.key.startsWith("ray:")
+              ? 3
+              : 2,
+        })),
+      ],
+      paneH,
+    );
+    const demotedKeys = new Set(labelPlan.demoted.map((l) => l.key));
+    for (const l of libLabels) {
+      if (!demotedKeys.has(l.key)) continue;
+      axisLabels.push({
+        price: l.price,
+        y: l.y,
+        height: 17,
+        bg: l.bg,
+        fg: l.fg,
+        text: fmtPrice(l.price, S.precision),
+        bold: false,
+        fontSize: 12,
+      });
+    }
+    const keptLibLabels = libLabels.filter((l) => !demotedKeys.has(l.key));
+    {
+      const desired = new Map(keptLibLabels.map((l) => [l.key, l]));
+      for (const [key, applied] of S.priceLines) {
+        if (!desired.has(key)) {
+          candles.removePriceLine(applied.line);
+          S.priceLines.delete(key);
+        }
+      }
+      for (const l of keptLibLabels) {
+        const applied = S.priceLines.get(l.key);
+        if (!applied) {
+          const line = candles.createPriceLine({
+            price: l.price,
+            color: l.bg,
+            lineVisible: false,
+            axisLabelVisible: true,
+            axisLabelColor: l.bg,
+            axisLabelTextColor: l.fg,
+            title: "",
+          });
+          S.priceLines.set(l.key, { line, price: l.price, bg: l.bg, fg: l.fg });
+        } else if (
+          applied.price !== l.price ||
+          applied.bg !== l.bg ||
+          applied.fg !== l.fg
+        ) {
+          applied.line.applyOptions({
+            price: l.price,
+            color: l.bg,
+            axisLabelColor: l.bg,
+            axisLabelTextColor: l.fg,
+          });
+          applied.price = l.price;
+          applied.bg = l.bg;
+          applied.fg = l.fg;
+        }
+      }
+    }
+
+    // Painted axis labels stack (Tony Dec 20 2026, TV): no
+    // axis price overlaps another, order is price order, and
+    // the library labels (last price + kept price lines
+    // above) are immovable, so ours stack around their
+    // aligned boxes (labelPlan centers, where alignLabels
+    // actually paints them; library label box is 12px axis
+    // font + 2.5px padding top/bottom). Unclip for the axis,
+    // re-clip after (pane clip above).
+    if (axisLabels.length) {
+      const centers = stackAxisLabels(
+        axisLabels,
+        paneH,
+        labelPlan.kept.map((l) => ({
+          price: l.price,
+          y: l.center,
+          height: l.height,
+        })),
+      );
+      ctx.restore();
+      axisLabels.forEach((l, i) => {
+        const cy = centers[i] ?? l.y;
+        // Library label geometry (PriceAxisViewRenderer, 12px
+        // axis font): the shading hugs the text instead of
+        // filling the axis (Tony Dec 20 2026: "padding or
+        // margin is off and shading extends further"). Box
+        // starts 1px into the axis (separator border), width
+        // = text + 16 (tick 5 + inner padding 5 + outer
+        // padding 5 + border 1), right corners rounded r2,
+        // text at axis+11, a 5px tick in the text color at
+        // the box's left edge center. Font family is the
+        // library default so the text matches the axis.
+        let fs = l.fontSize ?? (l.bold ? 11 : 12);
+        const font = () =>
+          `${l.bold ? "bold " : ""}${fs}px -apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif`;
+        ctx.font = font();
+        // Font shrinks to fit the measured axis width, from
+        // the label's starting size (12 for cursor/snap and
+        // the off-pane fallbacks); a long price (many
+        // decimals) shrinks instead of spilling off the axis.
+        while (fs > 8 && ctx.measureText(l.text).width + 17 > axisW) {
+          fs -= 1;
+          ctx.font = font();
+        }
+        const axisX = w - axisW;
+        const boxW = Math.ceil(ctx.measureText(l.text).width) + 16;
+        const top = cy - l.height / 2;
+        ctx.fillStyle = l.bg;
+        ctx.beginPath();
+        if (typeof ctx.roundRect === "function")
+          ctx.roundRect(axisX + 1, top, boxW, l.height, [0, 2, 2, 0]);
+        else ctx.rect(axisX + 1, top, boxW, l.height);
+        ctx.fill();
+        ctx.fillStyle = l.fg;
+        ctx.fillRect(axisX + 1, cy - 0.5, 5, 1);
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(l.text, axisX + 11, cy);
+        ctx.textBaseline = "alphabetic";
+      });
+      clipPane();
+    }
+
+    // Midpoint dots: arithmetic (open+close)/2 mapped through log scale,
+    // defended only, body >= 6px. (ADR 2, 5) Defended check excludes
+    // the live candle: only a closed candle past the midpoint
+    // undefends it (core v11).
+    if (!t.midpoints || limited) {
+      ctx.restore();
+      return;
+    }
+    // Dots precomputed per dataset (perf.ts computeMidDots,
+    // O(n) suffix scan); only the live candle's dot is per
+    // paint, it ticks every second and is always defended.
+    const liveBar = data[data.length - 1];
+    const dots = liveBar
+      ? [
+          ...S.midDots,
+          {
+            i: data.length - 1,
+            mid: (liveBar.open + liveBar.close) / 2,
+            bull: liveBar.close >= liveBar.open,
+            hi: Math.max(liveBar.open, liveBar.close),
+            lo: Math.min(liveBar.open, liveBar.close),
+          },
+        ]
+      : S.midDots;
+    for (const dot of dots) {
+      const x = chart.timeScale().logicalToCoordinate(dot.i as Logical);
+      if (x === null) continue;
+      const yTop = candles.priceToCoordinate(dot.hi);
+      const yBot = candles.priceToCoordinate(dot.lo);
+      if (yTop === null || yBot === null || yBot - yTop < 6) continue;
+      const yMid = candles.priceToCoordinate(dot.mid);
+      if (yMid === null) continue;
+      // Plain dot in the chosen midpoint color, no ring (core, Dec 18 2026).
+      ctx.beginPath();
+      ctx.arc(x, yMid, 2.5, 0, 7);
+      ctx.fillStyle = dot.bull ? C.midBull : C.midBear;
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function barLabel(r: Candle): string {
+    const fmt = (d: Date, tz: string) => {
+      const parts: Record<string, string> = {};
+      (barFormatters[tz] ??= new Intl.DateTimeFormat("en-US", {
+        timeZone: tz,
+        weekday: "short",
+        day: "2-digit",
+        month: "short",
+        year: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true,
+      }))
+        .formatToParts(d)
+        .forEach((x) => {
+          parts[x.type] = x.value;
+        });
+      let base = `${parts.weekday} ${parts.day} ${parts.month} '${parts.year}`;
+      if (typeof r.time === "number") {
+        base += ` ${parts.hour}${parts.minute === "00" ? "" : `:${parts.minute}`} ${parts.dayPeriod}`;
+      }
+      return base;
+    };
+    return typeof r.time === "number"
+      ? fmt(new Date(r.time * 1000), "America/Los_Angeles")
+      : fmt(new Date(`${r.time}T00:00:00Z`), "UTC");
+  }
+
+  function scheduleDraw() {
+    draw();
+  }
+
+  // True fractional logical <-> x (cursor.ts): the library's
+  // coordinateToLogical is ceil(floatIndex) and its
+  // logicalToCoordinate is 0 for non-integers, so interpolate
+  // from an integer reference bar + the current bar spacing.
+  function barSpacingPx(): number | null {
+    const ts = S.chart?.timeScale();
+    if (!ts) return null;
+    const x0 = ts.logicalToCoordinate(0 as Logical);
+    const x1 = ts.logicalToCoordinate(1 as Logical);
+    if (x0 === null || x1 === null || x1 - x0 <= 0) return null;
+    return x1 - x0;
+  }
+  function fractionalLogicalAt(x: number): number | null {
+    const ts = S.chart?.timeScale();
+    if (!ts) return null;
+    const ceil = ts.coordinateToLogical(x);
+    if (ceil === null) return null;
+    const ceilX = ts.logicalToCoordinate(ceil);
+    const spacing = barSpacingPx();
+    if (ceilX === null || spacing === null) return ceil;
+    return logicalAtX(x, ceil, ceilX, spacing);
+  }
+  function xAtFractionalLogical(logical: number): number | null {
+    const ts = S.chart?.timeScale();
+    if (!ts) return null;
+    const base = Math.floor(logical);
+    const baseX = ts.logicalToCoordinate(base as Logical);
+    const spacing = barSpacingPx();
+    if (baseX === null || spacing === null) return baseX;
+    return xAtLogical(logical, base, baseX, spacing);
+  }
+
+  // ---- core anchorAt: snap OHLC+M within 14px (touch 24), CTRL free ----
+  function anchorAt(clientX: number, clientY: number, ctrl: boolean, touch: boolean) {
+    const chart = S.chart;
+    const candles = S.series;
+    const chartEl = chartElRef.current;
+    if (!chart || !candles || !chartEl || S.data.length === 0) return null;
+    const rect = chartEl.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    const logical = fractionalLogicalAt(x);
+    if (logical === null) return null;
+    // Nearest bar: round(ceil) biased hover/snap/OHLC/date
+    // to the next bar for the whole left half of each bar.
+    const idx = nearestBarIdx(logical, S.data.length);
+    let price: number | null = candles.coordinateToPrice(y) as number | null;
+    if (price === null) return null;
+    const r = S.data[idx];
+    if (!r) return null;
+    if (!ctrl) {
+      const levels = [r.open, r.high, r.low, r.close, (r.open + r.close) / 2];
+      let best: number | null = null;
+      let bd = 1e9;
+      for (const pr of levels) {
+        const py = candles.priceToCoordinate(pr);
+        if (py !== null && Math.abs(py - y) < bd) {
+          bd = Math.abs(py - y);
+          best = pr;
+        }
+      }
+      if (best !== null && bd < (touch ? 24 : 14)) price = best;
+    }
+    return { idx, price, x, y, time: candleEpoch(r), logical } satisfies Anchor & {
+      x: number;
+      y: number;
+      logical: number;
+    };
+  }
+
+  function hitDrawing(x: number, y: number, touch = false): LocalDrawing | null {
+    const chart = S.chart;
+    const candles = S.series;
+    if (!chart || !candles) return null;
+    for (let di = S.drawings.length - 1; di >= 0; di--) {
+      const d = S.drawings[di];
+      if (!d) continue;
+      let dist = 1e9;
+      if (d.type === "h") {
+        const ly = candles.priceToCoordinate(d.a.price);
+        if (ly !== null) dist = Math.abs(ly - y);
+      } else if (d.b) {
+        const x1 = chart.timeScale().logicalToCoordinate(d.a.idx as Logical);
+        const y1 = candles.priceToCoordinate(d.a.price);
+        const x2 = chart.timeScale().logicalToCoordinate(d.b.idx as Logical);
+        const y2 = candles.priceToCoordinate(d.b.price);
+        if (x1 !== null && y1 !== null && x2 !== null && y2 !== null && x2 !== x1) {
+          dist = Math.abs(y1 + ((y2 - y1) * (x - x1)) / (x2 - x1) - y);
+        }
+      }
+      if (dist < (touch ? 20 : 8)) return d;
+    }
+    return null;
+  }
+
+  function remapIdx(d: LocalDrawing) {
+    for (const an of d.type === "h" || !d.b ? [d.a] : [d.a, d.b]) {
+      an.idx = nearestIdx(S.dataEpochs, an.time);
+    }
+  }
+
+  // ---- chart init (core createChart options) ----
+  useEffect(() => {
+    const el = chartElRef.current;
+    if (!el) return;
+    const theme = S.theme;
+    const chart = createChart(el, {
+      layout: {
+        background: { color: "transparent" },
+        textColor: hex(theme, "text"),
+      },
+      grid: {
+        vertLines: { color: hex(theme, "grid") },
+        horzLines: { visible: false },
+      },
+      rightPriceScale: {
+        mode: PriceScaleMode.Logarithmic,
+        // Tighter default vertical margins (Tony Dec 19 2026):
+        // library default top 20% / bottom 10% wastes pane
+        // height; 5%/5% makes candles taller, wicks still clear
+        // of the header/footer. Core createChart same values.
+        scaleMargins: { top: 0.05, bottom: 0.05 },
+      },
+      crosshair: {
+        horzLine: { visible: false, labelVisible: false },
+        vertLine: { visible: false, labelVisible: false },
+      },
+      // Library long-tap tracking must die with the touch, not
+      // survive to the next tap: OnNextTap (the default) kept a
+      // stale crosshair point that the 30s refetch replayed as
+      // a ghost TP/SL line after a still placing tap.
+      trackingMode: { exitMode: TrackingModeExitMode.OnTouchEnd },
+      handleScroll: {
+        mouseWheel: false,
+        pressedMouseMove: true,
+        horzTouchDrag: true,
+        vertTouchDrag: true,
+      },
+      handleScale: {
+        mouseWheel: false,
+        // Ours, 1:1 finger tracking (TV); library pinch
+        // zoomed out ~22% for a halved finger distance.
+        pinch: false,
+        axisPressedMouseMove: true,
+        axisDoubleClickReset: true,
+      },
+    });
+    const series = chart.addCandlestickSeries({
+      upColor: hex(theme, "candle_bull"),
+      downColor: hex(theme, "candle_bear"),
+      wickUpColor: hex(theme, "candle_bull"),
+      wickDownColor: hex(theme, "candle_bear"),
+      borderVisible: false,
+      // Core catalog precision (render() priceFormat): axis and
+      // library price-line labels keep tiny-price decimals.
+      priceFormat: {
+        type: "price",
+        precision: S.precision,
+        minMove: 10 ** -S.precision,
+      },
+    });
+    S.chart = chart;
+    S.series = series;
+    let clamping = false;
+    chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      if (range)
+        debugLogThrottled(
+          "range",
+          "range",
+          `from=${fmtDebugNum(range.from, 2)} to=${fmtDebugNum(range.to, 2)} width=${fmtDebugNum(range.to - range.from, 2)}`,
+          120,
+        );
+      scheduleDraw();
+      // Pinch cap, same bounds as wheel zoom: 10..500 bars wide.
+      if (!range || clamping) return;
+      const wdt = range.to - range.from;
+      if (wdt >= 10 && wdt <= 500) return;
+      const nw = Math.max(10, Math.min(500, wdt));
+      const center = (range.from + range.to) / 2;
+      clamping = true;
+      chart.timeScale().setVisibleLogicalRange({ from: center - nw / 2, to: center + nw / 2 });
+      clamping = false;
+    });
+    chart.timeScale().subscribeVisibleTimeRangeChange(scheduleDraw);
+    chart.subscribeCrosshairMove((p) => {
+      // Mouse only: the library fires this for touch too,
+      // overwriting the touch-owned cursor with the finger's
+      // absolute point during inspect/glide, after release, and
+      // again when a refetch replays its stale tracking point
+      // (ghost TP line). Pointer handlers own the touch cursor;
+      // the guard is state-based (touch sets it, the next
+      // mouse/pen pointer clears it), so no time window for a
+      // late replay to outlive.
+      if (S.touchActive || S.touchCrosshairGuard) {
+        debugLog(
+          "crosshair-ignored",
+          `reason=${S.touchActive ? "touchActive" : "guard"} point=${p && p.point ? fmtDebugXY(p.point.x, p.point.y) : "-"} logical=${p && p.logical != null ? fmtDebugNum(p.logical, 2) : "-"}`,
+        );
+        return;
+      }
+      // TP/SL pick: inspect/tracking disabled. The library
+      // crosshair (incl. tracking-point replays after a held
+      // touch or on refetch) never writes the cursor while
+      // picking; pointer handlers own the cursor alone.
+      if (S.pricePick || S.drawAim) {
+        debugLog(
+          "crosshair-ignored",
+          `reason=${S.pricePick ? "pricePick" : "drawAim"} point=${p && p.point ? fmtDebugXY(p.point.x, p.point.y) : "-"}`,
+        );
+        return;
+      }
+      debugLogThrottled(
+        "crosshair",
+        "crosshair",
+        `point=${p && p.point ? fmtDebugXY(p.point.x, p.point.y) : "-"} logical=${p && p.logical != null ? fmtDebugNum(p.logical, 2) : "-"}`,
+        250,
+      );
+      S.mouseCursor = Boolean(p && p.point);
+      if (S.sticky && !S.touchActive && !(p && p.point)) {
+        S.hoverIdx = S.sticky.idx;
+        const sr = S.data[S.sticky.idx];
+        if (sr) {
+          ohlcTimeRef.current = null;
+          showOhlc(sr);
+        }
+        scheduleDraw();
+        return;
+      }
+      // p.logical is the library's ceil index: hover/snap/
+      // OHLC would sit on the next bar for the left half of
+      // every bar. Nearest bar from the true fractional
+      // logical at the point instead (cursor.ts).
+      const frac = p && p.point ? fractionalLogicalAt(p.point.x) : null;
+      S.hoverIdx =
+        frac !== null && S.data.length > 0
+          ? nearestBarIdx(frac, S.data.length)
+          : p && p.logical != null
+            ? Math.round(p.logical)
+            : null;
+      const r =
+        (S.hoverIdx !== null ? S.data[S.hoverIdx] : undefined) ??
+        (p && p.seriesData
+          ? (p.seriesData.get(series) as Candle | undefined)
+          : undefined);
+      if (r) showOhlc(r);
+      S.snapPrice = null;
+      S.cursorY = p && p.point ? p.point.y : null;
+      S.cursorX = p && p.point ? p.point.x : null;
+      if (r && p.point && !S.ctrl) {
+        const levels: [string, number][] = [
+          ["O", r.open],
+          ["H", r.high],
+          ["L", r.low],
+          ["C", r.close],
+          ["M", (r.open + r.close) / 2],
+        ];
+        let best: [string, number] | null = null;
+        let bd = 1e9;
+        for (const [lab, pr] of levels) {
+          const y = series.priceToCoordinate(pr);
+          if (y !== null && Math.abs(y - p.point.y) < bd) {
+            bd = Math.abs(y - p.point.y);
+            best = [lab, pr];
+          }
+        }
+        if (best && bd < 14) {
+          S.snapLabel = best[0];
+          S.snapPrice = best[1];
+        }
+      }
+      scheduleDraw();
+    });
+    // Price-axis watch (batch 1, core startAxisWatch): axis
+    // drag / vertical pan rescales price with no library
+    // event, so overlays lagged/jumped until the next redraw.
+    // While a pointer is down (+ settle frames for double-
+    // click reset/autoscale), probe the price at pane top
+    // each frame and repaint only when it moved. Idle: no loop.
+    const axisPointers = new Set<number>();
+    let axisRaf = 0;
+    let axisSentinel: number | null = null;
+    let axisStable = 0;
+    const axisStep = () => {
+      axisRaf = 0;
+      const top = series.coordinateToPrice(0);
+      if (
+        top !== null &&
+        axisSentinel !== null &&
+        Math.abs(top / axisSentinel - 1) > 1e-9
+      ) {
+        axisStable = 0;
+        draw();
+      } else {
+        axisStable++;
+      }
+      axisSentinel = top;
+      if (axisPointers.size > 0 || axisStable < 3) {
+        axisRaf = requestAnimationFrame(axisStep);
+      }
+    };
+    const startAxisWatch = (id?: number) => {
+      if (id !== undefined) axisPointers.add(id);
+      axisStable = 0;
+      if (!axisRaf) axisRaf = requestAnimationFrame(axisStep);
+    };
+    const axisDown = (e: PointerEvent) => startAxisWatch(e.pointerId);
+    const axisUp = (e: PointerEvent) => {
+      axisPointers.delete(e.pointerId);
+      startAxisWatch();
+    };
+    const axisDbl = () => startAxisWatch();
+    el.addEventListener("pointerdown", axisDown);
+    window.addEventListener("pointerup", axisUp);
+    window.addEventListener("pointercancel", axisUp);
+    el.addEventListener("dblclick", axisDbl);
+    const ro = new ResizeObserver(() => {
+      chart.resize(el.clientWidth, el.clientHeight);
+      debugLog("resize", `chart=${el.clientWidth}x${el.clientHeight} view=${window.innerWidth}x${window.innerHeight} dpr=${window.devicePixelRatio}`);
+      scheduleDraw();
+    });
+    ro.observe(el);
+    // Wheel zoom right-anchored (ADR 8); shift+wheel pans instead
+    // (downscroll left, upscroll right), zoom unchanged; ctrl+wheel
+    // zooms anchored on the bar under the cursor, anchor fraction of
+    // the visible range preserved so that bar stays under the cursor
+    // either direction. Visible width caps at 500 bars; no
+    // data-extent boundary clamp, so zooming/panning past the data
+    // shows empty space instead of bars pushing against the
+    // boundary and moving the anchor bar (core wheel-navigation
+    // ADR). deltaX fallback: Chromium maps shift+wheel to
+    // horizontal delta. Ctrl fallback: tracked key state (S.ctrl),
+    // because the panel can drop ctrlKey from the wheel event.
+    // Magnitude is TV's: 100 wheel px change bar spacing by a
+    // tenth, anything beyond 100 in one event counts as 100,
+    // fewer count in proportion (deltaMode line x32, page
+    // x120, the library's own adjustments). A mouse notch
+    // (100px) is the old fixed 10%; trackpad pinch/scroll
+    // (small deltas, many events) now tracks travel instead
+    // of jumping 10% per event.
+    const onWheel = (e: WheelEvent) => {
+      debugLog("wheel", `xy=${fmtDebugXY(e.clientX, e.clientY)} d=${fmtDebugXY(e.deltaX, e.deltaY)} mode=${e.deltaMode} ctrl=${e.ctrlKey ? 1 : 0} shift=${e.shiftKey ? 1 : 0}`);
+      e.preventDefault();
+      e.stopPropagation();
+      const r = chart.timeScale().getVisibleLogicalRange();
+      if (!r || S.data.length === 0) return;
+      const wdt = r.to - r.from;
+      const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 120 : 1;
+      const px = Math.max(-100, Math.min(100, (e.deltaY || e.deltaX) * unit));
+      if (px === 0) return;
+      if (e.shiftKey) {
+        const pan = (-wdt * 0.1 * px) / 100;
+        chart.timeScale().setVisibleLogicalRange({ from: r.from + pan, to: r.to + pan });
+        return;
+      }
+      const nw = Math.max(10, Math.min(500, wdt * Math.pow(1.1, px / 100)));
+      if (e.ctrlKey || S.ctrl) {
+        const rect = el.getBoundingClientRect();
+        const logical = chart.timeScale().coordinateToLogical(e.clientX - rect.left);
+        const anchor =
+          logical === null
+            ? r.to
+            : Math.max(-0.5, Math.min(S.data.length - 0.5, logical));
+        const frac = (anchor - r.from) / wdt;
+        const from = anchor - frac * nw;
+        chart.timeScale().setVisibleLogicalRange({ from, to: from + nw });
+        return;
+      }
+      chart.timeScale().setVisibleLogicalRange({ from: r.to - nw, to: r.to });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false, capture: true });
+    return () => {
+      el.removeEventListener("wheel", onWheel, { capture: true });
+      el.removeEventListener("pointerdown", axisDown);
+      window.removeEventListener("pointerup", axisUp);
+      window.removeEventListener("pointercancel", axisUp);
+      el.removeEventListener("dblclick", axisDbl);
+      if (axisRaf) cancelAnimationFrame(axisRaf);
+      ro.disconnect();
+      chart.remove();
+      S.chart = null;
+      S.series = null;
+      S.priceLines.clear();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ---- dataset -> chart (core loadTf: drawings remap by anchor time) ----
+  useEffect(() => {
+    const payload = chartQuery.data;
+    if (!payload || !S.chart || !S.series) return;
+    const prevKey = prevKeyRef.current;
+    const prevN = S.data.length;
+    S.theme = payload.theme;
+    S.precision = payload.precision;
+    S.dataset = payload.dataset;
+    // Copy: the 1s tick mutates the live candle in place and
+    // must not write into the query cache payload.
+    S.data = payload.dataset.data.map((c) => ({ ...c }));
+    // Batch 3 precompute for this dataset (perf.ts): epochs,
+    // midpoint dots, FVG/trend anchor indexes.
+    S.dataEpochs = S.data.map(candleEpoch);
+    S.midDots = computeMidDots(S.data);
+    const epochOf = (time: string | number) =>
+      typeof time === "number" ? time : Date.parse(time) / 1000;
+    S.fvgIdx = payload.dataset.fvg.map((b) => ({
+      start: exactIdx(S.dataEpochs, epochOf(b.start)),
+      end: exactIdx(S.dataEpochs, epochOf(b.end)),
+    }));
+    S.trendIdx = payload.dataset.lines.map((L) => ({
+      x1: exactIdx(S.dataEpochs, epochOf(L.x1)),
+      x2: exactIdx(S.dataEpochs, epochOf(L.x2)),
+    }));
+    const theme = payload.theme;
+    S.chart.applyOptions({
+      layout: { textColor: hex(theme, "text") },
+      grid: { vertLines: { color: hex(theme, "grid") } },
+    });
+    S.series.applyOptions({
+      upColor: hex(theme, "candle_bull"),
+      downColor: hex(theme, "candle_bear"),
+      wickUpColor: hex(theme, "candle_bull"),
+      wickDownColor: hex(theme, "candle_bear"),
+      priceFormat: {
+        type: "price",
+        precision: payload.precision,
+        minMove: 10 ** -payload.precision,
+      },
+    });
+    const key = `${payload.symbol}:${payload.tf}`;
+    const range = S.chart.timeScale().getVisibleLogicalRange();
+    S.series.setData(
+      S.data.map((c) => ({
+        time: c.time as unknown as UTCTimestamp,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+      })),
+    );
+    for (const d of S.drawings) remapIdx(d);
+    if (prevKey && prevKey.symbol !== payload.symbol) {
+      S.sticky = null;
+    }
+    if (S.sticky) {
+      const best = nearestIdx(S.dataEpochs, S.sticky.time);
+      // Keep the fractional offset within the candle: snapping
+      // logical to the integer on every full refetch jumped
+      // the cursor (and TP/SL pick cursor) sideways.
+      const shift = best - S.sticky.idx;
+      S.sticky.logical += shift;
+      S.sticky.idx = best;
+      // A TP/SL drag in flight re-projects from startLogical;
+      // shift it with the cursor or the snap x jumps a bar.
+      if (S.pickG.k === "drag") S.pickG.startLogical += shift;
+      // Same for a normal-cursor glide in flight.
+      if (S.glideFrom) S.glideFrom.startLogical += shift;
+    }
+    // Drawing aim survives a same-symbol refetch: cursor and
+    // confirmed trend anchor 1 remap by anchor time like
+    // drawings, drag origin shifts with the cursor. Symbol/TF
+    // change cancels aiming in chooseSymbol/chooseTf, so an
+    // aim reaching here is always the same view.
+    if (S.drawAim) {
+      const aim = S.drawAim;
+      if (aim.first) aim.first.idx = nearestIdx(S.dataEpochs, aim.first.time);
+      if (aim.cursor) {
+        const best = nearestIdx(S.dataEpochs, aim.cursor.time);
+        const shift = best - aim.cursor.idx;
+        aim.cursor.logical += shift;
+        aim.cursor.idx = best;
+        if (S.drawG.k === "drag") S.drawG.startLogical += shift;
+      }
+    }
+    if (S.fitKey !== key) {
+      S.fitKey = key;
+      if (
+        prevKey &&
+        prevKey.symbol === payload.symbol &&
+        prevKey.tf !== payload.tf &&
+        range &&
+        prevN > 0
+      ) {
+        // TF switch preserves visible bar count + right offset
+        // (Tony Dec 18, core loadTf).
+        const wdt = Math.max(10, Math.min(500, range.to - range.from));
+        const to = S.data.length + (range.to - prevN);
+        S.chart.timeScale().setVisibleLogicalRange({ from: to - wdt, to });
+      } else if (isMobileRef.current && S.data.length > 0) {
+        // Core initialRange(): mobile opens on the last 60 bars,
+        // desktop fitContent (first load / symbol change).
+        const n = S.data.length;
+        S.chart.timeScale().setVisibleLogicalRange({ from: n - 60, to: n + 2 });
+      } else {
+        S.chart.timeScale().fitContent();
+      }
+    } else if (range) {
+      S.chart.timeScale().setVisibleLogicalRange(range);
+    }
+    prevKeyRef.current = { symbol: payload.symbol, tf: payload.tf };
+    debugLog(
+      "data-applied",
+      `${payload.symbol} ${payload.tf} bars=${S.data.length} stale=${payload.stale ? 1 : 0} asOf=${payload.asOf} prev=${prevKey ? `${prevKey.symbol}:${prevKey.tf}` : "-"}`,
+    );
+    const last = S.data[S.data.length - 1];
+    // New symbol/TF: OHLC resets to the new live candle even if a
+    // hover was active on the old dataset.
+    if (range === null && !S.sticky) S.hoverIdx = null;
+    const stickyRow = S.sticky ? S.data[S.sticky.idx] : undefined;
+    if (stickyRow) {
+      ohlcTimeRef.current = null;
+      showOhlc(stickyRow);
+    } else if (last && S.hoverIdx === null) {
+      ohlcTimeRef.current = null;
+      showOhlc(last);
+    }
+    // Armed before bars landed: seed the aim cursor center
+    // now that the range is set.
+    if (S.drawAim && !S.drawAim.cursor) seedAimCursor();
+    draw();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chartQuery.data]);
+
+  // ---- server drawings -> local (preserve unsaved temps + active drag) ----
+  useEffect(() => {
+    const rows = drawingsQuery.data?.drawings;
+    if (!rows || S.drag || S.rayDrag) return;
+    const temps = S.drawings.filter((d) => d.id < 0);
+    const mapped: LocalDrawing[] = rows.map((r: ServerDrawing) => ({
+      id: r.id,
+      type: r.type,
+      a: { idx: 0, price: r.aPrice, time: r.aTime },
+      b:
+        r.bTime !== null && r.bPrice !== null
+          ? { idx: 0, price: r.bPrice, time: r.bTime }
+          : undefined,
+    }));
+    S.drawings = [...mapped, ...temps];
+    for (const d of S.drawings) remapIdx(d);
+    if (
+      S.selectedId !== null &&
+      !S.drawings.some((d) => d.id === S.selectedId)
+    ) {
+      S.selectedId = null;
+    }
+    syncCount();
+    draw();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drawingsQuery.data, chartQuery.data]);
+
+  useEffect(() => {
+    S.toggles = toggles;
+    draw();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [toggles]);
+
+  // Core focuses the pane search box when the ticker pane opens.
+  useEffect(() => {
+    if (paneOpen) tickerInputRef.current?.focus();
+  }, [paneOpen]);
+
+  const firstMobileRef = useRef(true);
+  useEffect(() => {
+    // Rotate/resize across the breakpoint: core reloads; the Space
+    // flips reactively (symbol, TF, toggles, drawings survive) and
+    // resets the range like core initialRange() on the new shell.
+    if (firstMobileRef.current) { firstMobileRef.current = false; return; }
+    setIndsOpen(false);
+    setTfMenuOpen(false);
+    setMenu(null);
+    if (S.chart && S.data.length > 0) {
+      if (isMobile) {
+        const n = S.data.length;
+        S.chart.timeScale().setVisibleLogicalRange({ from: n - 60, to: n + 2 });
+      } else {
+        S.chart.timeScale().fitContent();
+      }
+    }
+    scheduleDraw();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isMobile]);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 900px)");
+    const apply = () => {
+      isMobileRef.current = mq.matches;
+      setIsMobile(mq.matches);
+    };
+    apply();
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, []);
+
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => {
+      debugLog("keydown", `key=${e.key} repeat=${e.repeat ? 1 : 0} ctrl=${e.ctrlKey ? 1 : 0} shift=${e.shiftKey ? 1 : 0} meta=${e.metaKey ? 1 : 0}`);
+      if (e.key === "Control") S.ctrl = true;
+      if (e.key === "Shift") {
+        S.shift = true;
+        // Shift frees the snap on the next drag movement
+        // (buffer off the snapped level); cursor stays put
+        // until it actually moves.
+        draw();
+      }
+      if (e.key === "Escape" && S.pricePick) {
+        cancelPricePick();
+        return;
+      }
+      if (e.key === "Escape" && S.exitPick) {
+        cancelExitPick();
+        return;
+      }
+      if (e.key === "Escape" && S.drawAim) {
+        endDrawAim();
+        return;
+      }
+      if (e.key === "Escape") {
+        S.inspecting = false;
+        if (S.sticky) dismissSticky();
+        endDrawAim();
+        S.selectedId = null;
+        setMenu(null);
+        setPaneOpen(false);
+        setIndsOpen(false);
+        setTfMenuOpen(false);
+        draw();
+      }
+      const inField =
+        e.target instanceof HTMLElement &&
+        (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA");
+      if (
+        !inField &&
+        !setupForRef.current &&
+        (e.key === "Delete" || e.key === "Backspace") &&
+        S.selectedId !== null
+      ) {
+        e.preventDefault();
+        deleteSelected();
+      }
+      // Drawing undo/redo (core same keys): Ctrl/Cmd+Z,
+      // Ctrl+Shift+Z / Ctrl+Y. Setup pane open keeps its
+      // drawing; pick/aim guard inside undoDrawings.
+      if (
+        !inField &&
+        !setupForRef.current &&
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "z"
+      ) {
+        e.preventDefault();
+        if (e.shiftKey) void redoDrawings();
+        else void undoDrawings();
+      }
+      if (
+        !inField &&
+        !setupForRef.current &&
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "y"
+      ) {
+        e.preventDefault();
+        void redoDrawings();
+      }
+      // TV zoom keys: Ctrl/Cmd+Up zooms in, Ctrl/Cmd+Down
+      // out, right-anchored like plain wheel, a tenth of
+      // bar spacing per press (one wheel notch).
+      if (
+        !inField &&
+        (e.ctrlKey || e.metaKey) &&
+        (e.key === "ArrowUp" || e.key === "ArrowDown") &&
+        S.chart &&
+        S.data.length > 0
+      ) {
+        const r = S.chart.timeScale().getVisibleLogicalRange();
+        if (r) {
+          e.preventDefault();
+          const wdt = r.to - r.from;
+          const nw = Math.max(
+            10,
+            Math.min(500, wdt * (e.key === "ArrowUp" ? 1 / 1.1 : 1.1)),
+          );
+          S.chart.timeScale().setVisibleLogicalRange({ from: r.to - nw, to: r.to });
+        }
+      }
+    };
+    const up = (e: KeyboardEvent) => {
+      debugLog("keyup", `key=${e.key}`);
+      if (e.key === "Control") S.ctrl = false;
+      if (e.key === "Shift") {
+        S.shift = false;
+        draw();
+      }
+    };
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    return () => {
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [symbol]);
+
+  function deleteSelected() {
+    debugLog("delete-selected", `sel=${S.selectedId ?? "-"}`);
+    if (S.exitPick || S.pricePick || S.drawAim) return; // X/check/tap own it
+    const id = S.selectedId;
+    if (id === null) return;
+    if (id > 0) {
+      const op = captureDeleteOp(id);
+      if (op) recordUndo(op);
+    }
+    S.drawings = S.drawings.filter((d) => d.id !== id);
+    S.setups = S.setups
+      .filter((x) => x.drawingId !== id)
+      .map((x) => (x.exitDrawingId === id ? { ...x, exitDrawingId: null } : x));
+    S.selectedId = null;
+    setMenu(null);
+    syncCount();
+    draw();
+    if (id > 0) deleteMut.mutate(id);
+  }
+
+  function removeAll() {
+    debugLog("remove-all", `drawings=${S.drawings.length}`);
+    if (S.drawings.length > 0) {
+      recordUndo({
+        kind: "clear",
+        drawings: S.drawings.map(cloneDrawing),
+        setups: [...S.setups],
+      });
+    }
+    S.drawings = [];
+    S.setups = [];
+    S.selectedId = null;
+    endDrawAim();
+    setMenu(null);
+    syncCount();
+    draw();
+    clearMut.mutate();
+  }
+
+  // ---- drawing undo/redo (undo.ts) ----
+  // Ops record at create (server id known), delete, clear,
+  // and anchor/ray move end. Undo/redo apply against the
+  // same server actions; recreating a ray assigns a new id
+  // and both stacks remap. Restored setups keep createdAt
+  // so expiry does not extend.
+  function cloneDrawing(d: LocalDrawing): LocalDrawing {
+    return { id: d.id, type: d.type, a: { ...d.a }, b: d.b ? { ...d.b } : undefined };
+  }
+  function syncUndoCounts() {
+    setUndoCount(undoStackRef.current.length);
+    setRedoCount(redoStackRef.current.length);
+  }
+  function recordUndo(op: UndoOp<LocalDrawing, Setup>) {
+    undoStackRef.current = pushOp(undoStackRef.current, op);
+    redoStackRef.current = [];
+    syncUndoCounts();
+  }
+  function clearUndoStacks() {
+    undoStackRef.current = [];
+    redoStackRef.current = [];
+    syncUndoCounts();
+  }
+  function deleteDrawingLocal(id: number) {
+    S.drawings = S.drawings.filter((d) => d.id !== id);
+    S.setups = S.setups
+      .filter((x) => x.drawingId !== id)
+      .map((x) => (x.exitDrawingId === id ? { ...x, exitDrawingId: null } : x));
+    if (S.selectedId === id) S.selectedId = null;
+    setMenu(null);
+    syncCount();
+    draw();
+    if (id > 0) deleteMut.mutate(id);
+  }
+  async function recreateDrawing(
+    snap: LocalDrawing,
+  ): Promise<LocalDrawing> {
+    const { drawing } = await api.createDrawing({
+      symbol,
+      type: snap.type,
+      a: { time: snap.a.time, price: snap.a.price },
+      b: snap.b ? { time: snap.b.time, price: snap.b.price } : null,
+    });
+    const local: LocalDrawing = { ...cloneDrawing(snap), id: drawing.id };
+    remapIdx(local);
+    S.drawings = [...S.drawings, local];
+    const map = new Map([[snap.id, drawing.id]]);
+    undoStackRef.current = remapStackIds(undoStackRef.current, map);
+    redoStackRef.current = remapStackIds(redoStackRef.current, map);
+    syncCount();
+    return local;
+  }
+  async function restoreSetup(
+    su: Setup,
+    drawingId: number,
+    exitDrawingId: number | null,
+  ) {
+    const { id: _id, symbol: _sym, status: _st, ...rest } = su;
+    const { setup } = await api.saveSetup({
+      symbol,
+      ...rest,
+      drawingId,
+      exitDrawingId,
+    });
+    const i = S.setups.findIndex((x) => x.drawingId === setup.drawingId);
+    if (i >= 0) S.setups[i] = setup;
+    else S.setups.push(setup);
+  }
+  async function restoreDeleted(
+    op: Extract<UndoOp<LocalDrawing, Setup>, { kind: "delete" }>,
+  ) {
+    const local = await recreateDrawing(op.drawing);
+    if (op.setup) {
+      const exitId =
+        op.setup.exitDrawingId !== null &&
+        S.drawings.some((d) => d.id === op.setup?.exitDrawingId)
+          ? op.setup.exitDrawingId
+          : null;
+      await restoreSetup(op.setup, local.id, exitId);
+    }
+    for (const ref of op.exitRefs) {
+      const cur = S.setups.find((x) => x.drawingId === ref.drawingId);
+      if (cur) await restoreSetup(cur, cur.drawingId, local.id);
+    }
+    S.selectedId = local.id;
+  }
+  function captureDeleteOp(
+    id: number,
+  ): Extract<UndoOp<LocalDrawing, Setup>, { kind: "delete" }> | null {
+    const d = S.drawings.find((x) => x.id === id);
+    if (!d) return null;
+    return {
+      kind: "delete",
+      drawing: cloneDrawing(d),
+      setup: S.setups.find((x) => x.drawingId === id) ?? null,
+      exitRefs: S.setups.filter(
+        (x) => x.exitDrawingId === id && x.drawingId !== id,
+      ),
+    };
+  }
+  async function applyUndoOp(
+    op: UndoOp<LocalDrawing, Setup>,
+    dir: "undo" | "redo",
+  ): Promise<UndoOp<LocalDrawing, Setup>> {
+    switch (op.kind) {
+      case "create":
+        if (dir === "undo") {
+          deleteDrawingLocal(op.drawing.id);
+          return op;
+        }
+        {
+          const local = await recreateDrawing(op.drawing);
+          S.selectedId = local.id;
+          return { kind: "create", drawing: cloneDrawing(local) };
+        }
+      case "delete":
+        if (dir === "undo") {
+          await restoreDeleted(op);
+          // Stacks remapped during recreate; return the op
+          // with the live id for the redo stack.
+          const live = S.drawings[S.drawings.length - 1];
+          return live ? { ...op, drawing: cloneDrawing(live) } : op;
+        }
+        {
+          const fresh = captureDeleteOp(op.drawing.id) ?? op;
+          deleteDrawingLocal(op.drawing.id);
+          return fresh;
+        }
+      case "clear":
+        if (dir === "undo") {
+          const map = new Map<number, number>();
+          for (const snap of op.drawings) {
+            const local = await recreateDrawing(snap);
+            map.set(snap.id, local.id);
+          }
+          for (const su of op.setups) {
+            const drawingId = map.get(su.drawingId);
+            if (drawingId === undefined) continue;
+            const exitId =
+              su.exitDrawingId !== null
+                ? (map.get(su.exitDrawingId) ??
+                  (S.drawings.some((d) => d.id === su.exitDrawingId)
+                    ? su.exitDrawingId
+                    : null))
+                : null;
+            await restoreSetup(su, drawingId, exitId);
+          }
+          return {
+            kind: "clear",
+            drawings: op.drawings.map((d) => ({
+              ...d,
+              id: map.get(d.id) ?? d.id,
+            })),
+            setups: op.setups,
+          };
+        }
+        {
+          const fresh: UndoOp<LocalDrawing, Setup> = {
+            kind: "clear",
+            drawings: S.drawings.map(cloneDrawing),
+            setups: [...S.setups],
+          };
+          S.drawings = [];
+          S.setups = [];
+          S.selectedId = null;
+          setMenu(null);
+          syncCount();
+          draw();
+          clearMut.mutate();
+          return fresh;
+        }
+      case "move": {
+        const d = S.drawings.find((x) => x.id === op.id);
+        if (d) {
+          const target = dir === "undo" ? op.before : op.after;
+          d.a = { ...target.a };
+          d.b = target.b ? { ...target.b } : undefined;
+          remapIdx(d);
+          S.selectedId = d.id;
+          if (d.id > 0) updateMut.mutate({ ...d });
+          draw();
+        }
+        return op;
+      }
+    }
+  }
+  async function undoDrawings() {
+    if (undoBusyRef.current || S.drawAim || S.exitPick || S.pricePick) return;
+    const op = undoStackRef.current[undoStackRef.current.length - 1];
+    if (!op) return;
+    undoBusyRef.current = true;
+    undoStackRef.current = undoStackRef.current.slice(0, -1);
+    syncUndoCounts();
+    debugLog("undo", `kind=${op.kind}`);
+    try {
+      const applied = await applyUndoOp(op, "undo");
+      redoStackRef.current = pushOp(redoStackRef.current, applied);
+    } catch (e) {
+      setNotice(`Couldn't undo. ${e instanceof Error ? e.message : ""}`);
+    } finally {
+      undoBusyRef.current = false;
+      syncUndoCounts();
+      invalidateDrawings();
+      queryClient.invalidateQueries({ queryKey: ["setups", symbol] });
+      syncCount();
+      draw();
+    }
+  }
+  async function redoDrawings() {
+    if (undoBusyRef.current || S.drawAim || S.exitPick || S.pricePick) return;
+    const op = redoStackRef.current[redoStackRef.current.length - 1];
+    if (!op) return;
+    undoBusyRef.current = true;
+    redoStackRef.current = redoStackRef.current.slice(0, -1);
+    syncUndoCounts();
+    debugLog("redo", `kind=${op.kind}`);
+    try {
+      const applied = await applyUndoOp(op, "redo");
+      undoStackRef.current = pushOp(undoStackRef.current, applied);
+    } catch (e) {
+      setNotice(`Couldn't redo. ${e instanceof Error ? e.message : ""}`);
+    } finally {
+      undoBusyRef.current = false;
+      syncUndoCounts();
+      invalidateDrawings();
+      queryClient.invalidateQueries({ queryKey: ["setups", symbol] });
+      syncCount();
+      draw();
+    }
+  }
+
+  function openSetupForm() {
+    const d = S.drawings.find((x) => x.id === S.selectedId);
+    if (!d) return;
+    setMenu(null);
+    // Reopening a saved setup edits it (values are the saved setup,
+    // not a silent default); a new setup starts fresh (core).
+    const existing = S.setups.find((x) => x.drawingId === d.id);
+    setSuDirection(existing ? existing.direction : "");
+    setSuTrigger(existing ? existing.trigger : "");
+    // New setup defaults to the active chart timeframe (Tony,
+    // Dec 18 2026); expiry default below follows the same tf.
+    setSuTf(existing ? existing.tf : tf);
+    setSuTp(existing?.tp ? String(existing.tp) : "");
+    setSuSl(existing?.sl ? String(existing.sl) : "");
+    setSuEntry(existing?.entryPrice ? String(existing.entryPrice) : "");
+    setSuEntryTime(
+      toLocalInput(existing?.entryTime ? existing.entryTime * 1000 : Date.now()),
+    );
+    setSuExit(
+      existing
+        ? existing.exitDrawingId
+          ? "existing"
+          : existing.exitPrice
+            ? "price"
+            : "none"
+        : "none",
+    );
+    setSuExitLine(existing?.exitDrawingId ? String(existing.exitDrawingId) : "");
+    setSuExitPrice(existing?.exitPrice ? String(existing.exitPrice) : "");
+    setSuInstrument(existing ? existing.instrument : "");
+    setSuSize(existing?.size ? String(existing.size) : "");
+    setSuMargin(existing?.margin ? String(existing.margin) : "");
+    setSuLeverage(existing?.leverage ? String(existing.leverage) : "");
+    setSuCategory(existing ? existing.category : "");
+    const createdBase = existing ? existing.createdAt * 1000 : Date.now();
+    setSetupCreatedBase(createdBase);
+    setSuMaxWait(existing?.maxWait ?? "");
+    setSuExpiry(
+      toLocalInput(
+        expiryMs(createdBase / 1000, existing?.maxWait ?? null, existing ? existing.tf : tf),
+      ),
+    );
+    setSuError("");
+    setSuSpec("");
+    setSuDone(
+      existing
+        ? "Saved setup on this line. Saving updates it; reanchoring the line updates it too."
+        : "",
+    );
+    setSetupFor({ drawing: { ...d, a: { ...d.a }, b: d.b ? { ...d.b } : undefined }, lineTf: existing ? existing.lineTf : tf });
+  }
+
+  // Pick exit ray on chart (core startExitPick/cancel/confirm):
+  // pane collapses to the context bar (setupFor stays mounted,
+  // hidden, so form state + scroll return intact), chart UI
+  // limits, rays highlight, Draw arms its tool. X restores the
+  // prior exit and discards an unconfirmed drawn ray; the check
+  // confirms a tapped or freshly drawn ray alike.
+  function startExitPick(kind: "existing" | "draw_t" | "draw_h") {
+    if (exitPick || !setupFor) return;
+    const setupId = setupFor.drawing.id;
+    const priorLineNum = Number(suExitLine);
+    const candidateId =
+      kind === "existing" &&
+      suExitLine &&
+      priorLineNum !== setupId &&
+      S.drawings.some((d) => d.id === priorLineNum)
+        ? priorLineNum
+        : null;
+    setExitPick({
+      kind,
+      candidateId,
+      priorExit: suExit,
+      priorLine: suExitLine,
+      setupId,
+    });
+    S.exitPick = { kind, candidateId, setupId };
+    S.pickHoverId = null;
+    S.sticky = null;
+    S.cursorX = null;
+    S.cursorY = null;
+    S.snapPrice = null;
+    setMenu(null);
+    setIndsOpen(false);
+    setTfMenuOpen(false);
+    setSuExit(kind);
+    setSuSpec("");
+    setSuDone("");
+    debugLog("exit-pick-start", `kind=${kind} candidate=${candidateId ?? "-"}`);
+    // Draw options arm center-seeded aiming (drag moves, tap
+    // confirms each anchor, candidate recorded on confirm);
+    // existing-ray pick just arms nothing.
+    if (kind === "draw_t" || kind === "draw_h") {
+      startDrawAim(kind === "draw_t" ? "t" : "h");
+    } else {
+      endDrawAim();
+      draw();
+    }
+  }
+  function endExitPick() {
+    setExitPick(null);
+    S.exitPick = null;
+    S.pickHoverId = null;
+    endDrawAim();
+    draw();
+  }
+  function cancelExitPick() {
+    const pickState = exitPickRef.current;
+    if (!pickState) return;
+    if (pickState.kind !== "existing" && pickState.candidateId !== null) {
+      const cid = pickState.candidateId;
+      undoStackRef.current = dropCreateOp(undoStackRef.current, cid);
+      syncUndoCounts();
+      S.drawings = S.drawings.filter((d) => d.id !== cid);
+      if (cid > 0) deleteMut.mutate(cid);
+      else cancelledTempRef.current.add(cid);
+      syncCount();
+    }
+    S.selectedId = pickState.setupId;
+    setSuExit(pickState.priorExit);
+    setSuExitLine(pickState.priorLine);
+    endExitPick();
+  }
+  function confirmExitPick() {
+    const pickState = exitPickRef.current;
+    if (!pickState || pickState.candidateId === null) return;
+    setSuExit(pickState.kind);
+    setSuExitLine(String(pickState.candidateId));
+    setSuSpec("");
+    setSuDone("");
+    S.selectedId = pickState.setupId;
+    endExitPick();
+  }
+
+  // Pick TP/SL price on chart: same collapse as exit pick.
+  // Centered cursor (Tony Dec 19 2026): the cursor is the
+  // sticky cursor object, borrowed for the pick, and it is
+  // ALWAYS up. On collapse it seeds centered in the pane:
+  // blank field = center price, textbox stays blank (not
+  // chosen, check hidden, typing still possible); existing
+  // TP/SL = centered x at that price, textbox carries it.
+  // X restores prior, check writes the textbox back into the
+  // field. Nothing is saved until the setup itself saves.
+  function seedPickCursor(price: number | null) {
+    const chart = S.chart;
+    const candles = S.series;
+    const chartEl = chartElRef.current;
+    const last = S.data[S.data.length - 1];
+    if (!last) {
+      S.sticky = null;
+      return;
+    }
+    let logical = S.data.length - 1;
+    let seedPrice = price ?? last.close;
+    if (chart && candles && chartEl) {
+      let timeH = 0;
+      try {
+        timeH = chart.timeScale().height() || 0;
+      } catch {
+        timeH = 0;
+      }
+      const paneW = Math.max(0, chartEl.clientWidth - S.axisW);
+      const paneH = Math.max(0, chartEl.clientHeight - timeH);
+      const centerLogical = chart
+        .timeScale()
+        .coordinateToLogical(paneW / 2);
+      if (centerLogical !== null) logical = centerLogical;
+      if (price === null) {
+        const centerPrice = candles.coordinateToPrice(paneH / 2);
+        if (centerPrice !== null && centerPrice > 0)
+          seedPrice = centerPrice;
+      }
+    }
+    const idx = Math.max(
+      0,
+      Math.min(S.data.length - 1, Math.round(logical)),
+    );
+    const candle = S.data[idx] ?? last;
+    S.sticky = {
+      idx,
+      logical,
+      time: candleEpoch(candle),
+      price: seedPrice,
+      snapLabel: "",
+      snapPrice: null,
+    };
+  }
+  function stickyCursorPrice(): number | null {
+    return S.sticky ? (S.sticky.snapPrice ?? S.sticky.price) : null;
+  }
+  // Textbox mirror: one setPricePick per animation frame, from
+  // S.sticky only, and ONLY called from drag movement (per-move
+  // sync re-rendered the whole app). A still tap, pinch, or
+  // unmoved centered cursor never writes the textbox.
+  function mirrorPricePick() {
+    if (!S.pricePick) return;
+    const cursorPrice = stickyCursorPrice();
+    const text =
+      cursorPrice !== null
+        ? String(Number(cursorPrice.toPrecision(8)))
+        : "";
+    if (pricePickRef.current && pricePickRef.current.text !== text)
+      debugLog("pick-mirror", `text=${text || "-"}`);
+    setPricePick((prev) =>
+      prev && prev.text !== text ? { ...prev, text } : prev,
+    );
+  }
+  function scheduleMirror() {
+    if (mirrorRafRef.current) return;
+    mirrorRafRef.current = requestAnimationFrame(() => {
+      mirrorRafRef.current = 0;
+      mirrorPricePick();
+    });
+  }
+  function cancelMirror() {
+    if (mirrorRafRef.current) cancelAnimationFrame(mirrorRafRef.current);
+    mirrorRafRef.current = 0;
+  }
+  function startPricePick(field: "tp" | "sl") {
+    // No direction needed: TP is always green, SL always red.
+    if (exitPick || pricePick || !setupFor) return;
+    const prior = field === "tp" ? suTp : suSl;
+    const priorNum = Number(prior);
+    const seeded = prior.trim() !== "" && priorNum > 0 ? priorNum : null;
+    const setupId = setupFor.drawing.id;
+    // Blank/invalid prior: textbox blank, centered cursor
+    // unchosen. Existing price: textbox carries it, check up.
+    setPricePick({
+      field,
+      text: seeded !== null ? prior : "",
+      snapOff: false,
+      prior,
+      setupId,
+    });
+    S.snapOverride = false;
+    S.pricePick = { field, setupId };
+    S.pickG = { k: "idle" };
+    // No finger is on the chart while tapping the pane textbox;
+    // dropping tracked touches keeps a stale id from reading as
+    // a pinch partner on the first pick touch.
+    pointersRef.current.clear();
+    pinchRef.current = null;
+    S.pinching = false;
+    S.mouseCursor = false;
+    S.chart?.clearCrosshairPosition();
+    clearLongPress();
+    seedPickCursor(seeded);
+    S.cursorX = null;
+    S.cursorY = null;
+    S.snapPrice = null;
+    setMenu(null);
+    setIndsOpen(false);
+    setTfMenuOpen(false);
+    endDrawAim(); // applyBaseline locks pan/axis while picking
+    debugLog("pick-start", `field=${field} prior=${prior || "-"} seeded=${seeded ?? "-"}`);
+    draw();
+  }
+  function endPricePick() {
+    debugLog("pick-end", `field=${S.pricePick?.field ?? "-"} text=${pricePickRef.current?.text || "-"}`);
+    cancelMirror();
+    S.chart?.clearCrosshairPosition();
+    setPricePick(null);
+    S.pricePick = null;
+    S.pickG = { k: "idle" };
+    S.snapOverride = false;
+    // Borrowed sticky returns empty: no pick cursor left
+    // standing on the chart after the pick.
+    S.sticky = null;
+    S.inspecting = false;
+    S.glideDrag = false;
+    S.glideFrom = null;
+    S.cursorX = null;
+    S.cursorY = null;
+    S.snapPrice = null;
+    endDrawAim();
+    draw();
+  }
+  function cancelPricePick() {
+    const pickState = pricePickRef.current;
+    debugLog("pick-cancel", `field=${pickState?.field ?? "-"} prior=${pickState?.prior || "-"}`);
+    if (!pickState) return;
+    if (pickState.field === "tp") setSuTp(pickState.prior);
+    else setSuSl(pickState.prior);
+    S.selectedId = pickState.setupId;
+    endPricePick();
+  }
+  function confirmPricePick() {
+    const pickState = pricePickRef.current;
+    if (!pickState) return;
+    // The textbox is the chosen value (drag movement or
+    // typing wrote it); an unmoved centered cursor confirms
+    // nothing, blank/invalid text is a no-op.
+    const price = Number(pickState.text);
+    debugLog("pick-confirm", `field=${pickState.field} text=${pickState.text || "-"}`);
+    if (pickState.text.trim() === "" || !(price > 0)) return;
+    const value = String(Number(price.toPrecision(8)));
+    if (pickState.field === "tp") setSuTp(value);
+    else setSuSl(value);
+    setSuSpec("");
+    setSuDone("");
+    S.selectedId = pickState.setupId;
+    endPricePick();
+  }
+  // Typing in the context-bar textbox overrides the cursor
+  // (line follows the typed price in place, snap label drops);
+  // blank/invalid text (incl. the clear icon) leaves the
+  // cursor standing where it is. The next drag movement
+  // fills the textbox again; a still tap never does.
+  function editPricePickText(text: string) {
+    debugLog("pick-type", `text=${text || "-"}`);
+    cancelMirror(); // a pending mirror must not rewrite typing
+    const num = Number(text);
+    if (S.pricePick && S.sticky && text.trim() !== "" && num > 0) {
+      S.sticky = { ...S.sticky, price: num, snapLabel: "", snapPrice: null };
+    }
+    S.cursorX = null;
+    S.cursorY = null;
+    S.snapPrice = null;
+    setPricePick((prev) => (prev ? { ...prev, text } : prev));
+    draw();
+  }
+  // Magnet toggle (mobile, no Shift key): snap override on =
+  // next drag movement is a free price for a buffer.
+  function toggleSnapOverride() {
+    S.snapOverride = !S.snapOverride;
+    debugLog("pick-snap-toggle", `snapOff=${S.snapOverride ? 1 : 0}`);
+    setPricePick((prev) =>
+      prev ? { ...prev, snapOff: S.snapOverride } : prev,
+    );
+    draw();
+  }
+
+  // ---- TP/SL pick gesture: one owner (pick.ts transitions) ----
+  // snapAt is the only cursor writer in pick paths: chart
+  // coords clamped to the pane (price axis + time axis
+  // excluded), raw price + fractional logical, snap to the
+  // candle-under-x OHLC+M within 24px touch / 14px mouse
+  // unless Shift/Ctrl/magnet frees it.
+  function snapAt(x: number, y: number, touch: boolean) {
+    const chart = S.chart;
+    const candles = S.series;
+    const chartEl = chartElRef.current;
+    if (!chart || !candles || !chartEl || S.data.length === 0) return null;
+    let timeH = 0;
+    try {
+      timeH = chart.timeScale().height() || 0;
+    } catch {
+      timeH = 0;
+    }
+    const pt = clampToPaneCoords(
+      x,
+      y,
+      Math.max(0, chartEl.clientWidth - S.axisW),
+      Math.max(0, chartEl.clientHeight - timeH),
+    );
+    const logical = chart.timeScale().coordinateToLogical(pt.x);
+    if (logical === null) return null;
+    const idx = Math.max(0, Math.min(S.data.length - 1, Math.round(logical)));
+    const raw = candles.coordinateToPrice(pt.y) as number | null;
+    const r = S.data[idx];
+    if (raw === null || !(raw > 0) || !r) return null;
+    const free = S.ctrl || S.shift || S.snapOverride;
+    const levels = (
+      [
+        ["O", r.open],
+        ["H", r.high],
+        ["L", r.low],
+        ["C", r.close],
+        ["M", (r.open + r.close) / 2],
+      ] as [string, number][]
+    ).flatMap(([label, price]) => {
+      const ly = candles.priceToCoordinate(price);
+      return ly === null ? [] : [{ label, price, y: ly }];
+    });
+    const snap = snapLevel(levels, pt.y, touch ? 24 : 14, free);
+    showOhlc(r);
+    return {
+      x: pt.x,
+      y: pt.y,
+      sticky: {
+        idx,
+        logical,
+        time: candleEpoch(r),
+        price: raw,
+        snapLabel: snap.snapLabel,
+        snapPrice: snap.snapPrice,
+      },
+    };
+  }
+  function pickDown(e: PointerEvent) {
+    const touch = e.pointerType === "touch";
+    S.touchCrosshairGuard = touch;
+    S.ctrl = e.ctrlKey;
+    S.shift = e.shiftKey;
+    S.lastClient = { x: e.clientX, y: e.clientY };
+    if (touch) {
+      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      S.touchActive = true;
+      lastTouchAtRef.current = Date.now();
+    }
+    const t = pickDownTransition(S.pickG, {
+      id: e.pointerId,
+      touch,
+      button: e.button,
+      x: e.clientX,
+      y: e.clientY,
+      pointers: pointersRef.current.size,
+    });
+    S.pickG = t.g;
+    if (t.effect === "ignore") {
+      debugLog("pick-down-ignore", debugEventDetail(e));
+      return;
+    }
+    // The pick owns the chart: capture + full lock +
+    // preventDefault/stopPropagation, so neither the library
+    // nor compat mouse events compete with the gesture.
+    e.preventDefault();
+    e.stopPropagation();
+    S.chart?.applyOptions({ handleScroll: false, handleScale: false });
+    try {
+      chartWrapRef.current?.setPointerCapture(e.pointerId);
+    } catch {
+      /* capture is best-effort */
+    }
+    if (t.effect === "pinch") {
+      S.pinching = true;
+      beginPinch();
+    }
+    // "pending": down alone never moves the centered cursor
+    // or writes the textbox; only movement past the
+    // threshold does. Still tap/hold release is a no-op.
+    debugLog("pick-down", `${debugEventDetail(e)} effect=${t.effect}`);
+    draw();
+  }
+  function pickMove(e: PointerEvent) {
+    const touch = e.pointerType === "touch";
+    if (!touch) S.touchCrosshairGuard = false;
+    S.ctrl = e.ctrlKey;
+    S.shift = e.shiftKey;
+    S.lastClient = { x: e.clientX, y: e.clientY };
+    if (touch && pointersRef.current.has(e.pointerId))
+      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const t = pickMoveTransition(S.pickG, {
+      id: e.pointerId,
+      touch,
+      x: e.clientX,
+      y: e.clientY,
+      startPrice: S.sticky?.price ?? 0,
+      startLogical: S.sticky?.logical ?? 0,
+    });
+    S.pickG = t.g;
+    if (t.effect === "ignore") {
+      debugLog("pick-move-ignore", debugEventDetail(e));
+      return;
+    }
+    if (t.effect === "pinch") {
+      pinchMove(e);
+      debugLog("pick-move-pinch", debugEventDetail(e));
+      return;
+    }
+    e.preventDefault();
+    // Relative drag only: data-space origin re-projected
+    // every move + pointer delta, so refetch autoscale/
+    // resize cannot jump it, the cursor never jumps to the
+    // finger, and the raw (unsnapped) start price means no
+    // dead zone then hop off the snapped level.
+    if (t.g.k === "drag" && S.chart && S.series) {
+      const sx = S.chart
+        .timeScale()
+        .logicalToCoordinate(t.g.startLogical as Logical);
+      const sy = S.series.priceToCoordinate(t.g.startPrice);
+      if (sx !== null && sy !== null) {
+        const hit = snapAt(
+          sx + (e.clientX - t.g.ox),
+          sy + (e.clientY - t.g.oy),
+          touch,
+        );
+        if (hit) S.sticky = hit.sticky;
+      }
+    }
+    debugLog("pick-move", `${debugEventDetail(e)} effect=${t.effect}`);
+    scheduleDraw();
+    // Movement is the only chart writer of the textbox.
+    scheduleMirror();
+  }
+  function pickUp(e: PointerEvent) {
+    const touch = e.pointerType === "touch";
+    if (touch) {
+      pointersRef.current.delete(e.pointerId);
+      lastTouchAtRef.current = Date.now();
+      S.touchCrosshairGuard = true;
+      if (pointersRef.current.size === 0) {
+        S.touchActive = false;
+        S.chart?.clearCrosshairPosition();
+      }
+    }
+    const t = pickUpTransition(S.pickG, {
+      id: e.pointerId,
+      type: e.type === "pointercancel" ? "pointercancel" : "pointerup",
+      pointersLeft: pointersRef.current.size,
+    });
+    S.pickG = t.g;
+    if (t.effect === "pinch-end") {
+      pinchRef.current = null;
+      S.pinching = false;
+      applyBaseline();
+    } else if (t.effect === "keep" || t.effect === "noop") {
+      // Release never applies its coords. "keep": last drag
+      // move stands. "noop": still tap/hold changed nothing,
+      // cursor and textbox untouched. Baseline keeps pan/
+      // axis off while the pick is still up.
+      applyBaseline();
+    }
+    debugLog(`pick-${e.type}`, `${debugEventDetail(e)} effect=${t.effect}`);
+    // Only a drag that actually moved mirrors on release;
+    // a no-op tap must not write the centered price.
+    if (t.effect === "keep") mirrorPricePick();
+    draw();
+  }
+
+  function readSetupForm(): Omit<Setup, "id" | "symbol"> | null {
+    if (!setupFor) return null;
+    const d = S.drawings.find((x) => x.id === setupFor.drawing.id) ?? setupFor.drawing;
+    const tp = suTp.trim();
+    const sl = suSl.trim();
+    const size = suSize.trim();
+    const margin = suMargin.trim();
+    const leverage = suLeverage.trim();
+    const entry = suEntry.trim();
+    const exitPrice = suExitPrice.trim();
+    if (!suDirection) { setSuError("Pick a direction."); return null; }
+    if (!suTrigger) { setSuError("Pick Close, Limit, or Market."); return null; }
+    if (suTrigger === "market" && entry === "") { setSuError("Market means already in position: fill the entry price and time."); return null; }
+    if (!suCategory) { setSuError("Pick a category (thesis or reps)."); return null; }
+    if (!suInstrument) { setSuError("Pick Spot or Futures."); return null; }
+    if (suInstrument === "spot" && !(Number(size) > 0)) { setSuError("Quantity must be a number above 0."); return null; }
+    if (suInstrument === "futures" && !(Number(margin) > 0)) { setSuError("Margin must be a number above 0."); return null; }
+    if (suInstrument === "futures" && !(Number(leverage) > 0)) { setSuError("Leverage must be a number above 0."); return null; }
+    if (tp !== "" && !(Number(tp) > 0)) { setSuError("TP must be a number above 0, or blank for no TP."); return null; }
+    if (sl !== "" && !(Number(sl) > 0)) { setSuError("SL must be a number above 0, or blank for no SL."); return null; }
+    if (entry !== "" && !(Number(entry) > 0)) { setSuError("Entry price must be a number above 0, or blank for watching."); return null; }
+    const entryMs = entry !== "" ? new Date(suEntryTime).getTime() : NaN;
+    if (entry !== "" && !Number.isFinite(entryMs)) { setSuError("Pick the entry time so the fill anchors on the chart."); return null; }
+    if (entry !== "" && entryMs > Date.now() + 3600_000) { setSuError("Entry time is in the future."); return null; }
+    if (suExit === "existing" && !suExitLine) { setSuError("Pick an existing exit ray on the chart."); return null; }
+    if ((suExit === "draw_t" || suExit === "draw_h") && !suExitLine) { setSuError("Draw the exit ray on the chart, or pick another exit."); return null; }
+    if (suExitLine && Number(suExitLine) < 0) { setSuError("Exit ray is still saving; try again in a moment."); return null; }
+    if (suExit === "price" && !(Number(exitPrice) > 0)) { setSuError("Exit price must be a number above 0."); return null; }
+    if (d.id < 0) { setSuError("Drawing is still saving; try again in a moment."); return null; }
+    setSuError("");
+    const existing = S.setups.find((x) => x.drawingId === d.id);
+    return {
+      drawingId: d.id,
+      direction: suDirection as Setup["direction"],
+      trigger: suTrigger as Setup["trigger"],
+      tf: suTf,
+      lineTf: setupFor.lineTf,
+      tp: tp === "" ? null : Number(tp),
+      sl: sl === "" ? null : Number(sl),
+      instrument: suInstrument as Setup["instrument"],
+      size: suInstrument === "spot" ? Number(size) : null,
+      margin: suInstrument === "futures" ? Number(margin) : null,
+      leverage: suInstrument === "futures" ? Number(leverage) : null,
+      category: suCategory as Setup["category"],
+      // No status picker: derived from entry presence (core).
+      status: entry !== "" ? "live" : "watching",
+      entryPrice: entry !== "" ? Number(entry) : null,
+      // Exact fill time from the pane field (live trade v1);
+      // the field is minute-precision, so an unedited reopen
+      // keeps the saved seconds instead of truncating them.
+      // The old candle-start anchor is gone.
+      entryTime:
+        entry === ""
+          ? null
+          : existing?.entryTime &&
+              Math.floor(existing.entryTime / 60) * 60000 === entryMs
+            ? existing.entryTime
+            : Math.round(entryMs / 1000),
+      exitDrawingId:
+        suExit === "existing" || suExit === "draw_t" || suExit === "draw_h"
+          ? Number(suExitLine)
+          : null,
+      exitPrice: suExit === "price" ? Number(exitPrice) : null,
+      maxWait: suMaxWait || null,
+      createdAt: existing ? existing.createdAt : setupCreatedBase / 1000,
+    };
+  }
+
+  function saveSetupFromForm() {
+    const su = readSetupForm();
+    if (!su) return;
+    saveSetupMut.mutate(su, {
+      onSuccess: () => {
+        setSetupFor(null);
+        setNotice(
+          su.status === "live"
+            ? "Live setup saved on chart. No trade placed."
+            : "Watching setup saved on chart. No trade placed.",
+        );
+        draw();
+      },
+    });
+  }
+
+  async function copySetupSpec() {
+    if (!setupFor) return;
+    const su = readSetupForm();
+    if (!su) return;
+    const d = S.drawings.find((x) => x.id === setupFor.drawing.id) ?? setupFor.drawing;
+    const slope =
+      d.type === "h" || !d.b
+        ? "level"
+        : d.b.price > d.a.price
+          ? "uptrend"
+          : d.b.price < d.a.price
+            ? "downtrend"
+            : "level";
+    const trigger =
+      su.trigger === "line_limit"
+        ? `Limit, resting inside the ${slope} (0.3% buffer)`
+        : su.trigger === "market"
+          ? "Market, already in position"
+          : `Close trigger, ${su.tf} close ${su.direction === "long" ? "over" : "under"} ${slope}`;
+    const feed = symbol.endsWith("USDT")
+      ? `BITUNIX:${symbol} (Bitunix spot)`
+      : "confirm chart feed";
+    const exitD = su.exitDrawingId
+      ? S.drawings.find((x) => x.id === su.exitDrawingId)
+      : undefined;
+    const exitText = exitD
+      ? `close ${su.direction === "long" ? "under" : "over"} exit line (${anchorLabel(S.data, exitD)}) ${exitD.type === "h" || !exitD.b ? fmtAnchor(exitD.a, setupFor.lineTf) : `${fmtAnchor(exitD.a, setupFor.lineTf)} -> ${fmtAnchor(exitD.b, setupFor.lineTf)}`}`
+      : su.exitPrice
+        ? `close ${su.direction === "long" ? "under" : "over"} ${su.exitPrice}`
+        : suExit === "draw_t" || suExit === "draw_h"
+          ? "draw new exit line on chart"
+          : "none";
+    const spec = [
+      "Make setup (confirm before creating):",
+      `${symbol} ${su.direction}, ${su.instrument}, ${su.category}, ${su.status}`,
+      `Trigger: ${trigger} (${anchorLabel(S.data, d)})`,
+      `Max wait: ${su.maxWait ?? `default for ${su.tf} (${fmtMaxWait(maxWaitDays(null, su.tf))})`} from created, expires ${fmtExpiry(expiryMs(su.createdAt, su.maxWait, su.tf))}`,
+      `Line: ${d.type === "h" ? "horizontal ray" : "trend ray"}, log scale, line timeframe ${setupFor.lineTf}`,
+      `Anchors: ${d.type === "h" || !d.b ? fmtAnchor(d.a, setupFor.lineTf) : `${fmtAnchor(d.a, setupFor.lineTf)} -> ${fmtAnchor(d.b, setupFor.lineTf)}`}`,
+      `Chart feed: ${feed}`,
+      ...(su.entryPrice && su.entryTime
+        ? [
+            `Entry: ${su.entryPrice} at ${fmtExpiry(su.entryTime * 1000)} (${new Date(su.entryTime * 1000).toISOString()})`,
+          ]
+        : []),
+      `TP: ${su.tp === null ? "none" : su.tp}`,
+      `Exit: ${exitText}`,
+      su.instrument === "futures"
+        ? `Margin: ${su.margin} USDT, leverage ${su.leverage}x (notional ${(su.margin ?? 0) * (su.leverage ?? 0)} USDT)`
+        : `Quantity: ${su.size}`,
+      `Stop: ${su.sl === null ? "none" : su.sl}`,
+      // TPT_HOME cutover (Dec 20 2026, TPT ADR-0025): name the
+      // create CLI invocation + landing path in the copied spec.
+      "Create via execution/create_setup.py with TPT_HOME set; setup file lands in $TPT_HOME/setups/<venue>/",
+    ].join("\n");
+    setSuSpec(spec);
+    try {
+      await navigator.clipboard.writeText(spec);
+      setSuDone("Copied. Paste to Trade Assistant to confirm; nothing created yet.");
+    } catch {
+      setSuDone("Spec ready below. Paste to Trade Assistant to confirm; nothing created yet.");
+    }
+  }
+
+  // ---- pointer interaction (core mousedown/mousemove, touch included) ----
+  // Placement/selection on pointerdown, like core mousedown: the
+  // library suppresses click generation on touch, so click never fires.
+  function clearLongPress() {
+    if (lpTimerRef.current !== null) {
+      debugLog(
+        "longpress-cleared",
+        `armedFor=${lpArmedAtRef.current ? Date.now() - lpArmedAtRef.current : "-"}ms downId=${downRef.current?.id ?? "-"} moved=${downRef.current?.moved ? 1 : 0}`,
+      );
+      window.clearTimeout(lpTimerRef.current);
+      lpTimerRef.current = null;
+      lpArmedAtRef.current = 0;
+    }
+  }
+  // Core updateCursor(): cursor + OHLC + OHLC+M snap at a point.
+  function updateCursorAt(clientX: number, clientY: number, touch: boolean) {
+    const free = S.ctrl;
+    const a = anchorAt(clientX, clientY, free, touch);
+    if (!a) return null;
+    S.cursorX = a.x;
+    S.cursorY = a.y;
+    S.hoverIdx = a.idx;
+    // Snap levels come from the candle under the point, like
+    // the sticky cursor; freezing them at drag capture made
+    // tap-move snap to a candle the drag had already left.
+    const r = S.data[a.idx];
+    if (r) {
+      showOhlc(r);
+      S.snapPrice = null;
+      S.snapLabel = "";
+      if (!free) {
+        const levels: [string, number][] = [
+          ["O", r.open],
+          ["H", r.high],
+          ["L", r.low],
+          ["C", r.close],
+          ["M", (r.open + r.close) / 2],
+        ];
+        let best: [string, number] | null = null;
+        let bd = 1e9;
+        for (const [lab, pr] of levels) {
+          const y = S.series?.priceToCoordinate(pr);
+          if (y != null && Math.abs(y - a.y) < bd) {
+            bd = Math.abs(y - a.y);
+            best = [lab, pr];
+          }
+        }
+        if (best && bd < (touch ? 24 : 14)) {
+          S.snapLabel = best[0];
+          S.snapPrice = best[1];
+        }
+      }
+    }
+    return a;
+  }
+  function paneTimeH() {
+    try {
+      return S.chart?.timeScale().height() || 0;
+    } catch {
+      return 0;
+    }
+  }
+  // Clamp a client point into the chart pane (price axis and
+  // time-axis footer excluded) for the normal cursor, so
+  // inspect/glide can never lose it inside an axis.
+  function clampToPane(clientX: number, clientY: number) {
+    const rect = chartElRef.current?.getBoundingClientRect();
+    if (!rect) return { x: clientX, y: clientY };
+    const maxX = Math.max(rect.left, rect.left + rect.width - S.axisW);
+    const maxY = Math.max(rect.top, rect.top + rect.height - paneTimeH());
+    return {
+      x: Math.min(maxX, Math.max(rect.left, clientX)),
+      y: Math.min(maxY, Math.max(rect.top, clientY)),
+    };
+  }
+  // Relative glide point (client coords): the data-space
+  // cursor origin re-projected NOW + finger delta from the
+  // threshold crossing, clamped to the pane. Re-projecting
+  // every move means a refetch autoscale/resize mid-glide
+  // cannot jump the cursor (the old pixel origin could).
+  function relativeGlidePoint(clientX: number, clientY: number) {
+    const gf = S.glideFrom;
+    const rect = chartElRef.current?.getBoundingClientRect();
+    if (!gf || !rect || !S.chart || !S.series) return null;
+    const sx = xAtFractionalLogical(gf.startLogical);
+    const sy = S.series.priceToCoordinate(gf.startPrice);
+    if (sx === null || sy === null) return null;
+    const pt = relativeGlideChartPoint(
+      gf,
+      sx,
+      sy,
+      clientX,
+      clientY,
+      Math.max(0, rect.width - S.axisW),
+      Math.max(0, rect.height - paneTimeH()),
+    );
+    return { x: rect.left + pt.x, y: rect.top + pt.y };
+  }
+  function clearCursorToLive() {
+    S.cursorX = null;
+    S.cursorY = null;
+    S.snapPrice = null;
+    S.hoverIdx = null;
+    const last = S.data[S.data.length - 1];
+    if (last) {
+      ohlcTimeRef.current = null;
+      showOhlc(last);
+    }
+  }
+
+  // Sticky cursor (core setSticky/dismissSticky): anchored
+  // time+price, release stays. Still tap anywhere clears it;
+  // tap+move moves it relative (glideDrag below), no jump to
+  // the finger between taps (Tony, Dec 19 2026).
+  function setStickyFrom(a: {
+    idx: number;
+    time: number;
+    price: number;
+    x: number;
+    y: number;
+    logical?: number;
+  }) {
+    const wasUp = S.sticky !== null;
+    // Exact anchor (core setSticky): TRUE fractional logical
+    // (cursor.ts; the library's coordinateToLogical is an
+    // integer ceil, which hopped the cursor bar to bar) +
+    // unsnapped price, so release stays where the finger
+    // left it, no jump to candle center / snapped level.
+    S.sticky = {
+      idx: a.idx,
+      logical: a.logical ?? fractionalLogicalAt(a.x) ?? a.idx,
+      time: a.time,
+      price: S.series?.coordinateToPrice(a.y) ?? a.price,
+      snapLabel: S.snapLabel,
+      snapPrice: S.snapPrice,
+    };
+    if (!wasUp)
+      debugLog("sticky-placed", `xy=${fmtDebugXY(a.x, a.y)} idx=${a.idx} px=${fmtDebugNum(S.sticky.price)}`);
+  }
+  function dismissSticky() {
+    debugLog("sticky-dismissed");
+    S.sticky = null;
+    clearCursorToLive();
+    draw();
+  }
+  // TV gestures (core pointer handlers): one finger scrolls,
+  // long-press (450ms still) inspect cursor follows the finger
+  // with the chart locked, pinch zooms. Armed tool: touch-drag
+  // previews the anchor, release places it. Tap selects a drawing
+  // (trash menu); a moved touch is a scroll, never a tap.
+  // TV pinch, ours, shared by generic + TP/SL pick + drawing
+  // aim paths: capture both fingers + visible range so moves
+  // scale width by startDist/dist (1:1 finger tracking)
+  // around the midpoint. Sticky up, TP/SL pick, and drawing
+  // aim all pinch fine, cursor kept in data space. Chart
+  // locks for the pinch; baseline returns when the last
+  // finger lifts.
+  function beginPinch() {
+    if (pointersRef.current.size !== 2 || !S.chart) return;
+    const ids = [...pointersRef.current.keys()] as [number, number];
+    const p0 = pointersRef.current.get(ids[0]);
+    const p1 = pointersRef.current.get(ids[1]);
+    const r = S.chart.timeScale().getVisibleLogicalRange();
+    const rect = chartElRef.current?.getBoundingClientRect();
+    if (!p0 || !p1 || !r || !rect) return;
+    const midX = (p0.x + p1.x) / 2;
+    const anchor =
+      S.chart.timeScale().coordinateToLogical(midX - rect.left) ??
+      (r.from + r.to) / 2;
+    pinchRef.current = {
+      ids,
+      dist: Math.max(24, Math.hypot(p1.x - p0.x, p1.y - p0.y)),
+      midX,
+      from: r.from,
+      width: r.to - r.from,
+      anchor,
+      frac: (anchor - r.from) / (r.to - r.from),
+    };
+    S.chart.applyOptions({ handleScroll: false, handleScale: false });
+    debugLog("pinch-begin", `ids=${pinchRef.current.ids.join("+")} dist=${fmtDebugNum(pinchRef.current.dist, 0)} width=${fmtDebugNum(pinchRef.current.width, 1)}`);
+  }
+  function pinchMove(e: PointerEvent) {
+    const pinch = pinchRef.current;
+    if (!pinch || !S.chart) return;
+    const p0 = pointersRef.current.get(pinch.ids[0]);
+    const p1 = pointersRef.current.get(pinch.ids[1]);
+    const rect = chartElRef.current?.getBoundingClientRect();
+    if (!p0 || !p1 || !rect) return;
+    const dist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+    if (dist < 24) return;
+    const midX = (p0.x + p1.x) / 2;
+    const paneW = Math.max(1, rect.width - S.axisW);
+    const nw = Math.max(10, Math.min(500, (pinch.width * pinch.dist) / dist));
+    const frac = pinch.frac + (midX - pinch.midX) / paneW;
+    const from = pinch.anchor - frac * nw;
+    e.preventDefault();
+    S.chart.timeScale().setVisibleLogicalRange({ from, to: from + nw });
+    scheduleDraw();
+  }
+  // Ray-body drag (raydrag.ts): press the selected white ray
+  // itself, drag moves the whole ray relative from its
+  // drag-start anchors. Anchor grab wins first; touch scroll
+  // starting on an unselected ray still scrolls; mouse press
+  // selects on down, then the same press drags. Still tap
+  // keeps the tap-select menu.
+  function armRayDrag(e: PointerEvent, touch: boolean): boolean {
+    if (S.selectedId === null || S.drawAim || S.pricePick) return false;
+    if (
+      S.exitPick &&
+      !(
+        S.exitPick.candidateId !== null &&
+        S.selectedId === S.exitPick.candidateId
+      )
+    )
+      return false;
+    const a = anchorAt(e.clientX, e.clientY, e.ctrlKey, touch);
+    if (!a) return false;
+    const hit = hitDrawing(a.x, a.y, touch);
+    if (!hit || hit.id !== S.selectedId) return false;
+    S.rayDrag = {
+      id: hit.id,
+      pointerId: e.pointerId,
+      x0: e.clientX,
+      y0: e.clientY,
+      at: Date.now(),
+      touch,
+      moved: false,
+      before: {
+        a: { ...hit.a },
+        b: hit.b ? { ...hit.b } : undefined,
+      },
+    };
+    debugLog("ray-drag-arm", `${debugEventDetail(e)} drawing=${hit.id}`);
+    e.preventDefault();
+    e.stopPropagation();
+    S.chart?.applyOptions({ handleScroll: false, handleScale: false });
+    try {
+      chartWrapRef.current?.setPointerCapture(e.pointerId);
+    } catch {
+      /* capture is best-effort */
+    }
+    return true;
+  }
+  function applyRayDrag(e: PointerEvent) {
+    const rd = S.rayDrag;
+    const candles = S.series;
+    const chartEl = chartElRef.current;
+    if (!rd || !candles || !chartEl || !S.chart) return;
+    const d = S.drawings.find((x) => x.id === rd.id);
+    if (!d) return;
+    const rect = chartEl.getBoundingClientRect();
+    const y = e.clientY - rect.top;
+    const pNow = candles.coordinateToPrice(y) as number | null;
+    const pStart = candles.coordinateToPrice(rd.y0 - rect.top) as number | null;
+    if (pNow === null || pStart === null || !(pStart > 0)) return;
+    const ratio = pNow / pStart;
+    const spacing = barSpacingPx() ?? 10;
+    const dLogical = (e.clientX - rd.x0) / spacing;
+    // Snap the dragged anchor-a price to OHLC+M of the candle
+    // under the pointer; Shift/Ctrl frees it.
+    let snap: number | null = null;
+    if (!e.ctrlKey && !e.shiftKey) {
+      const a = anchorAt(e.clientX, e.clientY, true, rd.touch);
+      const r = a ? S.data[a.idx] : undefined;
+      if (r) {
+        const levels = [r.open, r.high, r.low, r.close, (r.open + r.close) / 2];
+        snap = snapRayPrice(
+          levels.map((pr) => candles.priceToCoordinate(pr)),
+          levels,
+          candles.priceToCoordinate(rd.before.a.price * ratio),
+          rd.touch ? 24 : 14,
+        );
+      }
+    }
+    const out = translateRay(
+      d.type,
+      rd.before,
+      dLogical,
+      ratio,
+      snap,
+      (idx) => {
+        const r = S.data[idx];
+        return r ? candleEpoch(r) : rd.before.a.time;
+      },
+      S.data.length,
+    );
+    d.a = out.a;
+    if (out.b) d.b = out.b;
+    updateCursorAt(e.clientX, e.clientY, rd.touch);
+  }
+  function restoreDragBefore() {
+    if (S.rayDrag) {
+      const d = S.drawings.find((x) => x.id === S.rayDrag?.id);
+      if (d && S.rayDrag) {
+        d.a = { ...S.rayDrag.before.a };
+        if (S.rayDrag.before.b) d.b = { ...S.rayDrag.before.b };
+      }
+      S.rayDrag = null;
+    }
+    if (S.drag && S.dragBefore) {
+      const d = S.drawings.find((x) => x.id === S.dragBefore?.id);
+      if (d) {
+        d.a = { ...S.dragBefore.before.a };
+        if (S.dragBefore.before.b) d.b = { ...S.dragBefore.before.b };
+      }
+      S.drag = null;
+      S.dragBefore = null;
+    }
+  }
+
+  function onPointerDown(e: PointerEvent) {
+    // TP/SL pick / drawing aim own the gesture: first, return.
+    if (S.pricePick) { pickDown(e); return; }
+    if (S.drawAim) { drawDown(e); return; }
+    const touch = e.pointerType === "touch";
+    // A real mouse/pen pointer ends the touch crosshair guard;
+    // a touch (re)arms it until then.
+    S.touchCrosshairGuard = touch;
+    if (touch) {
+      // A touch owns the cursor now; a stuck mouse-hover flag
+      // must not gate the sticky derivation in draw().
+      S.mouseCursor = false;
+      // Stale ids from a release the wrapper never saw would
+      // read as a permanent second finger: every later touch
+      // consumed as a pinch. Only an ownerless tracked id is
+      // a leak (cursor.ts): a pinch tail re-grab and a second
+      // finger after a long hold are live gestures at any age
+      // and must reach the pinch branch below, not heal.
+      const staleTouch = shouldHealStaleTouch({
+        pointers: pointersRef.current.size,
+        hasDown: downRef.current !== null,
+        inspecting: S.inspecting,
+        dragging: S.drag !== null,
+        pinching: S.pinching,
+        glideArmed: S.glideDrag || S.glideFrom !== null,
+      });
+      if (staleTouch) {
+        debugLog("stale-touch-heal", debugEventDetail(e));
+        pointersRef.current.clear();
+        pinchRef.current = null;
+        downRef.current = null;
+        S.glideDrag = false;
+        S.glideFrom = null;
+        S.inspecting = false;
+        restoreDragBefore();
+        S.drag = null;
+        S.pinching = false;
+        clearLongPress();
+        // The leaked gesture may have left the chart locked.
+        applyBaseline();
+      }
+      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      S.touchActive = true;
+      lastTouchAtRef.current = Date.now();
+      if (pointersRef.current.size > 1) {
+        debugLog("pointerdown-pinch", debugEventDetail(e));
+        S.pinching = true;
+        clearLongPress();
+        if (S.inspecting || S.drag || S.rayDrag || S.glideDrag) {
+          S.inspecting = false;
+          restoreDragBefore();
+          S.drag = null;
+          S.glideDrag = false;
+          S.glideFrom = null;
+          if (!S.sticky) clearCursorToLive();
+          draw();
+        }
+        beginPinch();
+        return;
+      }
+    }
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    downRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      cx: e.clientX,
+      cy: e.clientY,
+      at: Date.now(),
+      id: e.pointerId,
+      moved: false,
+    };
+    // Selected-anchor grab first (mouse + touch), placement mode
+    // wins over it (core order).
+    if (
+      S.selectedId !== null &&
+      !S.drawAim &&
+      (!S.exitPick ||
+        (S.exitPick.candidateId !== null &&
+          S.selectedId === S.exitPick.candidateId))
+    ) {
+      const a = anchorAt(e.clientX, e.clientY, e.ctrlKey, touch);
+      const d = S.drawings.find((x) => x.id === S.selectedId);
+      if (a && d && S.chart && S.series) {
+        const anchors: ["a" | "b", Anchor][] =
+          d.type === "h" || !d.b ? [["a", d.a]] : [["a", d.a], ["b", d.b]];
+        for (const [k, an] of anchors) {
+          const ax = S.chart.timeScale().logicalToCoordinate(an.idx as Logical);
+          const ay = S.series.priceToCoordinate(an.price);
+          if (
+            ax !== null &&
+            ay !== null &&
+            Math.hypot(ax - a.x, ay - a.y) < (touch ? 22 : 10)
+          ) {
+            S.drag = { id: d.id, key: k };
+            S.dragBefore = {
+              id: d.id,
+              pointerId: e.pointerId,
+              before: { a: { ...d.a }, b: d.b ? { ...d.b } : undefined },
+            };
+            debugLog("anchor-drag-start", `${debugEventDetail(e)} drawing=${d.id}${k}`);
+            // Core anchor-drag lock: preventDefault + chart
+            // scroll/scale off for the drag.
+            e.preventDefault();
+            e.stopPropagation();
+            S.chart.applyOptions({ handleScroll: false, handleScale: false });
+            try {
+              chartWrapRef.current?.setPointerCapture(e.pointerId);
+            } catch {
+              /* capture is best-effort */
+            }
+            return;
+          }
+        }
+      }
+    }
+    if (touch) {
+      if (armRayDrag(e, true)) return;
+      S.glideDrag = false;
+      S.glideFrom = null;
+      if (S.sticky && S.chart && S.series) {
+        // While the sticky cursor is up, a touch glide anywhere
+        // moves it relative, same direction as the finger, instead
+        // of scrolling (core glideDrag/glideFrom). The cursor
+        // itself does not move on touch-down: a still tap clears
+        // it on release (scroll returns after), a moved touch
+        // drags it by delta from where it was left. Pinch zooms.
+        S.glideDrag = true;
+        debugLog("glide-armed", debugEventDetail(e));
+        // Data-space origin (RAW price + fractional logical);
+        // x/y reset to the threshold crossing on activation.
+        S.glideFrom = {
+          x: e.clientX,
+          y: e.clientY,
+          startPrice: S.sticky.price,
+          startLogical: S.sticky.logical,
+        };
+        // Lock now so the first pixels of glide don't scroll.
+        S.chart.applyOptions({ handleScroll: false, handleScale: false });
+      }
+      if (!S.sticky) clearCursorToLive();
+      draw();
+      const { clientX, clientY, pointerId } = e;
+      clearLongPress();
+      // Relative glide only (core): with the sticky cursor up, no
+      // long-press timer, so holding before gliding never snaps
+      // the cursor to the finger. Long-press places only when
+      // there is no cursor yet; continuing moves by delta from
+      // the captured cursor pos + touch start (glideFrom above).
+      if (!S.sticky && !S.exitPick) {
+        debugLog("longpress-armed", debugEventDetail(e));
+        lpArmedAtRef.current = Date.now();
+        lpTimerRef.current = window.setTimeout(() => {
+          lpTimerRef.current = null;
+          const lpHeld = lpArmedAtRef.current
+            ? Date.now() - lpArmedAtRef.current
+            : -1;
+          lpArmedAtRef.current = 0;
+          // Owner-checked (cursor.ts): only the still, tracked
+          // touch that armed the timer places, at its CURRENT
+          // point (downRef cx/cy), never the stale down point.
+          if (
+            !longPressCanPlace({
+              ownerId: pointerId,
+              downId: downRef.current?.id ?? null,
+              moved: downRef.current?.moved ?? true,
+              tracked: pointersRef.current.has(pointerId),
+              hasSticky: S.sticky !== null,
+              pinching: S.pinching,
+              dragging: S.drag !== null,
+              armed: S.drawAim !== null,
+              exitPicking: S.exitPick !== null,
+            })
+          ) {
+            debugLog(
+              "longpress-blocked",
+              `id=${pointerId} held=${lpHeld}ms downId=${downRef.current?.id ?? "-"} moved=${downRef.current?.moved ? 1 : 0} tracked=${pointersRef.current.has(pointerId) ? 1 : 0} sticky=${S.sticky ? 1 : 0} pinch=${S.pinching ? 1 : 0} drag=${S.drag ? 1 : 0} aim=${S.drawAim ? 1 : 0} exit=${S.exitPick ? 1 : 0}`,
+            );
+            return;
+          }
+          S.inspecting = true;
+          S.glideDrag = false;
+          S.glideFrom = null;
+          setMenu(null);
+          S.chart?.applyOptions({ handleScroll: false, handleScale: false });
+          try {
+            chartWrapRef.current?.setPointerCapture(pointerId);
+          } catch {
+            /* capture is best-effort */
+          }
+          const at = clampToPane(
+            downRef.current?.cx ?? clientX,
+            downRef.current?.cy ?? clientY,
+          );
+          debugLog("longpress-fired", `id=${pointerId} at=${fmtDebugXY(at.x, at.y)} held=${lpHeld}ms`);
+          const a = updateCursorAt(at.x, at.y, true);
+          if (a) setStickyFrom(a);
+          draw();
+        }, 450);
+      }
+      return;
+    }
+    placeAt(e, false);
+    armRayDrag(e, false);
+  }
+
+  function placeAt(e: PointerEvent, touch: boolean) {
+    // Pick/aim own their taps (pick: still tap no-op; aim:
+    // still tap confirms the anchor). placeAt is tap-select
+    // and existing-exit-ray pick only now.
+    if (S.pricePick || S.drawAim) return;
+    const now = Date.now();
+    // Duplicate-dispatch guard (ADR 14).
+    const key = `${Math.round(e.clientX)},${Math.round(e.clientY)}`;
+    if (now - S.lastClick < 350 && key === S.lastPlaceKey) return;
+    S.lastClick = now;
+    S.lastPlaceKey = key;
+    const a = anchorAt(e.clientX, e.clientY, e.ctrlKey, touch);
+    if (!a) {
+      debugLog("place-no-anchor", debugEventDetail(e));
+      return;
+    }
+    debugLog("place", `${debugEventDetail(e)} anchor=${fmtDebugXY(a.x, a.y)} idx=${a.idx} px=${fmtDebugNum(a.price)}`);
+    setNotice("");
+    if (S.exitPick?.kind === "existing") {
+      const hit = hitDrawing(a.x, a.y, touch);
+      const candidateId =
+        hit && hit.id !== S.exitPick.setupId ? hit.id : null;
+      S.exitPick.candidateId = candidateId;
+      setExitPick((prev) => (prev ? { ...prev, candidateId } : prev));
+      draw();
+      return;
+    }
+    if (S.exitPick && S.exitPick.candidateId !== null) return; // check or X next
+    // Possible-edit state: tap/click line selects + Make setup/trash
+    // menu, tap/click off dismisses. Remove X text is empty-area
+    // right-click only (core), so the menu sits two rows above.
+    const hit = hitDrawing(a.x, a.y, touch);
+    debugLog("tap-select", `hit=${hit ? hit.id : "-"}`);
+    S.selectedId = hit ? hit.id : null;
+    if (hit) {
+      setMenu({ x: e.clientX, y: Math.max(8, e.clientY - 56), hitId: hit.id });
+    } else {
+      setMenu(null);
+    }
+    draw();
+  }
+
+  function onPointerMove(e: PointerEvent) {
+    if (S.pricePick) { pickMove(e); return; }
+    if (S.drawAim) { drawMove(e); return; }
+    if (e.pointerType !== "touch") S.touchCrosshairGuard = false;
+    S.ctrl = e.ctrlKey;
+    S.shift = e.shiftKey;
+    S.lastClient = { x: e.clientX, y: e.clientY };
+    const touch = e.pointerType === "touch";
+    if (touch && pointersRef.current.has(e.pointerId)) {
+      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+    if (touch && S.pinching) { pinchMove(e); return; }
+    if (downRef.current && e.pointerId === downRef.current.id) {
+      downRef.current.cx = e.clientX;
+      downRef.current.cy = e.clientY;
+      if (
+        Math.hypot(e.clientX - downRef.current.x, e.clientY - downRef.current.y) > 10
+      ) {
+        downRef.current.moved = true;
+        clearLongPress();
+      }
+    }
+    // Inspect/glide has one owner: a non-owner pointer (second
+    // finger before pinch registers, synthetic mouse) never
+    // moves the cursor.
+    if (S.inspecting && e.pointerId !== downRef.current?.id) return;
+    if (
+      touch &&
+      S.glideDrag &&
+      downRef.current?.moved &&
+      !S.inspecting
+    ) {
+      S.inspecting = true;
+      S.glideDrag = false;
+      debugLog("glide-activated", debugEventDetail(e));
+      // Resume exact (core): reset the glide origin at the 10px
+      // threshold crossing, so the first delta is zero and the
+      // cursor resumes from exactly where it was left instead of
+      // teleporting by the threshold distance on activation.
+      if (S.glideFrom) {
+        S.glideFrom.x = e.clientX;
+        S.glideFrom.y = e.clientY;
+      }
+      clearLongPress();
+      S.chart?.applyOptions({ handleScroll: false, handleScale: false });
+      try {
+        chartWrapRef.current?.setPointerCapture(e.pointerId);
+      } catch {
+        /* capture is best-effort */
+      }
+    }
+    if (S.rayDrag && e.pointerId === S.rayDrag.pointerId) {
+      if (
+        Math.hypot(e.clientX - S.rayDrag.x0, e.clientY - S.rayDrag.y0) > 10
+      ) {
+        S.rayDrag.moved = true;
+        setMenu(null);
+      }
+      if (S.rayDrag.moved) {
+        applyRayDrag(e);
+        scheduleDraw();
+      }
+      return;
+    }
+    if (S.drag) {
+      const a = anchorAt(e.clientX, e.clientY, e.ctrlKey, touch);
+      if (!a) return;
+      const d = S.drawings.find((x) => x.id === S.drag?.id);
+      if (d) d[S.drag.key] = { idx: a.idx, price: a.price, time: a.time };
+      updateCursorAt(e.clientX, e.clientY, touch);
+      scheduleDraw();
+      return;
+    }
+    if (touch) {
+      // Scroll/pinch: no cursor. Inspect: cursor follows
+      // the finger relative from glideFrom.
+      if (S.inspecting) {
+        // Glide: relative from the data-space origin. Inspect
+        // (long-press, no glide origin): absolute under the
+        // finger, clamped into the pane either way.
+        const pt = S.glideFrom
+          ? relativeGlidePoint(e.clientX, e.clientY)
+          : clampToPane(e.clientX, e.clientY);
+        if (!pt) return;
+        const a = updateCursorAt(pt.x, pt.y, true);
+        if (a) setStickyFrom(a);
+        scheduleDraw();
+      }
+      return;
+    }
+    const a = updateCursorAt(e.clientX, e.clientY, false);
+    if (a && !S.drawAim && chartElRef.current) {
+      const hit = hitDrawing(a.x, a.y, false);
+      chartElRef.current.style.cursor = hit
+        ? hit.id === S.selectedId
+          ? "move"
+          : "pointer"
+        : "crosshair";
+      if (S.exitPick?.kind === "existing") {
+        const hid = hit && hit.id !== S.exitPick.setupId ? hit.id : null;
+        if (hid !== S.pickHoverId) S.pickHoverId = hid;
+      }
+    }
+    scheduleDraw();
+  }
+
+  function onPointerUp(e: PointerEvent) {
+    // TP/SL pick / drawing aim first, before any generic
+    // glide reset: a non-owner release must never clear
+    // their drag, and an aim tap confirms only in drawUp.
+    if (S.pricePick) { pickUp(e); return; }
+    if (S.drawAim) { drawUp(e); return; }
+    const touch = e.pointerType === "touch";
+    // One gesture owner: a non-owner release (second finger,
+    // synthetic mouse) never clears the glide origin, kills
+    // the long-press timer, or finalizes inspect/drag. The
+    // last tracked finger up still finalizes, so a missed
+    // owner release cannot leave the chart locked.
+    const owner = downRef.current?.id === e.pointerId;
+    if (owner) {
+      S.glideDrag = false;
+      S.glideFrom = null;
+    }
+    if (touch) {
+      pointersRef.current.delete(e.pointerId);
+      lastTouchAtRef.current = Date.now();
+      S.touchCrosshairGuard = true;
+      if (pointersRef.current.size === 0) {
+        S.touchActive = false;
+        // Kill the library crosshair/tracking point with the
+        // touch, so a later refetch cannot replay it as a
+        // ghost cursor/TP line. Guard above swallows the
+        // crosshair event this fires.
+        S.chart?.clearCrosshairPosition();
+      }
+    }
+    if (owner || pointersRef.current.size === 0) clearLongPress();
+    if (S.inspecting && touch && (owner || pointersRef.current.size === 0)) {
+      debugLog("inspect-release", debugEventDetail(e));
+      // Release stays: sticky cursor + OHLC remain (core).
+      S.inspecting = false;
+      S.glideDrag = false;
+      S.glideFrom = null;
+      applyBaseline();
+      downRef.current = null;
+      draw();
+      return;
+    }
+    if (S.rayDrag && e.pointerId === S.rayDrag.pointerId) {
+      const rd = S.rayDrag;
+      S.rayDrag = null;
+      const d = S.drawings.find((x) => x.id === rd.id);
+      debugLog("ray-drag-end", `${debugEventDetail(e)} moved=${rd.moved ? 1 : 0}`);
+      if (rd.moved && d) {
+        const after: RayAnchors = {
+          a: { ...d.a },
+          b: d.b ? { ...d.b } : undefined,
+        };
+        if (!anchorsEqual(rd.before, after) && d.id > 0) {
+          recordUndo({ kind: "move", id: d.id, before: rd.before, after });
+          updateMut.mutate({ ...d });
+        }
+      } else if (
+        !rd.moved &&
+        touch &&
+        e.type === "pointerup" &&
+        Date.now() - rd.at < 450
+      ) {
+        placeAt(e, true);
+      }
+      applyBaseline();
+      downRef.current = null;
+      draw();
+      return;
+    }
+    if (S.drag && (owner || pointersRef.current.size === 0)) {
+      debugLog("anchor-drag-end", debugEventDetail(e));
+      const d = S.drawings.find((x) => x.id === S.drag?.id);
+      const before = S.dragBefore?.before;
+      S.drag = null;
+      S.dragBefore = null;
+      applyBaseline();
+      downRef.current = null;
+      if (d && before) {
+        const after: RayAnchors = {
+          a: { ...d.a },
+          b: d.b ? { ...d.b } : undefined,
+        };
+        if (!anchorsEqual(before, after) && d.id > 0) {
+          recordUndo({ kind: "move", id: d.id, before, after });
+          updateMut.mutate({ ...d });
+        }
+      }
+      draw();
+      return;
+    }
+    if (S.pinching) {
+      // One finger left: pinch ends but the chart stays
+      // locked until it lifts too, so the remaining finger
+      // cannot jump-scroll from the library's stale start.
+      if (pointersRef.current.size < 2) pinchRef.current = null;
+      if (pointersRef.current.size === 0) {
+        S.pinching = false;
+        applyBaseline();
+        debugLog("pinch-end", debugEventDetail(e));
+      } else {
+        debugLog("pinch-tail", debugEventDetail(e));
+      }
+      downRef.current = null;
+      return;
+    }
+    if (touch && downRef.current && e.pointerId === downRef.current.id) {
+      applyBaseline();
+    }
+    if (
+      touch &&
+      downRef.current &&
+      e.pointerId === downRef.current.id &&
+      e.type === "pointerup"
+    ) {
+      if (!downRef.current.moved) {
+        // Still tap, no move: with the sticky cursor up it clears
+        // wherever tapped (Tony, Dec 19 2026: second tap clears,
+        // second tap + move moves it relative above). No glide
+        // to the tap point, so the cursor never jumps between
+        // taps. Held still counts too; exit-pick taps still
+        // select their ray instead.
+        if (S.sticky && !S.exitPick) {
+          debugLog("tap-clear", debugEventDetail(e));
+          dismissSticky();
+        } else if (Date.now() - downRef.current.at < 450) {
+          placeAt(e, true);
+        }
+      }
+    }
+    // Only the tracked pointer clears its own down state; a
+    // second finger lifting must not orphan the first touch.
+    if (!downRef.current || e.pointerId === downRef.current.id)
+      downRef.current = null;
+  }
+
+  function onContextMenu(e: MouseEvent) {
+    debugLog("contextmenu", `xy=${fmtDebugXY(e.clientX, e.clientY)} sinceTouch=${Date.now() - lastTouchAtRef.current}ms`);
+    e.preventDefault();
+    if (S.exitPick || S.pricePick || S.drawAim) return;
+    // Long-press is inspect, never the menu (core).
+    if (Date.now() - lastTouchAtRef.current < 1000) return;
+    const a = anchorAt(e.clientX, e.clientY, e.ctrlKey, false);
+    if (!a) return;
+    const hit = hitDrawing(a.x, a.y);
+    if (hit) S.selectedId = hit.id;
+    setMenu({ x: e.clientX, y: e.clientY, hitId: hit ? hit.id : null });
+    draw();
+  }
+
+  // Native capture listeners on the chart wrapper, like core's
+  // mousedown capture: the library can stopPropagation before React's
+  // delegated handlers see the event. Latest handlers via ref.
+  // Move/up/cancel listen on window, not just the wrapper: a
+  // drag whose finger lifts over the context bar (or whose
+  // pointer capture the device drops) must still finalize,
+  // or the stale touch poisons every later TP/SL drag.
+  const handlersRef = useRef({ onPointerDown, onPointerMove, onPointerUp, onContextMenu });
+  handlersRef.current = { onPointerDown, onPointerMove, onPointerUp, onContextMenu };
+  useEffect(() => {
+    const el = chartWrapRef.current;
+    if (!el) return;
+    // Debug log wraps the gesture handlers (Tony Dec 19 2026,
+    // log everything): down/up/cancel log before (pre-state)
+    // and after (post-state, branch lines between) plus a
+    // gesture-summary with the tap/hold/drag duration; EVERY
+    // touch/drag move logs (no throttle), only mouse hover
+    // throttles with its suppressed count reported. Log-only
+    // listeners below (outside taps, compat mouse, click, iOS
+    // gesture events, focus/scroll) never touch behavior.
+    const targetLabel = (t: EventTarget | null): string => {
+      if (!(t instanceof Element)) return "-";
+      const label =
+        t.getAttribute("aria-label") ||
+        (t.textContent ?? "").trim().slice(0, 40) ||
+        t.tagName.toLowerCase();
+      return label.replace(/\s+/g, " ");
+    };
+    const down = (e: PointerEvent) => {
+      debugGestureStart(e);
+      debugLog("pointerdown", debugEventDetail(e));
+      handlersRef.current.onPointerDown(e);
+      debugLog("pointerdown-done", debugEventDetail(e));
+    };
+    // Taps outside the chart (context bar check/X/magnet,
+    // textbox, debug buttons): duration-tracked and logged
+    // too, so the video/log shows exactly what was tapped
+    // between chart gestures. Inside taps log via `down`.
+    const downOutside = (e: PointerEvent) => {
+      if (e.target instanceof Node && el.contains(e.target)) return;
+      debugGestureStart(e);
+      debugLog(
+        "pointerdown-outside",
+        `${debugEventDetail(e)} tgt=${targetLabel(e.target)}`,
+      );
+    };
+    const move = (e: PointerEvent) => {
+      debugGestureMove(e);
+      // Outside the chart, only an active drag/inspect/pick
+      // follows the pointer; plain hover stays chart-local.
+      const inside =
+        e.target instanceof Node && el.contains(e.target);
+      if (
+        !inside &&
+        !downRef.current &&
+        !S.glideFrom &&
+        !S.inspecting &&
+        !S.drag &&
+        S.pickG.k === "idle" &&
+        S.drawG.k === "idle" &&
+        !S.pinching
+      ) {
+        // A tracked finger dragging outside still logs every
+        // move; untracked hover outside throttles.
+        if (debugGesturesRef.current.has(e.pointerId) || e.buttons > 0)
+          debugLog("pointermove-outside-ignored", debugEventDetail(e));
+        else
+          debugLogThrottled(
+            `move-outside-${e.pointerId}`,
+            "pointermove-outside-ignored",
+            debugEventDetail(e),
+            400,
+          );
+        return;
+      }
+      const sigBefore = debugGestureSignature();
+      handlersRef.current.onPointerMove(e);
+      const transition = debugGestureSignature() !== sigBefore;
+      const touch = e.pointerType === "touch";
+      if (transition) {
+        debugLog("pointermove-transition", debugEventDetail(e));
+      } else if (touch || e.buttons > 0 || S.pricePick || S.drawAim) {
+        // Dragging: every move, finger location included.
+        debugLog("pointermove", debugEventDetail(e));
+      } else {
+        // Mouse hover: throttled, suppressed count reported.
+        debugLogThrottled(
+          `move-${e.pointerId}`,
+          "pointermove",
+          debugEventDetail(e),
+          250,
+        );
+      }
+    };
+    const up = (e: PointerEvent) => {
+      debugLog(e.type, debugEventDetail(e));
+      handlersRef.current.onPointerUp(e);
+      debugLog(`${e.type}-done`, debugEventDetail(e));
+      // Tap/hold/drag duration + travel for every pointer,
+      // owner or not, chart or context bar.
+      debugGestureEnd(e);
+    };
+    const leave = (e: PointerEvent) => {
+      debugLog("pointerleave", debugEventDetail(e));
+      if (e.pointerType === "touch") return;
+      // Aiming: the aim cursor stands; generic hover state
+      // resumes after drawing ends.
+      if (S.drawAim) return;
+      clearLongPress();
+      S.mouseCursor = false;
+      if (S.sticky) {
+        S.hoverIdx = S.sticky.idx;
+        const sr = S.data[S.sticky.idx];
+        if (sr) {
+          ohlcTimeRef.current = null;
+          showOhlc(sr);
+        }
+        scheduleDraw();
+        return;
+      }
+      const last = S.data[S.data.length - 1];
+      if (last) { ohlcTimeRef.current = null; showOhlc(last); }
+      S.cursorX = null;
+      S.cursorY = null;
+      S.snapPrice = null;
+      S.hoverIdx = null;
+      scheduleDraw();
+    };
+    const ctxMenu = (e: MouseEvent) => handlersRef.current.onContextMenu(e);
+    // The library listens to raw touch events, not pointer
+    // events, so pointer preventDefault never stopped it: a
+    // held TP/SL touch entered its tracking mode and an
+    // axis-start touch could rescale price under the drag.
+    // While picking or drawing aim, capture-phase touch
+    // stops here, before the library's inner listeners;
+    // touchend/cancel also preventDefault (passive:false)
+    // so iOS sends no compat mouse events or click after
+    // the touch (a compat click must never confirm).
+    const touchList = (list: TouchList): string =>
+      list.length === 0
+        ? "-"
+        : Array.from(list)
+            .map(
+              (t) =>
+                `${t.identifier}@${fmtDebugXY(t.clientX, t.clientY)} r=${fmtDebugNum(t.radiusX, 0)}x${fmtDebugNum(t.radiusY, 0)} f=${fmtDebugNum(t.force, 2)}`,
+            )
+            .join("+");
+    const blockLibraryTouch = (e: TouchEvent) => {
+      // Every raw touch event, every finger: this is the
+      // stream the library sees, side by side with pointer*.
+      debugLog(
+        e.type,
+        `touches[${touchList(e.touches)}] changed[${touchList(e.changedTouches)}] pick=${S.pricePick ? 1 : 0} aim=${S.drawAim ? 1 : 0}`,
+      );
+      if (!S.pricePick && !S.drawAim) return;
+      e.stopPropagation();
+      if (e.type === "touchend" || e.type === "touchcancel")
+        e.preventDefault();
+    };
+    const touchOpts = { capture: true, passive: false } as const;
+    el.addEventListener("touchstart", blockLibraryTouch, touchOpts);
+    el.addEventListener("touchmove", blockLibraryTouch, touchOpts);
+    el.addEventListener("touchend", blockLibraryTouch, touchOpts);
+    el.addEventListener("touchcancel", blockLibraryTouch, touchOpts);
+    const captureLog = (e: PointerEvent) =>
+      debugLog(e.type, debugEventDetail(e));
+    const visibilityLog = () =>
+      debugLog("visibility", `state=${document.visibilityState}`);
+    const blurLog = () => debugLog("window-blur");
+    const focusLog = () => debugLog("window-focus");
+    const pageShowLog = (e: PageTransitionEvent) =>
+      debugLog("pageshow", `persisted=${e.persisted ? 1 : 0}`);
+    const pageHideLog = (e: PageTransitionEvent) =>
+      debugLog("pagehide", `persisted=${e.persisted ? 1 : 0}`);
+    const orientationLog = () =>
+      debugLog(
+        "orientationchange",
+        `view=${window.innerWidth}x${window.innerHeight}`,
+      );
+    const scrollLog = () =>
+      debugLogThrottled(
+        "window-scroll",
+        "window-scroll",
+        `xy=${fmtDebugXY(window.scrollX, window.scrollY)}`,
+        200,
+      );
+    // Compat mouse + click after a touch (the ghost-event
+    // suspect): log-only, capture, never prevented.
+    const mouseLog = (e: MouseEvent) =>
+      debugLog(
+        e.type,
+        `xy=${fmtDebugXY(e.clientX, e.clientY)} btn=${e.button} btns=${e.buttons} tgt=${targetLabel(e.target)} sinceTouch=${lastTouchAtRef.current ? Date.now() - lastTouchAtRef.current : "-"}ms`,
+      );
+    const clickLog = (e: MouseEvent) =>
+      debugLog(
+        e.type,
+        `xy=${fmtDebugXY(e.clientX, e.clientY)} detail=${e.detail} tgt=${targetLabel(e.target)} sinceTouch=${lastTouchAtRef.current ? Date.now() - lastTouchAtRef.current : "-"}ms`,
+      );
+    // iOS Safari proprietary pinch gestures: if these fire,
+    // Safari is trying to zoom the page under the chart.
+    type GestureLike = Event & {
+      scale?: number;
+      rotation?: number;
+      clientX?: number;
+      clientY?: number;
+    };
+    const gestureLog = (e: Event) => {
+      const g = e as GestureLike;
+      debugLog(
+        e.type,
+        `scale=${fmtDebugNum(g.scale, 3)} rot=${fmtDebugNum(g.rotation, 1)} xy=${fmtDebugXY(g.clientX, g.clientY)}`,
+      );
+    };
+    el.addEventListener("gotpointercapture", captureLog);
+    el.addEventListener("lostpointercapture", captureLog);
+    el.addEventListener("pointerover", captureLog);
+    el.addEventListener("pointerout", captureLog);
+    document.addEventListener("visibilitychange", visibilityLog);
+    window.addEventListener("blur", blurLog);
+    window.addEventListener("focus", focusLog);
+    window.addEventListener("pageshow", pageShowLog);
+    window.addEventListener("pagehide", pageHideLog);
+    window.addEventListener("orientationchange", orientationLog);
+    window.addEventListener("scroll", scrollLog, { passive: true });
+    el.addEventListener("mousedown", mouseLog, { capture: true });
+    el.addEventListener("mouseup", mouseLog, { capture: true });
+    document.addEventListener("click", clickLog, { capture: true });
+    document.addEventListener("dblclick", clickLog, { capture: true });
+    el.addEventListener("gesturestart", gestureLog);
+    el.addEventListener("gesturechange", gestureLog);
+    el.addEventListener("gestureend", gestureLog);
+    window.addEventListener("pointerdown", downOutside, { capture: true });
+    el.addEventListener("pointerdown", down, { capture: true });
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+    el.addEventListener("pointerleave", leave);
+    el.addEventListener("contextmenu", ctxMenu);
+    return () => {
+      el.removeEventListener("touchstart", blockLibraryTouch, touchOpts);
+      el.removeEventListener("touchmove", blockLibraryTouch, touchOpts);
+      el.removeEventListener("touchend", blockLibraryTouch, touchOpts);
+      el.removeEventListener("touchcancel", blockLibraryTouch, touchOpts);
+      el.removeEventListener("gotpointercapture", captureLog);
+      el.removeEventListener("lostpointercapture", captureLog);
+      el.removeEventListener("pointerover", captureLog);
+      el.removeEventListener("pointerout", captureLog);
+      document.removeEventListener("visibilitychange", visibilityLog);
+      window.removeEventListener("blur", blurLog);
+      window.removeEventListener("focus", focusLog);
+      window.removeEventListener("pageshow", pageShowLog);
+      window.removeEventListener("pagehide", pageHideLog);
+      window.removeEventListener("orientationchange", orientationLog);
+      window.removeEventListener("scroll", scrollLog);
+      el.removeEventListener("mousedown", mouseLog, { capture: true });
+      el.removeEventListener("mouseup", mouseLog, { capture: true });
+      document.removeEventListener("click", clickLog, { capture: true });
+      document.removeEventListener("dblclick", clickLog, { capture: true });
+      el.removeEventListener("gesturestart", gestureLog);
+      el.removeEventListener("gesturechange", gestureLog);
+      el.removeEventListener("gestureend", gestureLog);
+      window.removeEventListener("pointerdown", downOutside, { capture: true });
+      el.removeEventListener("pointerdown", down, { capture: true });
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      el.removeEventListener("pointerleave", leave);
+      el.removeEventListener("contextmenu", ctxMenu);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Picking a favorite actually loads that symbol in the Space
+  // (core static HTML only relabels the search bar).
+  function chooseSymbol(next: string) {
+    debugLog("choose-symbol", `from=${symbol} to=${next}`);
+    // Aim anchors belong to the old symbol's bars; undo ops
+    // reference the old symbol's drawing ids.
+    if (next !== symbol) {
+      endDrawAim();
+      clearUndoStacks();
+    }
+    viewTouchedRef.current = true;
+    if (next !== symbol) showOhlc(null);
+    setSymbol(next);
+    saveLastViewMut.mutate({ symbol: next, tf });
+    setPaneOpen(false);
+    setFavFilter("");
+    setMenu(null);
+    setNotice("");
+    S.selectedId = null;
+    S.sticky = null;
+  }
+  function chooseTf(next: Timeframe) {
+    debugLog("choose-tf", `from=${tf} to=${next}`);
+    if (next !== tf) endDrawAim();
+    viewTouchedRef.current = true;
+    setTf(next);
+    saveLastViewMut.mutate({ symbol, tf: next });
+  }
+
+  // Placeholder data keeps the previous symbol's payload while the
+  // next loads; only treat it as current when it matches, so a
+  // failed load (e.g. MES1! on Bitunix spot) never shows the old
+  // chart under the new ticker.
+  const payload =
+    chartQuery.data &&
+    chartQuery.data.symbol === symbol &&
+    chartQuery.data.tf === tf
+      ? chartQuery.data
+      : undefined;
+  const theme = payload?.theme ?? FALLBACK_THEME;
+  const precision = payload?.precision ?? S.precision;
+  // Catalog search results (core-ranked). Before the first
+  // answer, or when the catalog is unreachable, the pane keeps
+  // Favorites and says so; a typed query with no matches is an
+  // honest empty, never favorites dressed as results.
+  const searchData = tickerSearchQuery.data;
+  const catalogError = searchData?.error ?? null;
+  // Stale/partial catalog results stay selectable (labeled
+  // stale below); Favorites fallback only before the first
+  // answer or when the catalog returned nothing at all.
+  const catalogFallback =
+    !searchData || (catalogError !== null && searchData.results.length === 0);
+  const tickerResults =
+    catalogFallback
+      ? favorites.map((f) => ({
+          symbol: f,
+          base: f,
+          quote: "",
+          name: null as string | null,
+          precision: 2,
+          spot: false,
+          futures: false,
+          favorite: true,
+        }))
+      : searchData.results;
+  // As-of tracks the 1s tick when it is live for this symbol;
+  // the full payload time is the fallback (and stale still
+  // labels the computed lines, not the ticking close).
+  const tickAsOf =
+    liveQuery.data?.symbol === symbol ? liveQuery.data.asOf : null;
+  const asOfLabel = payload
+    ? new Date(tickAsOf ?? payload.asOf).toLocaleTimeString([], {
+        hour: "numeric",
+        minute: "2-digit",
+      })
+    : null;
+
+  const toggleDefs: [keyof Toggles, string][] = [
+    ["midpoints", "Midpoints"],
+    ["opens", "Opens"],
+    ["fvg", "FVG"],
+    ["fvgInvalidated", "FVG 🚫"],
+    ["activeTrends", "Trends"],
+    ["brokenTrends", "Trends 💥"],
+    ["invalidatedTrends", "Trends 🚫"],
+    ["positions", "Positions"],
+    ["pnlQty", "P&L / qty"],
+  ];
+
+  const hint =
+    notice ||
+    (mode === "h"
+      ? "Drag to move the cursor, tap to confirm the Horizontal Ray (snaps to OHLC+M, Shift for free)."
+      : mode === "t"
+        ? pending
+          ? "Drag to move the cursor, tap to confirm the second Trend Ray anchor."
+          : "Drag to move the cursor, tap to confirm the first Trend Ray anchor (snaps to OHLC+M, Shift for free)."
+        : "");
+
+  // Shared controls: desktop header/left tools, mobile bottom bar
+  // (core body.m moves the same nodes; React re-renders them).
+  // UI polish (Dec 20 2026, Tony: "I dislike the bottom icons
+  // scrolling"): the mobile bar never scrolls. Every control
+  // flexes to the bar width (ticker widest, short symbol without
+  // the USDT suffix, full symbol in aria-label/title), buttons
+  // are flat on the bar surface with a green tint for the active
+  // state instead of chunky boxes with outlines, and hairline
+  // dividers group ticker/timeframe, drawing, indicators/ellipsis.
+  // Desktop header/rail, sheets, and ticker pane take the same
+  // language. Core render() mirrors the flat no-scroll bar.
+  const shortSymbol = symbol.endsWith("USDT") ? symbol.slice(0, -4) : symbol;
+  const barButtonClass = (active: boolean) =>
+    `flex h-11 min-h-0 min-w-0 items-center justify-center gap-1 rounded-lg leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] ${
+      active
+        ? "bg-[#00e676]/15 text-[#00e676] ring-1 ring-inset ring-[#00e676]/50"
+        : "text-[#d1d4dc] active:bg-[#2a2e39]"
+    }`;
+  const tickerInput = (
+    <button
+      type="button"
+      aria-label={`Search ticker, ${symbol}`}
+      title={symbol}
+      onClick={() => setPaneOpen(true)}
+      className={
+        isMobile
+          ? `${barButtonClass(false)} flex-[1.5] px-1 text-[15px] font-bold text-white`
+          : "flex h-8 min-h-0 w-[136px] shrink-0 items-center gap-1.5 rounded-lg border border-[#2a2e39] bg-[#1e222d] px-2.5 text-sm font-bold leading-none text-white transition-colors hover:border-[#434651] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff]"
+      }
+    >
+      {!isMobile && (
+        <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" className="shrink-0 text-[#787b86]">
+          <circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" strokeWidth="2.4" />
+          <path d="M16.5 16.5L21 21" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" />
+        </svg>
+      )}
+      <span className="min-w-0 truncate">{isMobile ? shortSymbol : symbol}</span>
+      <svg width="10" height="10" viewBox="0 0 24 24" aria-hidden="true" className="shrink-0 text-[#787b86]">
+        <path d="M5 9l7 7 7-7" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    </button>
+  );
+  const timeframeGroup = (
+    <div
+      className="flex shrink-0 items-center gap-0.5 rounded-lg border border-[#2a2e39] bg-[#131722] p-0.5"
+      role="group"
+      aria-label="Timeframe"
+    >
+      {TIMEFRAMES.map((t) => (
+        <button
+          key={t}
+          type="button"
+          aria-label={`Timeframe ${t}`}
+          aria-pressed={tf === t}
+          onClick={() => chooseTf(t)}
+          className={`h-7 min-h-0 rounded-md px-2.5 text-[13px] leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] ${
+            tf === t
+              ? "bg-[#00e676]/15 font-bold text-[#00e676]"
+              : "text-[#b2b5be] hover:bg-[#1e222d] hover:text-white"
+          }`}
+        >
+          {t}
+        </button>
+      ))}
+    </div>
+  );
+  const manageButton = (
+    <button
+      type="button"
+      aria-label="Manage setups and tools"
+      aria-expanded={manageOpen}
+      title="Manage setups and tools"
+      onClick={() => {
+        setManageOpen((v) => !v);
+        setTfMenuOpen(false);
+        setIndsOpen(false);
+      }}
+      className={
+        isMobile
+          ? `${barButtonClass(manageOpen)} flex-[0.9]`
+          : `flex h-8 min-h-0 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[13px] leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] ${
+              manageOpen
+                ? "border-[#00e676]/50 bg-[#00e676]/15 text-[#00e676]"
+                : "border-[#2a2e39] bg-[#131722] text-[#b2b5be] hover:bg-[#1e222d] hover:text-white"
+            }`
+      }
+    >
+      <svg width={isMobile ? 20 : 16} height={isMobile ? 20 : 16} viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="5" cy="12" r="1.9" fill="currentColor" />
+        <circle cx="12" cy="12" r="1.9" fill="currentColor" />
+        <circle cx="19" cy="12" r="1.9" fill="currentColor" />
+      </svg>
+      {!isMobile && "Manage"}
+    </button>
+  );
+  // One read-only TPT setup row (ellipsis pane). Direction and
+  // TP/SL keep chart colors; status chip Live green, Watching
+  // amber, Retry red.
+  const tptSetupRow = (setup: TptSetup, showTicker: boolean) => {
+    const tpPct = fmtTpPct(setup.tpPct);
+    const expires = fmtSetupDate(setup.expiresAt);
+    const expired =
+      setup.expiresAt !== null && new Date(setup.expiresAt).getTime() < Date.now();
+    const meta = [
+      setup.timeframe,
+      setup.sizeText,
+      setup.leverageText,
+      setup.category,
+      setup.origin === "ai" ? "From: AI" : null,
+      fmtSetupDate(setup.createdAt)
+        ? `created ${fmtSetupDate(setup.createdAt)}`
+        : null,
+      expires ? `${expired ? "expired" : "expires"} ${expires}` : null,
+    ].filter(Boolean);
+    return (
+      <div
+        key={`${setup.venue}:${setup.id}`}
+        className="rounded-xl bg-[#1e222d] px-3 py-2.5"
+      >
+        <div className="flex items-center gap-2">
+          <span className="min-w-0 flex-1 truncate text-sm font-bold text-white">
+            {showTicker ? `${setup.chartSymbol ?? setup.symbol} ` : ""}
+            <span
+              className={
+                setup.direction === "long"
+                  ? "text-[#00e676]"
+                  : setup.direction === "short"
+                    ? "text-[#ff5252]"
+                    : "text-[#d1d4dc]"
+              }
+            >
+              {setup.direction}
+            </span>
+          </span>
+          <span
+            className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-bold leading-tight ${
+              setup.status === "in_trade"
+                ? "bg-[#00e676]/15 text-[#00e676]"
+                : setup.status === "trigger_retry"
+                  ? "bg-[#ff5252]/15 text-[#ff8a80]"
+                  : "bg-[#ffb74d]/15 text-[#ffb74d]"
+            }`}
+          >
+            {statusLabel(setup.status)}
+          </span>
+        </div>
+        <div className="mt-1 text-[13px] leading-snug text-[#d1d4dc]">
+          {setup.triggerText}
+          {setup.entryPriceText ? ` · ${setup.entryPriceText}` : ""}
+        </div>
+        <div className="mt-0.5 flex flex-wrap gap-x-2 text-[13px] leading-snug">
+          {setup.tpText ? (
+            <span className="text-[#00e676]">
+              TP {setup.tpText}
+              {tpPct ? ` (${tpPct})` : ""}
+            </span>
+          ) : (
+            <span className="text-[#787b86]">No TP</span>
+          )}
+          {setup.slText ? (
+            <span className="text-[#ff8a80]">SL {setup.slText}</span>
+          ) : (
+            <span className="text-[#787b86]">No SL</span>
+          )}
+          {setup.exitText && (
+            <span className="text-[#b2b5be]">Exit {setup.exitText}</span>
+          )}
+        </div>
+        {meta.length > 0 && (
+          <div
+            className={`mt-0.5 text-[12px] leading-snug ${
+              expired ? "text-[#ff8a80]" : "text-[#787b86]"
+            }`}
+          >
+            {meta.join(" · ")}
+          </div>
+        )}
+        {setup.note && (
+          <div className="mt-1 line-clamp-2 text-[12px] leading-snug text-[#787b86]">
+            {setup.note}
+          </div>
+        )}
+      </div>
+    );
+  };
+  const sourceLabel = (
+    <span className="shrink-0 whitespace-nowrap text-[12px] text-[#787b86]">
+      Bitunix spot, log
+      {asOfLabel ? ` · as of ${asOfLabel}` : ""}
+      {payload?.stale ? " · stale (core fetch failed)" : ""}
+    </span>
+  );
+  const toggleList = (sheet: boolean) => (
+    <div
+      className={
+        sheet
+          ? "grid grid-cols-2 gap-x-1.5 text-sm"
+          : "mt-1 flex flex-wrap items-center gap-x-3 text-[13px] leading-tight text-[#b2b5be]"
+      }
+    >
+      {toggleDefs.map(([key, label]) => (
+        <label
+          key={key}
+          className={
+            sheet
+              ? "flex min-h-11 cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1 active:bg-[#1e222d]"
+              : "flex min-h-5 cursor-pointer items-center gap-1.5 hover:text-white"
+          }
+        >
+          <input
+            type="checkbox"
+            className={`${
+              sheet ? "h-[18px] w-[18px]" : "h-[13px] w-[13px]"
+            } min-h-0 min-w-0 shrink-0 accent-[#00e676]`}
+            checked={toggles[key]}
+            onChange={(e) => flipToggle(key, e.target.checked)}
+          />
+          {label}
+        </label>
+      ))}
+    </div>
+  );
+  const toolButtonClass = (active: boolean) =>
+    isMobile
+      ? `${barButtonClass(active)} flex-1`
+      : `flex h-11 w-10 items-center justify-center rounded-lg leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] ${
+          active
+            ? "bg-[#00e676]/15 text-[#00e676] ring-1 ring-inset ring-[#00e676]/50"
+            : "text-[#d1d4dc] hover:bg-[#1e222d] active:bg-[#2a2e39]"
+        }`;
+  const toolButtons = (
+    <>
+      <button
+        type="button"
+        aria-label="Horizontal Ray"
+        aria-pressed={mode === "h"}
+        title="Horizontal Ray"
+        onClick={() => toggleTool("h")}
+        className={toolButtonClass(mode === "h")}
+      >
+        <svg width="26" height="18" viewBox="0 0 26 18" aria-hidden="true">
+          <circle cx="5" cy="9" r="3" fill="currentColor" />
+          <line x1="8" y1="9" x2="24" y2="9" stroke="currentColor" strokeWidth="2" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        aria-label="Trend Ray"
+        aria-pressed={mode === "t"}
+        title="Trend Ray"
+        onClick={() => toggleTool("t")}
+        className={toolButtonClass(mode === "t")}
+      >
+        <svg width="26" height="18" viewBox="0 0 26 18" aria-hidden="true">
+          <circle cx="4" cy="14" r="3" fill="currentColor" />
+          <circle cx="15" cy="7" r="3" fill="currentColor" />
+          <line x1="4" y1="14" x2="24" y2="2" stroke="currentColor" strokeWidth="2" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        aria-label="Undo drawing"
+        title="Undo drawing"
+        disabled={undoCount === 0}
+        onClick={() => void undoDrawings()}
+        className={`${toolButtonClass(false)} disabled:opacity-30`}
+      >
+        <svg width="20" height="18" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M9 14L4 9l5-5M4 9h9a7 7 0 0 1 0 14h-3" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        aria-label="Redo drawing"
+        title="Redo drawing"
+        disabled={redoCount === 0}
+        onClick={() => void redoDrawings()}
+        className={`${toolButtonClass(false)} disabled:opacity-30`}
+      >
+        <svg width="20" height="18" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M15 14l5-5-5-5M20 9h-9a7 7 0 0 0 0 14h3" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button>
+      {drawingCount > 0 && !isMobile && (
+        <button
+          type="button"
+          aria-label={`Remove ${drawingCount} drawing${drawingCount === 1 ? "" : "s"}`}
+          title={`Remove ${drawingCount} drawing${drawingCount === 1 ? "" : "s"}`}
+          onClick={removeAll}
+          className="flex h-11 w-10 flex-col items-center justify-center gap-0.5 rounded-lg text-[11px] leading-none text-[#b2b5be] transition-colors hover:bg-[#1e222d] hover:text-[#ff8a80] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff]"
+        >
+          <TrashIcon />
+          <span>{drawingCount}</span>
+        </button>
+      )}
+    </>
+  );
+
+  const picking = exitPick !== null || pricePick !== null;
+  const pickLabel = !exitPick
+    ? ""
+    : exitPick.candidateId !== null
+      ? "Confirm exit ray"
+      : exitPick.kind === "existing"
+        ? S.drawings.some((d) => d.id !== exitPick.setupId)
+          ? "Tap exit ray"
+          : "No other rays to pick"
+        : exitPick.kind === "draw_h"
+          ? "Drag, tap confirms exit ray"
+          : pending
+            ? "Drag, tap confirms anchor 2"
+            : "Drag, tap confirms anchor 1";
+  const exitRayDrawing = suExitLine
+    ? S.drawings.find((d) => d.id === Number(suExitLine))
+    : undefined;
+  // TP always green (profit), SL always red (loser); no
+  // direction gating.
+  const tpColor = "#00e676";
+  const slColor = "#ff5252";
+  // Magnet (snap override) for TP/SL pick.
+  const snapOff = pricePick?.snapOff ?? false;
+  const magnetButton = isMobile ? (
+    <button
+      type="button"
+      aria-label="Snap override"
+      aria-pressed={snapOff}
+      title={snapOff ? "Snap off: free price" : "Snap on: OHLC+M"}
+      onClick={toggleSnapOverride}
+      className={`flex h-11 w-11 min-h-0 shrink-0 items-center justify-center rounded-full ${
+        snapOff ? "bg-[#ffb74d]" : "bg-[#2a2e39]"
+      }`}
+    >
+      <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+        <path
+          d="M6 3v9a6 6 0 0 0 12 0V3h-4.5v9a1.5 1.5 0 0 1-3 0V3H6z"
+          fill={snapOff ? "#05070a" : "#ffffff"}
+        />
+        <path
+          d="M6 7h4.5M13.5 7H18"
+          stroke={snapOff ? "#ffb74d" : "#2a2e39"}
+          strokeWidth="1.6"
+        />
+        {snapOff && (
+          <path
+            d="M4 20L20 4"
+            stroke="#ff5252"
+            strokeWidth="2.4"
+            strokeLinecap="round"
+          />
+        )}
+      </svg>
+    </button>
+  ) : (
+    <span className="text-[12px] opacity-60">Shift = free</span>
+  );
+
+  return (
+    <OneScreen maxWidth="100%" className="bg-[#05070a] text-[#d1d4dc]">
+      {picking ? null : isMobile ? (
+        // Mobile: 11px OHLC single line on top, everything else in
+        // the bottom bar (core body.m).
+        <header
+          className="border-b border-[#1e222d] bg-[#0b0e14] pt-safe"
+          style={{
+            paddingLeft: "max(8px, env(safe-area-inset-left))",
+            paddingRight: "max(8px, env(safe-area-inset-right))",
+          }}
+        >
+          <div className="flex items-center gap-2 py-1">
+            <div className="min-w-0 flex-1">
+              <OhlcReadout candle={ohlc} theme={theme} precision={precision} compact />
+            </div>
+            {payload?.stale && (
+              <span className="shrink-0 text-[11px] leading-none text-[#ffb74d]">stale</span>
+            )}
+          </div>
+        </header>
+      ) : (
+        <header className="border-b border-[#1e222d] bg-[#0b0e14] px-3.5 pb-1.5 text-sm pt-safe">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 pt-2">
+            {/* Single ticker in a search bar, top left (core render()).
+                Clicking opens the centered Favorites pane. */}
+            {tickerInput}
+            {timeframeGroup}
+            {manageButton}
+            {sourceLabel}
+          </div>
+          <OhlcReadout candle={ohlc} theme={theme} precision={precision} />
+          {toggleList(false)}
+          {hint && (
+            <p role="status" className="pb-0.5 text-[12px] leading-tight text-[#00e676]">
+              {hint}
+            </p>
+          )}
+        </header>
+      )}
+
+      <OneScreen.Fill className="relative min-h-0">
+        <div className="flex h-full">
+          {!isMobile && !picking && (
+            <div
+              className="flex w-12 shrink-0 flex-col items-center gap-1 border-r border-[#1e222d] bg-[#0b0e14] px-1 pt-2"
+              aria-label="Drawing tools"
+            >
+              {toolButtons}
+            </div>
+          )}
+
+          {/* touch-action:none (core #chart): touch drags move
+              anchors / pan the chart, never scroll-shift the page. */}
+          <div
+            ref={chartWrapRef}
+            className="relative min-w-0 flex-1 touch-none select-none [-webkit-touch-callout:none]"
+          >
+            <canvas
+              ref={fvgCanvasRef}
+              className="pointer-events-none absolute inset-0 z-[1] h-full w-full"
+              aria-hidden="true"
+            />
+            <div
+              ref={chartElRef}
+              className="absolute inset-0 z-[2] cursor-crosshair"
+              role="img"
+              aria-label={`${symbol} ${tf} candlestick chart, log scale, with FVGs, midpoint dots, defended opens, and computed trend candidates`}
+            />
+            <canvas
+              ref={overlayRef}
+              className="pointer-events-none absolute inset-0 z-[5] h-full w-full"
+              aria-hidden="true"
+            />
+            {isMobile && !picking && hint && (
+              <p
+                role="status"
+                className={`pointer-events-none absolute left-2 z-[7] max-w-[85%] rounded bg-[#131722]/90 px-2 py-1 text-[12px] leading-tight text-[#00e676] ${
+                  DEBUG_LOG_ACTIVE ? "top-[52px]" : "top-2"
+                }`}
+              >
+                {hint}
+              </p>
+            )}
+            {!payload && chartQuery.isFetching && (
+              <div className="absolute inset-0 z-[6] flex items-center justify-center bg-[#05070a]/70 text-sm opacity-90">
+                Loading {symbol} {tf}…
+              </div>
+            )}
+            {chartQuery.isError && !payload && (
+              <div className="absolute inset-0 z-[6] flex flex-col items-center justify-center gap-3 bg-[#05070a]/85 px-6 text-center">
+                <p className="text-sm">
+                  {chartQuery.error instanceof Error
+                    ? chartQuery.error.message
+                    : `Couldn't load ${symbol} ${tf}.`}
+                </p>
+                <button
+                  type="button"
+                  onClick={refreshChart}
+                  className="rounded bg-[#2a2e39] px-3 text-sm"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+        {!DEBUG_LOG_ACTIVE ? null : debugOn ? (
+          <div
+            className="pointer-events-none absolute top-2 z-[90] w-[min(94vw,460px)] rounded-lg border border-[#2a2e39] bg-black/85 shadow-2xl"
+            style={{ left: isMobile ? 8 : 56 }}
+          >
+            <div className="flex flex-nowrap items-center gap-1.5 px-2 pt-1.5">
+              <span className="mr-auto min-w-0 truncate whitespace-nowrap font-mono text-[12px] font-bold leading-none text-[#00e676]">
+                DEBUG {symbol} {tf} ·{debugCount}
+              </span>
+              <button
+                type="button"
+                aria-label="Copy debug log"
+                onClick={copyDebugLog}
+                className="pointer-events-auto min-h-9 shrink-0 whitespace-nowrap rounded bg-[#2a2e39] px-2.5 text-[12px] font-bold leading-none text-white"
+              >
+                Copy
+              </button>
+              <button
+                type="button"
+                aria-label="Clear debug log"
+                onClick={clearDebugLog}
+                className="pointer-events-auto min-h-9 shrink-0 whitespace-nowrap rounded bg-[#2a2e39] px-2.5 text-[12px] font-bold leading-none text-white"
+              >
+                Clear
+              </button>
+              <button
+                type="button"
+                aria-label="Hide debug log"
+                aria-pressed={true}
+                onClick={() => toggleDebugLog(false)}
+                className="pointer-events-auto min-h-9 shrink-0 whitespace-nowrap rounded bg-[#00e676] px-2.5 text-[12px] font-bold leading-none text-[#05070a]"
+              >
+                Hide
+              </button>
+            </div>
+            {debugCopyStatus && (
+              <div role="status" className="px-2 pt-1 text-[11px] leading-none text-[#ffb74d]">
+                {debugCopyStatus}
+              </div>
+            )}
+            <div
+              ref={debugPanelRef}
+              role="log"
+              aria-label="Debug log"
+              className="max-h-[42dvh] overflow-y-auto px-2 pb-2 pt-1 font-mono text-[12.5px] leading-[1.45] text-[#e8eaed]"
+            >
+              {debugLines.length === 0 ? (
+                <div className="opacity-70">
+                  No events yet. Clear, then one gesture: tap, hold, drag, pinch. Copy right after.
+                </div>
+              ) : (
+                debugLines.map((line, i) => (
+                  <div key={`${i}-${line.slice(0, 24)}`} className="[overflow-wrap:anywhere]">
+                    {line}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        ) : (
+          <button
+            type="button"
+            aria-label="Show debug log"
+            aria-pressed={false}
+            title="Show debug log"
+            onClick={() => toggleDebugLog(true)}
+            className="absolute top-2 z-[90] min-h-9 rounded-full border border-[#2a2e39] bg-black/60 px-2.5 font-mono text-[11px] font-bold leading-none text-[#787b86]"
+            style={{ left: isMobile ? 8 : 56 }}
+          >
+            Debug
+          </button>
+        )}
+      </OneScreen.Fill>
+
+      {/* Mobile bottom bar (core body.m #bar): ticker, timeframe,
+          drawing tools, Indicators, ellipsis in thumb reach. Fitted
+          flex, never scrolls (Dec 20 2026 polish): every control
+          shares the bar width, hairlines group them. */}
+      {isMobile && !picking && (
+        <div className="border-t border-[#1e222d] bg-[#0b0e14] pb-safe">
+          <div
+            className="flex items-center gap-0.5 px-1.5 py-1.5"
+            style={{
+              paddingLeft: "max(6px, env(safe-area-inset-left))",
+              paddingRight: "max(6px, env(safe-area-inset-right))",
+            }}
+            aria-label="Chart controls"
+          >
+            {tickerInput}
+            <button
+              type="button"
+              aria-label={`Timeframe ${tf}, change timeframe`}
+              aria-expanded={tfMenuOpen}
+              onClick={() => { setTfMenuOpen((v) => !v); setIndsOpen(false); }}
+              className={`${barButtonClass(tfMenuOpen)} flex-[0.95] px-0.5 text-[13px] font-bold ${
+                tfMenuOpen ? "" : "text-white"
+              }`}
+            >
+              {tf}
+              <svg width="9" height="9" viewBox="0 0 24 24" aria-hidden="true" className="shrink-0 text-[#787b86]">
+                <path d="M5 9l7 7 7-7" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </button>
+            <span aria-hidden="true" className="mx-0.5 h-6 w-px shrink-0 bg-[#2a2e39]" />
+            {toolButtons}
+            <span aria-hidden="true" className="mx-0.5 h-6 w-px shrink-0 bg-[#2a2e39]" />
+            <button
+              type="button"
+              aria-label="Indicators"
+              aria-expanded={indsOpen}
+              onClick={() => { setIndsOpen((v) => !v); setTfMenuOpen(false); }}
+              className={`${barButtonClass(indsOpen)} flex-1`}
+            >
+              <IndicatorsIcon />
+            </button>
+            {manageButton}
+          </div>
+        </div>
+      )}
+      {isMobile && !picking && tfMenuOpen && (
+        <>
+          <div className="fixed inset-0 z-[29]" onClick={() => setTfMenuOpen(false)} aria-hidden="true" />
+          <div
+            role="dialog"
+            aria-label="Timeframe"
+            className="fixed left-2 bottom-safe-offset-16 z-[30] flex gap-1 rounded-2xl border border-[#2a2e39] bg-[#131722] p-1.5 shadow-2xl"
+          >
+            {TIMEFRAMES.map((t) => (
+              <button
+                key={t}
+                type="button"
+                aria-label={`Timeframe ${t}`}
+                aria-pressed={tf === t}
+                onClick={() => { chooseTf(t); setTfMenuOpen(false); }}
+                className={`h-11 min-h-0 min-w-12 rounded-lg px-2 text-sm leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] ${
+                  tf === t
+                    ? "bg-[#00e676]/15 font-bold text-[#00e676] ring-1 ring-inset ring-[#00e676]/50"
+                    : "text-[#d1d4dc] active:bg-[#2a2e39]"
+                }`}
+              >
+                {t}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+      {isMobile && !picking && indsOpen && (
+        <>
+        <div className="fixed inset-0 z-[29]" onClick={() => setIndsOpen(false)} aria-hidden="true" />
+        <div
+          role="dialog"
+          aria-label="Indicators"
+          className="fixed inset-x-2 bottom-safe-offset-16 z-[30] rounded-2xl border border-[#2a2e39] bg-[#131722] p-2 shadow-2xl"
+        >
+          {toggleList(true)}
+          {drawingCount > 0 && (
+            <button
+              type="button"
+              onClick={() => { removeAll(); setIndsOpen(false); }}
+              className="mt-1.5 flex min-h-11 w-full items-center gap-2.5 rounded-lg bg-[#1e222d] px-3 text-left text-sm text-[#ff8a80] active:bg-[#2a2e39]"
+            >
+              <TrashIcon />
+              Remove {drawingCount} drawing{drawingCount === 1 ? "" : "s"}
+            </button>
+          )}
+        </div>
+        </>
+      )}
+
+      {/* Ellipsis management pane (Tony Dec 20 2026, read-only
+          v1): this ticker's TPT setups, all active TPT setups
+          grouped by ticker/status, then tools. Refresh lives
+          here now; setups are display-only, no edit/delete. */}
+      {manageOpen && !picking && (
+        <div
+          className="fixed inset-0 z-[100] flex items-end justify-center bg-black/60 px-2 pb-safe-offset-16 pt-2 sm:items-center sm:pb-6 sm:pt-6"
+          onClick={() => setManageOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Manage setups and tools"
+            className="flex max-h-[78dvh] w-[min(560px,100%)] flex-col rounded-2xl border border-[#2a2e39] bg-[#131722] shadow-2xl sm:max-h-[86dvh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2 border-b border-[#1e222d] px-3.5 py-2.5">
+              <div className="min-w-0 flex-1">
+                <div className="text-[15px] font-bold leading-tight text-white">
+                  Manage
+                </div>
+                <div className="text-[12px] leading-tight text-[#787b86]">
+                  TPT setups, read-only
+                  {tptSetupsQuery.data && !tptSetupsQuery.data.error
+                    ? ` · ${tptSetupsQuery.data.source === "mirror" ? "mirrored" : "as of"} ${new Date(tptSetupsQuery.data.asOf).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+                    : ""}
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Close manage pane"
+                onClick={() => setManageOpen(false)}
+                className="flex h-9 w-9 min-h-0 shrink-0 items-center justify-center rounded-lg text-[#b2b5be] transition-colors hover:bg-[#1e222d] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff]"
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" />
+                </svg>
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3">
+              {tptSetupsQuery.isFetching && !tptSetupsQuery.data ? (
+                <p className="py-2 text-sm text-[#b2b5be]">Loading setups…</p>
+              ) : tptSetupsQuery.data?.error ? (
+                <p role="alert" className="rounded-xl bg-[#ff5252]/10 px-3 py-2.5 text-sm leading-snug text-[#ff8a80]">
+                  {tptSetupsQuery.data.error}
+                </p>
+              ) : (
+                <>
+                  <h2 className="text-[13px] font-semibold text-[#787b86]">
+                    This ticker · {symbol}
+                  </h2>
+                  <div className="mt-1.5 flex flex-col gap-1.5">
+                    {setupsForTicker(tptSetupsQuery.data?.setups ?? [], symbol).map(
+                      (setup) => tptSetupRow(setup, false),
+                    )}
+                    {setupsForTicker(tptSetupsQuery.data?.setups ?? [], symbol)
+                      .length === 0 && (
+                      <p className="py-1 text-sm text-[#787b86]">
+                        No active TPT setups for {symbol}.
+                      </p>
+                    )}
+                  </div>
+                  <h2 className="mt-4 text-[13px] font-semibold text-[#787b86]">
+                    All setups
+                    {tptSetupsQuery.data
+                      ? ` · ${tptSetupsQuery.data.setups.length} active`
+                      : ""}
+                  </h2>
+                  {(tptSetupsQuery.data?.setups.length ?? 0) === 0 ? (
+                    <p className="py-1 text-sm text-[#787b86]">
+                      No active TPT setups.
+                    </p>
+                  ) : (
+                    groupSetups(tptSetupsQuery.data?.setups ?? [], symbol).map(
+                      (group) => (
+                        <div key={group.ticker} className="mt-2">
+                          <div className="px-0.5 text-[12px] font-bold leading-tight text-[#b2b5be]">
+                            {group.ticker}
+                            <span className="font-normal text-[#787b86]">
+                              {" "}
+                              · {group.setups.length}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex flex-col gap-1.5">
+                            {group.setups.map((setup) =>
+                              tptSetupRow(setup, false),
+                            )}
+                          </div>
+                        </div>
+                      ),
+                    )
+                  )}
+                  {(tptSetupsQuery.data?.unreadable ?? 0) > 0 && (
+                    <p role="alert" className="mt-2 text-[12px] leading-snug text-[#ffb74d]">
+                      {tptSetupsQuery.data?.unreadable} setup file
+                      {tptSetupsQuery.data?.unreadable === 1 ? "" : "s"}{" "}
+                      could not be read and{" "}
+                      {tptSetupsQuery.data?.unreadable === 1 ? "is" : "are"}{" "}
+                      not shown.
+                    </p>
+                  )}
+                </>
+              )}
+
+              {(tptSetupsQuery.data?.source === "mirror" ||
+                tptSetupsQuery.data?.error) && (
+                <>
+                  <button
+                    type="button"
+                    aria-label="Sync TPT setups from the VM"
+                    disabled={setupsSyncMut.isPending}
+                    onClick={() => setupsSyncMut.mutate()}
+                    className="mt-3 flex min-h-11 w-full items-center gap-2.5 rounded-xl bg-[#1e222d] px-3 text-left text-sm text-[#00e676] transition-colors hover:bg-[#2a2e39] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] disabled:opacity-60"
+                  >
+                    {setupsSyncMut.isPending
+                      ? "Requesting sync…"
+                      : "Sync TPT setups from the VM"}
+                  </button>
+                  {setupsSyncMsg && (
+                    <p className="mt-1 text-[12px] leading-snug text-[#787b86]">
+                      {setupsSyncMsg}
+                    </p>
+                  )}
+                </>
+              )}
+
+              <h2 className="mt-5 text-[13px] font-semibold text-[#787b86]">
+                Tools
+              </h2>
+              <div className="mt-1.5 flex flex-col gap-1.5">
+                <button
+                  type="button"
+                  aria-label="Refresh chart"
+                  onClick={() => {
+                    refreshChart();
+                    void tptSetupsQuery.refetch();
+                    void storeStatusQuery.refetch();
+                  }}
+                  className="flex min-h-11 w-full items-center gap-2.5 rounded-xl bg-[#1e222d] px-3 text-left text-sm text-[#d1d4dc] transition-colors hover:bg-[#2a2e39] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff]"
+                >
+                  <svg
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                    className={
+                      chartQuery.isFetching || tptSetupsQuery.isFetching
+                        ? "animate-spin text-[#00e676]"
+                        : undefined
+                    }
+                  >
+                    <path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                  <span className="flex-1">Refresh chart</span>
+                  <span className="text-[12px] text-[#787b86]">
+                    {payload?.stale
+                      ? "stale"
+                      : asOfLabel
+                        ? `as of ${asOfLabel}`
+                        : ""}
+                  </span>
+                </button>
+
+                <div className="rounded-xl bg-[#1e222d] px-3 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <span className="flex-1 text-sm text-[#d1d4dc]">
+                      Drawings · {symbol}
+                    </span>
+                    <span className="text-[12px] text-[#787b86]">
+                      {drawingCount}
+                    </span>
+                  </div>
+                  {(drawingsQuery.data?.drawings.length ?? 0) === 0 ? (
+                    <p className="mt-1 text-[13px] text-[#787b86]">
+                      No drawings on this ticker.
+                    </p>
+                  ) : (
+                    <ul className="mt-1 flex flex-col gap-0.5">
+                      {(drawingsQuery.data?.drawings ?? []).map((d) => (
+                        <li
+                          key={d.id}
+                          className="flex items-baseline gap-2 text-[13px] leading-snug text-[#b2b5be]"
+                        >
+                          <span className="shrink-0 font-semibold text-[#d1d4dc]">
+                            {d.type === "h" ? "Horizontal ray" : "Trend ray"}
+                          </span>
+                          <span className="min-w-0 truncate">
+                            {fmtPrice(d.aPrice, precision)}
+                            {d.bPrice !== null
+                              ? ` → ${fmtPrice(d.bPrice, precision)}`
+                              : ""}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {drawingCount > 0 && (
+                    <button
+                      type="button"
+                      aria-label={`Remove ${drawingCount} drawing${drawingCount === 1 ? "" : "s"}`}
+                      onClick={removeAll}
+                      className="mt-2 flex min-h-11 w-full items-center gap-2.5 rounded-lg bg-[#131722] px-3 text-left text-sm text-[#ff8a80] transition-colors hover:bg-[#2a2e39] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff]"
+                    >
+                      <TrashIcon />
+                      Remove {drawingCount} drawing
+                      {drawingCount === 1 ? "" : "s"}
+                    </button>
+                  )}
+                </div>
+
+                <div className="rounded-xl bg-[#1e222d] px-3 py-2.5">
+                  <div className="flex items-center gap-2">
+                    <span className="flex-1 text-sm text-[#d1d4dc]">
+                      Chart data
+                    </span>
+                    <span className="text-[12px] text-[#787b86]">
+                      {storeStatusQuery.data?.status
+                        ? `${storeStatusQuery.data.status.drawings} drawings · ${storeStatusQuery.data.status.setups} setups`
+                        : storeStatusQuery.data?.error
+                          ? "unreachable"
+                          : "…"}
+                    </span>
+                  </div>
+                  {storeStatusQuery.data?.status ? (
+                    <p className="mt-1 break-all text-[12px] leading-snug text-[#787b86]">
+                      Space host store, mirrored to
+                      {{TPT_HOME}}/chart by sync (host
+                      and VM filesystems are separate)
+                      {storeStatusQuery.data.status.migratedFromSpaceDb
+                        ? ` · seeded ${storeStatusQuery.data.status.migratedFromSpaceDb.drawings} drawings, ${storeStatusQuery.data.status.migratedFromSpaceDb.setups} setups from Space DB`
+                        : ""}
+                      {` · drawings ${storeStatusQuery.data.status.hashes["drawings.json"]?.slice(0, 8) ?? "none"} · setups ${storeStatusQuery.data.status.hashes["setups.json"]?.slice(0, 8) ?? "none"} · prefs ${storeStatusQuery.data.status.hashes["prefs.json"]?.slice(0, 8) ?? "none"}`}
+                    </p>
+                  ) : storeStatusQuery.data?.error ? (
+                    <p role="alert" className="mt-1 text-[12px] leading-snug text-[#ff8a80]">
+                      {storeStatusQuery.data.error}
+                    </p>
+                  ) : null}
+                  {storeStatusQuery.data &&
+                    !storeStatusQuery.data.status?.migratedFromSpaceDb && (
+                      <>
+                        <p className="mt-1 text-[12px] leading-snug text-[#787b86]">
+                          Not seeded yet. Copies drawings, setups, and
+                          prefs from the Space DB into the host chart
+                          store, then sync mirrors them to
+                          tpt_user_files.
+                        </p>
+                        <button
+                          type="button"
+                          aria-label="Migrate chart data now"
+                          disabled={migrateMut.isPending}
+                          onClick={() => migrateMut.mutate()}
+                          className="mt-2 flex min-h-11 w-full items-center gap-2.5 rounded-lg bg-[#131722] px-3 text-left text-sm text-[#00e676] transition-colors hover:bg-[#2a2e39] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] disabled:opacity-60"
+                        >
+                          {migrateMut.isPending
+                            ? "Migrating…"
+                            : "Migrate chart data now"}
+                        </button>
+                      </>
+                    )}
+                  {migrateError && (
+                    <p role="alert" className="mt-1 text-[12px] leading-snug text-[#ff8a80]">
+                      {migrateError}
+                    </p>
+                  )}
+                  {storeStatusQuery.data?.status && (
+                    <button
+                      type="button"
+                      aria-label="Sync mirror to tpt_user_files"
+                      disabled={mirrorSyncMut.isPending}
+                      onClick={() => mirrorSyncMut.mutate()}
+                      className="mt-2 flex min-h-11 w-full items-center gap-2.5 rounded-lg bg-[#131722] px-3 text-left text-sm text-[#00e676] transition-colors hover:bg-[#2a2e39] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] disabled:opacity-60"
+                    >
+                      {mirrorSyncMut.isPending
+                        ? "Requesting sync…"
+                        : "Sync mirror to tpt_user_files"}
+                    </button>
+                  )}
+                  {mirrorSyncMsg && (
+                    <p className="mt-1 text-[12px] leading-snug text-[#787b86]">
+                      {mirrorSyncMsg}
+                    </p>
+                  )}
+                </div>
+
+                {DEBUG_LOG_ACTIVE && (
+                  <label className="flex min-h-11 cursor-pointer items-center gap-2.5 rounded-xl bg-[#1e222d] px-3 text-sm text-[#d1d4dc]">
+                    <input
+                      type="checkbox"
+                      aria-label="Debug log"
+                      className="h-[18px] w-[18px] min-h-0 min-w-0 shrink-0 accent-[#00e676]"
+                      checked={debugOn}
+                      onChange={(e) => toggleDebugLog(e.target.checked)}
+                    />
+                    <span className="flex-1">Debug log</span>
+                    <span className="text-[12px] text-[#787b86]">
+                      {debugOn ? "On" : "Off"}
+                    </span>
+                  </label>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Centered ticker pane (core render()): search box on top,
+          Favorites pinned on empty query, core catalog results
+          while typing (all Bitunix tickers, futures-only badged).
+          Enter picks the first result, Escape closes. */}
+      {paneOpen && (
+        <div
+          className="fixed inset-0 z-[100] bg-black/70"
+          onClick={() => setPaneOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Search ticker"
+            className="mx-auto mt-[12vh] w-[min(520px,90vw)] rounded-2xl border border-[#2a2e39] bg-[#131722] p-3 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <input
+              {...FIELDS.searchSymbols.query}
+              ref={tickerInputRef}
+              aria-label="Search tickers"
+              placeholder="Search all Bitunix tickers"
+              value={favFilter}
+              onChange={(e) => setFavFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && tickerResults.length > 0) {
+                  const first = tickerResults[0];
+                  if (first) chooseSymbol(first.symbol);
+                } else if (e.key === "Escape") {
+                  setPaneOpen(false);
+                }
+              }}
+              autoCapitalize="characters"
+              autoCorrect="off"
+              className={`w-full rounded-lg border border-[#2a2e39] bg-[#1e222d] px-3 py-2.5 text-white outline-none placeholder:text-[#787b86] focus:border-[#2962ff] ${isMobile ? "text-base" : "text-sm"}`}
+            />
+            <div className="mb-1 mt-3 px-1 text-[13px] font-semibold text-[#787b86]">
+              {favFilter.trim() ? "Results" : "Favorites"}
+            </div>
+            <div className="max-h-[55vh] overflow-y-auto">
+              {tickerResults.map((r) => (
+                <button
+                  key={r.symbol}
+                  type="button"
+                  aria-label={`Show ${r.symbol}`}
+                  aria-pressed={symbol === r.symbol}
+                  onClick={() => chooseSymbol(r.symbol)}
+                  className={`flex min-h-11 w-full items-center gap-2 rounded-lg px-3 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] ${
+                    symbol === r.symbol
+                      ? "bg-[#00e676]/15 font-bold text-[#00e676]"
+                      : "text-[#d1d4dc] hover:bg-[#1e222d] active:bg-[#2a2e39]"
+                  }`}
+                >
+                  <span className="shrink-0">{r.symbol}</span>
+                  {r.name && (
+                    <span className="min-w-0 truncate text-xs opacity-60">
+                      {r.name}
+                    </span>
+                  )}
+                  <span className="ml-auto flex shrink-0 items-center gap-2">
+                    {r.favorite && favFilter.trim() && (
+                      <svg
+                        width="13"
+                        height="13"
+                        viewBox="0 0 24 24"
+                        aria-label="Favorite"
+                        className="text-[#f5c518]"
+                      >
+                        <path
+                          d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.4l-5.9 3.1 1.2-6.5L2.5 9.4l6.6-.9z"
+                          fill="currentColor"
+                        />
+                      </svg>
+                    )}
+                    {r.futures && !r.spot && (
+                      <span className="rounded-full border border-[#2a2e39] px-2 py-0.5 text-[11px] opacity-70">
+                        futures only
+                      </span>
+                    )}
+                    {symbol === r.symbol && (
+                      <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M4 12.5l5 5L20 6.5" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                    )}
+                  </span>
+                </button>
+              ))}
+              {tickerResults.length === 0 && (
+                <p className="py-2 text-sm opacity-70">
+                  {tickerSearchQuery.isFetching
+                    ? "Searching Bitunix tickers…"
+                    : "No Bitunix ticker matches."}
+                </p>
+              )}
+            </div>
+            <div className="mt-2 px-1 text-xs opacity-60">
+              {catalogFallback && catalogError
+                ? "Catalog unavailable, Favorites only."
+                : searchData
+                  ? `${searchData.count} Bitunix tickers${
+                      favFilter.trim() && searchData.total > tickerResults.length
+                        ? ` · first ${tickerResults.length} of ${searchData.total}`
+                        : ""
+                    }${searchData.stale ? " · catalog may be stale" : ""}`
+                  : ""}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Make setup pane (core setupPane): form -> copyable spec for
+          Trade Assistant confirmation; never creates a trade.
+          Compact pane (Dec 20 2026, Tony): captions dropped behind
+          info icons (tap = small description pane), options paired
+          side by side so most fit with minimal scrolling. Dialog is
+          a flex column capped by the safe-area-padded overlay:
+          form scrolls in the full remaining height, Save/Cancel/
+          Copy footer pinned at the true bottom above the taskbar
+          (was: sticky footer inside the scroller with a large
+          safe-offset padding, leaving the bottom third blank). */}
+      {setupFor && (
+        <div
+          className={`fixed inset-0 z-[100] bg-black/60 px-2 pt-2 pb-safe-offset-2 sm:pt-6 ${
+            picking ? "hidden" : "flex justify-center"
+          }`}
+          onClick={() => setSetupFor(null)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Make setup"
+            className="flex max-h-full w-[min(520px,100%)] flex-col rounded-2xl border border-[#2a2e39] bg-[#131722] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="min-h-0 flex-1 overflow-y-auto px-3.5 pb-2 pt-3">
+              <LabelWithInfo
+                infoLabel="the setup line"
+                info={`Line timeframe ${setupFor.lineTf}, log scale. ${
+                  setupFor.drawing.type === "h" || !setupFor.drawing.b
+                    ? fmtAnchor(setupFor.drawing.a, setupFor.lineTf)
+                    : `${fmtAnchor(setupFor.drawing.a, setupFor.lineTf)} -> ${fmtAnchor(setupFor.drawing.b, setupFor.lineTf)}`
+                }`}
+                label={
+                  <span className="text-[15px] font-bold">
+                    Make setup: {symbol}{" "}
+                    {setupFor.drawing.type === "h" ? "horizontal ray" : "trend ray"} (
+                    {anchorLabel(S.data, setupFor.drawing)})
+                  </span>
+                }
+              />
+              <div className="grid grid-cols-[2fr_3fr] gap-3">
+                <SegGroup
+                  label="Direction"
+                  value={suDirection}
+                  onChange={(v) => { setSuDirection(v); setSuSpec(""); setSuDone(""); }}
+                  options={[
+                    { value: "long", label: "Long", on: "#00e676", onColor: "#05070a" },
+                    { value: "short", label: "Short", on: "#ff5252" },
+                  ]}
+                />
+                <SegGroup
+                  label="Trigger"
+                  value={suTrigger}
+                  onChange={(v) => { setSuTrigger(v); setSuSpec(""); setSuDone(""); }}
+                  info="Close trigger waits for a candle close through the line (long close over, short close under). Limit rests inside the line and fills on touch. Market is already in position, entry price and time filled."
+                  options={[
+                    { value: "close", label: "Close" },
+                    { value: "line_limit", label: "Limit" },
+                    { value: "market", label: "Market" },
+                  ]}
+                />
+              </div>
+              <SegGroup
+                label="Trigger timeframe"
+                value={suTf}
+                onChange={(v) => { setSuTf(v as Timeframe); setSuExpiry(toLocalInput(expiryMs(setupCreatedBase / 1000, suMaxWait || null, v as Timeframe))); setSuSpec(""); setSuDone(""); }}
+                options={TIMEFRAMES.map((t) => ({ value: t, label: t }))}
+              />
+              <SegGroup
+                label="Expiry"
+                value={suMaxWait}
+                wrap
+                onChange={(v) => { setSuMaxWait(v); setSuExpiry(toLocalInput(expiryMs(setupCreatedBase / 1000, v || null, suTf))); setSuSpec(""); setSuDone(""); }}
+                info={`Max wait from created: ${
+                  suMaxWait
+                    ? suMaxWait
+                    : `default for ${suTf}, ${fmtMaxWait(maxWaitDays(null, suTf))}`
+                }, expires ${fmtExpiry(expiryMs(setupCreatedBase / 1000, suMaxWait || null, suTf))}. Watching only; live setups do not expire.`}
+                options={[
+                  { value: "", label: "Default" },
+                  { value: "2 days", label: "2 Days" },
+                  { value: "1 week", label: "1 Week" },
+                  { value: "2 weeks", label: "2 Weeks" },
+                  { value: "1 month", label: "1 Month" },
+                  { value: "2 months", label: "2 Months" },
+                ]}
+              />
+              <label className="mt-1.5 flex items-center gap-2">
+                <span className="shrink-0 text-sm opacity-75">Or date</span>
+                <input
+                  aria-label="Expiry date"
+                  type="datetime-local"
+                  value={suExpiry}
+                  onChange={(e) => {
+                    const picked = new Date(e.target.value).getTime();
+                    if (!picked) { setSuExpiry(e.target.value); return; }
+                    const waitMs = Math.max(60000, Math.round((picked - setupCreatedBase) / 60000) * 60000);
+                    const mw = fmtMaxWaitMs(waitMs);
+                    setSuMaxWait(mw);
+                    setSuExpiry(toLocalInput(expiryMs(setupCreatedBase / 1000, mw, suTf)));
+                    setSuSpec(""); setSuDone("");
+                  }}
+                  className="min-w-0 flex-1 rounded-lg border border-[#2a2e39] bg-[#1e222d] px-2.5 py-2 text-base text-white [color-scheme:dark]"
+                />
+              </label>
+              <div className="mt-2.5 grid grid-cols-2 gap-3">
+                <div className="group">
+                  <LabelWithInfo
+                    infoLabel="TP and SL"
+                    info="Optional, blank = none. Tap TP or SL to pick on chart, snaps to OHLC+M. Hold Shift for a free price, e.g. a buffer off the level."
+                    label={
+                      <label htmlFor="su-tp" style={{ color: tpColor }}>
+                        TP
+                      </label>
+                    }
+                  />
+                  <div className="relative mt-1">
+                    <input
+                      id="su-tp"
+                      aria-label="TP, tap to pick on chart"
+                      placeholder="Tap to pick"
+                      readOnly
+                      value={suTp}
+                      onClick={(e) => { e.currentTarget.blur(); startPricePick("tp"); }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          startPricePick("tp");
+                        }
+                      }}
+                      className="w-full cursor-pointer rounded-lg border border-[#2a2e39] bg-[#1e222d] py-2 pl-2.5 pr-10 text-base text-white placeholder:text-[#787b86]"
+                    />
+                    {suTp !== "" && (
+                      <button
+                        type="button"
+                        aria-label="Clear TP"
+                        title="Clear TP"
+                        onClick={() => { setSuTp(""); setSuSpec(""); setSuDone(""); }}
+                        className="absolute right-1 top-1/2 flex h-9 w-9 min-h-0 -translate-y-1/2 items-center justify-center rounded-full"
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
+                          <path d="M5 5l14 14M19 5L5 19" fill="none" stroke="#787b86" strokeWidth="2.6" strokeLinecap="round" />
+                        </svg>
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div>
+                  <div className="flex min-h-7 items-center text-sm">
+                    <label htmlFor="su-sl" style={{ color: slColor }}>
+                      SL
+                    </label>
+                  </div>
+                  <div className="relative mt-1">
+                    <input
+                      id="su-sl"
+                      aria-label="SL, tap to pick on chart"
+                      placeholder="Tap to pick"
+                      readOnly
+                      value={suSl}
+                      onClick={(e) => { e.currentTarget.blur(); startPricePick("sl"); }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          startPricePick("sl");
+                        }
+                      }}
+                      className="w-full cursor-pointer rounded-lg border border-[#2a2e39] bg-[#1e222d] py-2 pl-2.5 pr-10 text-base text-white placeholder:text-[#787b86]"
+                    />
+                    {suSl !== "" && (
+                      <button
+                        type="button"
+                        aria-label="Clear SL"
+                        title="Clear SL"
+                        onClick={() => { setSuSl(""); setSuSpec(""); setSuDone(""); }}
+                        className="absolute right-1 top-1/2 flex h-9 w-9 min-h-0 -translate-y-1/2 items-center justify-center rounded-full"
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
+                          <path d="M5 5l14 14M19 5L5 19" fill="none" stroke="#787b86" strokeWidth="2.6" strokeLinecap="round" />
+                        </svg>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <div className="group mt-2.5">
+                <LabelWithInfo
+                  infoLabel="entry price"
+                  info="Filled = live, in position. Blank = watching, not in position yet. Entry time is when the fill actually happened; the marker anchors inside that bar on every timeframe, closest on 30m."
+                  label="Entry price"
+                />
+                <input aria-label="Entry price" inputMode="decimal" placeholder="Blank = not in position" value={suEntry}
+                  onChange={(e) => { setSuEntry(e.target.value); setSuSpec(""); setSuDone(""); }}
+                  className="mt-1 block w-full rounded-lg border border-[#2a2e39] bg-[#1e222d] px-2.5 py-2 text-base text-white placeholder:text-[#787b86]" />
+                {suEntry.trim() !== "" && (
+                  <label className="mt-2 flex items-center gap-2">
+                    <span className="shrink-0 text-sm opacity-75">Entry time</span>
+                    <input
+                      aria-label="Entry time"
+                      type="datetime-local"
+                      value={suEntryTime}
+                      onChange={(e) => { setSuEntryTime(e.target.value); setSuSpec(""); setSuDone(""); }}
+                      className="min-w-0 flex-1 rounded-lg border border-[#2a2e39] bg-[#1e222d] px-2.5 py-2 text-base text-white [color-scheme:dark]"
+                    />
+                  </label>
+                )}
+              </div>
+              <RadioGroup
+                label="Exit trigger"
+                name="suExit"
+                value={suExit}
+                info="Exit defaults: long closes under the exit line, short closes over it. P&L and quantity stay hidden unless you turn them on in Indicators."
+                onChange={(v) => {
+                  if (v === "existing" || v === "draw_t" || v === "draw_h") {
+                    startExitPick(v);
+                    return;
+                  }
+                  setSuExit(v);
+                  setSuSpec("");
+                  setSuDone("");
+                }}
+                onReselect={(v) => {
+                  if (v === "existing" || v === "draw_t" || v === "draw_h")
+                    startExitPick(v);
+                }}
+                options={[
+                  { value: "none", label: "No exit" },
+                  { value: "existing", label: "Existing ray" },
+                  { value: "draw_t", label: "Draw trend ray" },
+                  { value: "draw_h", label: "Draw horizontal ray" },
+                  { value: "price", label: "Type a price" },
+                ]}
+              />
+              {(suExit === "existing" || suExit === "draw_t" || suExit === "draw_h") &&
+                exitRayDrawing && (
+                  <div className="my-2 text-sm opacity-85">
+                    Exit ray: {exitRayDrawing.type === "h" ? "Horizontal ray" : "Trend ray"} (
+                    {anchorLabel(S.data, exitRayDrawing)}){" "}
+                    {exitRayDrawing.type === "h" || !exitRayDrawing.b
+                      ? fmtAnchor(exitRayDrawing.a, setupFor.lineTf)
+                      : `${fmtAnchor(exitRayDrawing.a, setupFor.lineTf)} -> ${fmtAnchor(exitRayDrawing.b, setupFor.lineTf)}`}
+                  </div>
+                )}
+              {suExit === "price" && (
+                <label className="my-2 block text-sm">
+                  Exit price
+                  <input aria-label="Exit price" inputMode="decimal" placeholder="Exit price" value={suExitPrice}
+                    onChange={(e) => { setSuExitPrice(e.target.value); setSuSpec(""); setSuDone(""); }}
+                    className="mt-1 block w-full rounded-lg border border-[#2a2e39] bg-[#1e222d] px-2.5 py-2 text-base text-white placeholder:text-[#787b86]" />
+                </label>
+              )}
+              <div className="grid grid-cols-2 gap-3">
+                <SegGroup
+                  label="Instrument"
+                  value={suInstrument}
+                  onChange={(v) => { setSuInstrument(v); setSuSpec(""); setSuDone(""); }}
+                  options={[
+                    { value: "spot", label: "Spot" },
+                    { value: "futures", label: "Futures" },
+                  ]}
+                />
+                <SegGroup
+                  label="Category"
+                  value={suCategory}
+                  onChange={(v) => { setSuCategory(v); setSuSpec(""); setSuDone(""); }}
+                  options={[
+                    { value: "thesis", label: "Thesis" },
+                    { value: "reps", label: "Reps" },
+                  ]}
+                />
+              </div>
+              {suInstrument === "spot" && (
+                <label className="my-2 block text-sm">
+                  Quantity
+                  <input
+                    aria-label="Quantity"
+                    inputMode="decimal"
+                    placeholder="e.g. 0.5"
+                    value={suSize}
+                    onChange={(e) => { setSuSize(e.target.value); setSuSpec(""); setSuDone(""); }}
+                    className="mt-1 block w-full rounded-lg border border-[#2a2e39] bg-[#1e222d] px-2.5 py-2 text-base text-white placeholder:text-[#787b86]"
+                  />
+                </label>
+              )}
+              {suInstrument === "futures" && (
+                <div className="my-2 grid grid-cols-2 gap-3">
+                  <label className="block text-sm">
+                    Margin (USDT)
+                    <input
+                      aria-label="Margin"
+                      inputMode="decimal"
+                      placeholder="e.g. 5"
+                      value={suMargin}
+                      onChange={(e) => { setSuMargin(e.target.value); setSuSpec(""); setSuDone(""); }}
+                      className="mt-1 block w-full rounded-lg border border-[#2a2e39] bg-[#1e222d] px-2.5 py-2 text-base text-white placeholder:text-[#787b86]"
+                    />
+                  </label>
+                  <label className="block text-sm">
+                    Leverage (x)
+                    <input
+                      aria-label="Leverage"
+                      inputMode="decimal"
+                      placeholder="e.g. 5"
+                      value={suLeverage}
+                      onChange={(e) => { setSuLeverage(e.target.value); setSuSpec(""); setSuDone(""); }}
+                      className="mt-1 block w-full rounded-lg border border-[#2a2e39] bg-[#1e222d] px-2.5 py-2 text-base text-white placeholder:text-[#787b86]"
+                    />
+                  </label>
+                </div>
+              )}
+              {suError && (
+                <div className="my-1.5 text-[13px] text-[#ef5350]" role="alert">
+                  {suError}
+                </div>
+              )}
+              {suSpec && (
+                <textarea
+                  aria-label="Setup spec"
+                  readOnly
+                  rows={9}
+                  value={suSpec}
+                  onFocus={(e) => e.target.select()}
+                  className="w-full rounded-lg border border-[#2a2e39] bg-[#1e222d] p-2.5 text-[13px] text-white"
+                />
+              )}
+            </div>
+            {/* Footer pinned at the dialog's true bottom (overlay
+                padding clears the taskbar); form scrolls above it. */}
+            <div className="shrink-0 border-t border-[#2a2e39] px-3.5 py-2.5">
+              <div className="flex flex-nowrap gap-2 whitespace-nowrap">
+                <button
+                  type="button"
+                  onClick={saveSetupFromForm}
+                  className="flex-1 rounded bg-[#2a2e39] px-3 py-2.5 text-sm font-bold hover:bg-[#363a45]"
+                >
+                  Save
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSetupFor(null)}
+                  className="flex-1 rounded bg-[#2a2e39] px-3 py-2.5 text-sm hover:bg-[#363a45]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={copySetupSpec}
+                  className="flex-1 rounded bg-[#2a2e39] px-3 py-2.5 text-sm hover:bg-[#363a45]"
+                >
+                  Copy
+                </button>
+              </div>
+              {suDone && <div className="mt-2 text-[13px] opacity-75">{suDone}</div>}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Drawing aim bar: tap confirms the anchor, X cancels
+          (tool toggle / Escape cancel too). Hidden during
+          exit-pick drawing, whose context bar X already
+          cancels the whole pick. */}
+      {mode && !picking && (
+        <div
+          role="dialog"
+          aria-label={
+            mode === "h"
+              ? "Draw Horizontal Ray"
+              : pending
+                ? "Draw Trend Ray, second anchor"
+                : "Draw Trend Ray, first anchor"
+          }
+          className={`fixed left-1/2 z-[100] flex -translate-x-1/2 items-center gap-2 whitespace-nowrap rounded-full border border-[#2a2e39] bg-[#131722] py-2 pl-4 pr-2.5 shadow-2xl ${
+            isMobile ? "bottom-safe-offset-20" : "bottom-safe-offset-4"
+          }`}
+        >
+          <span className="text-sm">
+            {mode === "h"
+              ? "Horizontal Ray · tap confirms"
+              : pending
+                ? "Trend Ray anchor 2 · tap confirms"
+                : "Trend Ray anchor 1 · tap confirms"}
+          </span>
+          <button
+            type="button"
+            aria-label="Cancel drawing"
+            title="Cancel"
+            onClick={endDrawAim}
+            className="flex h-11 w-11 min-h-0 items-center justify-center rounded-full bg-[#2a2e39] text-white transition-colors active:bg-[#363a45]"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M5 5l14 14M19 5L5 19" fill="none" stroke="#ffffff" strokeWidth="2.4" strokeLinecap="round" />
+            </svg>
+          </button>
+        </div>
+      )}
+
+      {/* Pick context bar (core exitPickBar): small horizontal
+          bar, X cancels, check appears next to it once a ray is
+          tapped/drawn or a TP/SL price is picked, and confirms. */}
+      {picking && (
+        <div
+          role="dialog"
+          aria-label={
+            pricePick
+              ? `Pick ${pricePick.field.toUpperCase()} price`
+              : "Pick exit ray"
+          }
+          className="fixed left-1/2 z-[100] flex -translate-x-1/2 items-center gap-2 whitespace-nowrap rounded-full border border-[#2a2e39] bg-[#131722] py-2 pl-4 pr-2.5 shadow-2xl bottom-safe-offset-4"
+        >
+          {pricePick ? (
+            <>
+              <span
+                className="text-sm font-bold"
+                style={{
+                  color: pricePick.field === "tp" ? tpColor : slColor,
+                }}
+              >
+                {pricePick.field.toUpperCase()}
+              </span>
+              <span className="relative shrink-0">
+                <input
+                  aria-label={`${pricePick.field.toUpperCase()} price`}
+                  inputMode="decimal"
+                  placeholder="Drag / type"
+                  value={pricePick.text}
+                  onChange={(e) => editPricePickText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") confirmPricePick();
+                  }}
+                  className="h-11 min-h-0 w-[124px] rounded-full border border-[#2a2e39] bg-[#1e222d] pl-3 pr-9 text-right text-base tabular-nums text-white placeholder:text-[#787b86]"
+                />
+                {pricePick.text !== "" && (
+                  <button
+                    type="button"
+                    aria-label={`Clear ${pricePick.field.toUpperCase()} price`}
+                    title="Clear price"
+                    onClick={() => editPricePickText("")}
+                    className="absolute right-1 top-1/2 flex h-9 w-9 min-h-0 -translate-y-1/2 items-center justify-center rounded-full"
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M5 5l14 14M19 5L5 19" fill="none" stroke="#787b86" strokeWidth="2.6" strokeLinecap="round" />
+                    </svg>
+                  </button>
+                )}
+              </span>
+              {magnetButton}
+            </>
+          ) : (
+            <>
+              <span className="text-sm">{pickLabel}</span>
+            </>
+          )}
+          <button
+            type="button"
+            aria-label={
+              pricePick
+                ? `Cancel ${pricePick.field.toUpperCase()} pick`
+                : "Cancel exit pick"
+            }
+            title="Cancel"
+            onClick={pricePick ? cancelPricePick : cancelExitPick}
+            className="flex h-11 w-11 min-h-0 items-center justify-center rounded-full bg-[#2a2e39] text-white transition-colors active:bg-[#363a45]"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M5 5l14 14M19 5L5 19" fill="none" stroke="#ffffff" strokeWidth="2.4" strokeLinecap="round" />
+            </svg>
+          </button>
+          {(pricePick
+            ? pricePick.text.trim() !== "" && Number(pricePick.text) > 0
+            : exitPick !== null && exitPick.candidateId !== null) && (
+            <button
+              type="button"
+              aria-label={
+                pricePick
+                  ? `Confirm ${pricePick.field.toUpperCase()} price`
+                  : "Confirm exit ray"
+              }
+              title="Confirm"
+              onClick={pricePick ? confirmPricePick : confirmExitPick}
+              className={`flex h-11 w-11 min-h-0 items-center justify-center rounded-full ${
+                pricePick?.field === "sl"
+                  ? "bg-[#ff5252]"
+                  : "bg-[#00e676]"
+              }`}
+            >
+              <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  d="M4 12.5l5 5L20 6.5"
+                  fill="none"
+                  stroke={
+                    pricePick?.field === "sl" ? "#ffffff" : "#05070a"
+                  }
+                  strokeWidth="2.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          )}
+        </div>
+      )}
+
+      {menu && !picking && (
+        <div
+          className="fixed z-[99] rounded-xl border border-[#2a2e39] bg-[#131722] p-1 shadow-2xl"
+          style={{
+            left: Math.min(
+              menu.x,
+              window.innerWidth - (menu.hitId !== null ? 92 : 220),
+            ),
+            top: Math.min(menu.y, window.innerHeight - 104),
+          }}
+          role="menu"
+          aria-label="Drawing menu"
+        >
+          {/* Core: drawing menu Make setup icon + trash icon side by
+              side; Remove X drawings text only on empty-area
+              right-click (hitId null). */}
+          {menu.hitId !== null ? (
+            <div className="flex">
+              <button
+                type="button"
+                role="menuitem"
+                aria-label="Make setup"
+                title="Make setup"
+                onClick={openSetupForm}
+                className="flex h-11 w-11 min-h-0 items-center justify-center rounded-lg text-[#d1d4dc] transition-colors hover:bg-[#1e222d] active:bg-[#2a2e39]"
+              >
+                <MakeSetupIcon />
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                aria-label="Delete drawing"
+                title="Delete"
+                onClick={deleteSelected}
+                className="flex h-11 w-11 min-h-0 items-center justify-center rounded-lg text-[#d1d4dc] transition-colors hover:bg-[#1e222d] active:bg-[#2a2e39]"
+              >
+                <TrashIcon />
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={removeAll}
+              className="block min-h-11 w-full rounded-lg px-3 text-left text-sm text-[#ff8a80] transition-colors hover:bg-[#1e222d] active:bg-[#2a2e39]"
+            >
+              Remove {drawingCount} drawing{drawingCount === 1 ? "" : "s"}
+            </button>
+          )}
+        </div>
+      )}
+    </OneScreen>
+  );
+}
+
+// Pane label + info icon (Dec 20 2026, Tony): caption text
+// dropped from the setup pane; a small info icon beside the
+// label toggles a small description pane under it. Tapping
+// away from an open pane dismisses it (capture-phase click
+// outside this label+pane, so the tap still lands on whatever
+// was tapped and opening another info pane closes this one);
+// Escape dismisses too. On desktop (hover-capable fine
+// pointer) the icon only shows while hovering the label/field
+// (group-hover; SegGroup/RadioGroup/TP/Entry containers carry
+// the group) or when open/keyboard-focused; touch keeps it
+// always visible. Icon keeps its slot while hidden (opacity,
+// not display) so labels never shift.
+function LabelWithInfo({
+  label,
+  info,
+  infoLabel,
+}: {
+  label: ReactNode;
+  info?: string;
+  infoLabel?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onClickAway = (e: MouseEvent) => {
+      if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("click", onClickAway, true);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("click", onClickAway, true);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open ]);
+  return (
+    <div ref={rootRef}>
+      <div className="group flex min-h-7 w-fit max-w-full items-center gap-1">
+        <div className="text-sm">{label}</div>
+        {info && (
+          <button
+            type="button"
+            aria-label={`About ${infoLabel ?? "this option"}`}
+            aria-expanded={open}
+            onClick={() => setOpen(!open)}
+            className={`flex h-7 w-7 min-h-0 shrink-0 items-center justify-center rounded-full transition-opacity duration-150 motion-reduce:transition-none group-hover:opacity-100 focus-visible:opacity-100 ${
+              open
+                ? "text-white"
+                : "text-[#787b86] [@media(hover:hover)_and_(pointer:fine)]:opacity-0"
+            }`}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" strokeWidth="2" />
+              <path d="M12 11v5" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" />
+              <circle cx="12" cy="7.6" r="1.5" fill="currentColor" />
+            </svg>
+          </button>
+        )}
+      </div>
+      {info && open && (
+        <div className="mt-1 rounded-lg border border-[#2a2e39] bg-[#1e222d] px-2.5 py-2 text-[12px] leading-snug text-[#d1d4dc]">
+          {info}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Core segmented one-tap picker (paintSegs): side-by-side
+// buttons, picked one paints its on-color (Long green, Short
+// red, default blue), aria-pressed carries the state.
+function SegGroup({
+  label,
+  value,
+  onChange,
+  options,
+  info,
+  wrap = false,
+}: {
+  label: string;
+  value: string;
+  onChange: (v: string) => void;
+  options: { value: string; label: string; on?: string; onColor?: string }[];
+  info?: string;
+  wrap?: boolean;
+}) {
+  return (
+    <div className="group my-2">
+      <LabelWithInfo label={label} info={info} infoLabel={label.toLowerCase()} />
+      <div
+        role="group"
+        aria-label={label}
+        className={`mt-1 flex gap-1.5 ${wrap ? "flex-wrap" : ""}`}
+      >
+        {options.map((o) => {
+          const active = value === o.value;
+          return (
+            <button
+              key={o.value}
+              type="button"
+              aria-pressed={active}
+              onClick={() => onChange(o.value)}
+              className={`min-h-[40px] rounded-lg border px-2 py-2 text-[15px] ${
+                wrap ? "flex-[1_1_30%]" : "flex-1"
+              } ${active ? "font-bold" : ""}`}
+              style={{
+                background: active ? (o.on ?? "#2962ff") : "#1e222d",
+                color: active ? (o.onColor ?? "#ffffff") : "#d1d4dc",
+                borderColor: active ? (o.on ?? "#2962ff") : "#2a2e39",
+              }}
+            >
+              {o.label}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// Exit trigger radios (Tony Dec 18 2026): clean radio list
+// instead of wrapping segmented buttons (core first, same five
+// values); existing-line/price subfields render below it.
+// Compact pane Dec 20 2026: two columns so the list takes
+// three short rows instead of five.
+function RadioGroup({
+  label,
+  name,
+  value,
+  onChange,
+  onReselect,
+  options,
+  info,
+}: {
+  label: string;
+  name: string;
+  value: string;
+  onChange: (v: string) => void;
+  // Tapping the already-picked option (no change event fires):
+  // exit options re-enter pick-on-chart to change the ray.
+  onReselect?: (v: string) => void;
+  options: { value: string; label: string }[];
+  info?: string;
+}) {
+  return (
+    <div className="group my-2">
+      <LabelWithInfo label={label} info={info} infoLabel={label.toLowerCase()} />
+      <div
+        role="radiogroup"
+        aria-label={label}
+        className="mt-0.5 grid grid-cols-2 gap-x-3"
+      >
+        {options.map((o) => (
+          <label
+            key={o.value}
+            className="flex min-h-[36px] cursor-pointer items-center gap-2 py-0.5 text-[15px] leading-tight"
+          >
+            <input
+              type="radio"
+              name={name}
+              value={o.value}
+              checked={value === o.value}
+              onClick={() => {
+                if (value === o.value) onReselect?.(o.value);
+              }}
+              onChange={() => onChange(o.value)}
+              className="h-5 w-5 min-h-0 flex-none accent-[#2962ff]"
+            />
+            {o.label}
+          </label>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// Core ctxMakeSetup glyph: crosshair/target, white like trash.
+function MakeSetupIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+      <circle cx="12" cy="12" r="7" fill="none" stroke="#ffffff" strokeWidth="2" />
+      <path d="M12 2v4M12 18v4M2 12h4M18 12h4" stroke="#ffffff" strokeWidth="2" />
+      <circle cx="12" cy="12" r="1.8" fill="#ffffff" />
+    </svg>
+  );
+}
+
+// White 4-square grid (Tony Dec 20 2026 screenshot, TV
+// "Indicator templates" glyph) denoting Indicators; icon-only
+// button (text removed Dec 20 2026), aria-label retained.
+function IndicatorsIcon() {
+  return (
+    <svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="4" y="4" width="7" height="7" rx="2" fill="none" stroke="currentColor" strokeWidth="2" />
+      <rect x="13" y="4" width="7" height="7" rx="2" fill="none" stroke="currentColor" strokeWidth="2" />
+      <rect x="4" y="13" width="7" height="7" rx="2" fill="none" stroke="currentColor" strokeWidth="2" />
+      <rect x="13" y="13" width="7" height="7" rx="2" fill="none" stroke="currentColor" strokeWidth="2" />
+    </svg>
+  );
+}
+
+function TrashIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+function OhlcReadout({
+  candle,
+  theme,
+  precision,
+  compact = false,
+}: {
+  candle: Candle | null;
+  theme: Theme;
+  precision: number;
+  compact?: boolean;
+}) {
+  // Mobile compact = core body.m #ohlc: 11px, one line, ellipsis.
+  const cls = compact
+    ? "flex h-[22px] items-center overflow-hidden whitespace-nowrap text-[11px] leading-none tabular-nums"
+    : "mt-0.5 min-h-[18px] text-[13px] leading-tight tabular-nums";
+  if (!candle) {
+    return <div className={`${cls} opacity-60`}>O H L C</div>;
+  }
+  const ch = candle.close - candle.open;
+  const pct = ((ch / candle.open) * 100).toFixed(2);
+  const sign = ch >= 0 ? "+" : "";
+  const col =
+    candle.close >= candle.open ? hex(theme, "candle_bull") : hex(theme, "candle_bear");
+  const v = (x: string | number) => <span style={{ color: col }}>{x}</span>;
+  return (
+    <div className={cls}>
+      <span className={compact ? "min-w-0 overflow-hidden text-ellipsis" : undefined}>
+        O{v(fmtPrice(candle.open, precision))} H
+        {v(fmtPrice(candle.high, precision))} L
+        {v(fmtPrice(candle.low, precision))} C
+        {v(fmtPrice(candle.close, precision))}{" "}
+        {v(`${sign}${fmtPrice(ch, precision)} (${sign}${pct}%)`)}
+      </span>
+    </div>
+  );
+}

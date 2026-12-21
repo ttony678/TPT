@@ -65,8 +65,13 @@ chat/account IDs, or hostnames: env var names only.
    `TPT_HOME` string in a Space does not share files.
    Until hosting moves out of the Space, the Space-host store is
    UI truth and the VM `$TPT_HOME/chart` is a hash-guarded mirror;
-   a bridge conflict overwrites nothing. Full spec:
-   `chart/README.md`.
+   a bridge conflict overwrites nothing. Do not rebuild the
+   wrapper from docs (the Dec 20 2026 POC chrome came back
+   different, make-setup pane missing): create the TypeScript
+   Space, install the packaged wrapper with
+   `python3 chart/app/template.py install`, sync core, and
+   compare against `chart/app/screenshots/`. Full spec:
+   `chart/README.md` + `chart/app/README.md`.
 7. **Schedules last, owner-enabled.** Bootstrap creates no
    crons. The shape is monitor :01/:31 (+ feed), watcher
    :10/:40, worker every 5 min, digest 20:00, sync :15/:45,

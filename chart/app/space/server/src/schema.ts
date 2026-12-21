@@ -1,0 +1,123 @@
+// Chart Space schema: MIGRATION SOURCE + READ-ONLY FALLBACK only
+// since the Dec 20 2026 unwind. Chart user data now lives in
+// $TPT_HOME/chart/{drawings,setups,prefs}.json + cache.db, owned
+// by core chart_store.py (ADR chart-data-home). These tables seed
+// the files once (ids preserved) and serve reads if the files are
+// unreachable; nothing writes them anymore. Drop the tables and
+// the seed plumbing in actions.ts once prod counts are verified.
+// One exception: tpt_setups_mirror (below) is a live bridge copy,
+// written by importTptSetups. See SYNC.md at the artifact root.
+import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+
+export const drawings = sqliteTable("drawings", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  symbol: text("symbol").notNull(),
+  type: text("type", { enum: ["h", "t"] }).notNull(),
+  aTime: real("a_time").notNull(),
+  aPrice: real("a_price").notNull(),
+  bTime: real("b_time"),
+  bPrice: real("b_price"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Last ticker + timeframe Tony was on (Dec 19 2026): singleton
+// row id=1, restored on open instead of resetting to ETH 1d.
+// Server-side like drawings/setups so it syncs across devices.
+export const lastView = sqliteTable("last_view", {
+  id: integer("id").primaryKey(),
+  symbol: text("symbol").notNull(),
+  tf: text("tf", { enum: ["30m", "1h", "4h", "1d", "1w"] }).notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Indicator toggle prefs (Tony Dec 20 2026): singleton row
+// id=1 holding the full toggle set as JSON, saved on every
+// flip and restored on open so e.g. Trends off stays off
+// across restarts. No row = core defaults (client-side).
+// Server-side like last_view so it syncs across devices.
+export const indicatorPrefs = sqliteTable("indicator_prefs", {
+  id: integer("id").primaryKey(),
+  toggles: text("toggles").notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const chartCache = sqliteTable("chart_cache", {
+  key: text("key").primaryKey(),
+  payload: text("payload").notNull(),
+  asOf: integer("as_of", { mode: "timestamp_ms" }).notNull(),
+});
+
+// Saved watching/live setups (setup overlay, Dec 18 2026): one per
+// drawing, tied by drawing_id so reanchoring the line updates the
+// setup. Chart-local record only; saving never places a trade.
+// Exit is another drawing (existing/drawn) or a typed price.
+// Instrument polymorphic (Dec 18 2026): spot sizes by size
+// (quantity) only; futures sizes by margin + leverage, size null.
+// Rows saved before instrument existed default to spot.
+// Expiry (Dec 18 2026): max_wait is a duration from created_at
+// ("2 days" / "2 weeks" / "2 months", TPT parse_max_wait shape);
+// null = timeframe default (1w 2 months, 1d 2 weeks, intraday
+// 2 days). The calendar picker converts a date to this duration.
+// Live trade (Dec 20 2026): trigger "market" is a position
+// entered at market (no line wait; requires entry price+time),
+// entry_time is the exact fill timestamp in epoch seconds so
+// the fill marker anchors inside its bar on every timeframe
+// (30m shows it closest to when the trade was made), not the
+// start of whatever candle was open when the form saved.
+export const setups = sqliteTable("setups", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  symbol: text("symbol").notNull(),
+  drawingId: integer("drawing_id").notNull(),
+  direction: text("direction", { enum: ["long", "short"] }).notNull(),
+  trigger: text("trigger", { enum: ["close", "line_limit", "market"] }).notNull(),
+  tf: text("tf", { enum: ["30m", "1h", "4h", "1d", "1w"] }).notNull(),
+  lineTf: text("line_tf", { enum: ["30m", "1h", "4h", "1d", "1w"] }).notNull(),
+  tp: real("tp"),
+  sl: real("sl"),
+  instrument: text("instrument", { enum: ["spot", "futures"] })
+    .notNull()
+    .default("spot"),
+  size: real("size"),
+  margin: real("margin"),
+  leverage: real("leverage"),
+  category: text("category", { enum: ["thesis", "reps"] }).notNull(),
+  status: text("status", { enum: ["watching", "live"] }).notNull(),
+  entryPrice: real("entry_price"),
+  entryTime: real("entry_time"),
+  exitDrawingId: integer("exit_drawing_id"),
+  exitPrice: real("exit_price"),
+  maxWait: text("max_wait"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// TPT setups mirror (Dec 20 2026 bridge): the privileged
+// host fs is not the VM fs, so neither $TPT_HOME/setups nor
+// the TPT repo exists on the host and listTptSetups broke
+// after the TPT_HOME cutover/repoint. The agent pushes setup
+// rows formatted on the VM (scripts/tpt_setups_rows.py, TPT
+// journal helpers) into this singleton row; listTptSetups
+// serves them labeled mirrored with the import time when the
+// host reader finds no setup files. Display only:
+// the VM setup files stay truth, this copy never writes back.
+// Real $TPT_HOME/setups on the host, when it exists, wins.
+export const tptSetupsMirror = sqliteTable("tpt_setups_mirror", {
+  id: integer("id").primaryKey(),
+  payload: text("payload").notNull(),
+  importedAt: integer("imported_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});

@@ -321,7 +321,8 @@ Verify the clone before trusting it:
 for t in execution/tests/test_*.py outbox/tests/test_*.py \\
          journal/tests/test_*.py chart/tests/test_bootstrap.py \\
          chart/tests/test_chart_store.py \\
-         chart/tests/test_chart_sync.py; do
+         chart/tests/test_chart_sync.py \
+         chart/tests/test_app_template.py; do
   python3 "$t" || break
 done
 python3 evals/run_incident_eval.py
@@ -381,10 +382,18 @@ To create the owner's Chart Space:
 
 1. Run `python3 chart/bootstrap.py init` and `doctor`; note the
    `render()` sha256 fingerprint doctor prints.
-2. Build the Space as a lightweight wrapper, never a fork:
-   dataset, theme, favorites, catalog, live tick, and store rules
-   come from core functions verbatim; the wrapper validates
-   boundary shape and forwards, re-declaring none of it.
+2. Install the packaged wrapper, never rebuild it from docs and
+   never fork it: create a TypeScript Space through the Muse
+   builder, then `python3 chart/app/template.py check` and
+   `python3 chart/app/template.py install --target <space source>
+   --force --tpt-dir <clone> --tpt-home <deployment home>
+   --space-dir <space source>` (chart/app/README.md is the full
+   sequence; compare the result against chart/app/screenshots/).
+   The Dec 20 2026 POC rebuilt the chrome from core docs and it
+   came back different with the make-setup pane missing. Dataset,
+   theme, favorites, catalog, live tick, and store rules come
+   from core functions verbatim; the wrapper validates boundary
+   shape and forwards, re-declaring none of it.
 3. The Space client JS is a checked port of `render()`, stamped
    `PORTED_FROM: render() sha256 <hash>`. If core `render()`
    changed since the port was checked, sync fails and prints the
