@@ -73,6 +73,13 @@ Packaging note (Dec 20 2026, TPT ADR-0026): core moved into
 the TPT repo (chart/core, chart/tests); home resolution now
 delegates to lib/paths.py and the ~/workspace/tpt_user_files
 deployment guard is deleted. A verbatim Space copy mirrors
-env-or-generic-default semantics, so the wrapper sets TPT_HOME
-explicitly. File layout unchanged; bridge/seed end state as
-above.
+env-or-generic-default semantics for its shadow tree only.
+File layout unchanged; bridge/seed end state as above.
+
+Platform fact (verified Dec 20, 2026): each Space runs on a separate
+host/container with its own filesystem and DB, not the agent VM
+filesystem. Same absolute paths are shadow copies. Symlinks resolve
+inside the Space host and never reach VM user files. Bridges must
+export/import explicitly with hashes and conflict handling until a
+shared mount or hosted server exists. Setting the same `TPT_HOME`
+string in a Space does not share files.

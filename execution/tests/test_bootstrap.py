@@ -63,6 +63,8 @@ class BootstrapTest(unittest.TestCase):
         # Warnings name the unconfigured optional pieces.
         joined = '\n'.join(after['warnings'])
         self.assertIn('TPT_HOME env is unset', joined)
+        self.assertIn('separate', joined)
+        self.assertIn('shadow', joined)
         self.assertIn('TPT_TELEGRAM_BOT_TOKEN', joined)
         self.assertIn('signer-host alias', joined)
 
@@ -105,6 +107,15 @@ class BootstrapTest(unittest.TestCase):
                 'PORTED_FROM',
                 'Mirror bridge caveats',
                 'hash-guarded mirror',
+                'separate host/container with',
+                'its own filesystem and DB',
+                'Same\nabsolute paths are shadow copies',
+                'Symlinks resolve inside the',
+                'never reach VM user files',
+                'export/import explicitly',
+                'hashes and conflict handling',
+                'shared mount or hosted',
+                'does not share files',
                 'core first',
                 'trading-monitor',
                 'monitor-runbook.md',
@@ -115,6 +126,35 @@ class BootstrapTest(unittest.TestCase):
                 'Bootstrap creates no schedules',
         ):
             self.assertIn(needle, brief)
+
+    def test_space_platform_fact_pinned_in_docs(self):
+        # Verified Dec 20, 2026: a Space is not the agent VM, so no
+        # doc may imply a shared mount, shared path, or symlink
+        # bridge to VM user files.
+        root = bootstrap.ROOT
+        docs = {}
+        for rel in ('BOOTSTRAP.md', 'chart/README.md',
+                    'chart/docs/adr/chart-hosting.md',
+                    'docs/adr/0026-chart-core-in-repo.md',
+                    'docs/adr/0027-bootstrap-ai-brief.md'):
+            with open(os.path.join(root, rel)) as f:
+                docs[rel] = ' '.join(f.read().split())
+        for rel, text in docs.items():
+            for needle in (
+                    'separate host/container',
+                    'its own filesystem and DB',
+                    'shadow copies',
+                    'Symlinks resolve inside the Space host',
+                    'never reach VM user files',
+                    'export/import explicitly',
+                    'hashes and conflict handling',
+                    'shared mount or hosted server',
+                    'does not share files'):
+                self.assertIn(needle, text, (rel, needle))
+            for stale in ('when mounted',
+                          'same home as everything else',
+                          'Space host included'):
+                self.assertNotIn(stale, text, (rel, stale))
 
     def test_ai_brief_output_refuses_overwrite(self):
         bootstrap.init(self.home)

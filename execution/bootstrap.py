@@ -26,8 +26,10 @@ repo data not yet migrated), chart/bootstrap.py doctor (packaged
 core, user-file state, core + render() fingerprints), the Python
 floor, and the home-inside-repo refusal. Warnings (exit stays 0)
 name what bootstrap deliberately does not set up: an unset
-TPT_HOME env (generic default in use; every cron, shell, and Space
-host must agree on the same home), absent publisher credential
+TPT_HOME env (generic default in use; every VM cron and shell
+must agree on the same home; a Space is a separate host/container
+whose identical paths are shadow copies, never shared files),
+absent publisher credential
 env names (publishing is optional), and a missing SSH signer-host
 alias (live venue transport is not configured yet). Credential
 values are never read into the report: names and presence only.
@@ -208,10 +210,12 @@ def doctor(home=None, repo=None, env=None, ssh_config=None):
 
     if not (environ.get("TPT_HOME") or "").strip():
         warnings.append(
-            "TPT_HOME env is unset in this process; every cron, "
-            "shell, and Space host must set the same TPT_HOME "
-            "explicitly or they will resolve the generic default "
-            "and read different user files")
+            "TPT_HOME env is unset in this process; every VM cron "
+            "and shell must set the same TPT_HOME explicitly or "
+            "they will resolve the generic default and read "
+            "different user files (a Space is a separate "
+            "host/container: identical paths there are shadow "
+            "copies, never the VM files)")
     missing_env = [name for name in PUBLISHER_ENV
                    if not (environ.get(name) or "").strip()]
     if missing_env:
@@ -334,10 +338,15 @@ All user files live under `$TPT_HOME`, outside the clone
 `journal/`, `state/` (handoff, run logs, locks, outbox.db),
 `config/` (non-secret config only). `lib/paths.py` is the one
 resolver: `TPT_HOME` env when set, else `~/tpt_user_files`.
-Every process must agree: interactive shells, every cron job's
-environment, and any Space host. A job missing `TPT_HOME`
-resolves the generic default and finds no setups, so set it
-explicitly everywhere even when it equals the default. Never
+Every VM process must agree: interactive shells and every cron
+job's environment. A job missing `TPT_HOME` resolves the generic
+default and finds no setups, so set it explicitly in every VM
+process even when it equals the default. Platform fact (verified
+Dec 20, 2026): each Space runs on a separate host/container with
+its own filesystem and DB, not the agent VM filesystem. Same
+absolute paths are shadow copies. Symlinks resolve inside the
+Space host and never reach VM user files. Setting the same
+`TPT_HOME` string in a Space does not share files. Never
 point TPT_HOME inside the clone (`git clean -fdx` must never be
 able to remove user files), and never fall back to repo `data/`
 paths. A fresh copy starts with zero setups; that is correct.
@@ -381,31 +390,36 @@ To create the owner's Chart Space:
    changed since the port was checked, sync fails and prints the
    diff; review/update the port and bump the stamp before sync
    proceeds. Never edit the port ahead of core.
-4. Core location, in order: the live clone's `chart/core/` when
-   mounted, else a verbatim synced copy inside the Space
+4. Core location: a verbatim synced copy inside the Space
    (`analysis_chart.py`, `theme.json`, `chart_store.py`, the
    vendored library), byte-identical, never hand-edited. The
-   sync copies from the clone, verifies the port stamp, and
+   live clone is not mounted into the Space host. The sync
+   copies from the clone, verifies the port stamp, and
    cmp-checks every file against doctor's fingerprints.
-5. Set `TPT_HOME` explicitly in the Space host environment to
-   the same home as everything else. The synced copy has no repo
-   around it, so it mirrors `lib/paths.py` semantics inline.
-6. Chart user files are `$TPT_HOME/chart/` (drawings, chart-local
-   setup copies, prefs, caches, renders). Never create
-   `chart/data/` in the repo. The TPT setup files under
-   `$TPT_HOME/setups` stay the truth; chart setup copies are an
-   overlay.
+5. A `TPT_HOME` value in the Space host environment names only
+   the Space-local shadow tree. The synced copy has no repo
+   around it, so it mirrors `lib/paths.py` semantics inline for
+   that shadow tree; it never reaches VM user files, and
+   symlinks resolve inside the Space host.
+6. Chart user files are `$TPT_HOME/chart/` on the VM (drawings,
+   chart-local setup copies, prefs, caches, renders); the Space
+   holds its own shadow store at whatever path it uses. Never
+   create `chart/data/` in the repo. The TPT setup files under
+   VM `$TPT_HOME/setups` stay the truth; chart setup copies are
+   an overlay.
 
-Mirror bridge caveats: a Space host filesystem is not this
-machine's filesystem. Until the chart is hosted from TPT itself,
-the host store is operational truth for the UI and this machine's
-`$TPT_HOME/chart` files are a hash-guarded mirror
+Mirror bridge caveats: bridges must export/import explicitly
+with hashes and conflict handling until a shared mount or hosted
+server exists. Until the chart is hosted from TPT itself, the
+Space-host store is operational truth for the UI and this
+machine's `$TPT_HOME/chart` files are a hash-guarded mirror
 (`chart/core/chart_sync.py apply-export | import-payload |
 check`). A conflict overwrites nothing; resolve it with the
-owner, never by force-copying. Seed migration applies per file
-only while absent, which is why init creates no chart JSON. When
-hosting moves out of the Space, the app reads/writes
-`$TPT_HOME/chart` directly and the bridge deletes.
+owner, never by force-copying or by symlinking paths. Seed
+migration applies per file only while absent, which is why init
+creates no chart JSON. When hosting moves out of the Space, the
+app reads/writes VM `$TPT_HOME/chart` directly and the bridge
+deletes.
 
 ## 6. Cron and monitor setup (owner enables, bootstrap does not)
 
