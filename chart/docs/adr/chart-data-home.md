@@ -1,0 +1,78 @@
+# Chart data home: $TPT_HOME/chart, never the Space DB
+Tony Dec 20 2026: unwind Space-accumulated code/data before the
+TPT move; minimum logic outside core (space-wraps-core).
+
+Layout (user files, outside every repo; no chart/data in repo):
+$TPT_HOME/chart/{drawings.json,setups.json,prefs.json,cache.db}
+- drawings/setups: all symbols, stable ids, setups reference
+  drawing ids; prefs: last view + indicator toggles; cache.db:
+  regenerable stale-while-error candle cache, cap 50 rows.
+- Store logic core chart_store.py (CRUD, status derivation,
+  instrument sizing, delete cascades, live-trade import/close,
+  cache freshness/eviction, atomic writes, file lock). Space
+  actions validate boundary shape, call store via privileged
+  host, invalidate queries. Nothing else.
+- Home resolution mirrors TPT lib/paths.py (TPT_HOME env, else
+  ~/tpt_user_files) plus deployment guard ~/workspace/
+  tpt_user_files when host env lacks TPT_HOME. Guard dies when
+  chart moves into TPT repo chart/{core,app,tests} and imports
+  lib/paths.py; file layout unchanged by that move.
+- Migration: Space DB snapshot seeds each file only while absent
+  (ids preserved, counts in prefs migratedFromSpaceDb), then DB
+  is read-only fallback for reads if files unreachable. Seed
+  plumbing removed after cutover verified in prod. Cache not
+  seeded, refills on fetch.
+- TPT setup files ($TPT_HOME/setups) stay truth for trades;
+  chart setups.json is the chart-local overlay copy, never merged.
+
+Host/VM split + mirror bridge (Dec 20 2026, Tony: "How to fix"):
+the Space privileged host filesystem is not the VM filesystem.
+Host writes to ~/workspace/tpt_user_files/chart landed in a shadow
+tree; the real VM chart/ stayed empty while status reported
+"migrated". Reads that worked (Manage LTC) were a bridged/stale
+view, not proof of shared writes. No silent dual-home:
+- Operational truth for the chart UI until the chart is hosted
+  from TPT itself: the Space host store files (seeded once from
+  the Space DB, DB then read-only fallback/seed source only).
+- VM $TPT_HOME/chart is an exported mirror and the future home.
+  TPT/other apps read it; nobody edits it independently except
+  through the explicit import path below.
+- Bridge: exportChartFiles returns exact drawings/setups/prefs
+  contents + sha256 (cache.db excluded, regenerable host-local);
+  core chart_sync.py apply-export writes the mirror hash-verified
+  under a 3-way manifest check (chart/.sync-manifest.json):
+  host-only change syncs, VM-only change reports vm-ahead,
+  both-changed is a conflict that overwrites nothing.
+  importChartFiles writes mirror contents back only when host
+  hashes still match the manifest base hashes.
+- Ongoing sync is explicit, not scheduled: Manage pane "Sync
+  mirror to tpt_user_files" spawns the agent task running the
+  export/apply protocol; parent/chat can run the same steps any
+  time. Staleness is detectable (pane hash fingerprints vs
+  manifest, chart_sync.py check), never silent.
+- End state unchanged: chart hosted from TPT repo reads/writes
+  $TPT_HOME/chart directly and the bridge + seed plumbing delete.
+
+Stable seed marker (Dec 20 2026, Tony: "weird errors that I need
+to retry"): migratedFromSpaceDb carried a wall-clock "at", so
+every status/export that re-materialized prefs from the seed
+rewrote prefs.json and churned its mirror hash, reading as a
+fresh change/conflict each sync. Marker is counts only now;
+re-seeding the same DB snapshot reproduces byte-identical
+drawings/setups/prefs (seed row timestamps come from the DB,
+epoch fallback never now). Prefs saved before the seed ran get
+the marker completed once, saved view/toggles preserved, so
+Manage cannot stick on "not migrated" with a no-op Migrate
+retry; a legacy marker still carrying "at" is left untouched
+(no read-op rewrite). Same-value lastView/indicator saves are
+no-ops for the same reason. Test:
+test_seed_marker_stable_no_hash_churn (two exports + fresh-home
+re-seed identical hashes).
+
+Packaging note (Dec 20 2026, TPT ADR-0026): core moved into
+the TPT repo (chart/core, chart/tests); home resolution now
+delegates to lib/paths.py and the ~/workspace/tpt_user_files
+deployment guard is deleted. A verbatim Space copy mirrors
+env-or-generic-default semantics, so the wrapper sets TPT_HOME
+explicitly. File layout unchanged; bridge/seed end state as
+above.

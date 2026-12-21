@@ -1,0 +1,23 @@
+{
+  "background": {"hex": "#05070a", "opacity": 1},
+  "text": {"hex": "#d1d4dc", "opacity": 1},
+  "grid": {"hex": "#1e222d", "opacity": 1},
+  "border": {"hex": "#2a2e39", "opacity": 1},
+  "candle_bull": {"hex": "#26a69a", "opacity": 1},
+  "candle_bear": {"hex": "#ef5350", "opacity": 1},
+  "fvg_bull_live": {"hex": "#089981", "opacity": 0.45},
+  "fvg_bear_live": {"hex": "#f23645", "opacity": 0.45},
+  "fvg_bull_mitigated": {"hex": "#a5d6a7", "opacity": 0.15},
+  "fvg_bear_mitigated": {"hex": "#f23645", "opacity": 0.10},
+  "midpoint_bull": {"hex": "#00e676", "opacity": 1},
+  "midpoint_bear": {"hex": "#FF8A65", "opacity": 1},
+  "open_bull": {"hex": "#00e676", "opacity": 1},
+  "open_bear": {"hex": "#FF8A65", "opacity": 1},
+  "line_1d": {"hex": "#ffffff", "opacity": 0.9},
+  "line_1w": {"hex": "#00e5ff", "opacity": 0.9},
+  "line_4h": {"hex": "#ffeb3b", "opacity": 0.9},
+  "line_1h": {"hex": "#ba68c8", "opacity": 0.9},
+  "line_30m": {"hex": "#ff9800", "opacity": 0.9},
+  "line_broken_bull": {"hex": "#00e676", "opacity": 0.5},
+  "line_broken_bear": {"hex": "#ff5252", "opacity": 0.5}
+}
