@@ -3,6 +3,51 @@
 // reads from the setup files (truth, not the chart's setup
 // copies). The pane itself lives in App.tsx; Refresh, drawings
 // list/clear, and the debug toggle ride below the setups there.
+//
+// Setup overlay import (ADR-0029, Dec 20 2026): mirror rows
+// also carry numeric entry/TP/SL/exit geometry so active TPT
+// setups paint on the chart automatically. The shape holds
+// geometry only: no size, margin, leverage, quantity, or P&L
+// field exists, so no renderer can paint them.
+
+export interface TptOverlayAnchor {
+  // Epoch seconds (UTC bar time of the anchor).
+  time: number;
+  price: number;
+}
+
+export interface TptOverlayLine {
+  a: TptOverlayAnchor;
+  b: TptOverlayAnchor;
+}
+
+export interface TptSetupOverlay {
+  // Live only for in_trade; watching and trigger_retry paint
+  // watching, with the file status preserved beside it.
+  state: "live" | "watching";
+  status: string;
+  direction: "long" | "short";
+  timeframe: string | null;
+  entryKind:
+    | "line"
+    | "line_limit"
+    | "limit"
+    | "trigger_price"
+    | "market"
+    | null;
+  // Fill price when live; resting/trigger price when watching
+  // a price entry; null for a pure line trigger.
+  entryPrice: number | null;
+  entryLine: TptOverlayLine | null;
+  // Stored line-limit buffer percent (0 = legacy exact line);
+  // null when the entry is not a line limit.
+  lineLimitBufferPct: number | null;
+  tp: number | null;
+  sl: number | null;
+  exitPrice: number | null;
+  exitLine: TptOverlayLine | null;
+  exitTimeframe: string | null;
+}
 
 export interface TptSetupRow {
   id: string;
@@ -10,6 +55,10 @@ export interface TptSetupRow {
   chartSymbol: string | null;
   status: string;
   createdAt: string | null;
+  // Optional so a mirror imported before the overlay contract
+  // still serves Manage; the chart paints nothing for those
+  // rows and the stale label covers why.
+  overlay?: TptSetupOverlay | null;
 }
 
 const STATUS_RANK: Record<string, number> = {
@@ -95,6 +144,104 @@ export function groupSetups<T extends TptSetupRow>(
       if (aCur !== bCur) return aCur - bCur;
       return a.ticker.localeCompare(b.ticker);
     });
+}
+
+// Rows that paint on this ticker's chart: matching symbol and
+// carrying overlay geometry (a pre-contract mirror row paints
+// nothing). Live first, then retry, then watching, newest
+// first inside a status, same order as the pane list.
+export function overlaySetupsForTicker<T extends TptSetupRow>(
+  setups: T[],
+  symbol: string,
+): (T & { overlay: TptSetupOverlay })[] {
+  return setupsForTicker(setups, symbol).filter(
+    (s): s is T & { overlay: TptSetupOverlay } => s.overlay != null,
+  );
+}
+
+// No double-paint (ADR-0029): a chart-local live copy matching
+// an imported live setup on direction + entry price + TP is
+// the same trade hand-saved; the imported overlay paints and
+// the local copy is suppressed. Exact match only: a local copy
+// edited away from the file paints beside the imported one,
+// visibly, rather than being silently hidden.
+export interface LocalLiveCopy {
+  status: string;
+  direction: string;
+  entryPrice: number | null;
+  tp: number | null;
+}
+
+export function isDuplicateLocalLive(
+  local: LocalLiveCopy,
+  imported: readonly { overlay: TptSetupOverlay }[],
+): boolean {
+  if (local.status !== "live" || local.entryPrice === null) return false;
+  return imported.some(
+    ({ overlay }) =>
+      overlay.state === "live" &&
+      overlay.direction === local.direction &&
+      overlay.entryPrice === local.entryPrice &&
+      overlay.tp === local.tp,
+  );
+}
+
+const TIMEFRAME_SECONDS: Record<string, number> = {
+  "30m": 30 * 60,
+  "1h": 60 * 60,
+  "4h": 4 * 60 * 60,
+  "1d": 24 * 60 * 60,
+  "1w": 7 * 24 * 60 * 60,
+};
+
+export function timeframeSeconds(tf: string | null): number {
+  return (tf !== null && TIMEFRAME_SECONDS[tf]) || 24 * 60 * 60;
+}
+
+// Fractional logical index for an epoch, extrapolating outside
+// the loaded window instead of clamping to its edge: anchors
+// paint by epoch (log-price vs time), so a line anchored
+// before the first loaded bar still crosses the pane at the
+// right slope on every timeframe. The last bar is the
+// reference; the timeframe duration is the bar step.
+export function epochLogical(
+  epochs: readonly number[],
+  epoch: number,
+  tf: string | null,
+): number | null {
+  const n = epochs.length;
+  if (n === 0) return null;
+  const last = epochs[n - 1];
+  if (last === undefined) return null;
+  return n - 1 + (epoch - last) / timeframeSeconds(tf);
+}
+
+// Epoch at a fractional logical index (inverse of
+// epochLogical), for pricing a line at the pane's right edge.
+export function logicalEpoch(
+  epochs: readonly number[],
+  logical: number,
+  tf: string | null,
+): number | null {
+  const n = epochs.length;
+  if (n === 0) return null;
+  const last = epochs[n - 1];
+  if (last === undefined) return null;
+  return last + (logical - (n - 1)) * timeframeSeconds(tf);
+}
+
+// Log-price line value at an epoch, interpolated between the
+// anchors and extrapolated past them (the ray never stops at
+// anchor 2). A degenerate same-time pair prices flat at a.
+export function linePriceAtEpoch(
+  line: TptOverlayLine,
+  epoch: number,
+  factor = 1,
+): number {
+  const { a, b } = line;
+  if (b.time === a.time) return a.price * factor;
+  const slope = (Math.log(b.price) - Math.log(a.price)) / (b.time - a.time);
+  return a.price * factor * Math.exp(slope * (epoch - a.time));
 }
 
 // TP distance from the entry reference, signed, one decimal
@@ -210,114 +357,4 @@ export function mirrorFreshnessLabel(
     return `STALE mirrored (unknown age)${hash}`;
   }
   return `STALE mirrored ${timeLabel ?? ""}${hash}`.trim();
-}
-
-// Automatic TPT setup overlay (Tony Dec 20 2026): the mirror rows
-// carry entry/TP/SL/exit geometry (lib/setup_overlay.py, the one
-// extractor) so active setups paint on the chart without a
-// hand-saved chart copy. No size/margin/leverage/quantity/P&L
-// field exists in this shape. Rows mirrored before the overlay
-// contract have no overlay: Manage still lists them, the chart
-// paints nothing for them, and the stale label covers why.
-export interface TptOverlayAnchor {
-  time: number; // epoch seconds
-  price: number;
-}
-
-export interface TptOverlay {
-  state: "live" | "watching";
-  status: string;
-  direction: string;
-  timeframe: string | null;
-  entryKind: string;
-  entryPrice: number | null;
-  entryLine: TptOverlayAnchor[] | null;
-  bufferPct: number | null;
-  tp: number | null;
-  sl: number | null;
-  exitPrice: number | null;
-  exitLine: TptOverlayAnchor[] | null;
-  exitTimeframe: string | null;
-}
-
-export interface TptOverlayRow extends TptSetupRow {
-  overlay?: TptOverlay | null;
-}
-
-// Overlay rows for the open ticker, live first (setupsForTicker
-// ordering), dropping rows with no geometry to paint.
-export function overlayRowsForTicker<T extends TptOverlayRow>(
-  setups: T[],
-  symbol: string,
-): (T & { overlay: TptOverlay })[] {
-  return setupsForTicker(setups, symbol).filter(
-    (s): s is T & { overlay: TptOverlay } => s.overlay != null,
-  );
-}
-
-// Watching/retry badge text; live returns null (the solid
-// direction ray means live, no badge, Tony Dec 20 2026) unless
-// the entry price is missing, when the badge is the only live
-// signal left. Never carries P&L or quantity.
-export function overlayBadgeText(overlay: TptOverlay): string | null {
-  const dir = overlay.direction.toUpperCase();
-  const tf = overlay.timeframe ? ` ${overlay.timeframe}` : "";
-  if (overlay.state === "live") {
-    return overlay.entryPrice === null ? `LIVE ${dir}${tf}` : null;
-  }
-  const kind = overlay.status === "trigger_retry" ? "RETRY" : "WATCHING";
-  return `👁 ${kind} ${dir}${tf}`;
-}
-
-// Epoch -> fractional bar index, extrapolating outside the
-// loaded window (an old anchor must not clamp and bend the ray;
-// perf.ts fractionalIdx clamps for fill anchoring, a different
-// job). Inside the window it interpolates between bar opens.
-export function epochToLogical(epochs: number[], epoch: number): number {
-  const n = epochs.length;
-  if (n === 0) return 0;
-  const first = epochs[0] ?? 0;
-  const last = epochs[n - 1] ?? first;
-  const headSpacing =
-    n > 1 && (epochs[1] ?? first) > first ? (epochs[1] ?? first) - first : 3600;
-  if (epoch <= first) return (epoch - first) / headSpacing;
-  if (epoch >= last) {
-    const prev = epochs[n - 2];
-    const spacing = prev !== undefined && last > prev ? last - prev : headSpacing;
-    return n - 1 + (epoch - last) / spacing;
-  }
-  let lo = 0;
-  let hi = n - 1;
-  while (lo < hi) {
-    const m = (lo + hi) >> 1;
-    if ((epochs[m] ?? Infinity) <= epoch) lo = m + 1;
-    else hi = m;
-  }
-  const i = lo - 1;
-  const start = epochs[i] ?? first;
-  const end = epochs[i + 1] ?? start + 1;
-  return end > start ? i + (epoch - start) / (end - start) : i;
-}
-
-// A chart-local live copy of an imported live setup (the old
-// manual importLiveTrade path) must not double-paint entry/TP:
-// same direction, same entry price, same TP means same trade.
-export function isImportedLiveDuplicate(
-  local: {
-    status: string;
-    direction: string;
-    entryPrice: number | null;
-    tp: number | null;
-  },
-  overlays: TptOverlay[],
-): boolean {
-  if (local.status !== "live") return false;
-  return overlays.some(
-    (o) =>
-      o.state === "live" &&
-      o.direction === local.direction &&
-      o.entryPrice !== null &&
-      o.entryPrice === local.entryPrice &&
-      (o.tp ?? null) === (local.tp ?? null),
-  );
 }

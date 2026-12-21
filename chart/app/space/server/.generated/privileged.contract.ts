@@ -128,7 +128,13 @@ export const privileged = definePrivilegedContracts({
   // (future TPT-hosted chart); until then actions.ts falls
   // back to rows mirrored into the Space DB by the agent
   // (scripts/tpt_setups_rows.py formats on the VM with the
-  // same helpers; keep the two formatters in step).
+  // same helpers; keep the two formatters in step). Both
+  // paths carry generatedAt/sourceHash/trigger freshness
+  // metadata (lib/setup_mirror.py, ADR-0028): a mirror is
+  // labeled STALE in the pane and on the chart, never
+  // silently old. Rows also carry overlay geometry
+  // (ADR-0029) so active setups paint on the chart
+  // automatically; geometry only, no size/P&L field exists.
   tptSetups: {
     request: z.object({}),
     response: z.object({
@@ -158,35 +164,50 @@ export const privileged = definePrivilegedContracts({
             .object({
               state: z.enum(["live", "watching"]),
               status: z.string(),
-              direction: z.string(),
+              direction: z.enum(["long", "short"]),
               timeframe: z.string().nullable(),
-              entryKind: z.string(),
+              entryKind: z
+                .enum([
+                  "line",
+                  "line_limit",
+                  "limit",
+                  "trigger_price",
+                  "market",
+                ])
+                .nullable(),
               entryPrice: z.number().positive().nullable(),
               entryLine: z
-                .array(
-                  z.object({
-                    time: z.number(),
+                .object({
+                  a: z.object({
+                    time: z.number().positive(),
                     price: z.number().positive(),
                   }),
-                )
-                .length(2)
+                  b: z.object({
+                    time: z.number().positive(),
+                    price: z.number().positive(),
+                  }),
+                })
                 .nullable(),
-              bufferPct: z.number().nonnegative().nullable(),
+              lineLimitBufferPct: z.number().min(0).max(100).nullable(),
               tp: z.number().positive().nullable(),
               sl: z.number().positive().nullable(),
               exitPrice: z.number().positive().nullable(),
               exitLine: z
-                .array(
-                  z.object({
-                    time: z.number(),
+                .object({
+                  a: z.object({
+                    time: z.number().positive(),
                     price: z.number().positive(),
                   }),
-                )
-                .length(2)
+                  b: z.object({
+                    time: z.number().positive(),
+                    price: z.number().positive(),
+                  }),
+                })
                 .nullable(),
               exitTimeframe: z.string().nullable(),
             })
-            .nullable(),
+            .nullable()
+            .optional(),
         }),
       ),
       unreadable: z.number().int().nonnegative(),

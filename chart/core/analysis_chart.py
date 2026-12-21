@@ -989,9 +989,9 @@ const rx=OW-(window.__axisW||65);let badgeY=null;
 // the ray spans the pane rather than inventing a fill point).
 // Watching: direction glow on the entry line/price + badge.
 const entryPts=tptLinePoints(ov.entryLine);
-if(entryPts){{ctx.strokeStyle=live?'rgba(209,212,220,0.35)':
+if(entryPts){{ctx.strokeStyle=live?'rgba(209,212,220,0.65)':
 (ov.direction==='long'?'rgba(0,230,118,0.35)':'rgba(255,82,82,0.35)');
-ctx.lineWidth=live?1.5:6;ctx.setLineDash([]);ctx.beginPath();
+ctx.lineWidth=live?2:6;ctx.setLineDash([]);ctx.beginPath();
 ctx.moveTo(entryPts[0],entryPts[1]);ctx.lineTo(entryPts[2],entryPts[3]);
 ctx.stroke();badgeY=entryPts[3];
 if(!live&&ov.entryKind==='line_limit'&&ov.bufferPct>0){{
@@ -1018,17 +1018,26 @@ if(y>=0&&y<=PH)libLabels.push({{key:label.toLowerCase()+':tpt:'+row.id,
 price:price,y:y,bg:labelBg,fg:'#05070a'}});
 else if(live)axisLabels.push({{price:price,y:y,height:17,bg:labelBg,
 fg:'#05070a',text:String(Number(price.toPrecision(8)))}});}}
-// Exit: amber line/price + condensed C-/C+ badge.
+// Exit: bright yellow line/price + condensed C-/C+ badge
+// (Tony Dec 20 2026: yellow ray barely visible; theme
+// setup_exit, wider long dashes over a dark halo so it reads
+// over candles/FVG, badge matches).
 const exitPts=tptLinePoints(ov.exitLine);
-if(exitPts){{ctx.strokeStyle='rgba(255,183,77,0.9)';ctx.lineWidth=1.5;
-ctx.setLineDash([7,5]);ctx.beginPath();ctx.moveTo(exitPts[0],exitPts[1]);
-ctx.lineTo(exitPts[2],exitPts[3]);ctx.stroke();ctx.setLineDash([]);
+if(exitPts){{for(const [col,wid] of [['rgba(5,7,10,0.85)',5],
+['{THEME['setup_exit']['hex']}',2.5]]){{ctx.strokeStyle=col;
+ctx.lineWidth=wid;ctx.setLineDash([10,4]);ctx.beginPath();
+ctx.moveTo(exitPts[0],exitPts[1]);
+ctx.lineTo(exitPts[2],exitPts[3]);ctx.stroke();}}ctx.setLineDash([]);
 setupBadge(ctx,'Exit '+(ov.direction==='long'?'C-':'C+')+
-(ov.exitTimeframe?' '+ov.exitTimeframe:''),exitPts[2],exitPts[3],'#ffb74d');}}
-else if(ov.exitPrice){{const y=tptHLine(ctx,ov.exitPrice,0,
-'rgba(255,183,77,0.9)',1.5,[2,4]);
+(ov.exitTimeframe?' '+ov.exitTimeframe:''),exitPts[2],exitPts[3],
+'{THEME['setup_exit']['hex']}');}}
+else if(ov.exitPrice){{tptHLine(ctx,ov.exitPrice,0,
+'rgba(5,7,10,0.85)',5,[10,4]);
+const y=tptHLine(ctx,ov.exitPrice,0,
+'{THEME['setup_exit']['hex']}',2.5,[10,4]);
 if(y!==null)setupBadge(ctx,'Exit '+(ov.direction==='long'?'C-':'C+')+
-' '+Number(ov.exitPrice.toPrecision(8)),rx,y,'#ffb74d');}}
+' '+Number(ov.exitPrice.toPrecision(8)),rx,y,
+'{THEME['setup_exit']['hex']}');}}
 // Watching/retry badge distinguishes it from live at a glance;
 // live needs none (solid direction ray). No P&L/qty, ever.
 if(!live)setupBadge(ctx,(ov.status==='trigger_retry'?'👁 RETRY ':'👁 WATCHING ')+
@@ -1081,14 +1090,21 @@ if(y>=0&&y<=PH)libLabels.push({{key:label.toLowerCase()+':'+su.id,price:price,y:
 else if(live)axisLabels.push({{price:price,y:y,height:17,bg:labelBg,fg:'#05070a',text:String(Number(price.toPrecision(8)))}});}}
 const exitD=su.exitDrawingId?byId.get(su.exitDrawingId):null;
 if(exitD){{const ep=linePoints(exitD);
-if(ep){{ctx.strokeStyle='rgba(255,183,77,0.9)';ctx.lineWidth=1.5;ctx.setLineDash([7,5]);
-ctx.beginPath();ctx.moveTo(ep[0],ep[1]);ctx.lineTo(ep[2],ep[3]);ctx.stroke();ctx.setLineDash([]);
-setupBadge(ctx,'Exit '+(su.direction==='long'?'C-':'C+'),ep[2],ep[3],'#ffb74d');}}}}
+if(ep){{for(const [col,wid] of [['rgba(5,7,10,0.85)',5],
+['{THEME['setup_exit']['hex']}',2.5]]){{ctx.strokeStyle=col;
+ctx.lineWidth=wid;ctx.setLineDash([10,4]);ctx.beginPath();
+ctx.moveTo(ep[0],ep[1]);ctx.lineTo(ep[2],ep[3]);ctx.stroke();}}
+ctx.setLineDash([]);
+setupBadge(ctx,'Exit '+(su.direction==='long'?'C-':'C+'),ep[2],ep[3],
+'{THEME['setup_exit']['hex']}');}}}}
 else if(su.exitPrice){{const y=candles.priceToCoordinate(su.exitPrice);
-if(y!==null){{const rx=OW-(window.__axisW||65);ctx.strokeStyle='rgba(255,183,77,0.9)';
-ctx.lineWidth=1.5;ctx.setLineDash([2,4]);ctx.beginPath();ctx.moveTo(startX,y);
-ctx.lineTo(rx,y);ctx.stroke();ctx.setLineDash([]);
-setupBadge(ctx,'Exit '+(su.direction==='long'?'C-':'C+')+' '+Number(su.exitPrice.toPrecision(8)),rx,y,'#ffb74d');}}}}
+if(y!==null){{const rx=OW-(window.__axisW||65);
+for(const [col,wid] of [['rgba(5,7,10,0.85)',5],
+['{THEME['setup_exit']['hex']}',2.5]]){{ctx.strokeStyle=col;
+ctx.lineWidth=wid;ctx.setLineDash([10,4]);ctx.beginPath();
+ctx.moveTo(startX,y);ctx.lineTo(rx,y);ctx.stroke();}}
+ctx.setLineDash([]);
+setupBadge(ctx,'Exit '+(su.direction==='long'?'C-':'C+')+' '+Number(su.exitPrice.toPrecision(8)),rx,y,'{THEME['setup_exit']['hex']}');}}}}
 // No LIVE badge (Tony Dec 20 2026): the green/red entry ray
 // itself means live. Watching/expired keep their badge; the
 // explicit P&L / qty toggle shows its numbers alone.
@@ -1179,7 +1195,7 @@ const isSetupLine=exitPick&&exitPick.setupId===d.id;
 const eligible=exitPick&&exitPick.kind==='existing'&&!isSetupLine;
 ctx.shadowColor=isCand||eligible?'rgba(255,183,77,0.8)':'transparent';
 ctx.shadowBlur=isCand?10:(eligible?(pickHoverId===d.id?10:6):0);
-ctx.strokeStyle=exitPick?(isCand?'#ffb74d':isSetupLine?'rgba(209,212,220,0.35)':eligible?(pickHoverId===d.id?'#ffb74d':'rgba(255,183,77,0.85)'):'rgba(255,255,255,0.35)'):(suForLine&&suForLine.status==='live'&&positionsOn?'rgba(209,212,220,0.35)':'#ffffff');
+ctx.strokeStyle=exitPick?(isCand?'#ffb74d':isSetupLine?'rgba(209,212,220,0.35)':eligible?(pickHoverId===d.id?'#ffb74d':'rgba(255,183,77,0.85)'):'rgba(255,255,255,0.35)'):(suForLine&&suForLine.status==='live'&&positionsOn?'rgba(209,212,220,0.65)':'#ffffff');
 ctx.lineWidth=isCand?3:(eligible?(pickHoverId===d.id?3:2.5):(di===selected&&!exitPick?2:1.5));ctx.setLineDash([]);
 ctx.beginPath();
 if(d.type==='h'){{const y=candles.priceToCoordinate(d.a.price);
@@ -1291,8 +1307,8 @@ ctx.beginPath();ctx.arc(x,yMid,2.5,0,7);
 ctx.fillStyle=dot.bull?'{THEME['midpoint_bull']['hex']}':'{THEME['midpoint_bear']['hex']}';ctx.fill();}}ctx.restore();}}
 let clamping=false;
 chart.timeScale().subscribeVisibleLogicalRangeChange(r=>{{drawMids();
-if(!r||clamping)return;const w=r.to-r.from;if(w>=10&&w<=500)return;
-const nw=Math.max(10,Math.min(500,w)),c=(r.from+r.to)/2;clamping=true;
+if(!r||clamping)return;const w=r.to-r.from;if(w>=4&&w<=500)return;
+const nw=Math.max(4,Math.min(500,w)),c=(r.from+r.to)/2;clamping=true;
 chart.timeScale().setVisibleLogicalRange({{from:c-nw/2,to:c+nw/2}});clamping=false;}});
 function anchorAt(e,touch){{const rect=document.getElementById('chart').getBoundingClientRect();
 const x=e.clientX-rect.left,y=e.clientY-rect.top;
@@ -1439,7 +1455,7 @@ const dist=Math.hypot(p1.x-p0.x,p1.y-p0.y);
 if(dist<24)return;
 const midX=(p0.x+p1.x)/2;
 const paneW=Math.max(1,rect.width-(window.__axisW||65));
-const nw=Math.max(10,Math.min(500,aimPinch.width*aimPinch.dist/dist));
+const nw=Math.max(4,Math.min(500,aimPinch.width*aimPinch.dist/dist));
 const frac=aimPinch.frac+(midX-aimPinch.midX)/paneW;
 const from=aimPinch.anchor-frac*nw;
 e.preventDefault();
@@ -1685,7 +1701,8 @@ else m.style.display='none';
 drawMids();}}
 // TV gestures (Tony Dec 18): one finger scrolls, long-press (450ms,
 // still) gives an inspect cursor that follows the finger with the
-// chart locked, pinch zooms (clamped 10..500 above). Armed tool:
+// chart locked, pinch zooms (clamped 4..500 above; Tony Dec 20
+// 2026 deep zoom, down to 4 candles on screen). Armed tool:
 // touch-drag previews the anchor, release places it. Tap selects a
 // drawing (trash menu); a moved touch is a scroll, never a tap.
 chartEl2.addEventListener('pointerdown',e=>{{
@@ -2052,7 +2069,7 @@ const w=r.to-r.from;
 const clampRange=(from,to)=>{{return{{from:from,to:to}};}};
 if(e.shiftKey){{const pan=w*0.1*((e.deltaY||e.deltaX)>0?-1:1);
 chart.timeScale().setVisibleLogicalRange(clampRange(r.from+pan,r.to+pan));return;}}
-const nw=Math.max(10,Math.min(500,w*(e.deltaY>0?1.1:0.9)));
+const nw=Math.max(4,Math.min(500,w*(e.deltaY>0?1.1:0.9)));
 if(e.ctrlKey||ctrlDown){{const rect=document.getElementById('chart').getBoundingClientRect();
 const logical=chart.timeScale().coordinateToLogical(e.clientX-rect.left);
 const anchor=logical===null?r.to:Math.max(-0.5,Math.min(data.length-0.5,logical));
@@ -2094,7 +2111,7 @@ trendLines=d.lines;openLevels=d.opens;LINE_COLOR=d.color;candles.setData(data);
 if(sticky&&sticky.time){{const best=nearestIdx(sticky.time);sticky.idx=best;sticky.logical=best;}}document.querySelectorAll('.tfBtn').forEach(b=>b.classList.toggle('active',b.dataset.tf===t));
 lastOhlcT=null;showOhlc(sticky?data[sticky.idx]:data[data.length-1]);
 // TF switch preserves visible bar count + right offset (Tony Dec 18)
-if(prevRange&&prevN){{const w=Math.max(10,Math.min(500,prevRange.to-prevRange.from));
+if(prevRange&&prevN){{const w=Math.max(4,Math.min(500,prevRange.to-prevRange.from));
 const to=data.length+(prevRange.to-prevN);
 chart.timeScale().setVisibleLogicalRange({{from:to-w,to:to}});}}
 else initialRange();drawMids();}}

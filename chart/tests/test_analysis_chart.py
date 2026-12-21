@@ -88,6 +88,17 @@ def test_shift_wheel_pan():
     assert 'clampRange(r.from+pan,r.to+pan)' in src
     assert 'Math.min(500' in src
 
+def test_deep_zoom_four_candles():
+    # Deep zoom (Tony Dec 20 2026: down to 4 candles on screen): every
+    # visible-width clamp floors at 4 bars, ceiling stays 500 -- the
+    # range-change guard (library pinch/axis scale), aim pinch, wheel,
+    # and TF-switch bar-count restore. No 10-bar floor anywhere.
+    src=open(os.path.join(CORE,'analysis_chart.py')).read()
+    assert 'w>=4&&w<=500' in src
+    assert src.count('Math.max(4,Math.min(500')==4
+    assert 'Math.max(10,Math.min(500' not in src
+    assert '10..500' not in src
+
 def test_ctrl_wheel_anchored_zoom():
     # Ctrl+wheel zooms anchored on the bar under the cursor: the anchor's
     # fraction of the visible range is preserved, so that bar stays under
@@ -241,13 +252,13 @@ def test_drawing_menu_trash_only():
 def test_mobile_tv_gestures():
     # TV gestures (Tony Dec 18): one finger scrolls, long-press gives an
     # inspect cursor that follows the finger, pinch zooms clamped
-    # 10..500, touch drawing drag-preview/release-place, TF switch
+    # 4..500, touch drawing drag-preview/release-place, TF switch
     # preserves visible bar count with active state, DPR-sharp overlay.
     src=open(os.path.join(CORE,'analysis_chart.py')).read()
     assert "addEventListener('pointerdown'" in src and "addEventListener('pointerup'" in src
     assert 'inspecting=true' in src and '}},450);' in src  # long-press timer
     assert 'horzTouchDrag:true' in src and 'pinch:true' in src
-    assert 'pinching=true' in src and 'w>=10&&w<=500' in src  # pinch clamp
+    assert 'pinching=true' in src and 'w>=4&&w<=500' in src  # pinch clamp
     assert 'devicePixelRatio' in src and 'setTransform(dpr' in src
     assert 'prevRange.to-prevRange.from' in src  # TF preserve bar count
     assert "classList.toggle('active',b.dataset.tf===t)" in src
@@ -475,6 +486,18 @@ def test_tpt_setup_overlay_import():
     # Imported badge never carries pnl/qty parts.
     imported=src.split('function drawTptSetups')[1].split('function drawSetups')[0]
     assert 'pnlOn' not in imported and 'parts.push' not in imported
+    # Exit/live ray contrast (Tony Dec 20 2026: yellow ray barely
+    # visible): theme setup_exit bright yellow, 2.5px long dashes
+    # over a dark halo, badge matches; live setup line 0.65 alpha.
+    import json as _json
+    theme=_json.load(open(os.path.join(CORE,'theme.json')))
+    assert theme['setup_exit']['hex']=='#ffc400'
+    assert theme['setup_live_line']['opacity']==0.65
+    assert src.count("THEME['setup_exit']['hex']")>=6
+    assert "['rgba(5,7,10,0.85)',5]" in src  # halo underlay
+    assert 'rgba(255,183,77,0.9)' not in src  # old thin exit stroke gone
+    assert "live?'rgba(209,212,220,0.65)'" in src
+    assert 'ctx.lineWidth=live?2:6' in src
     ov={'setups':[{'id':'ltc-1','overlay':{
         'state':'watching','status':'watching','direction':'long',
         'timeframe':'1d','entryKind':'line_limit','entryPrice':41.84,
@@ -637,4 +660,4 @@ def test_labels_center_drawing_undo():
     subprocess.run(['node','--check','/tmp/chart-labels.js'],check=True)
 
 if __name__=='__main__':
-    test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_render_invariants();test_fixture_invariants();test_symbols();test_favorites_and_dataset();test_catalog_search_precision();test_shift_wheel_pan();test_ctrl_wheel_anchored_zoom();test_live_candle_first_30m();test_drawing_menu_trash_only();test_mobile_tv_gestures();test_sticky_cursor();test_static_drawings_localstorage();test_make_setup();test_setup_overlay();test_tpt_setup_overlay_import();test_exit_pick_on_chart();test_pane_clip_and_margins();test_perf_batches_1_to_4();test_labels_center_drawing_undo();print('all chart tests pass')
+    test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_render_invariants();test_fixture_invariants();test_symbols();test_favorites_and_dataset();test_catalog_search_precision();test_shift_wheel_pan();test_deep_zoom_four_candles();test_ctrl_wheel_anchored_zoom();test_live_candle_first_30m();test_drawing_menu_trash_only();test_mobile_tv_gestures();test_sticky_cursor();test_static_drawings_localstorage();test_make_setup();test_setup_overlay();test_tpt_setup_overlay_import();test_exit_pick_on_chart();test_pane_clip_and_margins();test_perf_batches_1_to_4();test_labels_center_drawing_undo();print('all chart tests pass')
