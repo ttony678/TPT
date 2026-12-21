@@ -660,9 +660,9 @@ class TestRepair(EditCliCase):
 class TestCliSubprocess(EditCliCase):
     def live_path(self):
         # Batch F item 18: the CLI only edits under
-        # data/setups/<venue>/; subprocess tests use that layout
-        # under a temp repo root.
-        d = os.path.join(self.dir, "data", "setups", "bitunix")
+        # $TPT_HOME/setups/<venue>/; subprocess tests use that
+        # layout under a temp TPT_HOME.
+        d = os.path.join(self.dir, "setups", "bitunix")
         os.makedirs(d, exist_ok=True)
         self.path = os.path.join(d, "s.json")
         return self.path
@@ -676,7 +676,7 @@ class TestCliSubprocess(EditCliCase):
             [sys.executable,
              os.path.join(os.path.dirname(HERE), "edit_setup.py"),
              self.path, "--set", "exit.price=88",
-             "--set", "category=reps", "--repo-root", self.dir,
+             "--set", "category=reps", "--tpt-home", self.dir,
              "--lock-dir", self.lock_dir, "--lock-timeout", "5"],
             capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -692,7 +692,7 @@ class TestCliSubprocess(EditCliCase):
             [sys.executable,
              os.path.join(os.path.dirname(HERE), "edit_setup.py"),
              self.path, "--set", "status=in_trade",
-             "--repo-root", self.dir,
+             "--tpt-home", self.dir,
              "--lock-dir", self.lock_dir, "--lock-timeout", "5"],
             capture_output=True, text=True)
         self.assertEqual(proc.returncode, 1, proc.stderr)

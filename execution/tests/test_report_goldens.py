@@ -314,9 +314,9 @@ def run_scenario(testcase, key, setups, checker_mock, brokers, now,
         old = monitor._BROKER_MOCK
         monitor._BROKER_MOCK = brokers
         # Hermetic previous-venue-status: check_connectivity reads the
-        # previous run's "paused since" from hidden_files, which in the
-        # live tree holds real run history (IBKR paused since Nov 26).
-        # Point it at an empty dir so the golden's since == run now.
+        # previous run's "paused since" from the state dir, which live
+        # holds real run history (IBKR paused since Nov 26). Point it
+        # at an empty dir so the golden's since == run now.
         hidden = os.path.join(tmp, "hidden")
         os.makedirs(hidden)
         try:

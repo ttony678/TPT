@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
 
 from journal import app as app_mod
 from journal import lib
+from lib import paths
 from outbox import db, sync as sync_mod, watcher
 
 PASS = 0
@@ -50,12 +51,18 @@ def fetch(port, path):
 def main():
     tmp = tempfile.mkdtemp(prefix="tpt-journal-test-")
     try:
-        # Build a data dir the way the sync job does, from the real setups.
-        setups_src = os.path.expanduser(
-            "~/workspace/custom-connectors/custom.bitunix/setups")
-        defaults_src = os.path.expanduser(
-            "~/workspace/goals/trading-setup-monitoring-and-paper-trading/"
-            "hidden_files/bitunix-defaults.json")
+        # Build a data dir the way the sync job does, from the real
+        # setups: $TPT_HOME once migrated (ADR-0025), the legacy
+        # live layout until the cutover lands.
+        setups_src = paths.setups_dir("bitunix")
+        if not os.path.isdir(os.path.join(setups_src, "completed")):
+            setups_src = os.path.expanduser(
+                "~/workspace/custom-connectors/custom.bitunix/setups")
+        defaults_src = paths.bitunix_defaults_file()
+        if not os.path.exists(defaults_src):
+            defaults_src = os.path.expanduser(
+                "~/workspace/goals/trading-setup-monitoring-and-paper-trading/"
+                "hidden_files/bitunix-defaults.json")
         data_dir = os.path.join(tmp, "data")
         sync_mod.sync(setups_src, os.path.join(tmp, "no-outbox.db"),
                       host="no-such-host", data_dir="/opt/journal/data",

@@ -32,7 +32,8 @@ migration; the agent crons are the real schedule.
 
 ## Logs
 
-Each job appends to a log in the clone's `data/state/` dir, next to
+Each job runs with `TPT_HOME` set in its environment (ADR-0025)
+and appends to a log in `$TPT_HOME/state/`, next to
 the monitor's run logs: outbox-watcher.log, outbox-worker.log,
 outbox-digest.log, outbox-sync.log. A job that fails leaves its error
 there; the monitor itself is unaffected (the watcher only reads the

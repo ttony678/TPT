@@ -45,7 +45,14 @@ outbox.db + setups -> sync -> journal host data dir -> journal app
 
 ## Configuration (env)
 
-- `TPT_OUTBOX_DB`, `TPT_HANDOFF`, `TPT_BITUNIX_SETUPS`, `TPT_BITUNIX_DEFAULTS`
+- `TPT_HOME` — user-files home (ADR-0025; generic default
+  `~/tpt_user_files`). Defaults derive from it: handoff and
+  `outbox.db` in `$TPT_HOME/state/`, setups in
+  `$TPT_HOME/setups/bitunix/`, defaults/timezone in
+  `$TPT_HOME/config/`, sync staging in `$TPT_HOME/journal/`.
+- `TPT_OUTBOX_DB`, `TPT_HANDOFF`, `TPT_BITUNIX_SETUPS`,
+  `TPT_BITUNIX_DEFAULTS`, `TPT_DISPLAY_TIMEZONE` — specific
+  overrides, winning over the TPT_HOME-derived defaults.
 - `TPT_DISCORD_WEBHOOK_URL`, `TPT_TELEGRAM_BOT_TOKEN`, `TPT_TELEGRAM_CHAT_ID`
 - `TPT_JOURNAL_HOST`, `TPT_JOURNAL_DATA_DIR`
 - `TPT_SCRATCH_BAND_USD` (default 1.0)

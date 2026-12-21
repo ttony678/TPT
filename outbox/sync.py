@@ -31,12 +31,12 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# The repo root (outbox/ lives at the repo root). The local staging dir
-# for the journal payload is <root>/data/journal.
+# The repo root (outbox/ lives at the repo root). The local staging
+# dir for the journal payload is $TPT_HOME/journal (ADR-0025).
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 from journal import lib
-from lib import atomic, runlock
+from lib import atomic, paths, runlock
 from outbox import config
 
 
@@ -89,7 +89,7 @@ def sync(setups_dir, outbox_db, host, data_dir, dry_run=False, dest=None,
         return _sync_locked(setups_dir, outbox_db, host, data_dir,
                             dry_run=True, dest=dest,
                             defaults_file=defaults_file, timezone_file=timezone_file)
-    stage = dest or os.path.join(ROOT, "data", "journal")
+    stage = dest or paths.journal_dir()
     lock_dir = os.path.dirname(os.path.abspath(stage))
     os.makedirs(lock_dir, exist_ok=True)
     lock_name = ".%s.sync.lock" % os.path.basename(
@@ -114,12 +114,12 @@ def _sync_locked(setups_dir, outbox_db, host, data_dir, dry_run=False,
     Returns the sync metadata dict.
 
     The payload is assembled into a local staging dir first: dest
-    (testing) or <root>/data/journal (the local mirror of the journal
+    (testing) or $TPT_HOME/journal (the local mirror of the journal
     host's data dir). In host mode the staging dir is then rsynced to
-    the host data dir (with --delete), so data/journal/ is a true
+    the host data dir (with --delete), so $TPT_HOME/journal/ is a true
     local mirror of what the journal host holds."""
     n_json, n_img = count_setups(setups_dir)
-    stage = dest or os.path.join(ROOT, "data", "journal")
+    stage = dest or paths.journal_dir()
     setups_stage = os.path.join(stage, "setups")
     db_stage = os.path.join(stage, "outbox.db")
     meta_stage = os.path.join(stage, "synced.json")

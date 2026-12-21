@@ -1,5 +1,5 @@
 # ADR-0008: The repo is the source of truth; the live system runs from the clone
-Date: 2026-12-11 · Status: accepted · Backfilled 2026-12-12.
+Date: 2026-12-11 · Status: accepted, data half superseded by ADR-0025 (2026-12-20: user files moved from the clone's `data/` to `TPT_HOME` outside the repo; the code half stands) · Backfilled 2026-12-12.
 
 ## Context
 Code, skill, and docs were drifting between a workspace layout and the repo, with a sync step copying one to the other. Sync drift caused real bugs, and a mirror could not tell which copy was authoritative.

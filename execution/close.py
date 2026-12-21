@@ -55,6 +55,7 @@ BIN_DIR = os.path.dirname(os.path.abspath(__file__))
 if BIN_DIR not in sys.path:
     sys.path.insert(0, BIN_DIR)
 import monitor  # noqa: E402  (RunContext; puts lib/ on sys.path)
+import paths  # noqa: E402  (lib/paths.py, TPT_HOME resolver)
 import atomic  # noqa: E402  (lib/atomic.py)
 import position as position_mgr  # noqa: E402  (lib/position.py)
 import runlock  # noqa: E402  (lib/runlock.py)
@@ -134,7 +135,7 @@ def close(path, reason=None, now=None, dry_run=False,
         return code, out
 
     timeout = LOCK_TIMEOUT_SECONDS if lock_timeout is None else lock_timeout
-    lock_dir = lock_dir or monitor.DEFAULT_HIDDEN
+    lock_dir = lock_dir or paths.state_dir()
     try:
         os.makedirs(lock_dir, exist_ok=True)
         lock_fd = runlock.acquire(lock_dir, timeout=timeout)
@@ -237,7 +238,7 @@ def _close_locked(path, reason, now, dry_run, brokers, lock_dir,
     ctx = monitor.RunContext(now, dry_run)
     ctx.brokers.update(brokers or {})
     ctx.setup_paths = {sid: path}
-    ctx.ibkr_paused = os.path.exists(monitor.IGNORE_IBKR_FLAG)
+    ctx.ibkr_paused = os.path.exists(paths.ignore_ibkr_flag())
     ctx.bitunix_defaults = {}
     brk = ctx.broker_for(setup)
     intent = position_mgr.close_intent(setup)
@@ -490,9 +491,10 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--lock-dir", default=None,
                     help="directory holding the monitor run lock "
-                         "(testing only; default data/state)")
-    ap.add_argument("--repo-root", default=None,
-                    help="repo root holding data/setups (testing only)")
+                         "(testing only; default $TPT_HOME/state)")
+    ap.add_argument("--tpt-home", default=None,
+                    help="TPT_HOME holding setups/ (testing only; "
+                         "default env TPT_HOME, else ~/tpt_user_files)")
     ap.add_argument("--lock-timeout", type=float, default=None,
                     help="seconds to wait for the monitor run lock "
                          "(testing only; default %g)"
@@ -505,16 +507,17 @@ def main(argv=None):
     # Bitunix setup file, never a backup, stray copy, or the
     # completed/ record (a duplicate invocation on the archived
     # file refuses here; nothing closes twice).
-    repo_root = args.repo_root or os.path.dirname(BIN_DIR)
+    home = (os.path.abspath(os.path.expanduser(args.tpt_home))
+            if args.tpt_home else paths.tpt_home())
     target = os.path.realpath(args.setup_path)
-    root = os.path.join(repo_root, "data", "setups", "bitunix")
+    root = os.path.realpath(paths.setups_dir("bitunix", home=home))
     rel = os.path.relpath(target, root)
     parts = rel.split(os.sep)
     if not (len(parts) == 1 and parts[0].endswith(".json")):
         print(json.dumps({
             "setup_id": os.path.basename(target)[:-5],
             "path": args.setup_path, "result": "refused",
-            "reason": "setup path %s is outside data/setups/"
+            "reason": "setup path %s is outside $TPT_HOME/setups/"
                       "bitunix/; the close CLI only closes the "
                       "live setup file, never a backup or the "
                       "completed/ record" % args.setup_path},

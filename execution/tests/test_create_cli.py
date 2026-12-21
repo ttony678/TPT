@@ -5,7 +5,7 @@ Creation is the last direct-write surface closed (ADR-0017): intent
 in, validated all-or-nothing, atomic write and limit placement
 under the run lock, JSON result out. These tests run the CLI
 in-process (fake Broker for placement) and as a subprocess (stdin
-intent), always against a throwaway repo root in a temp dir. No
+intent), always against a throwaway TPT_HOME in a temp dir. No
 live setup file is touched and no order leaves the process.
 """
 import copy
@@ -69,9 +69,11 @@ class CreateCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="create-cli-")
         self.root = self.tmp.name
-        self.state = os.path.join(self.root, "data", "state")
+        self.state = os.path.join(self.root, "state")
+        self.config = os.path.join(self.root, "config")
         os.makedirs(self.state)
-        with open(os.path.join(self.state, "bitunix-defaults.json"),
+        os.makedirs(self.config)
+        with open(os.path.join(self.config, "bitunix-defaults.json"),
                   "w", encoding="utf-8") as f:
             json.dump({"leverage": 5, "margin_mode": "CROSS"}, f)
 
@@ -80,12 +82,12 @@ class CreateCase(unittest.TestCase):
 
     def create(self, setup, **kw):
         kw.setdefault("now", NOW)
-        kw.setdefault("repo_root", self.root)
+        kw.setdefault("tpt_home", self.root)
         kw.setdefault("lock_timeout", 0.2)
         return create_setup.create_setup(setup, **kw)
 
     def path(self, setup, venue=None, completed=False):
-        parts = [self.root, "data", "setups", venue or setup["venue"]]
+        parts = [self.root, "setups", venue or setup["venue"]]
         if completed:
             parts.append("completed")
         return os.path.join(*(parts + [setup["id"] + ".json"]))
@@ -205,7 +207,7 @@ class ValidCreationTests(CreateCase):
     def test_stdin_subprocess_dry_run(self):
         setup = intent("market")
         proc = subprocess.run(
-            [sys.executable, CREATE, "--repo-root", self.root,
+            [sys.executable, CREATE, "--tpt-home", self.root,
              "--dry-run", "-"],
             input=json.dumps(setup), capture_output=True, text=True,
             timeout=60)
@@ -216,7 +218,7 @@ class ValidCreationTests(CreateCase):
 
     def test_stdin_duplicate_keys_refused(self):
         proc = subprocess.run(
-            [sys.executable, CREATE, "--repo-root", self.root,
+            [sys.executable, CREATE, "--tpt-home", self.root,
              "--dry-run", "-"],
             input='{"id": "a", "id": "b"}', capture_output=True,
             text=True, timeout=60)
