@@ -4,6 +4,7 @@ import {
   fmtSetupDate,
   fmtTpPct,
   groupSetups,
+  coincidentWithExit,
   isDuplicateLocalLive,
   linePriceAtEpoch,
   logicalEpoch,
@@ -317,5 +318,62 @@ describe("setup overlay import (ADR-0029)", () => {
       40.12 * 1.003,
       10,
     );
+  });
+});
+
+describe("coincidentWithExit", () => {
+  const day = 24 * 60 * 60;
+  const exit = {
+    a: { time: 0, price: 100 },
+    b: { time: 10 * day, price: 110 },
+  };
+  test("same line from different anchors is coincident", () => {
+    // Candidate anchors sit on the exit line (log slope),
+    // neither anchor shared with the exit's own.
+    const onLine = (t: number) => 100 * Math.exp(Math.log(1.1) * (t / (10 * day)));
+    expect(
+      coincidentWithExit(
+        {
+          a: { time: 2 * day, price: onLine(2 * day) },
+          b: { time: 5 * day, price: onLine(5 * day) },
+        },
+        [exit],
+      ),
+    ).toBe(true);
+  });
+  test("0.3% agreement at both ends, one end off is not", () => {
+    const near = {
+      a: { time: 0, price: 100.3 },
+      b: { time: 10 * day, price: 110 * 0.997 },
+    };
+    expect(coincidentWithExit(near, [exit])).toBe(true);
+    const oneEndOff = { ...near, b: { time: 10 * day, price: 110 * 1.01 } };
+    expect(coincidentWithExit(oneEndOff, [exit])).toBe(false);
+    const parallel = {
+      a: { time: 0, price: 101 },
+      b: { time: 10 * day, price: 111.1 },
+    };
+    expect(coincidentWithExit(parallel, [exit])).toBe(false);
+  });
+  test("horizontal candidate vs sloped exit, and h vs h", () => {
+    const flat = { a: { time: 0, price: 105 }, b: { time: 0, price: 105 } };
+    expect(coincidentWithExit(flat, [exit])).toBe(false);
+    const flatExit = { a: { time: 0, price: 105 }, b: { time: day, price: 105 } };
+    expect(coincidentWithExit(flat, [flatExit])).toBe(true);
+    expect(
+      coincidentWithExit(
+        { a: { time: 0, price: 105.4 }, b: { time: 0, price: 105.4 } },
+        [flatExit],
+      ),
+    ).toBe(false);
+  });
+  test("no painted exit, no suppression; bad prices never match", () => {
+    expect(coincidentWithExit(exit, [])).toBe(false);
+    expect(
+      coincidentWithExit(
+        { a: { time: 0, price: 0 }, b: { time: day, price: 0 } },
+        [exit],
+      ),
+    ).toBe(false);
   });
 });

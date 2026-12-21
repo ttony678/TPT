@@ -487,15 +487,23 @@ def test_tpt_setup_overlay_import():
     imported=src.split('function drawTptSetups')[1].split('function drawSetups')[0]
     assert 'pnlOn' not in imported and 'parts.push' not in imported
     # Exit/live ray contrast (Tony Dec 20 2026: yellow ray barely
-    # visible): theme setup_exit bright yellow, 2.5px long dashes
-    # over a dark halo, badge matches; live setup line 0.65 alpha.
+    # visible, then longer dashes still muddy over the duplicate
+    # computed/hand line): theme setup_exit bright amber, solid
+    # 2.5px over a dark casing, no exit dashes, badge matches;
+    # live setup line 0.65 alpha. Candle-close countdown chip
+    # (TradingView style, core first): period math + chip in
+    # render, Space port mirrors it.
     import json as _json
     theme=_json.load(open(os.path.join(CORE,'theme.json')))
     assert theme['setup_exit']['hex']=='#ffc400'
     assert theme['setup_live_line']['opacity']==0.65
     assert src.count("THEME['setup_exit']['hex']")>=6
-    assert "['rgba(5,7,10,0.85)',5]" in src  # halo underlay
+    assert "['rgba(5,7,10,0.85)',5]" in src  # casing underlay
     assert 'rgba(255,183,77,0.9)' not in src  # old thin exit stroke gone
+    assert 'setLineDash([10,4])' not in src  # exit dashes gone, solid
+    assert 'id="candleCountdown"' in src
+    assert 'function candleCountdownText()' in src
+    assert 'setInterval(paintCandleCountdown,500)' in src
     assert "live?'rgba(209,212,220,0.65)'" in src
     assert 'ctx.lineWidth=live?2:6' in src
     ov={'setups':[{'id':'ltc-1','overlay':{

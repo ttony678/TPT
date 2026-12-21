@@ -6,7 +6,7 @@
 // Do not fork logic here: land changes in core first, then re-sync
 // rendering. See SYNC.md. Wrapper-only: symbol/timeframe selection,
 // server-persisted drawings, touch placement.
-// PORTED_FROM: render() sha256 17266729889ac417d352810f273e70991d2d8d804750a26227bed2ffafbd5636
+// PORTED_FROM: render() sha256 63d096cfc8001889fe37891cfe38c03c8de87621ca99018472d026d40e8266b5
 // (sha256 of the render() source segment in core analysis_chart.py,
 // checked by scripts/sync-core.sh; update only after porting/reviewing
 // the render diff. Dec 18 2026: midpoint dots plain chosen color,
@@ -326,6 +326,18 @@
 // guard/TF restore (4 candles on screen); exit ray theme
 // setup_exit #ffc400 2.5px [10,4] over dark halo, badge
 // matches, live setup line alpha 0.65. Core/theme first.
+// Solid exit + candle-close countdown (Tony Dec 20 2026,
+// "Still not loving it" after the dash): exit strokes solid
+// 2.5px over the dark casing, no dashes; a computed trend
+// candidate / hand ray coincident with a painted exit
+// (imported TPT or chart-local, 0.3% price agreement at both
+// ends, manage.ts coincidentWithExit) is suppressed under it,
+// selection/pick exempt; countdown chip above the time axis
+// at the pane right edge ("close HH:MM:SS", day count on 1w,
+// live.ts candleCountdownText), own 500ms clock, hidden while
+// picking an exit. Core first for solid + countdown; the
+// duplicate suppression is Space/template only so far, core
+// static render() still paints the duplicate.
 // Setup overlay import (ADR-0029, Dec 20 2026): active TPT
 // setups paint on the chart automatically from the mirror
 // rows' overlay geometry (entry/TP/SL/exit only, no size/P&L
@@ -654,6 +666,8 @@ import { DEBUG_LOG_ENABLED } from "./config";
 import { touchMoveCanScroll, type ScrollBox } from "./pullrefresh";
 import {
   applyTick,
+  candleCountdownText,
+  COUNTDOWN_TICK_MS,
   msUntilNextPeriod,
   needsFullRetry,
   tickDelayMs,
@@ -661,6 +675,7 @@ import {
 import { computeMidDots, exactIdx, fractionalIdx, nearestIdx, type MidDot } from "./perf";
 import { DEFAULT_TOGGLES, mergeToggles, type Toggles } from "./prefs";
 import {
+  coincidentWithExit,
   epochLogical,
   fmtSetupDate,
   fmtTpPct,
@@ -1237,6 +1252,21 @@ export function App() {
   const fvgCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
   const chartWrapRef = useRef<HTMLDivElement | null>(null);
+  const countdownRef = useRef<HTMLSpanElement | null>(null);
+  // Candle-close countdown chip (core #candleCountdown port):
+  // own 500ms clock writing the value span directly, no React
+  // re-render per tick; period follows the active timeframe,
+  // chip unmounts while picking an exit (core body.pickExit).
+  useEffect(() => {
+    if (exitPick) return;
+    const paint = () => {
+      if (countdownRef.current)
+        countdownRef.current.textContent = candleCountdownText(tf, Date.now());
+    };
+    paint();
+    const id = window.setInterval(paint, COUNTDOWN_TICK_MS);
+    return () => window.clearInterval(id);
+  }, [tf, exitPick]);
   const storeRef = useRef<Store>({
     chart: null,
     series: null,
@@ -2521,9 +2551,10 @@ export function App() {
       // The current bearish price label's own background
       // (series downColor); the SL axis label copies it.
       candleBear: hex(theme, "candle_bear"),
-      // Exit ray (Tony Dec 20 2026: yellow barely visible):
-      // theme setup_exit bright yellow, painted 2.5px [10,4]
-      // over a dark halo; live setup line alpha 0.65.
+      // Exit ray (Tony Dec 20 2026: yellow barely visible,
+      // then dashes muddy over the duplicate line): theme
+      // setup_exit bright amber, painted solid 2.5px over a
+      // dark casing; live setup line alpha 0.65.
       setupExit: hex(theme, "setup_exit"),
       setupLiveLine: rgba(theme, "setup_live_line"),
     };
@@ -2617,6 +2648,48 @@ export function App() {
     const pick = S.exitPick;
     const pp = S.pricePick;
     const limited = pick !== null || pp !== null;
+    // Painted exits, collected before trends/hand rays paint
+    // (Tony Dec 20 2026, solid amber exit): a computed trend
+    // candidate or hand ray coincident with one of these
+    // (manage.ts coincidentWithExit, 0.3% at both ends) is
+    // suppressed under it instead of muddying the solid line.
+    // Only exits that actually paint count: limited pick mode
+    // paints no setup overlay, live exits hide with Positions
+    // off, and a suppressed duplicate local live copy's exit
+    // never paints. Selection/pick stay exempt at the hand-ray
+    // call site so the ray remains reachable.
+    const imported = overlaySetupsForTicker(S.tptSetups, S.symbol);
+    const drawingById = new Map(S.drawings.map((x) => [x.id, x]));
+    const flatLine = (price: number): TptOverlayLine => ({
+      a: { time: 0, price },
+      b: { time: 1, price },
+    });
+    const drawingLine = (d: LocalDrawing): TptOverlayLine =>
+      d.type === "h" || !d.b
+        ? flatLine(d.a.price)
+        : {
+            a: { time: d.a.time, price: d.a.price },
+            b: { time: d.b.time, price: d.b.price },
+          };
+    const paintedExits: TptOverlayLine[] = [];
+    if (!limited) {
+      for (const row of imported) {
+        const ov = row.overlay;
+        if (ov.state === "live" && !t.positions) continue;
+        if (ov.exitLine) paintedExits.push(ov.exitLine);
+        else if (ov.exitPrice) paintedExits.push(flatLine(ov.exitPrice));
+      }
+      for (const su of S.setups) {
+        if (!drawingById.has(su.drawingId)) continue;
+        if (isDuplicateLocalLive(su, imported)) continue;
+        if (su.status === "live" && !t.positions) continue;
+        const exitD = su.exitDrawingId
+          ? drawingById.get(su.exitDrawingId)
+          : undefined;
+        if (exitD) paintedExits.push(drawingLine(exitD));
+        else if (su.exitPrice) paintedExits.push(flatLine(su.exitPrice));
+      }
+    }
     // FVG behind candles, clipped at price axis
     if (!limited) {
     fctx.save();
@@ -2653,6 +2726,20 @@ export function App() {
       const idx = S.trendIdx[li];
       if (!L || !idx) continue;
       if (L.broken ? !t.brokenTrends : L.invalidated ? !t.invalidatedTrends : !t.activeTrends)
+        continue;
+      // Coincident with a painted exit: the solid amber exit
+      // is the line; this candidate would only muddy it.
+      const epochOf = (time: string | number) =>
+        typeof time === "number" ? time : Date.parse(time) / 1000;
+      if (
+        coincidentWithExit(
+          {
+            a: { time: epochOf(L.x1), price: L.y1 },
+            b: { time: epochOf(L.x2), price: L.y2 },
+          },
+          paintedExits,
+        )
+      )
         continue;
       if (idx.x1 < 0 || idx.x2 < 0) continue;
       const x1 = chart.timeScale().logicalToCoordinate(idx.x1 as Logical);
@@ -2706,6 +2793,16 @@ export function App() {
       const isCand = pick?.candidateId === d.id;
       const isSetupLine = pick?.setupId === d.id;
       const eligible = pick?.kind === "existing" && !isSetupLine;
+      // Coincident with a painted exit (the exit drawing
+      // itself included): suppressed under the solid amber
+      // line, label and dots too. Selected or any pick mode
+      // paints it, so it stays reachable/editable.
+      if (
+        !selected &&
+        !pick &&
+        coincidentWithExit(drawingLine(d), paintedExits)
+      )
+        continue;
       ctx.shadowColor = isCand || eligible ? "rgba(255,183,77,0.8)" : "transparent";
       ctx.shadowBlur = isCand ? 10 : eligible ? (S.pickHoverId === d.id ? 10 : 6) : 0;
       ctx.strokeStyle = pp
@@ -2870,12 +2967,11 @@ export function App() {
         ctx.fillStyle = "#05070a";
         ctx.fillText(text, bx + 7, by + 13);
       };
-      const drawingById = new Map(S.drawings.map((x) => [x.id, x]));
       // Imported TPT setups for this ticker (ADR-0029): the
       // setup file is truth, painted automatically from the
-      // mirror geometry. Computed before the local loop so a
+      // mirror geometry. `imported`/`drawingById` computed
+      // above with paintedExits, before the local loop, so a
       // hand-saved live copy of the same trade is suppressed.
-      const imported = overlaySetupsForTicker(S.tptSetups, S.symbol);
       for (const su of S.setups) {
         const d = drawingById.get(su.drawingId);
         if (!d) continue;
@@ -3048,7 +3144,7 @@ export function App() {
             ] as [string, number][]) {
               ctx.strokeStyle = col;
               ctx.lineWidth = wid;
-              ctx.setLineDash([10, 4]);
+              ctx.setLineDash([]); // solid exit, no dashes
               ctx.beginPath();
               ctx.moveTo(ep[0], ep[1]);
               ctx.lineTo(ep[2], ep[3]);
@@ -3074,7 +3170,7 @@ export function App() {
             ] as [string, number][]) {
               ctx.strokeStyle = col;
               ctx.lineWidth = wid;
-              ctx.setLineDash([10, 4]);
+              ctx.setLineDash([]); // solid exit, no dashes
               ctx.beginPath();
               ctx.moveTo(startX, y);
               ctx.lineTo(rx, y);
@@ -3290,7 +3386,7 @@ export function App() {
             ] as [string, number][]) {
               ctx.strokeStyle = col;
               ctx.lineWidth = wid;
-              ctx.setLineDash([10, 4]);
+              ctx.setLineDash([]); // solid exit, no dashes
               ctx.beginPath();
               ctx.moveTo(ep[0], ep[1]);
               ctx.lineTo(ep[2], ep[3]);
@@ -3313,7 +3409,7 @@ export function App() {
             ] as [string, number][]) {
               ctx.strokeStyle = col;
               ctx.lineWidth = wid;
-              ctx.setLineDash([10, 4]);
+              ctx.setLineDash([]); // solid exit, no dashes
               ctx.beginPath();
               ctx.moveTo(startX, y);
               ctx.lineTo(rx, y);
@@ -7149,6 +7245,23 @@ export function App() {
               className="pointer-events-none absolute inset-0 z-[5] h-full w-full"
               aria-hidden="true"
             />
+            {/* Candle-close countdown (core #candleCountdown):
+                chip above the time axis at the pane right
+                edge, clear of the price axis; hidden while
+                picking an exit. */}
+            {!exitPick && (
+              <div
+                role="timer"
+                aria-label={`Time until the ${tf} candle closes`}
+                className="pointer-events-none absolute z-[7] rounded-full border border-[#2a2e39] bg-[#131722]/90 px-2 py-0.5 font-mono text-[11px] leading-[1.4] text-[#b2b5be] [font-variant-numeric:tabular-nums]"
+                style={{ right: 73, bottom: 36 }}
+              >
+                <span className="text-[#787b86]">close </span>
+                <span ref={countdownRef}>
+                  {candleCountdownText(tf, Date.now())}
+                </span>
+              </div>
+            )}
             {isMobile && !picking && hint && (
               <p
                 role="status"

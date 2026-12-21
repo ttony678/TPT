@@ -497,7 +497,13 @@ body.m.pickExit #chart{{top:0;bottom:0}}
 #aimBar{{display:none;position:fixed;left:50%;transform:translateX(-50%);bottom:calc(16px + env(safe-area-inset-bottom));z-index:100;align-items:center;gap:8px;background:#131722;border:1px solid #2a2e39;border-radius:999px;padding:8px 10px 8px 16px;white-space:nowrap}}
 body.m #aimBar{{bottom:calc(68px + env(safe-area-inset-bottom))}}
 #aimBar button{{margin:0;width:44px;height:44px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;padding:0}}
-#toolUndo:disabled,#toolRedo:disabled{{opacity:.35}}</style></head>
+#toolUndo:disabled,#toolRedo:disabled{{opacity:.35}}
+/* Candle-close countdown (Tony Dec 20 2026, TradingView
+   style): chip above the time axis at the pane right edge,
+   clear of the price axis; hidden while picking an exit. */
+#candleCountdown{{position:absolute;right:73px;bottom:36px;z-index:7;pointer-events:none;background:rgba(19,23,34,.9);border:1px solid #2a2e39;border-radius:999px;padding:2px 8px;font-family:ui-monospace,monospace;font-size:11px;line-height:1.4;color:#b2b5be;font-variant-numeric:tabular-nums}}
+#candleCountdown span{{color:#787b86}}
+body.pickExit #candleCountdown{{display:none}}</style></head>
 <body><div id="bar"><input id="tickerSearch" value="{symbol}" readonly
 style="background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:6px;padding:6px 10px;font-weight:700;width:110px;cursor:pointer">{tf_buttons} <span style="opacity:.6">Bitunix spot, log</span>
 <div id="ohlc" style="font-size:13px;margin-top:2px"></div>
@@ -577,7 +583,7 @@ style="background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:6px;
 <button id="suCancel" style="flex:1;margin:0;padding:8px 12px">Cancel</button>
 <button id="suCopy" style="flex:1;margin:0;padding:8px 12px">Copy</button></div>
 <div id="suDone" style="opacity:.75;font-size:13px;margin-top:8px"></div></div>
-</div></div><div id="exitPickBar" role="dialog" aria-label="Pick exit ray"><span id="exitPickLabel" style="font-size:14px">Tap exit ray</span><button id="exitPickCancel" title="Cancel" aria-label="Cancel exit pick"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button><button id="exitPickConfirm" title="Confirm exit ray" aria-label="Confirm exit ray" style="display:none"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5" fill="none" stroke="#05070a" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div><div id="chart"></div>
+</div></div><div id="exitPickBar" role="dialog" aria-label="Pick exit ray"><span id="exitPickLabel" style="font-size:14px">Tap exit ray</span><button id="exitPickCancel" title="Cancel" aria-label="Cancel exit pick"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button><button id="exitPickConfirm" title="Confirm exit ray" aria-label="Confirm exit ray" style="display:none"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5" fill="none" stroke="#05070a" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div><div id="chart"><div id="candleCountdown" role="timer" aria-label="Time until the candle closes"></div></div>
 <div id="aimBar" role="dialog" aria-label="Draw ray"><span id="aimLabel"></span><button id="aimCancel" title="Cancel" aria-label="Cancel drawing"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button></div>
 <script>
 const FAVORITES={json.dumps(FAVORITES)};
@@ -661,6 +667,21 @@ const DATASETS={json.dumps(payload)};
 // Space wrapper feeds the same shape from its mirror.
 const TPT_OVERLAY={json.dumps(tpt_overlay or {'setups':[],'stale':False,'label':''})};
 let curTf='{tf}';
+// Candle-close countdown (Tony Dec 20 2026, TradingView
+// style, core first; Space port in live.ts/App.tsx): time
+// left in the forming bar from the same epoch-aligned period
+// math as with_live(), HH:MM:SS with a day count on 1w,
+// ceil so it never reads zero while the bar still forms.
+const TF_SECS={{'30m':1800,'1h':3600,'4h':14400,'1d':86400,'1w':604800}};
+function candleCountdownText(){{const secs=TF_SECS[curTf]||86400;
+const now=Date.now()/1000;let left=Math.ceil((Math.floor(now/secs)+1)*secs-now);
+if(left<0)left=0;const d=Math.floor(left/86400),h=Math.floor(left%86400/3600),
+m=Math.floor(left%3600/60),ss=left%60,pad=n=>String(n).padStart(2,'0');
+return (d>0?d+'d ':'')+pad(h)+':'+pad(m)+':'+pad(ss);}}
+function paintCandleCountdown(){{const el=document.getElementById('candleCountdown');
+if(!el)return;el.setAttribute('aria-label','Time until the '+curTf+' candle closes');
+el.innerHTML='<span>close </span>'+candleCountdownText();}}
+paintCandleCountdown();setInterval(paintCandleCountdown,500);
 let data=DATASETS[curTf].data,fvgBoxes=DATASETS[curTf].fvg,openLevels=DATASETS[curTf].opens,
 trendLines=DATASETS[curTf].lines,LINE_COLOR=DATASETS[curTf].color;
 // Perf batches 1-4 (Dec 20 2026 audit): precompute per dataset,
@@ -1018,23 +1039,24 @@ if(y>=0&&y<=PH)libLabels.push({{key:label.toLowerCase()+':tpt:'+row.id,
 price:price,y:y,bg:labelBg,fg:'#05070a'}});
 else if(live)axisLabels.push({{price:price,y:y,height:17,bg:labelBg,
 fg:'#05070a',text:String(Number(price.toPrecision(8)))}});}}
-// Exit: bright yellow line/price + condensed C-/C+ badge
-// (Tony Dec 20 2026: yellow ray barely visible; theme
-// setup_exit, wider long dashes over a dark halo so it reads
-// over candles/FVG, badge matches).
+// Exit: solid amber line/price + condensed C-/C+ badge
+// (Tony Dec 20 2026: yellow ray barely visible, then longer
+// dashes still muddy over the duplicate computed/hand line;
+// theme setup_exit solid 2.5px over a dark casing, badge
+// matches; the Space suppresses the coincident duplicate).
 const exitPts=tptLinePoints(ov.exitLine);
 if(exitPts){{for(const [col,wid] of [['rgba(5,7,10,0.85)',5],
 ['{THEME['setup_exit']['hex']}',2.5]]){{ctx.strokeStyle=col;
-ctx.lineWidth=wid;ctx.setLineDash([10,4]);ctx.beginPath();
+ctx.lineWidth=wid;ctx.setLineDash([]);ctx.beginPath();
 ctx.moveTo(exitPts[0],exitPts[1]);
 ctx.lineTo(exitPts[2],exitPts[3]);ctx.stroke();}}ctx.setLineDash([]);
 setupBadge(ctx,'Exit '+(ov.direction==='long'?'C-':'C+')+
 (ov.exitTimeframe?' '+ov.exitTimeframe:''),exitPts[2],exitPts[3],
 '{THEME['setup_exit']['hex']}');}}
 else if(ov.exitPrice){{tptHLine(ctx,ov.exitPrice,0,
-'rgba(5,7,10,0.85)',5,[10,4]);
+'rgba(5,7,10,0.85)',5,[]);
 const y=tptHLine(ctx,ov.exitPrice,0,
-'{THEME['setup_exit']['hex']}',2.5,[10,4]);
+'{THEME['setup_exit']['hex']}',2.5,[]);
 if(y!==null)setupBadge(ctx,'Exit '+(ov.direction==='long'?'C-':'C+')+
 ' '+Number(ov.exitPrice.toPrecision(8)),rx,y,
 '{THEME['setup_exit']['hex']}');}}
@@ -1092,7 +1114,7 @@ const exitD=su.exitDrawingId?byId.get(su.exitDrawingId):null;
 if(exitD){{const ep=linePoints(exitD);
 if(ep){{for(const [col,wid] of [['rgba(5,7,10,0.85)',5],
 ['{THEME['setup_exit']['hex']}',2.5]]){{ctx.strokeStyle=col;
-ctx.lineWidth=wid;ctx.setLineDash([10,4]);ctx.beginPath();
+ctx.lineWidth=wid;ctx.setLineDash([]);ctx.beginPath();
 ctx.moveTo(ep[0],ep[1]);ctx.lineTo(ep[2],ep[3]);ctx.stroke();}}
 ctx.setLineDash([]);
 setupBadge(ctx,'Exit '+(su.direction==='long'?'C-':'C+'),ep[2],ep[3],
@@ -1101,7 +1123,7 @@ else if(su.exitPrice){{const y=candles.priceToCoordinate(su.exitPrice);
 if(y!==null){{const rx=OW-(window.__axisW||65);
 for(const [col,wid] of [['rgba(5,7,10,0.85)',5],
 ['{THEME['setup_exit']['hex']}',2.5]]){{ctx.strokeStyle=col;
-ctx.lineWidth=wid;ctx.setLineDash([10,4]);ctx.beginPath();
+ctx.lineWidth=wid;ctx.setLineDash([]);ctx.beginPath();
 ctx.moveTo(startX,y);ctx.lineTo(rx,y);ctx.stroke();}}
 ctx.setLineDash([]);
 setupBadge(ctx,'Exit '+(su.direction==='long'?'C-':'C+')+' '+Number(su.exitPrice.toPrecision(8)),rx,y,'{THEME['setup_exit']['hex']}');}}}}

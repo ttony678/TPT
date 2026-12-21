@@ -81,6 +81,8 @@ SCRUB = (
      'os.path.expanduser("{{TPT_HOME}}")'),
     ('os.path.expanduser("~/workspace/tpt")',
      'os.path.expanduser(os.environ.get("TPT_DIR") or "{{TPT_DIR}}")'),
+    ('CORE="${TPT_CORE_DIR:-${HOME}/workspace/tpt/chart/core}"',
+     'CORE="${TPT_CORE_DIR:-{{TPT_DIR}}/chart/core}"'),
     ('CORE="${HOME}/workspace/tpt/chart/core"',
      'CORE="${TPT_CORE_DIR:-{{TPT_DIR}}/chart/core}"'),
     ("~/workspace/ts-spaces/chart", "{{SPACE_DIR}}"),
