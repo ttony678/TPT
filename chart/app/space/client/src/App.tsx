@@ -6,7 +6,7 @@
 // Do not fork logic here: land changes in core first, then re-sync
 // rendering. See SYNC.md. Wrapper-only: symbol/timeframe selection,
 // server-persisted drawings, touch placement.
-// PORTED_FROM: render() sha256 63d096cfc8001889fe37891cfe38c03c8de87621ca99018472d026d40e8266b5
+// PORTED_FROM: render() sha256 c0f3a2811b94bc564236b0c1a93f273e9aedc08a4e57e95f14ee055eb0d4d7eb
 // (sha256 of the render() source segment in core analysis_chart.py,
 // checked by scripts/sync-core.sh; update only after porting/reviewing
 // the render diff. Dec 18 2026: midpoint dots plain chosen color,
@@ -188,11 +188,12 @@
 // (Tony Dec 20 2026, superseding the solid-dot step): the
 // ray just starts at the exact fill point.
 // Axis labels stack (Dec 20 2026, Tony, TV screenshot): no
-// axis price may overlap another. The library labels (last
-// price, horizontal-ray, entry, and TP/SL price lines) align
-// among themselves; the labels we still paint (cursor/snap,
-// plus off-pane fallbacks for entry, live TP/SL, and the
-// TP/SL pick) collect during paint() and paint at
+// axis price may overlap another. The library labels
+// (horizontal-ray, entry, and TP/SL price lines) align
+// among themselves; the labels we paint (cursor/snap,
+// off-pane fallbacks for entry, live TP/SL, and the TP/SL
+// pick, plus the two-line current-price box below) collect
+// during paint() and paint at
 // stackAxisLabels centers (axislabels.ts): flush stack in
 // price order, a label only passes another when its price
 // actually crosses, stacking around every library label as a
@@ -207,8 +208,8 @@
 // The library pass never checks the pair straddling the
 // pane center, so a label it leaves overlapping another
 // demotes to the painted stack for that paint (entry
-// protected over TP/SL/pick over ray, last price never),
-// slotting clear instead of covering the entry.
+// protected over TP/SL/pick over ray), slotting clear
+// instead of covering the entry.
 // Space-first; core sync pending.
 // Horizontal Ray price label (Dec 20 2026, Tony): every
 // horizontal ray shows its price on the axis in its diagram
@@ -326,18 +327,43 @@
 // guard/TF restore (4 candles on screen); exit ray theme
 // setup_exit #ffc400 2.5px [10,4] over dark halo, badge
 // matches, live setup line alpha 0.65. Core/theme first.
-// Solid exit + candle-close countdown (Tony Dec 20 2026,
-// "Still not loving it" after the dash): exit strokes solid
-// 2.5px over the dark casing, no dashes; a computed trend
-// candidate / hand ray coincident with a painted exit
-// (imported TPT or chart-local, 0.3% price agreement at both
-// ends, manage.ts coincidentWithExit) is suppressed under it,
-// selection/pick exempt; countdown chip above the time axis
-// at the pane right edge ("close HH:MM:SS", day count on 1w,
-// live.ts candleCountdownText), own 500ms clock, hidden while
-// picking an exit. Core first for solid + countdown; the
-// duplicate suppression is Space/template only so far, core
-// static render() still paints the duplicate.
+// Exit line + 403 banner (Tony Dec 20 2026, "Still not
+// loving it. Also this just happened" + screenshot): the
+// dashed exit ray read muddy over the duplicate computed
+// trend / hand ray on the same anchors, so the exit line is
+// now solid amber 2.5px over a thin dark casing and a
+// coincident computed candidate or hand ray under a painted
+// exit line/price is suppressed (manage.ts coincidence,
+// selection/pick still show the ray). The screenshot's
+// Bitunix 403 dead-ended full-screen over the painted chart
+// with the raw urllib exception: upstream errors are plain
+// words server-side (upstream-error.ts), a failed load or
+// stale-cache serve keeps the chart up under a non-blocking
+// banner naming what is shown, and the fetch retries itself
+// with backoff (live.ts chartRetryDelayMs). Candle-close
+// countdown chip above the time axis (TradingView style,
+// same period math as rollover). Core first (render()
+// countdown + solid exit, PR #80), Space port same change,
+// core copy synced byte-identical; duplicate suppression is
+// Space-only for now, core suppression pending.
+// Countdown into the price axis (Tony Dec 20 2026, TV
+// screenshot: "even if it takes more chart real estate"):
+// the current-price label is now two lines inside the axis,
+// price over countdown in the bull/bear box, superseding
+// the chip. The library last-value label is single-line
+// only, so the series hides it (lastValueVisible false,
+// dotted price line stays) and ours paints as a DOM label
+// stacked with the other axis labels (axislabels.ts, 34px
+// box, price order, clear of entry/TP/SL/ray library
+// labels); rightPriceScale minimumWidth 84 widens the axis
+// so "3d 04:12:33" fits at the 12px axis font on every TF
+// (no width jump switching TF). Own 500ms clock updates the
+// countdown text alone; paint() positions the box and sets
+// price/color. Space-first; core render() port + template
+// re-package landed after (this stamp); the live Space
+// header/stamp lag until its next sync, and packaging from
+// that stale live tree fails template check loud instead of
+// regressing. Never install the template over live.
 // Setup overlay import (ADR-0029, Dec 20 2026): active TPT
 // setups paint on the chart automatically from the mirror
 // rows' overlay geometry (entry/TP/SL/exit only, no size/P&L
@@ -667,6 +693,7 @@ import { touchMoveCanScroll, type ScrollBox } from "./pullrefresh";
 import {
   applyTick,
   candleCountdownText,
+  chartRetryDelayMs,
   COUNTDOWN_TICK_MS,
   msUntilNextPeriod,
   needsFullRetry,
@@ -675,7 +702,7 @@ import {
 import { computeMidDots, exactIdx, fractionalIdx, nearestIdx, type MidDot } from "./perf";
 import { DEFAULT_TOGGLES, mergeToggles, type Toggles } from "./prefs";
 import {
-  coincidentWithExit,
+  computedLineCoincidesWithExit,
   epochLogical,
   fmtSetupDate,
   fmtTpPct,
@@ -686,6 +713,8 @@ import {
   mirrorFreshness,
   mirrorFreshnessLabel,
   overlaySetupsForTicker,
+  priceCoincidesWithExit,
+  rayCoincidesWithExit,
   setupsForTicker,
   statusLabel,
   type TptOverlayLine,
@@ -1211,6 +1240,28 @@ export function App() {
     };
   }, []);
   const ohlcTimeRef = useRef<string | number | null>(null);
+  // Current-price axis label (Tony Dec 20 2026, TV screenshot):
+  // two-line DOM box inside the price axis, price over the
+  // candle-close countdown. paint() positions it in the axis
+  // label stack and sets price/color; the clock below updates
+  // only the countdown text, never re-rendering the chart, and
+  // keeps counting while the live tick backs off or the page
+  // shows a stale cache.
+  const lastPriceLabelRef = useRef<HTMLDivElement | null>(null);
+  const lastPriceTextRef = useRef<HTMLSpanElement | null>(null);
+  const countdownTextRef = useRef<HTMLSpanElement | null>(null);
+  useEffect(() => {
+    const tick = () => {
+      if (countdownTextRef.current)
+        countdownTextRef.current.textContent = candleCountdownText(
+          tf,
+          Date.now(),
+        );
+    };
+    tick();
+    const id = window.setInterval(tick, COUNTDOWN_TICK_MS);
+    return () => window.clearInterval(id);
+  }, [tf]);
   const lpTimerRef = useRef<number | null>(null);
   const lpArmedAtRef = useRef(0);
   // Touch pointers with positions: the pinch zoom below reads
@@ -1252,21 +1303,6 @@ export function App() {
   const fvgCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
   const chartWrapRef = useRef<HTMLDivElement | null>(null);
-  const countdownRef = useRef<HTMLSpanElement | null>(null);
-  // Candle-close countdown chip (core #candleCountdown port):
-  // own 500ms clock writing the value span directly, no React
-  // re-render per tick; period follows the active timeframe,
-  // chip unmounts while picking an exit (core body.pickExit).
-  useEffect(() => {
-    if (exitPick) return;
-    const paint = () => {
-      if (countdownRef.current)
-        countdownRef.current.textContent = candleCountdownText(tf, Date.now());
-    };
-    paint();
-    const id = window.setInterval(paint, COUNTDOWN_TICK_MS);
-    return () => window.clearInterval(id);
-  }, [tf, exitPick]);
   const storeRef = useRef<Store>({
     chart: null,
     series: null,
@@ -1311,7 +1347,7 @@ export function App() {
     pinching: false,
     lastClick: 0,
     lastPlaceKey: "",
-    axisW: 65,
+    axisW: 84,
     fitKey: "",
     raf: 0,
     midDots: [],
@@ -1782,8 +1818,20 @@ export function App() {
     enabled: viewReady && prefsReady,
     staleTime: () => msUntilNextPeriod(tf, Date.now()),
     gcTime: 30 * 60_000,
+    // A refused fetch (Bitunix 403, Dec 20 2026 screenshot)
+    // never dead-ends: no TanStack retry burst, the banner
+    // below keeps the painted/stale chart up, and the query
+    // refetches itself backing off 15s -> 120s cap
+    // (chartRetryDelayMs, fetchFailureCount resets on
+    // success). A stale-cache serve is a success, so it keeps
+    // the flat 30s poll.
+    retry: false,
     refetchInterval: (query) =>
-      query.state.data?.stale ? 30_000 : false,
+      query.state.status === "error"
+        ? chartRetryDelayMs(query.state.fetchFailureCount)
+        : query.state.data?.stale
+          ? 30_000
+          : false,
     placeholderData: (prev) => prev,
   });
   const refreshChart = () => {
@@ -2515,11 +2563,11 @@ export function App() {
     const w = chartEl.clientWidth;
     const h = chartEl.clientHeight;
     if (w === 0 || h === 0) return;
-    let axisW = 65;
+    let axisW = 84;
     try {
-      axisW = chart.priceScale("right").width() || 65;
+      axisW = chart.priceScale("right").width() || 84;
     } catch {
-      axisW = 65;
+      axisW = 84;
     }
     S.axisW = axisW;
     const dpr = window.devicePixelRatio || 1;
@@ -2548,13 +2596,17 @@ export function App() {
       openBear: rgba(theme, "open_bear"),
       midBull: hex(theme, "midpoint_bull"),
       midBear: hex(theme, "midpoint_bear"),
-      // The current bearish price label's own background
-      // (series downColor); the SL axis label copies it.
+      // The current-price label's own backgrounds (series
+      // up/downColor): our two-line price+countdown box and
+      // the SL axis label copy them.
+      candleBull: hex(theme, "candle_bull"),
       candleBear: hex(theme, "candle_bear"),
-      // Exit ray (Tony Dec 20 2026: yellow barely visible,
-      // then dashes muddy over the duplicate line): theme
-      // setup_exit bright amber, painted solid 2.5px over a
-      // dark casing; live setup line alpha 0.65.
+      // Exit line (Tony Dec 20 2026: yellow barely visible,
+      // then longer dashes still muddy over the duplicate
+      // computed/hand line): theme setup_exit bright amber,
+      // painted solid 2.5px over a thin dark casing with the
+      // duplicate suppressed (above); live setup line alpha
+      // 0.65.
       setupExit: hex(theme, "setup_exit"),
       setupLiveLine: rgba(theme, "setup_live_line"),
     };
@@ -2564,7 +2616,11 @@ export function App() {
     fctx.clearRect(0, 0, w, h);
     fctx.fillStyle = C.bg;
     fctx.fillRect(0, 0, w, h);
-    if (!ds || data.length === 0) return;
+    if (!ds || data.length === 0) {
+      if (lastPriceLabelRef.current)
+        lastPriceLabelRef.current.style.display = "none";
+      return;
+    }
     // Pane clip (Tony Dec 19 2026, core drawMids): chart content
     // never paints over the price axis or the time-axis footer.
     // Scrolling left pushes anchors past the pane's right edge,
@@ -2589,12 +2645,14 @@ export function App() {
     };
     clipPane();
     // Axis labels collect here and paint stacked after the
-    // cursor section (axislabels.ts): cursor/snap and the
-    // off-pane fallbacks may never overlap each other or a
-    // library label. Horizontal-ray, entry, and TP/SL labels
-    // are library price lines (libLabels, synced at the same
-    // point): the design is the current-price label's own,
-    // and the library aligns them against the last price.
+    // cursor section (axislabels.ts): cursor/snap, the
+    // off-pane fallbacks, and the two-line current-price
+    // label may never overlap each other or a library label.
+    // Horizontal-ray, entry, and TP/SL labels are library
+    // price lines (libLabels, synced at the same point): the
+    // design is the current-price label's own, and the
+    // library aligns them among themselves; our stacked
+    // labels slot around their aligned boxes.
     const libLabels: {
       key: string;
       price: number;
@@ -2613,6 +2671,12 @@ export function App() {
       // Starting font size; paint shrinks to fit the axis.
       // Default bold 11, plain 12 (cursor/snap, fallbacks).
       fontSize?: number;
+      // Second line under the price (current-price label's
+      // candle-close countdown). dom labels position the DOM
+      // box instead of painting on the overlay canvas, so the
+      // countdown text updates on its own clock.
+      subtext?: string;
+      dom?: boolean;
     }[] = [];
     // Sticky cursor derives from its time+price anchor each draw,
     // so scroll/pinch/zoom/TF keep it on its candle (core drawMids).
@@ -2648,48 +2712,6 @@ export function App() {
     const pick = S.exitPick;
     const pp = S.pricePick;
     const limited = pick !== null || pp !== null;
-    // Painted exits, collected before trends/hand rays paint
-    // (Tony Dec 20 2026, solid amber exit): a computed trend
-    // candidate or hand ray coincident with one of these
-    // (manage.ts coincidentWithExit, 0.3% at both ends) is
-    // suppressed under it instead of muddying the solid line.
-    // Only exits that actually paint count: limited pick mode
-    // paints no setup overlay, live exits hide with Positions
-    // off, and a suppressed duplicate local live copy's exit
-    // never paints. Selection/pick stay exempt at the hand-ray
-    // call site so the ray remains reachable.
-    const imported = overlaySetupsForTicker(S.tptSetups, S.symbol);
-    const drawingById = new Map(S.drawings.map((x) => [x.id, x]));
-    const flatLine = (price: number): TptOverlayLine => ({
-      a: { time: 0, price },
-      b: { time: 1, price },
-    });
-    const drawingLine = (d: LocalDrawing): TptOverlayLine =>
-      d.type === "h" || !d.b
-        ? flatLine(d.a.price)
-        : {
-            a: { time: d.a.time, price: d.a.price },
-            b: { time: d.b.time, price: d.b.price },
-          };
-    const paintedExits: TptOverlayLine[] = [];
-    if (!limited) {
-      for (const row of imported) {
-        const ov = row.overlay;
-        if (ov.state === "live" && !t.positions) continue;
-        if (ov.exitLine) paintedExits.push(ov.exitLine);
-        else if (ov.exitPrice) paintedExits.push(flatLine(ov.exitPrice));
-      }
-      for (const su of S.setups) {
-        if (!drawingById.has(su.drawingId)) continue;
-        if (isDuplicateLocalLive(su, imported)) continue;
-        if (su.status === "live" && !t.positions) continue;
-        const exitD = su.exitDrawingId
-          ? drawingById.get(su.exitDrawingId)
-          : undefined;
-        if (exitD) paintedExits.push(drawingLine(exitD));
-        else if (su.exitPrice) paintedExits.push(flatLine(su.exitPrice));
-      }
-    }
     // FVG behind candles, clipped at price axis
     if (!limited) {
     fctx.save();
@@ -2720,6 +2742,53 @@ export function App() {
     fctx.restore();
     }
 
+    // Painted exit geometry, resolved before the computed
+    // trends and hand rays paint (Tony Dec 20 2026): the exit
+    // line is the same uptrend the computed candidate and the
+    // hand ray already draw, and stacking all three read
+    // muddy. A coincident computed candidate / hand ray under
+    // a painted exit line or price is suppressed below; the
+    // solid amber exit line alone carries the geometry.
+    // Pick/price-pick (limited) paints no exit overlay, so
+    // nothing suppresses there, and a selected ray still
+    // shows so it can be edited.
+    const imported = limited
+      ? []
+      : overlaySetupsForTicker(S.tptSetups, S.symbol);
+    const paintedExitLines: TptOverlayLine[] = [];
+    const paintedExitPrices: number[] = [];
+    const suppressedDrawingIds = new Set<number>();
+    if (!limited) {
+      for (const row of imported) {
+        const ov = row.overlay;
+        if (ov.state === "live" && !t.positions) continue;
+        if (ov.exitLine) paintedExitLines.push(ov.exitLine);
+        else if (ov.exitPrice) paintedExitPrices.push(ov.exitPrice);
+      }
+      const drawingByIdEarly = new Map(S.drawings.map((x) => [x.id, x]));
+      for (const su of S.setups) {
+        if (!drawingByIdEarly.has(su.drawingId)) continue;
+        if (isDuplicateLocalLive(su, imported)) continue;
+        if (su.status === "live" && !t.positions) continue;
+        const exitD = su.exitDrawingId
+          ? drawingByIdEarly.get(su.exitDrawingId)
+          : undefined;
+        if (exitD) {
+          suppressedDrawingIds.add(exitD.id);
+          if (exitD.type === "t" && exitD.b) {
+            paintedExitLines.push({
+              a: { time: exitD.a.time, price: exitD.a.price },
+              b: { time: exitD.b.time, price: exitD.b.price },
+            });
+          } else {
+            paintedExitPrices.push(exitD.a.price);
+          }
+        } else if (su.exitPrice) {
+          paintedExitPrices.push(su.exitPrice);
+        }
+      }
+    }
+
     // Computed trend candidates
     for (let li = 0; li < (limited ? 0 : ds.lines.length); li++) {
       const L = ds.lines[li];
@@ -2727,21 +2796,19 @@ export function App() {
       if (!L || !idx) continue;
       if (L.broken ? !t.brokenTrends : L.invalidated ? !t.invalidatedTrends : !t.activeTrends)
         continue;
-      // Coincident with a painted exit: the solid amber exit
-      // is the line; this candidate would only muddy it.
-      const epochOf = (time: string | number) =>
-        typeof time === "number" ? time : Date.parse(time) / 1000;
+      if (idx.x1 < 0 || idx.x2 < 0) continue;
+      // Same line as a painted exit: the exit line carries it.
       if (
-        coincidentWithExit(
-          {
-            a: { time: epochOf(L.x1), price: L.y1 },
-            b: { time: epochOf(L.x2), price: L.y2 },
-          },
-          paintedExits,
+        paintedExitLines.some((exitLine) =>
+          computedLineCoincidesWithExit(
+            { x1: idx.x1, y1: L.y1, x2: idx.x2, y2: L.y2 },
+            exitLine,
+            S.dataEpochs,
+            S.tf,
+          ),
         )
       )
         continue;
-      if (idx.x1 < 0 || idx.x2 < 0) continue;
       const x1 = chart.timeScale().logicalToCoordinate(idx.x1 as Logical);
       const x2 = chart.timeScale().logicalToCoordinate(idx.x2 as Logical);
       if (x1 === null || x2 === null) continue;
@@ -2787,22 +2854,36 @@ export function App() {
     for (const d of S.drawings) {
       const selected = d.id === S.selectedId;
       const suForLine = suByDrawing.get(d.id);
+      // Duplicate of a painted exit line/price (the local
+      // setup's own exit ray, or a hand ray on the imported
+      // exit's anchors): suppressed so the solid amber exit
+      // line reads clean, unless selected for editing. Pick
+      // mode is limited, so eligible rays never suppress.
+      if (!limited && !selected) {
+        const b = d.type === "t" ? d.b : undefined;
+        const underExit =
+          suppressedDrawingIds.has(d.id) ||
+          (b
+            ? paintedExitLines.some((exitLine) =>
+                rayCoincidesWithExit(
+                  {
+                    a: { time: d.a.time, price: d.a.price },
+                    b: { time: b.time, price: b.price },
+                  },
+                  exitLine,
+                ),
+              )
+            : paintedExitPrices.some((exitPrice) =>
+                priceCoincidesWithExit(d.a.price, exitPrice),
+              ));
+        if (underExit) continue;
+      }
       // Pick mode (core): eligible rays glow amber, setup ray
       // mutes (not pickable), candidate/hover brighter, other
       // rays dim while drawing a fresh exit ray.
       const isCand = pick?.candidateId === d.id;
       const isSetupLine = pick?.setupId === d.id;
       const eligible = pick?.kind === "existing" && !isSetupLine;
-      // Coincident with a painted exit (the exit drawing
-      // itself included): suppressed under the solid amber
-      // line, label and dots too. Selected or any pick mode
-      // paints it, so it stays reachable/editable.
-      if (
-        !selected &&
-        !pick &&
-        coincidentWithExit(drawingLine(d), paintedExits)
-      )
-        continue;
       ctx.shadowColor = isCand || eligible ? "rgba(255,183,77,0.8)" : "transparent";
       ctx.shadowBlur = isCand ? 10 : eligible ? (S.pickHoverId === d.id ? 10 : 6) : 0;
       ctx.strokeStyle = pp
@@ -2967,11 +3048,38 @@ export function App() {
         ctx.fillStyle = "#05070a";
         ctx.fillText(text, bx + 7, by + 13);
       };
-      // Imported TPT setups for this ticker (ADR-0029): the
+      const drawingById = new Map(S.drawings.map((x) => [x.id, x]));
+      // Exit line style (Tony Dec 20 2026): solid amber over
+      // a thin dark casing, no dashes. Dashes over the
+      // duplicate computed/hand line read muddy even lengthened;
+      // with the duplicate suppressed, one solid line is the
+      // distinct read: diagonal amber = exit, horizontal
+      // green/red = entry, dashed horizontal = TP/SL, thin
+      // gray = computed trend, white = hand ray.
+      const strokeExitLine = (
+        x1: number,
+        y1: number,
+        x2: number,
+        y2: number,
+      ) => {
+        for (const [col, wid] of [
+          ["rgba(5,7,10,0.6)", 5],
+          [C.setupExit, 2.5],
+        ] as [string, number][]) {
+          ctx.strokeStyle = col;
+          ctx.lineWidth = wid;
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.stroke();
+        }
+      };
+      // Imported TPT setups for this ticker (ADR-0029,
+      // resolved above for exit-duplicate suppression): the
       // setup file is truth, painted automatically from the
-      // mirror geometry. `imported`/`drawingById` computed
-      // above with paintedExits, before the local loop, so a
-      // hand-saved live copy of the same trade is suppressed.
+      // mirror geometry. A hand-saved live copy of the same
+      // trade is suppressed in the local loop below.
       for (const su of S.setups) {
         const d = drawingById.get(su.drawingId);
         if (!d) continue;
@@ -3138,19 +3246,7 @@ export function App() {
         if (exitD) {
           const ep = linePoints(exitD);
           if (ep) {
-            for (const [col, wid] of [
-              ["rgba(5,7,10,0.85)", 5],
-              [C.setupExit, 2.5],
-            ] as [string, number][]) {
-              ctx.strokeStyle = col;
-              ctx.lineWidth = wid;
-              ctx.setLineDash([]); // solid exit, no dashes
-              ctx.beginPath();
-              ctx.moveTo(ep[0], ep[1]);
-              ctx.lineTo(ep[2], ep[3]);
-              ctx.stroke();
-            }
-            ctx.setLineDash([]);
+            strokeExitLine(ep[0], ep[1], ep[2], ep[3]);
             // Condensed exit badge (Tony Dec 20 2026): C- =
             // close under the line (long exit), C+ = close
             // over it (short exit).
@@ -3164,19 +3260,7 @@ export function App() {
         } else if (su.exitPrice) {
           const y = candles.priceToCoordinate(su.exitPrice);
           if (y !== null) {
-            for (const [col, wid] of [
-              ["rgba(5,7,10,0.85)", 5],
-              [C.setupExit, 2.5],
-            ] as [string, number][]) {
-              ctx.strokeStyle = col;
-              ctx.lineWidth = wid;
-              ctx.setLineDash([]); // solid exit, no dashes
-              ctx.beginPath();
-              ctx.moveTo(startX, y);
-              ctx.lineTo(rx, y);
-              ctx.stroke();
-            }
-            ctx.setLineDash([]);
+            strokeExitLine(startX, y, rx, y);
             badge(
               `Exit ${su.direction === "long" ? "C-" : "C+"} ${Number(su.exitPrice.toPrecision(8))}`,
               rx,
@@ -3380,19 +3464,7 @@ export function App() {
         if (ov.exitLine) {
           const ep = overlayLinePoints(ov.exitLine);
           if (ep) {
-            for (const [col, wid] of [
-              ["rgba(5,7,10,0.85)", 5],
-              [C.setupExit, 2.5],
-            ] as [string, number][]) {
-              ctx.strokeStyle = col;
-              ctx.lineWidth = wid;
-              ctx.setLineDash([]); // solid exit, no dashes
-              ctx.beginPath();
-              ctx.moveTo(ep[0], ep[1]);
-              ctx.lineTo(ep[2], ep[3]);
-              ctx.stroke();
-            }
-            ctx.setLineDash([]);
+            strokeExitLine(ep[0], ep[1], ep[2], ep[3]);
             badge(
               `Exit ${ov.direction === "long" ? "C-" : "C+"}`,
               ep[2],
@@ -3403,19 +3475,7 @@ export function App() {
         } else if (ov.exitPrice) {
           const y = candles.priceToCoordinate(ov.exitPrice);
           if (y !== null) {
-            for (const [col, wid] of [
-              ["rgba(5,7,10,0.85)", 5],
-              [C.setupExit, 2.5],
-            ] as [string, number][]) {
-              ctx.strokeStyle = col;
-              ctx.lineWidth = wid;
-              ctx.setLineDash([]); // solid exit, no dashes
-              ctx.beginPath();
-              ctx.moveTo(startX, y);
-              ctx.lineTo(rx, y);
-              ctx.stroke();
-            }
-            ctx.setLineDash([]);
+            strokeExitLine(startX, y, rx, y);
             badge(
               `Exit ${ov.direction === "long" ? "C-" : "C+"} ${Number(ov.exitPrice.toPrecision(8))}`,
               rx,
@@ -3758,49 +3818,60 @@ export function App() {
     //
     // Overlap guard (Tony Dec 20 2026: "It's overlapping the
     // entry label"): planLibraryLabels replicates the
-    // library align pass over last price + price lines.
-    // Painted labels below stack around the aligned centers
-    // (where the boxes really paint), not true price y, and
-    // a label the library leaves overlapping another (the
+    // library align pass over the price lines. Painted
+    // labels below stack around the aligned centers (where
+    // the boxes really paint), not true price y, and a label
+    // the library leaves overlapping another (the
     // pane-center straddle it never checks) demotes to the
     // painted stack for this paint instead of covering the
-    // entry. Entry is protected over TP/SL/pick over ray;
-    // the last price never demotes. Only when the last price
-    // is on-pane does the library draw that label.
+    // entry. Entry is protected over TP/SL/pick over ray.
+    //
+    // Current-price label (Tony Dec 20 2026, TV screenshot):
+    // two lines inside the price axis, price over the
+    // candle-close countdown, in the bull/bear box. It joins
+    // the painted stack as a 34px DOM label (the library
+    // last-value label is off, single-line only), so it
+    // stacks in price order clear of entry/TP/SL/ray and
+    // clamps to the nearest pane edge when the price is
+    // panned off-scale, countdown always readable. DOM, not
+    // canvas, so the countdown text ticks on its own 500ms
+    // clock without repainting the overlay.
     const lastBarForLabels = data[data.length - 1];
     const lastYForLabels = lastBarForLabels
       ? candles.priceToCoordinate(lastBarForLabels.close)
       : null;
+    if (lastBarForLabels && lastYForLabels !== null) {
+      axisLabels.push({
+        price: lastBarForLabels.close,
+        y: lastYForLabels,
+        height: 34,
+        bg:
+          lastBarForLabels.close >= lastBarForLabels.open
+            ? C.candleBull
+            : C.candleBear,
+        fg: "#fff",
+        text: fmtPrice(lastBarForLabels.close, S.precision),
+        bold: false,
+        fontSize: 12,
+        subtext: candleCountdownText(S.tf, Date.now()),
+        dom: true,
+      });
+    } else if (lastPriceLabelRef.current) {
+      lastPriceLabelRef.current.style.display = "none";
+    }
     const labelPlan = planLibraryLabels(
-      [
-        ...(lastBarForLabels &&
-        lastYForLabels !== null &&
-        lastYForLabels >= 0 &&
-        lastYForLabels <= paneH
-          ? [
-              {
-                key: "last",
-                price: lastBarForLabels.close,
-                y: lastYForLabels,
-                height: 17,
-                demotable: false,
-                priority: 0,
-              },
-            ]
-          : []),
-        ...libLabels.map((l) => ({
-          key: l.key,
-          price: l.price,
-          y: l.y,
-          height: 17,
-          demotable: true,
-          priority: l.key.startsWith("entry:")
-            ? 1
-            : l.key.startsWith("ray:")
-              ? 3
-              : 2,
-        })),
-      ],
+      libLabels.map((l) => ({
+        key: l.key,
+        price: l.price,
+        y: l.y,
+        height: 17,
+        demotable: true,
+        priority: l.key.startsWith("entry:")
+          ? 1
+          : l.key.startsWith("ray:")
+            ? 3
+            : 2,
+      })),
       paneH,
     );
     const demotedKeys = new Set(labelPlan.demoted.map((l) => l.key));
@@ -3859,11 +3930,12 @@ export function App() {
 
     // Painted axis labels stack (Tony Dec 20 2026, TV): no
     // axis price overlaps another, order is price order, and
-    // the library labels (last price + kept price lines
-    // above) are immovable, so ours stack around their
-    // aligned boxes (labelPlan centers, where alignLabels
-    // actually paints them; library label box is 12px axis
-    // font + 2.5px padding top/bottom). Unclip for the axis,
+    // the kept library price-line labels above are immovable,
+    // so ours (cursor/snap, fallbacks, and the two-line
+    // current-price DOM box) stack around their aligned
+    // boxes (labelPlan centers, where alignLabels actually
+    // paints them; library label box is 12px axis font +
+    // 2.5px padding top/bottom). Unclip for the axis,
     // re-clip after (pane clip above).
     if (axisLabels.length) {
       const centers = stackAxisLabels(
@@ -3896,11 +3968,41 @@ export function App() {
         // the label's starting size (12 for cursor/snap and
         // the off-pane fallbacks); a long price (many
         // decimals) shrinks instead of spilling off the axis.
-        while (fs > 8 && ctx.measureText(l.text).width + 17 > axisW) {
+        // The two-line current-price box fits its longer line
+        // (price or countdown).
+        const widest = () =>
+          Math.max(
+            ctx.measureText(l.text).width,
+            l.subtext ? ctx.measureText(l.subtext).width : 0,
+          );
+        while (fs > 8 && widest() + 17 > axisW) {
           fs -= 1;
           ctx.font = font();
         }
         const axisX = w - axisW;
+        if (l.dom) {
+          // Current-price box (TV screenshot): fills the axis
+          // width edge to edge like TV, price over countdown,
+          // tick at the price line. Position/color/price set
+          // here; countdown text also set here and then kept
+          // current by its own clock between paints.
+          const el = lastPriceLabelRef.current;
+          if (el) {
+            el.style.display = "block";
+            el.style.left = `${axisX + 1}px`;
+            el.style.top = `${cy - l.height / 2}px`;
+            el.style.width = `${Math.max(0, axisW - 1)}px`;
+            el.style.height = `${l.height}px`;
+            el.style.backgroundColor = l.bg;
+            el.style.color = l.fg;
+            el.style.fontSize = `${fs}px`;
+          }
+          if (lastPriceTextRef.current)
+            lastPriceTextRef.current.textContent = l.text;
+          if (countdownTextRef.current && l.subtext)
+            countdownTextRef.current.textContent = l.subtext;
+          return;
+        }
         const boxW = Math.ceil(ctx.measureText(l.text).width) + 16;
         const top = cy - l.height / 2;
         ctx.fillStyle = l.bg;
@@ -4109,6 +4211,14 @@ export function App() {
       },
       rightPriceScale: {
         mode: PriceScaleMode.Logarithmic,
+        // Wider axis for the two-line current-price label
+        // (Tony Dec 20 2026: countdown inside the price axis
+        // "even if it takes more chart real estate"): 84px
+        // fits the weekly "3d 04:12:33" countdown at the 12px
+        // axis font plus label padding, on every timeframe so
+        // the pane never jumps width switching TF. Long
+        // prices still widen it past the minimum.
+        minimumWidth: 84,
         // Tighter default vertical margins (Tony Dec 19 2026):
         // library default top 20% / bottom 10% wastes pane
         // height; 5%/5% makes candles taller, wicks still clear
@@ -4145,6 +4255,12 @@ export function App() {
       wickUpColor: hex(theme, "candle_bull"),
       wickDownColor: hex(theme, "candle_bear"),
       borderVisible: false,
+      // Library last-value label off (Tony Dec 20 2026): it is
+      // single-line only, and the current price now paints as
+      // our two-line price-over-countdown box in the axis
+      // stack (paint()). The dotted last-price line across
+      // the pane stays (priceLineVisible default).
+      lastValueVisible: false,
       // Core catalog precision (render() priceFormat): axis and
       // library price-line labels keep tiny-price decimals.
       priceFormat: {
@@ -6792,6 +6908,46 @@ export function App() {
         minute: "2-digit",
       })
     : null;
+  // Non-blocking chart banner (Tony Dec 20 2026 screenshot):
+  // a refused load or stale-cache serve keeps the painted
+  // chart up and interactive under a small banner naming
+  // what is shown and that retrying is automatic (backoff
+  // in the query above); only a first load with nothing
+  // painted gets the centered panel. Placeholder data is
+  // the previous symbol/TF while a switch loads or fails,
+  // so the banner says so instead of dressing the old chart
+  // as the new ticker.
+  const shownPayload = chartQuery.data;
+  const chartError = chartQuery.isError
+    ? chartQuery.error instanceof Error
+      ? chartQuery.error.message
+      : `Couldn't load ${symbol} ${tf}.`
+    : null;
+  const shownTime = shownPayload
+    ? new Date(shownPayload.asOf).toLocaleTimeString([], {
+        hour: "numeric",
+        minute: "2-digit",
+      })
+    : null;
+  const chartBanner: { text: string; retry: boolean } | null =
+    chartError && shownPayload
+      ? {
+          text:
+            shownPayload.symbol === symbol && shownPayload.tf === tf
+              ? `${chartError} Showing ${symbol} ${tf} from ${shownTime}. Retrying automatically.`
+              : `Couldn't load ${symbol} ${tf}. ${chartError} Showing ${shownPayload.symbol} ${shownPayload.tf}. Retrying automatically.`,
+          retry: true,
+        }
+      : payload?.stale
+        ? {
+            text: `${payload.error ?? "Bitunix unreachable."} Showing cached ${symbol} ${tf} from ${shownTime}. Retrying automatically.`,
+            retry: true,
+          }
+        : chartQuery.isFetching &&
+            shownPayload &&
+            (shownPayload.symbol !== symbol || shownPayload.tf !== tf)
+          ? { text: `Loading ${symbol} ${tf}…`, retry: false }
+          : null;
 
   const toggleDefs: [keyof Toggles, string][] = [
     ["midpoints", "Midpoints"],
@@ -7245,23 +7401,6 @@ export function App() {
               className="pointer-events-none absolute inset-0 z-[5] h-full w-full"
               aria-hidden="true"
             />
-            {/* Candle-close countdown (core #candleCountdown):
-                chip above the time axis at the pane right
-                edge, clear of the price axis; hidden while
-                picking an exit. */}
-            {!exitPick && (
-              <div
-                role="timer"
-                aria-label={`Time until the ${tf} candle closes`}
-                className="pointer-events-none absolute z-[7] rounded-full border border-[#2a2e39] bg-[#131722]/90 px-2 py-0.5 font-mono text-[11px] leading-[1.4] text-[#b2b5be] [font-variant-numeric:tabular-nums]"
-                style={{ right: 73, bottom: 36 }}
-              >
-                <span className="text-[#787b86]">close </span>
-                <span ref={countdownRef}>
-                  {candleCountdownText(tf, Date.now())}
-                </span>
-              </div>
-            )}
             {isMobile && !picking && hint && (
               <p
                 role="status"
@@ -7272,17 +7411,19 @@ export function App() {
                 {hint}
               </p>
             )}
-            {!payload && chartQuery.isFetching && (
+            {/* First load only: nothing painted yet. A switch or
+                refresh over a painted chart uses the banner
+                below, never a full-screen dim (Dec 20 2026). */}
+            {!shownPayload && chartQuery.isFetching && (
               <div className="absolute inset-0 z-[6] flex items-center justify-center bg-[#05070a]/70 text-sm opacity-90">
                 Loading {symbol} {tf}…
               </div>
             )}
-            {chartQuery.isError && !payload && (
+            {chartQuery.isError && !shownPayload && (
               <div className="absolute inset-0 z-[6] flex flex-col items-center justify-center gap-3 bg-[#05070a]/85 px-6 text-center">
-                <p className="text-sm">
-                  {chartQuery.error instanceof Error
-                    ? chartQuery.error.message
-                    : `Couldn't load ${symbol} ${tf}.`}
+                <p className="text-sm">{chartError}</p>
+                <p className="text-[12px] text-[#787b86]">
+                  Retrying automatically.
                 </p>
                 <button
                   type="button"
@@ -7293,6 +7434,53 @@ export function App() {
                 </button>
               </div>
             )}
+            {chartBanner && !picking && (
+              <div className="pointer-events-none absolute inset-x-2 bottom-[76px] z-[8] flex justify-center">
+                <div
+                  role="status"
+                  className="pointer-events-auto flex max-w-full items-center gap-2 rounded-full border border-[#ffb74d]/40 bg-[#131722]/95 py-1 pl-3 pr-1 text-[12px] leading-tight text-[#ffb74d] shadow-lg"
+                >
+                  <span className="min-w-0">{chartBanner.text}</span>
+                  {chartBanner.retry && (
+                    <button
+                      type="button"
+                      onClick={refreshChart}
+                      disabled={chartQuery.isFetching}
+                      className="min-h-8 shrink-0 rounded-full bg-[#2a2e39] px-2.5 text-[12px] font-semibold text-white disabled:opacity-50"
+                    >
+                      {chartQuery.isFetching ? "Retrying…" : "Retry"}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+            {/* Current-price label inside the price axis (Tony
+                Dec 20 2026, TV screenshot): price over the
+                candle-close countdown in the bull/bear box.
+                paint() positions/colors it in the axis label
+                stack; hidden until the first paint with data.
+                Always up while data shows, picking included:
+                it is the current price, not a chip. */}
+            <div
+              ref={lastPriceLabelRef}
+              role="timer"
+              aria-label={`Current price and time until the ${tf} candle closes`}
+              className="pointer-events-none absolute z-[6] overflow-hidden rounded-r-[2px] pl-[11px] tabular-nums"
+              style={{
+                display: "none",
+                fontFamily:
+                  "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif",
+                fontSize: 12,
+                lineHeight: "17px",
+              }}
+            >
+              <span
+                aria-hidden="true"
+                className="absolute left-0 top-[8px] h-px w-[5px] bg-current"
+              />
+              <span ref={lastPriceTextRef} className="block" />
+              <span ref={countdownTextRef} className="block" />
+            </div>
           </div>
         </div>
         {!DEBUG_LOG_ACTIVE ? null : debugOn ? (

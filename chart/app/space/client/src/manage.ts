@@ -244,41 +244,66 @@ export function linePriceAtEpoch(
   return a.price * factor * Math.exp(slope * (epoch - a.time));
 }
 
-// Duplicate-under-exit suppression (Tony Dec 20 2026, solid
-// amber exit): a computed trend candidate or hand ray that is
-// the same line as a painted exit (imported TPT or chart-local)
-// does not paint under it, so the exit reads as one solid line
-// instead of a muddy double. Coincident means price agreement
-// within 0.3% at both ends: both lines priced at the
-// candidate's two anchor epochs (the exit's anchors when the
-// candidate is a horizontal ray, one price check when both
-// are). Anything edited away from the exit paints beside it,
-// visibly, like isDuplicateLocalLive. Selection and exit-pick
-// are exempt at the call site: the ray stays reachable.
-export const EXIT_COINCIDENT_TOLERANCE = 0.003;
+// Exit-line duplicate suppression (Tony Dec 20 2026: "Still
+// not loving it" after the longer-dash exit ray): the exit
+// line IS the uptrend, so the computed trend candidate and
+// any hand ray drawn on the same anchors paint the same
+// geometry under it and the dashes read muddy over the
+// duplicate. When an exit line paints, a coincident computed
+// candidate / hand ray is suppressed and the exit line alone
+// carries the geometry (solid amber, App.tsx). Coincidence is
+// price agreement at both ends of the other line, log scale:
+// within 0.3% at each end is the same line redrawn (anchor
+// rounding, bar-index vs epoch mapping), anything wider is a
+// genuinely different line and stays.
+export const EXIT_LINE_COINCIDE_TOL = 0.003;
 
-export function coincidentWithExit(
-  candidate: TptOverlayLine,
-  exits: readonly TptOverlayLine[],
-  tolerance: number = EXIT_COINCIDENT_TOLERANCE,
+function pricesCoincide(a: number, b: number): boolean {
+  return (
+    a > 0 &&
+    b > 0 &&
+    Math.abs(Math.log(a / b)) <= EXIT_LINE_COINCIDE_TOL
+  );
+}
+
+// Computed trend candidate (dataset indexes + anchor prices)
+// vs a painted exit line (epoch anchors): price the exit
+// line at the candidate's two anchor epochs.
+export function computedLineCoincidesWithExit(
+  candidate: { x1: number; y1: number; x2: number; y2: number },
+  exitLine: TptOverlayLine,
+  epochs: readonly number[],
+  tf: string | null,
 ): boolean {
-  return exits.some((exit) => {
-    const times =
-      candidate.a.time !== candidate.b.time
-        ? [candidate.a.time, candidate.b.time]
-        : [exit.a.time, exit.b.time];
-    return times.every((time) => {
-      const cand = linePriceAtEpoch(candidate, time);
-      const ex = linePriceAtEpoch(exit, time);
-      return (
-        Number.isFinite(cand) &&
-        Number.isFinite(ex) &&
-        cand > 0 &&
-        ex > 0 &&
-        Math.abs(cand / ex - 1) <= tolerance + 1e-9 // float edge at exactly 0.3%
-      );
-    });
-  });
+  if (candidate.x1 === candidate.x2) return false;
+  const e1 = logicalEpoch(epochs, candidate.x1, tf);
+  const e2 = logicalEpoch(epochs, candidate.x2, tf);
+  if (e1 === null || e2 === null) return false;
+  return (
+    pricesCoincide(linePriceAtEpoch(exitLine, e1), candidate.y1) &&
+    pricesCoincide(linePriceAtEpoch(exitLine, e2), candidate.y2)
+  );
+}
+
+// Hand trend ray (epoch anchors) vs a painted exit line:
+// price both at the ray's two anchor epochs.
+export function rayCoincidesWithExit(
+  ray: TptOverlayLine,
+  exitLine: TptOverlayLine,
+): boolean {
+  if (ray.a.time === ray.b.time) return false;
+  return (
+    pricesCoincide(linePriceAtEpoch(exitLine, ray.a.time), ray.a.price) &&
+    pricesCoincide(linePriceAtEpoch(exitLine, ray.b.time), ray.b.price)
+  );
+}
+
+// Horizontal hand ray vs a painted exit price.
+export function priceCoincidesWithExit(
+  price: number,
+  exitPrice: number,
+): boolean {
+  return pricesCoincide(price, exitPrice);
 }
 
 // TP distance from the entry reference, signed, one decimal

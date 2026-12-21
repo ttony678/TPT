@@ -6,7 +6,7 @@ import { describe, expect, test } from "bun:test";
 import {
   applyTick,
   candleCountdownText,
-  COUNTDOWN_TICK_MS,
+  chartRetryDelayMs,
   LIVE_TICK_MAX_BACKOFF_MS,
   LIVE_TICK_MS,
   msUntilNextPeriod,
@@ -125,25 +125,34 @@ describe("tickDelayMs", () => {
   });
 });
 
-describe("candleCountdownText", () => {
-  test("own 500ms clock, ceil never reads zero mid-bar", () => {
-    expect(COUNTDOWN_TICK_MS).toBe(500);
-    // 27m left in the 30m bar at NOW (08:03 UTC).
-    expect(candleCountdownText("30m", NOW * 1000)).toBe("00:27:00");
-    // Half a second before the close still reads 00:00:01.
-    expect(candleCountdownText("30m", (NOW + 27 * 60) * 1000 - 500)).toBe(
-      "00:00:01",
-    );
-    // Exactly on the boundary the next bar starts full.
-    expect(candleCountdownText("30m", (NOW + 27 * 60) * 1000)).toBe(
-      "00:30:00",
-    );
+describe("chartRetryDelayMs", () => {
+  test("refused dataset fetch backs off 15s to a 120s cap", () => {
+    expect(chartRetryDelayMs(1)).toBe(15_000);
+    expect(chartRetryDelayMs(2)).toBe(30_000);
+    expect(chartRetryDelayMs(3)).toBe(60_000);
+    expect(chartRetryDelayMs(4)).toBe(120_000);
+    expect(chartRetryDelayMs(9)).toBe(120_000);
+    expect(chartRetryDelayMs(0)).toBe(15_000);
+    expect(chartRetryDelayMs(Number.NaN)).toBe(15_000);
   });
-  test("daily counts to UTC midnight, weekly carries a day count", () => {
-    expect(candleCountdownText("1d", NOW * 1000)).toBe("15:57:00");
-    // Epoch-aligned week opened Thu Dec 17, closes Thu Dec 24.
-    expect(candleCountdownText("1w", NOW * 1000)).toBe("3d 15:57:00");
-    expect(candleCountdownText("4h", NOW * 1000)).toBe("03:57:00");
+});
+
+describe("candleCountdownText", () => {
+  test("HH:MM:SS under a day, day count for the weekly bar", () => {
+    // NOW is 08:03 UTC: 1h closes 09:00, 1d at midnight,
+    // 1w (epoch Thursday) Sun Dec 20 + 4d = Thu Dec 24 00:00.
     expect(candleCountdownText("1h", NOW * 1000)).toBe("00:57:00");
+    expect(candleCountdownText("1d", NOW * 1000)).toBe("15:57:00");
+    expect(candleCountdownText("1w", NOW * 1000)).toBe("3d 15:57:00");
+    expect(candleCountdownText("30m", NOW * 1000)).toBe("00:27:00");
+  });
+  test("never reads zero while the bar is still forming", () => {
+    const closeMs = Date.UTC(2026, 11, 20, 9);
+    expect(candleCountdownText("1h", closeMs - 1)).toBe("00:00:01");
+    expect(candleCountdownText("1h", closeMs - 999)).toBe("00:00:01");
+  });
+  test("counts to the same close the rollover uses", () => {
+    expect(msUntilNextPeriod("1h", NOW * 1000)).toBe(57 * 60_000);
+    expect(candleCountdownText("4h", NOW * 1000)).toBe("03:57:00");
   });
 });

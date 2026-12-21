@@ -1,14 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import {
+  computedLineCoincidesWithExit,
   epochLogical,
   fmtSetupDate,
   fmtTpPct,
   groupSetups,
-  coincidentWithExit,
   isDuplicateLocalLive,
   linePriceAtEpoch,
   logicalEpoch,
   overlaySetupsForTicker,
+  priceCoincidesWithExit,
+  rayCoincidesWithExit,
   setupsForTicker,
   setupMatchesTicker,
   statusLabel,
@@ -321,59 +323,74 @@ describe("setup overlay import (ADR-0029)", () => {
   });
 });
 
-describe("coincidentWithExit", () => {
-  const day = 24 * 60 * 60;
-  const exit = {
-    a: { time: 0, price: 100 },
-    b: { time: 10 * day, price: 110 },
+describe("exit-line duplicate suppression", () => {
+  // Tony's LTC exit uptrend: Dec 5 low 31.16 -> Dec 18 low 40.12.
+  const exitLine = {
+    a: { time: Date.parse("2026-12-05T00:00:00Z") / 1000, price: 31.16 },
+    b: { time: Date.parse("2026-12-18T00:00:00Z") / 1000, price: 40.12 },
   };
-  test("same line from different anchors is coincident", () => {
-    // Candidate anchors sit on the exit line (log slope),
-    // neither anchor shared with the exit's own.
-    const onLine = (t: number) => 100 * Math.exp(Math.log(1.1) * (t / (10 * day)));
+  const day = 24 * 60 * 60;
+  // Daily epochs Dec 1..20; Dec 5 is index 4, Dec 18 index 17.
+  const epochs = Array.from(
+    { length: 20 },
+    (_, i) => Date.parse("2026-12-01T00:00:00Z") / 1000 + i * day,
+  );
+
+  test("computed candidate on the exit anchors coincides", () => {
     expect(
-      coincidentWithExit(
-        {
-          a: { time: 2 * day, price: onLine(2 * day) },
-          b: { time: 5 * day, price: onLine(5 * day) },
-        },
-        [exit],
+      computedLineCoincidesWithExit(
+        { x1: 4, y1: 31.16, x2: 17, y2: 40.12 },
+        exitLine,
+        epochs,
+        "1d",
+      ),
+    ).toBe(true);
+    // Anchor rounding within 0.3% still counts as the same line.
+    expect(
+      computedLineCoincidesWithExit(
+        { x1: 4, y1: 31.2, x2: 17, y2: 40.05 },
+        exitLine,
+        epochs,
+        "1d",
       ),
     ).toBe(true);
   });
-  test("0.3% agreement at both ends, one end off is not", () => {
-    const near = {
-      a: { time: 0, price: 100.3 },
-      b: { time: 10 * day, price: 110 * 0.997 },
-    };
-    expect(coincidentWithExit(near, [exit])).toBe(true);
-    const oneEndOff = { ...near, b: { time: 10 * day, price: 110 * 1.01 } };
-    expect(coincidentWithExit(oneEndOff, [exit])).toBe(false);
-    const parallel = {
-      a: { time: 0, price: 101 },
-      b: { time: 10 * day, price: 111.1 },
-    };
-    expect(coincidentWithExit(parallel, [exit])).toBe(false);
-  });
-  test("horizontal candidate vs sloped exit, and h vs h", () => {
-    const flat = { a: { time: 0, price: 105 }, b: { time: 0, price: 105 } };
-    expect(coincidentWithExit(flat, [exit])).toBe(false);
-    const flatExit = { a: { time: 0, price: 105 }, b: { time: day, price: 105 } };
-    expect(coincidentWithExit(flat, [flatExit])).toBe(true);
+
+  test("a genuinely different computed line stays", () => {
     expect(
-      coincidentWithExit(
-        { a: { time: 0, price: 105.4 }, b: { time: 0, price: 105.4 } },
-        [flatExit],
+      computedLineCoincidesWithExit(
+        { x1: 4, y1: 31.16, x2: 17, y2: 38.5 },
+        exitLine,
+        epochs,
+        "1d",
+      ),
+    ).toBe(false);
+    expect(
+      computedLineCoincidesWithExit(
+        { x1: 4, y1: 35, x2: 17, y2: 40.12 },
+        exitLine,
+        epochs,
+        "1d",
       ),
     ).toBe(false);
   });
-  test("no painted exit, no suppression; bad prices never match", () => {
-    expect(coincidentWithExit(exit, [])).toBe(false);
+
+  test("hand ray on the exit anchors coincides, offset ray stays", () => {
+    expect(rayCoincidesWithExit(exitLine, exitLine)).toBe(true);
     expect(
-      coincidentWithExit(
-        { a: { time: 0, price: 0 }, b: { time: day, price: 0 } },
-        [exit],
+      rayCoincidesWithExit(
+        {
+          a: { time: exitLine.a.time, price: 30 },
+          b: { time: exitLine.b.time, price: 40.12 },
+        },
+        exitLine,
       ),
     ).toBe(false);
+  });
+
+  test("horizontal ray at the exit price coincides", () => {
+    expect(priceCoincidesWithExit(42.66, 42.66)).toBe(true);
+    expect(priceCoincidesWithExit(42.7, 42.66)).toBe(true);
+    expect(priceCoincidesWithExit(43.9, 42.66)).toBe(false);
   });
 });

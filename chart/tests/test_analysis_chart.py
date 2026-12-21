@@ -490,9 +490,11 @@ def test_tpt_setup_overlay_import():
     # visible, then longer dashes still muddy over the duplicate
     # computed/hand line): theme setup_exit bright amber, solid
     # 2.5px over a dark casing, no exit dashes, badge matches;
-    # live setup line 0.65 alpha. Candle-close countdown chip
-    # (TradingView style, core first): period math + chip in
-    # render, Space port mirrors it.
+    # live setup line 0.65 alpha. Countdown into the price
+    # axis (TradingView style, Space-first, core port): the
+    # chip is gone; current price over countdown paints as a
+    # 34px DOM box in the axis stack, library last-value
+    # label off, axis minimumWidth 84 on every TF.
     import json as _json
     theme=_json.load(open(os.path.join(CORE,'theme.json')))
     assert theme['setup_exit']['hex']=='#ffc400'
@@ -501,9 +503,17 @@ def test_tpt_setup_overlay_import():
     assert "['rgba(5,7,10,0.85)',5]" in src  # casing underlay
     assert 'rgba(255,183,77,0.9)' not in src  # old thin exit stroke gone
     assert 'setLineDash([10,4])' not in src  # exit dashes gone, solid
+    assert 'id="lastPriceLabel"' in src
+    assert 'id="lastPriceText"' in src
     assert 'id="candleCountdown"' in src
     assert 'function candleCountdownText()' in src
     assert 'setInterval(paintCandleCountdown,500)' in src
+    assert 'minimumWidth:84' in src
+    assert 'lastValueVisible:false' in src
+    assert 'height:34' in src and 'dom:true' in src
+    assert 'subtext:candleCountdownText()' in src
+    assert "key:'last'" not in src  # no library last-price obstacle
+    assert 'close </span>' not in src  # chip wording gone
     assert "live?'rgba(209,212,220,0.65)'" in src
     assert 'ctx.lineWidth=live?2:6' in src
     ov={'setups':[{'id':'ltc-1','overlay':{

@@ -498,12 +498,15 @@ body.m.pickExit #chart{{top:0;bottom:0}}
 body.m #aimBar{{bottom:calc(68px + env(safe-area-inset-bottom))}}
 #aimBar button{{margin:0;width:44px;height:44px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;padding:0}}
 #toolUndo:disabled,#toolRedo:disabled{{opacity:.35}}
-/* Candle-close countdown (Tony Dec 20 2026, TradingView
-   style): chip above the time axis at the pane right edge,
-   clear of the price axis; hidden while picking an exit. */
-#candleCountdown{{position:absolute;right:73px;bottom:36px;z-index:7;pointer-events:none;background:rgba(19,23,34,.9);border:1px solid #2a2e39;border-radius:999px;padding:2px 8px;font-family:ui-monospace,monospace;font-size:11px;line-height:1.4;color:#b2b5be;font-variant-numeric:tabular-nums}}
-#candleCountdown span{{color:#787b86}}
-body.pickExit #candleCountdown{{display:none}}</style></head>
+/* Countdown into the price axis (Tony Dec 20 2026, TV
+   screenshot, superseding the chip above the time axis):
+   current price over candle-close countdown in the bull/bear
+   box inside the axis. DOM, not canvas, so the countdown
+   ticks on its own 500ms clock without repainting;
+   paintAxisLabels positions/colors it in the axis stack. */
+#lastPriceLabel{{display:none;position:absolute;z-index:6;pointer-events:none;overflow:hidden;box-sizing:border-box;border-radius:0 2px 2px 0;padding-left:11px;font-family:-apple-system,BlinkMacSystemFont,'Trebuchet MS',Roboto,Ubuntu,sans-serif;font-size:12px;line-height:17px;font-variant-numeric:tabular-nums}}
+#lastPriceLabel span{{display:block}}
+#lastPriceLabel .tick{{position:absolute;left:0;top:8px;width:5px;height:1px;background:currentColor}}</style></head>
 <body><div id="bar"><input id="tickerSearch" value="{symbol}" readonly
 style="background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:6px;padding:6px 10px;font-weight:700;width:110px;cursor:pointer">{tf_buttons} <span style="opacity:.6">Bitunix spot, log</span>
 <div id="ohlc" style="font-size:13px;margin-top:2px"></div>
@@ -583,7 +586,7 @@ style="background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:6px;
 <button id="suCancel" style="flex:1;margin:0;padding:8px 12px">Cancel</button>
 <button id="suCopy" style="flex:1;margin:0;padding:8px 12px">Copy</button></div>
 <div id="suDone" style="opacity:.75;font-size:13px;margin-top:8px"></div></div>
-</div></div><div id="exitPickBar" role="dialog" aria-label="Pick exit ray"><span id="exitPickLabel" style="font-size:14px">Tap exit ray</span><button id="exitPickCancel" title="Cancel" aria-label="Cancel exit pick"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button><button id="exitPickConfirm" title="Confirm exit ray" aria-label="Confirm exit ray" style="display:none"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5" fill="none" stroke="#05070a" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div><div id="chart"><div id="candleCountdown" role="timer" aria-label="Time until the candle closes"></div></div>
+</div></div><div id="exitPickBar" role="dialog" aria-label="Pick exit ray"><span id="exitPickLabel" style="font-size:14px">Tap exit ray</span><button id="exitPickCancel" title="Cancel" aria-label="Cancel exit pick"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button><button id="exitPickConfirm" title="Confirm exit ray" aria-label="Confirm exit ray" style="display:none"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5" fill="none" stroke="#05070a" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div><div id="chart"><div id="lastPriceLabel" role="timer" aria-label="Current price and time until the candle closes"><span class="tick" aria-hidden="true"></span><span id="lastPriceText"></span><span id="candleCountdown"></span></div></div>
 <div id="aimBar" role="dialog" aria-label="Draw ray"><span id="aimLabel"></span><button id="aimCancel" title="Cancel" aria-label="Cancel drawing"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button></div>
 <script>
 const FAVORITES={json.dumps(FAVORITES)};
@@ -668,7 +671,8 @@ const DATASETS={json.dumps(payload)};
 const TPT_OVERLAY={json.dumps(tpt_overlay or {'setups':[],'stale':False,'label':''})};
 let curTf='{tf}';
 // Candle-close countdown (Tony Dec 20 2026, TradingView
-// style, core first; Space port in live.ts/App.tsx): time
+// style; Space-first into the price axis, core port here):
+// time
 // left in the forming bar from the same epoch-aligned period
 // math as with_live(), HH:MM:SS with a day count on 1w,
 // ceil so it never reads zero while the bar still forms.
@@ -679,8 +683,9 @@ if(left<0)left=0;const d=Math.floor(left/86400),h=Math.floor(left%86400/3600),
 m=Math.floor(left%3600/60),ss=left%60,pad=n=>String(n).padStart(2,'0');
 return (d>0?d+'d ':'')+pad(h)+':'+pad(m)+':'+pad(ss);}}
 function paintCandleCountdown(){{const el=document.getElementById('candleCountdown');
-if(!el)return;el.setAttribute('aria-label','Time until the '+curTf+' candle closes');
-el.innerHTML='<span>close </span>'+candleCountdownText();}}
+if(!el)return;const box=document.getElementById('lastPriceLabel');
+if(box)box.setAttribute('aria-label','Current price and time until the '+curTf+' candle closes');
+el.textContent=candleCountdownText();}}
 paintCandleCountdown();setInterval(paintCandleCountdown,500);
 let data=DATASETS[curTf].data,fvgBoxes=DATASETS[curTf].fvg,openLevels=DATASETS[curTf].opens,
 trendLines=DATASETS[curTf].lines,LINE_COLOR=DATASETS[curTf].color;
@@ -706,9 +711,9 @@ return lo;}}
 const chart=LightweightCharts.createChart(document.getElementById('chart'),
 {{layout:{{background:{{color:'transparent'}},textColor:'{THEME['text']['hex']}'}},
 grid:{{vertLines:{{color:'{THEME['grid']['hex']}'}},horzLines:{{visible:false}}}},
-rightPriceScale:{{mode:LightweightCharts.PriceScaleMode.Logarithmic,scaleMargins:{{top:0.05,bottom:0.05}}}},crosshair:{{horzLine:{{visible:false,labelVisible:false}},vertLine:{{visible:false,labelVisible:false}}}},handleScroll:{{mouseWheel:false,pressedMouseMove:true,horzTouchDrag:true,vertTouchDrag:true}},handleScale:{{mouseWheel:false,pinch:true,axisPressedMouseMove:true,axisDoubleClickReset:true}}}});
+rightPriceScale:{{mode:LightweightCharts.PriceScaleMode.Logarithmic,minimumWidth:84,scaleMargins:{{top:0.05,bottom:0.05}}}},crosshair:{{horzLine:{{visible:false,labelVisible:false}},vertLine:{{visible:false,labelVisible:false}}}},handleScroll:{{mouseWheel:false,pressedMouseMove:true,horzTouchDrag:true,vertTouchDrag:true}},handleScale:{{mouseWheel:false,pinch:true,axisPressedMouseMove:true,axisDoubleClickReset:true}}}});
 const candles=chart.addCandlestickSeries({{upColor:'{THEME['candle_bull']['hex']}',downColor:'{THEME['candle_bear']['hex']}',
-wickUpColor:'{THEME['candle_bull']['hex']}',wickDownColor:'{THEME['candle_bear']['hex']}',borderVisible:false,
+wickUpColor:'{THEME['candle_bull']['hex']}',wickDownColor:'{THEME['candle_bear']['hex']}',borderVisible:false,lastValueVisible:false,
 priceFormat:{{type:'price',precision:PRECISION,minMove:Math.pow(10,-PRECISION)}}}});
 candles.setData(data);
 const fvgCanvas=document.createElement('canvas');
@@ -800,13 +805,15 @@ ctx.fill();ctx.fillStyle='#05070a';ctx.fillText(text,bx+7,by+13);}}
 // (white/black), live-entry (blue/white), and TP/SL (green /
 // bearish-red, black text) labels are series price lines with
 // the line hidden, so the design is the current-price label's
-// own and the library aligns them against the last price.
-// Painted labels (cursor/snap, aim cursor, off-pane fallbacks)
-// stack around the library labels' aligned boxes;
-// planLibraryLabels replicates the library align pass and
-// demotes a label it leaves overlapping (pane-center
-// straddle) to the painted stack. Entry protected over TP/SL
-// over ray; last price never demotes.
+// own and the library aligns them among themselves. Painted
+// labels (cursor/snap, aim cursor, off-pane fallbacks, plus
+// the two-line current-price box: price over countdown,
+// 34px, bull/bear, library last-value label off because it
+// is single-line only) stack around the library labels'
+// aligned boxes; planLibraryLabels replicates the library
+// align pass and demotes a label it leaves overlapping
+// (pane-center straddle) to the painted stack. Entry
+// protected over TP/SL over ray.
 const AXIS_GAP=1;
 function axisClusterTop(items,boundTop,boundBottom){{
 let totalH=0,sum=0,off=0;
@@ -921,11 +928,12 @@ kept=kept.filter(l=>l.key!==victim.key);}}}}
 function paintAxisLabels(ctx,paneH,axisW,clipPane){{
 const lastBar=data[data.length-1];
 const lastY=lastBar?candles.priceToCoordinate(lastBar.close):null;
-const plan=planLibraryLabels([
-...(lastBar&&lastY!==null&&lastY>=0&&lastY<=paneH?
-[{{key:'last',price:lastBar.close,y:lastY,height:17,demotable:false,priority:0}}]:[]),
-...libLabels.map(l=>({{key:l.key,price:l.price,y:l.y,height:17,demotable:true,
-priority:l.key.indexOf('entry:')===0?1:(l.key.indexOf('ray:')===0?3:2)}}))],paneH);
+if(lastBar&&lastY!==null)axisLabels.push({{price:lastBar.close,y:lastY,height:34,
+bg:lastBar.close>=lastBar.open?'{THEME['candle_bull']['hex']}':'{THEME['candle_bear']['hex']}',
+fg:'#ffffff',text:fmtPrice(lastBar.close),subtext:candleCountdownText(),dom:true}});
+else{{const box=document.getElementById('lastPriceLabel');if(box)box.style.display='none';}}
+const plan=planLibraryLabels(libLabels.map(l=>({{key:l.key,price:l.price,y:l.y,height:17,demotable:true,
+priority:l.key.indexOf('entry:')===0?1:(l.key.indexOf('ray:')===0?3:2)}})),paneH);
 const demotedKeys=new Set(plan.demoted.map(l=>l.key));
 for(const l of libLabels)if(demotedKeys.has(l.key))
 axisLabels.push({{price:l.price,y:l.y,height:17,bg:l.bg,fg:l.fg,
@@ -951,8 +959,18 @@ axisLabels.forEach((l,i)=>{{const cy=centers[i];
 let fs=12;
 const font=()=>fs+"px -apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif";
 ctx.font=font();
-while(fs>8&&ctx.measureText(l.text).width+17>axisW){{fs-=1;ctx.font=font();}}
+const widest=()=>Math.max(ctx.measureText(l.text).width,
+l.subtext?ctx.measureText(l.subtext).width:0);
+while(fs>8&&widest()+17>axisW){{fs-=1;ctx.font=font();}}
 const axisX=OW-axisW;
+if(l.dom){{const box=document.getElementById('lastPriceLabel');
+if(box){{box.style.display='block';box.style.left=(axisX+1)+'px';
+box.style.top=(cy-l.height/2)+'px';box.style.width=Math.max(0,axisW-1)+'px';
+box.style.height=l.height+'px';box.style.backgroundColor=l.bg;
+box.style.color=l.fg;box.style.fontSize=fs+'px';}}
+const pt=document.getElementById('lastPriceText');if(pt)pt.textContent=l.text;
+const cd=document.getElementById('candleCountdown');if(cd&&l.subtext)cd.textContent=l.subtext;
+return;}}
 const boxW=Math.ceil(ctx.measureText(l.text).width)+16;
 const top=cy-l.height/2;
 ctx.fillStyle=l.bg;ctx.beginPath();
