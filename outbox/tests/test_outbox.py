@@ -164,6 +164,40 @@ def main():
         check("telegram inner spaces unchanged",
               th("a  b\nc   d"), "a  b\nc   d")
 
+        # Discord anchor indent (Dec 20, 2026, 10:35 PM PT):
+        # markdown collapses ordinary leading spaces, so any
+        # indented line renders a constant tab of 2 em spaces
+        # (U+2003), matching Telegram; wording/bold unchanged.
+        # Intraday pairs hang before the arrow as on Telegram.
+        dt = publishers.discord_text
+        check("discord trigger indent survives as 2 em",
+              dt("Trigger: 1d close under uptrend\n"
+                 "         2026-12-05 -> 2026-12-17 L+"),
+              "Trigger: 1d close under uptrend\n"
+              + "\u2003" * 2 + "2026-12-05 -> 2026-12-17 L+")
+        check("discord entry/exit indent constant 2 em",
+              dt("Entry: 1d line-limit uptrend\n"
+                 "       2026-12-05 -> 2026-12-18 L+\n"
+                 "Exit: 1d close below uptrend\n"
+                 "      2026-12-05 -> 2026-12-18 L+"),
+              "Entry: 1d line-limit uptrend\n"
+              + "\u2003" * 2 + "2026-12-05 -> 2026-12-18 L+\n"
+              + "Exit: 1d close below uptrend\n"
+              + "\u2003" * 2 + "2026-12-05 -> 2026-12-18 L+")
+        check("discord intraday anchor hangs before arrow",
+              dt("Trigger: 30m close over uptrend\n"
+                 "         2026-12-18T13 -> 2026-12-18T14:30 L+ PST"),
+              "Trigger: 30m close over uptrend\n"
+              + "\u2003" * 2 + "2026-12-18T13\n"
+              + "\u2003" * 2 + "-> 2026-12-18T14:30 L+ PST")
+        check("discord bold and inner spaces unchanged",
+              dt("**LIVE:** a  b\nplain"), "**LIVE:** a  b\nplain")
+        check("discord long non-anchor line indent only",
+              dt("         a very long indented note that is not "
+                 "an anchor pair at all"),
+              "\u2003" * 2 + "a very long indented note that is "
+              "not an anchor pair at all")
+
         sent = []
         orig_post = publishers._post_json
         publishers._post_json = lambda url, payload: (
@@ -172,6 +206,9 @@ def main():
             publishers.TelegramPublisher("tok", "-1").send("**LIVE:** x & y")
             publishers.DiscordPublisher("https://example.invalid/hook").send(
                 "**LIVE:** x & y")
+            publishers.DiscordPublisher("https://example.invalid/hook").send(
+                "Exit: 1d close below uptrend\n"
+                "      2026-12-05 -> 2026-12-18 L+")
         finally:
             publishers._post_json = orig_post
         check("telegram payload parse_mode", sent[0][1],
@@ -179,6 +216,10 @@ def main():
                "parse_mode": "HTML"})
         check("discord payload unchanged", sent[1][1],
               {"content": "**LIVE:** x & y"})
+        check("discord anchored payload indent survives", sent[2][1],
+              {"content": "Exit: 1d close below uptrend\n"
+                          + "\u2003" * 2
+                          + "2026-12-05 -> 2026-12-18 L+"})
 
         # --- watcher backfill: real completed setups, no channels ---
         outbox2 = os.path.join(tmp, "outbox2.db")

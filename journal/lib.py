@@ -410,16 +410,81 @@ def line_limit_entry_text(setup):
             else "line-limit %s" % trend)
 
 
-def waiting_entry_line(setup):
+def _published_anchor_line(label, line_cfg, timeframe, zone=None):
+    """Indented anchor pair under a published condition label.
+
+    The indent aligns the pair under the condition text
+    ("Trigger: " is 9 chars, "Entry: " 7, "Exit: " 6), matching
+    the monitor block. None when the pair cannot be read, so a
+    published body never invents anchors."""
+    pair = anchor_pair_text(line_cfg, timeframe, zone)
+    if not pair:
+        return None
+    return " " * (len(label) + 2) + pair
+
+
+def published_entry_condition_lines(setup, zone=None):
+    """Entry-condition lines for a published body (Tony, Dec 20,
+    2026, 10:35 PM PT): a line trigger and a line limit carry
+    their anchor pair indented under Trigger/Entry, the same
+    nomenclature as the monitor (daily UTC dates, intraday in
+    the display zone, PT by default). Plain-limit, price-trigger,
+    and market entries have no line, so no condition lines."""
+    direction = (setup.get("direction") or "").lower()
+    if setup.get("line_limit") is not None:
+        lines = ["Entry: %s" % line_limit_entry_text(setup)]
+        anchor = _published_anchor_line(
+            "Entry", setup.get("line_limit"),
+            setup.get("line_timeframe") or setup.get("timeframe"), zone)
+        if anchor:
+            lines.append(anchor)
+        return lines
+    if setup.get("line") is not None:
+        word = "over" if direction == "long" else "under"
+        tf = setup.get("timeframe") or ""
+        trend = line_trend_word(setup.get("line"))
+        text = ("%s close %s %s" % (tf, word, trend) if tf
+                else "close %s %s" % (word, trend))
+        lines = ["Trigger: %s" % text]
+        anchor = _published_anchor_line(
+            "Trigger", setup.get("line"),
+            setup.get("line_timeframe") or tf,
+            zone)
+        if anchor:
+            lines.append(anchor)
+        return lines
+    return []
+
+
+def published_exit_condition_lines(setup, zone=None):
+    """Exit-condition lines for a published body: "Exit: ..."
+    plus the indented anchor pair for a line exit (Tony, Dec 20,
+    2026, 10:35 PM PT). Empty when the setup has no exit."""
+    ex = exit_description(setup)
+    if not ex:
+        return []
+    lines = ["Exit: %s" % ex]
+    exit_cfg = setup.get("exit") or {}
+    if exit_cfg.get("line") is not None:
+        anchor = _published_anchor_line(
+            "Exit", exit_cfg.get("line"),
+            exit_cfg.get("timeframe") or setup.get("timeframe"), zone)
+        if anchor:
+            lines.append(anchor)
+    return lines
+
+
+def waiting_entry_line(setup, zone=None):
     """The entry-condition line for a waiting setup, or None when the
     setup has no entry condition to show: a market entry (it places
     immediately, so there is no trigger), or a line limit whose price
     has not been placed yet (no stored line_limit_price).
 
-    Line limit: "Entry: <line timeframe> line-limit <trend>"
-    above "Line limit: <stored line_limit_price>" (Tony,
-    Dec 19, 2026, matching the monitor waiting block; no
-    anchor pair, digest bodies never carried anchors). Plain
+    Line limit: "Entry: <line timeframe> line-limit <trend>",
+    its anchor pair indented under Entry, above
+    "Line limit: <stored line_limit_price>" (Tony, Dec 19,
+    2026, matching the monitor waiting block; pair added to
+    published bodies Dec 20, 2026, 10:35 PM PT). Plain
     limit: "Limit: <limit_price>". Price trigger: "Trigger: close
     above/below <trigger_price>" by direction. Line trigger: the
     computed succinct wording (Dec 18, 2026), "Trigger: 1d close
@@ -428,21 +493,18 @@ def waiting_entry_line(setup):
     line". The authored `trigger` text stays in the file as the
     human description the journal terms show; it no longer
     overrides the waiting line, matching the monitor report.
+    A line trigger carries its anchor pair indented under
+    Trigger (Dec 20, 2026, 10:35 PM PT).
     """
     if setup.get("line_limit") is not None:
         price = setup.get("line_limit_price")
         if price is None:
             return None
-        return "Entry: %s\nLine limit: %s" % (
-            line_limit_entry_text(setup), format_price(price))
+        return "\n".join(
+            published_entry_condition_lines(setup, zone)
+            + ["Line limit: %s" % format_price(price)])
     if setup.get("line") is not None:
-        direction = (setup.get("direction") or "").lower()
-        word = "over" if direction == "long" else "under"
-        tf = setup.get("timeframe") or ""
-        trend = line_trend_word(setup.get("line"))
-        text = ("%s close %s %s" % (tf, word, trend) if tf
-                else "close %s %s" % (word, trend))
-        return "Trigger: %s" % text
+        return "\n".join(published_entry_condition_lines(setup, zone))
     if setup.get("limit_price") is not None:
         return "Limit: %s" % format_price(setup["limit_price"])
     if setup.get("trigger_price") is not None:
@@ -466,9 +528,10 @@ def exit_description(setup, include_anchors=False, zone=None):
     a falling line, "1d close below uptrend" for a long under a
     rising line, flat/unreadable keeping "the line". Returns ""
     when the setup has no exit. include_anchors appends the
-    compact anchor pair (journal Terms only; published
-    entry/digest bodies carry the same wording without anchors,
-    which were never shown there)."""
+    compact anchor pair in parentheses (journal Terms);
+    published bodies use published_exit_condition_lines, which
+    puts the pair on its own indented line under Exit (Dec 20,
+    2026, 10:35 PM PT)."""
     ex = setup.get("exit")
     if not ex:
         return ""
@@ -558,34 +621,39 @@ def _origin_lines(setup):
     return ["From: AI"] if setup.get("origin") == "ai" else []
 
 
-def build_entry_body(setup):
+def build_entry_body(setup, zone=None):
     """Published entry text, as a list of lines (blank lines are "").
 
     No size and no P&L go out. The text carries the outcome, instrument,
     reason (via the entry/TP/exit lines), entry and target prices, and
-    leverage only. No venue line. A suggested setup carries
-    "From: AI" under the headline.
+    leverage only. No venue, size, or P&L line. A suggested
+    setup carries "From: AI" under the headline. A line
+    trigger / line limit and a line exit carry their anchor
+    pair indented under Trigger/Entry/Exit (Dec 20, 2026,
+    10:35 PM PT).
     """
     sym = base_symbol(setup.get("symbol"))
     direction = (setup.get("direction") or "").lower()
-    lines = ["%s %s opened" % (sym, direction)] + _origin_lines(setup) + [
-             "", "Entry: %s" % format_price(setup.get("entry_price"))]
+    lines = ["%s %s opened" % (sym, direction)] + _origin_lines(setup) + [""]
+    lines += published_entry_condition_lines(setup, zone)
+    lines.append("Entry: %s" % format_price(setup.get("entry_price")))
     if setup.get("target") is not None:
         lines.append("Target: %s" % format_price(setup.get("target")))
-    ex = exit_description(setup)
-    if ex:
-        lines.append("Exit: %s" % ex)
+    lines += published_exit_condition_lines(setup, zone)
     lev = effective_leverage(setup)
     if lev is not None:
         lines.append("Leverage: %sx" % format_price(lev))
     return lines
 
 
-def build_exit_body(setup):
+def build_exit_body(setup, zone=None):
     """Published exit text, as a list of lines. No size and no realized
     P&L go out; the headline carries the outcome tag: the letter
     (W/L/S) plus the direction-adjusted percentage move, e.g.
-    "BTC short closed (W +1.2%)". No venue line."""
+    "BTC short closed (W +1.2%)". No venue, size, or P&L
+    line. A line trigger / line limit and a line exit carry
+    their anchor pair indented under Trigger/Entry/Exit
+    (Dec 20, 2026, 10:35 PM PT)."""
     sym = base_symbol(setup.get("symbol"))
     direction = (setup.get("direction") or "").lower()
     tag = outcome_tag(direction, setup.get("entry_price"),
@@ -593,14 +661,16 @@ def build_exit_body(setup):
     head = "%s %s closed" % (sym, direction)
     if tag:
         head += " (%s)" % tag
-    lines = [head] + _origin_lines(setup) + [
-             "", "Entry: %s" % format_price(setup.get("entry_price")),
-             "Close: %s" % format_price(setup.get("close_price")),
-             "Reason: %s" % exit_reason_short(setup)]
+    lines = [head] + _origin_lines(setup) + [""]
+    lines += published_entry_condition_lines(setup, zone)
+    lines += ["Entry: %s" % format_price(setup.get("entry_price")),
+              "Close: %s" % format_price(setup.get("close_price")),
+              "Reason: %s" % exit_reason_short(setup)]
+    lines += published_exit_condition_lines(setup, zone)
     return lines
 
 
-def build_digest_body(holdings, waiting=None):
+def build_digest_body(holdings, waiting=None, zone=None):
     """Published 8pm holdings (and waiting) text, as a list of lines.
 
     holdings is a list of setup dicts currently in_trade; waiting is a
@@ -609,7 +679,9 @@ def build_digest_body(holdings, waiting=None):
     when present it renders as a Current line under the entry
     condition, matching the monitor's live-block order (Entry, Current,
     Target, Exit). No unrealized P&L (the setup files do not record
-    one). No venue line.
+    one). No venue, size, or P&L line. Line conditions carry
+    their anchor pair indented under Trigger/Entry/Exit
+    (Dec 20, 2026, 10:35 PM PT).
 
     The holdings section is omitted entirely when holdings is empty,
     so a waiting-only digest starts with "Waiting", never a misleading
@@ -624,15 +696,14 @@ def build_digest_body(holdings, waiting=None):
             sym = base_symbol(setup.get("symbol"))
             direction = (setup.get("direction") or "").lower()
             lines.append("%s %s" % (sym, direction))
+            lines += published_entry_condition_lines(setup, zone)
             lines.append("Entry: %s" % format_price(setup.get("entry_price")))
             if setup.get("current_price") is not None:
                 lines.append("Current: %s"
                              % format_price(setup.get("current_price")))
             if setup.get("target") is not None:
                 lines.append("Target: %s" % format_price(setup.get("target")))
-            ex = exit_description(setup)
-            if ex:
-                lines.append("Exit: %s" % ex)
+            lines += published_exit_condition_lines(setup, zone)
             lines.append("")
         lines.pop()
     if waiting:
@@ -644,7 +715,7 @@ def build_digest_body(holdings, waiting=None):
             sym = base_symbol(setup.get("symbol"))
             direction = (setup.get("direction") or "").lower()
             lines.append("%s %s" % (sym, direction))
-            cond = waiting_entry_line(setup)
+            cond = waiting_entry_line(setup, zone)
             if cond:
                 lines.append(cond)
             if setup.get("current_price") is not None:
@@ -652,9 +723,7 @@ def build_digest_body(holdings, waiting=None):
                              % format_price(setup.get("current_price")))
             if setup.get("target") is not None:
                 lines.append("Target: %s" % format_price(setup.get("target")))
-            ex = exit_description(setup)
-            if ex:
-                lines.append("Exit: %s" % ex)
+            lines += published_exit_condition_lines(setup, zone)
             lines.append("")
         lines.pop()
     return lines

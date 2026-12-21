@@ -111,7 +111,9 @@ def run(outbox_db, setups_dir, channels, digest_time, dry_run=False,
     priced_holdings = _attach_prices(holdings, price_fn)
     priced_waiting = _attach_prices(waiting, price_fn)
     body = lib.body_text(
-        lib.build_digest_body(priced_holdings, priced_waiting))
+        lib.build_digest_body(
+            priced_holdings, priced_waiting,
+            lib.read_display_timezone(config.DISPLAY_TIMEZONE)))
     names = ", ".join("%s %s" % (lib.base_symbol(s.get("symbol")),
                                  (s.get("direction") or "").lower())
                       for s in holdings + waiting)
