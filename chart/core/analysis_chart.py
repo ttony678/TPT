@@ -414,7 +414,56 @@ def chart_payload(symbol,tf,limit):
     return {'dataset':dataset(tf,rows),'theme':THEME,
             'favorites':FAVORITES,
             'precision':price_precision(symbol,rows[-1]['close'])}
-def render(symbol,tf,rows,datasets=None,catalog_entries=None,precision=None):
+
+def tpt_overlay_payload(symbol,setups_root=None):
+    """Automatic TPT setup overlay for a static core render.
+
+    Reads active setup files under $TPT_HOME/setups (truth) and
+    projects entry/TP/SL/exit geometry via lib/setup_overlay.py,
+    the one extractor the Space mirror formatters also call. No
+    size/margin/leverage/P&L crosses. A missing/unreadable home
+    is labeled stale, never silently empty-as-fresh; the Space
+    wrapper instead consumes its DB mirror (separate host fs)
+    with ADR-0028 freshness metadata.
+    """
+    import datetime, glob
+    home=(os.environ.get('TPT_HOME') or '').strip()
+    root=setups_root or os.path.join(os.path.abspath(
+        os.path.expanduser(home or '~/tpt_user_files')),'setups')
+    label='STALE TPT setups unavailable'
+    setups=[];unreadable=0
+    try:
+        repo=os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))))
+        lib_dir=os.path.join(repo,'lib')
+        if lib_dir not in sys.path: sys.path.insert(0,lib_dir)
+        import setup_overlay
+        if not os.path.isdir(root): raise ValueError(root)
+        for venue in ('bitunix','ibkr'):
+            for path in sorted(glob.glob(
+                    os.path.join(root,venue,'*.json'))):
+                try:
+                    setup=json.load(open(path))
+                    if not isinstance(setup,dict): raise ValueError
+                except Exception:
+                    unreadable+=1;continue
+                if not setup_overlay.setup_matches_symbol(
+                        setup,symbol): continue
+                overlay=setup_overlay.overlay_for_setup(setup)
+                if overlay is None: continue
+                setups.append({'id':setup.get('id') or
+                    os.path.splitext(os.path.basename(path))[0],
+                    'overlay':overlay})
+        stamp=datetime.datetime.now(
+            datetime.timezone.utc).strftime('%H:%M UTC')
+        label=('TPT setups as of '+stamp+
+               (f' · {unreadable} unreadable' if unreadable else ''))
+        return {'setups':setups,'stale':bool(unreadable),
+                'label':label,'unreadable':unreadable}
+    except Exception:
+        return {'setups':[],'stale':True,'label':label,
+                'unreadable':unreadable}
+def render(symbol,tf,rows,datasets=None,catalog_entries=None,precision=None,tpt_overlay=None):
     if precision is None:
         precision=derive_precision(rows[-1]['close'] if rows else None)
     if datasets is None: datasets={tf:rows}
@@ -607,6 +656,10 @@ const ib=document.getElementById('indsBtn');ib.style.display='flex';ib.setAttrib
 bar.appendChild(ib);bar.appendChild(document.getElementById('inds'));
 ib.onclick=()=>document.getElementById('inds').classList.toggle('open');}}
 const DATASETS={json.dumps(payload)};
+// Automatic TPT setup overlay (Tony Dec 20 2026): active
+// setup files project entry/TP/SL/exit here; no P&L/qty.
+// Space wrapper feeds the same shape from its mirror.
+const TPT_OVERLAY={json.dumps(tpt_overlay or {'setups':[],'stale':False,'label':''})};
 let curTf='{tf}';
 let data=DATASETS[curTf].data,fvgBoxes=DATASETS[curTf].fvg,openLevels=DATASETS[curTf].opens,
 trendLines=DATASETS[curTf].lines,LINE_COLOR=DATASETS[curTf].color;
@@ -890,7 +943,109 @@ ctx.textAlign='left';ctx.textBaseline='middle';
 ctx.fillText(l.text,axisX+11,cy);
 ctx.textBaseline='alphabetic';}});
 clipPane();}}
-function drawSetups(ctx){{badgeRects=[];const byId=new Map(drawings.map(x=>[x.id,x]));for(const su of setups){{const d=byId.get(su.drawingId);
+
+// Imported TPT overlay geometry: anchors carry epoch+price, so
+// the line is timeframe-independent (log-price vs time). The
+// epoch->logical map extrapolates outside the loaded window
+// instead of clamping, or an old anchor would bend the ray.
+function epochToLogical(epoch){{const n=dataEpochs.length;if(!n)return 0;
+const first=dataEpochs[0],last=dataEpochs[n-1];
+const spacing=n>1&&dataEpochs[1]>first?dataEpochs[1]-first:3600;
+if(epoch<=first)return (epoch-first)/spacing;
+if(epoch>=last){{const sp=n>1&&last>dataEpochs[n-2]?last-dataEpochs[n-2]:spacing;
+return n-1+(epoch-last)/sp;}}
+let lo=0,hi=n-1;while(lo<hi){{const m=(lo+hi)>>1;
+if(dataEpochs[m]<=epoch)lo=m+1;else hi=m;}}
+const i=lo-1,start=dataEpochs[i],end=dataEpochs[i+1];
+return end>start?i+(epoch-start)/(end-start):i;}}
+function xAtLogical(logical){{const base=Math.floor(logical);
+const bx=chart.timeScale().logicalToCoordinate(base);
+const x0=chart.timeScale().logicalToCoordinate(0);
+const x1=chart.timeScale().logicalToCoordinate(1);
+const sp=x0!==null&&x1!==null?Math.abs(x1-x0):10;
+if(bx!==null)return bx+(logical-base)*sp;
+const lastX=chart.timeScale().logicalToCoordinate(data.length-1);
+return lastX===null?null:lastX+(logical-(data.length-1))*sp;}}
+function tptLinePoints(line,factor){{if(!line||line.length!==2)return null;
+factor=factor||1;const rx=OW-(window.__axisW||65);
+const x1=xAtLogical(epochToLogical(line[0].time));
+const x2=xAtLogical(epochToLogical(line[1].time));
+const y1=candles.priceToCoordinate(line[0].price*factor);
+const y2=candles.priceToCoordinate(line[1].price*factor);
+if(x1===null||x2===null||y1===null||y2===null||x2===x1)return null;
+return[x1,y1,rx,y2+(y2-y1)*(rx-x2)/(x2-x1)];}}
+function tptHLine(ctx,price,startX,color,width,dash){{const y=candles.priceToCoordinate(price);
+if(y===null)return null;const rx=OW-(window.__axisW||65);
+ctx.strokeStyle=color;ctx.lineWidth=width;ctx.setLineDash(dash);
+ctx.beginPath();ctx.moveTo(startX,y);ctx.lineTo(rx,y);ctx.stroke();
+ctx.setLineDash([]);return y;}}
+function drawTptSetups(ctx){{const rows=(TPT_OVERLAY&&TPT_OVERLAY.setups)||[];
+for(const row of rows){{const ov=row.overlay;if(!ov)continue;
+const live=ov.state==='live';if(live&&!positionsOn)continue;
+const dirColor=ov.direction==='long'?'#00e676':'#ff5252';
+const rx=OW-(window.__axisW||65);let badgeY=null;
+// Entry: live solid direction ray + blue axis price (no LIVE
+// badge, no fill dot; setup files carry no fill timestamp, so
+// the ray spans the pane rather than inventing a fill point).
+// Watching: direction glow on the entry line/price + badge.
+const entryPts=tptLinePoints(ov.entryLine);
+if(entryPts){{ctx.strokeStyle=live?'rgba(209,212,220,0.35)':
+(ov.direction==='long'?'rgba(0,230,118,0.35)':'rgba(255,82,82,0.35)');
+ctx.lineWidth=live?1.5:6;ctx.setLineDash([]);ctx.beginPath();
+ctx.moveTo(entryPts[0],entryPts[1]);ctx.lineTo(entryPts[2],entryPts[3]);
+ctx.stroke();badgeY=entryPts[3];
+if(!live&&ov.entryKind==='line_limit'&&ov.bufferPct>0){{
+const twin=tptLinePoints(ov.entryLine,
+ov.direction==='long'?1+ov.bufferPct/100:1-ov.bufferPct/100);
+if(twin){{ctx.strokeStyle='rgba(255,255,255,0.55)';ctx.lineWidth=1;
+ctx.setLineDash([2,4]);ctx.beginPath();ctx.moveTo(twin[0],twin[1]);
+ctx.lineTo(twin[2],twin[3]);ctx.stroke();ctx.setLineDash([]);}}}}}}
+if(ov.entryPrice){{const y=tptHLine(ctx,ov.entryPrice,0,
+live?dirColor:'rgba(255,255,255,0.55)',live?2:1,
+live?[]:[2,4]);if(y!==null){{badgeY=y;
+if(live){{if(y>=0&&y<=PH)libLabels.push({{key:'entry:tpt:'+row.id,
+price:ov.entryPrice,y:y,bg:'#2962ff',fg:'#ffffff'}});
+else axisLabels.push({{price:ov.entryPrice,y:y,height:17,
+bg:'#2962ff',fg:'#ffffff',
+text:String(Number(ov.entryPrice.toPrecision(8)))}});}}}}}}
+// TP green / SL red, axis price only; live dashes longer.
+for(const [price,label,color,labelBg] of
+[[ov.tp,'TP','#00e676','#00e676'],
+[ov.sl,'SL','#ff5252','{THEME['candle_bear']['hex']}']]){{if(!price)continue;
+const y=tptHLine(ctx,price,0,color,1.5,live?[9,6]:[2,4]);
+if(y===null)continue;
+if(y>=0&&y<=PH)libLabels.push({{key:label.toLowerCase()+':tpt:'+row.id,
+price:price,y:y,bg:labelBg,fg:'#05070a'}});
+else if(live)axisLabels.push({{price:price,y:y,height:17,bg:labelBg,
+fg:'#05070a',text:String(Number(price.toPrecision(8)))}});}}
+// Exit: amber line/price + condensed C-/C+ badge.
+const exitPts=tptLinePoints(ov.exitLine);
+if(exitPts){{ctx.strokeStyle='rgba(255,183,77,0.9)';ctx.lineWidth=1.5;
+ctx.setLineDash([7,5]);ctx.beginPath();ctx.moveTo(exitPts[0],exitPts[1]);
+ctx.lineTo(exitPts[2],exitPts[3]);ctx.stroke();ctx.setLineDash([]);
+setupBadge(ctx,'Exit '+(ov.direction==='long'?'C-':'C+')+
+(ov.exitTimeframe?' '+ov.exitTimeframe:''),exitPts[2],exitPts[3],'#ffb74d');}}
+else if(ov.exitPrice){{const y=tptHLine(ctx,ov.exitPrice,0,
+'rgba(255,183,77,0.9)',1.5,[2,4]);
+if(y!==null)setupBadge(ctx,'Exit '+(ov.direction==='long'?'C-':'C+')+
+' '+Number(ov.exitPrice.toPrecision(8)),rx,y,'#ffb74d');}}
+// Watching/retry badge distinguishes it from live at a glance;
+// live needs none (solid direction ray). No P&L/qty, ever.
+if(!live)setupBadge(ctx,(ov.status==='trigger_retry'?'👁 RETRY ':'👁 WATCHING ')+
+ov.direction.toUpperCase()+(ov.timeframe?' '+ov.timeframe:''),
+rx,badgeY===null?24:badgeY,'#ffd54f');
+else if(!ov.entryPrice)setupBadge(ctx,'LIVE '+ov.direction.toUpperCase()+
+(ov.timeframe?' '+ov.timeframe:''),rx,badgeY===null?24:badgeY,dirColor);}}
+// Stale mirror/source is labeled on the chart itself, not only
+// in Manage: an old overlay must never read as current.
+if(TPT_OVERLAY&&TPT_OVERLAY.stale&&TPT_OVERLAY.label){{
+ctx.font='bold 11px system-ui';
+const w=ctx.measureText(TPT_OVERLAY.label).width+14;
+ctx.fillStyle='#ff5252';ctx.beginPath();
+if(ctx.roundRect)ctx.roundRect(8,8,w,18,9);else ctx.rect(8,8,w,18);
+ctx.fill();ctx.fillStyle='#05070a';
+ctx.fillText(TPT_OVERLAY.label,15,21);}}}}
+function drawSetups(ctx){{badgeRects=[];const byId=new Map(drawings.map(x=>[x.id,x]));const tptLive=((TPT_OVERLAY&&TPT_OVERLAY.setups)||[]).map(r=>r.overlay).filter(o=>o&&o.state==='live');for(const su of setups){{if(su.status==='live'&&tptLive.some(o=>o.direction===su.direction&&o.entryPrice===su.entryPrice&&(o.tp||null)===(su.tp||null)))continue;const d=byId.get(su.drawingId);
 if(!d)continue;const live=su.status==='live';
 if(live&&!positionsOn)continue;
 const dirColor=su.direction==='long'?'#00e676':'#ff5252';
@@ -944,7 +1099,7 @@ if(pnlOn){{parts.push(su.instrument==='futures'?su.margin+' USDT x'+su.leverage:
 if(live&&su.entryPrice&&data.length){{const last=data[data.length-1].close;
 const pnl=(last/su.entryPrice-1)*100*(su.direction==='long'?1:-1);
 parts.push((pnl>=0?'+':'')+pnl.toFixed(2)+'%');}}}}
-if(parts.length)setupBadge(ctx,parts.join(' · '),pts[2],pts[3],live?dirColor:expired?'#b0bec5':'#ffd54f');}}}}
+if(parts.length)setupBadge(ctx,parts.join(' · '),pts[2],pts[3],live?dirColor:expired?'#b0bec5':'#ffd54f');}}drawTptSetups(ctx);}}
 let paintRaf=0;
 function drawMids(){{if(paintRaf)return;
 paintRaf=requestAnimationFrame(()=>{{paintRaf=0;paintMids();}});}}
@@ -1969,5 +2124,6 @@ if __name__=='__main__':
         entries=None;precision=None
     os.makedirs(os.path.dirname(out),exist_ok=True)
     open(out,'w').write(render(symbol,tfs[0],rows,datasets,
-                               catalog_entries=entries,precision=precision))
+                               catalog_entries=entries,precision=precision,
+                               tpt_overlay=tpt_overlay_payload(symbol)))
     print(out,len(rows),'candles',rows[0]['time'],'to',rows[-1]['time'])

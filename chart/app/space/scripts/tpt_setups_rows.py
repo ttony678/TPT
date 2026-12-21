@@ -74,6 +74,7 @@ from journal import lib
 from journal.render import trigger_term
 from setup import parse_max_wait, parse_iso
 import setup_mirror
+import setup_overlay
 
 TERMINAL = {'closed_past_target', 'closed_exit', 'closed_tp',
             'closed_other', 'closed_manual', 'trigger_failed',
@@ -175,6 +176,9 @@ for venue, name, raw in entries:
         'createdAt': created,
         'expiresAt': expires,
         'note': text(s.get('note')),
+        # Automatic chart overlay geometry (entry/TP/SL/exit,
+        # live vs watching; no size/P&L by construction).
+        'overlay': setup_overlay.overlay_for_setup(s),
     })
 
 payload = {"setups": rows, "unreadable": unreadable}

@@ -522,4 +522,33 @@ INCIDENTS = [
         )],
         "tests": ["execution/tests/test_setup_mirror.py"],
     },
+    {
+        "id": "setup-overlay-manual-import",
+        "date": "2026-12-20",
+        "fix": "Dec 20, 2026 automatic TPT setup overlay (ADR-0029)",
+        "description": "Active TPT setups reached the Chart "
+                       "Space only as Manage rows; painting one "
+                       "needed a hand-saved chart-local copy "
+                       "(importLiveTrade for the Dec 20 BTC "
+                       "long), a second copy that could drift "
+                       "from the setup file, and watching "
+                       "setups never painted unless drawn and "
+                       "saved by hand. The fix projects "
+                       "entry/TP/SL/exit geometry through one "
+                       "extractor (lib/setup_overlay.py, no "
+                       "size/P&L fields), carries it on the "
+                       "mirror rows, paints it core-first with "
+                       "the template synced, labels a stale "
+                       "mirror STALE on the chart itself, and "
+                       "suppresses a duplicate chart-local live "
+                       "copy. Reverting the live/watching state "
+                       "projection reproduces setups painting "
+                       "with the wrong distinction.",
+        "revert": [(
+            "lib/setup_overlay.py",
+            '        "state": "live" if live else "watching",',
+            '        "state": "watching",  # overlay state reverted',
+        )],
+        "tests": ["execution/tests/test_setup_overlay.py"],
+    },
 ]

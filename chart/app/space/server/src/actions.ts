@@ -145,6 +145,32 @@ const setupSchema = z.object({
 // helpers in the privileged reader. Display only; the chart's
 // own setup copies (setups.json in $TPT_HOME/chart) are a
 // different thing and never merge into this list.
+const overlayAnchorSchema = z.object({
+  time: z.number(),
+  price: z.number().positive(),
+});
+// Automatic chart overlay geometry (lib/setup_overlay.py is the
+// canonical extractor): entry/TP/SL/exit only. No size, margin,
+// leverage, quantity, or P&L field exists in this shape, so no
+// renderer can paint them. Optional on the row for back-compat:
+// a mirror imported before the overlay contract serves rows
+// without it (Manage still lists them; the chart paints nothing
+// for them and the stale label says why).
+const tptOverlaySchema = z.object({
+  state: z.enum(["live", "watching"]),
+  status: z.string(),
+  direction: z.string(),
+  timeframe: z.string().nullable(),
+  entryKind: z.string(),
+  entryPrice: z.number().positive().nullable(),
+  entryLine: z.array(overlayAnchorSchema).length(2).nullable(),
+  bufferPct: z.number().nonnegative().nullable(),
+  tp: z.number().positive().nullable(),
+  sl: z.number().positive().nullable(),
+  exitPrice: z.number().positive().nullable(),
+  exitLine: z.array(overlayAnchorSchema).length(2).nullable(),
+  exitTimeframe: z.string().nullable(),
+});
 const tptSetupSchema = z.object({
   id: z.string(),
   symbol: z.string(),
@@ -166,6 +192,7 @@ const tptSetupSchema = z.object({
   createdAt: z.string().nullable(),
   expiresAt: z.string().nullable(),
   note: z.string().nullable(),
+  overlay: tptOverlaySchema.nullable().optional(),
 });
 // Chart data store status (Dec 20 2026 unwind): where the chart
 // user files live and what they hold, shown in the Manage pane so

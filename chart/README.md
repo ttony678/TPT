@@ -133,7 +133,16 @@ source. A Chart Space is a lightweight wrapper, never a fork:
   conflict overwrites nothing). When hosting moves out of the
   Space, the app reads/writes `$TPT_HOME/chart` directly and the
   bridge + seed plumbing delete. See `docs/adr/chart-data-home.md`.
-- Setup mirror (Manage pane, ADR-0028): the Space host cannot
+- Automatic TPT overlay (ADR-0029): active setups paint
+  entry/TP/SL/exit on the chart without a hand-saved copy.
+  `lib/setup_overlay.py` is the one extractor (geometry only,
+  no size/P&L); core `render(tpt_overlay=...)` paints it and
+  the static CLI builds the payload from `$TPT_HOME/setups`
+  (missing home labeled STALE). Watching glow+badge, live
+  solid direction ray + blue axis entry price, exit amber
+  C-/C+. The Space port consumes the same geometry from the
+  mirror rows below.
+- Setup mirror (Manage pane + overlay, ADR-0028): the Space host cannot
   see VM `$TPT_HOME/setups`, so active setup rows cross via the
   explicit bridge `scripts/tpt_setups_rows.py` (VM) ->
   `importTptSetups` (Space DB) -> `listTptSetups`, carrying

@@ -6,7 +6,7 @@
 // Do not fork logic here: land changes in core first, then re-sync
 // rendering. See SYNC.md. Wrapper-only: symbol/timeframe selection,
 // server-persisted drawings, touch placement.
-// PORTED_FROM: render() sha256 d16377f1fba8fbf39eaffa14e8ed0eccfbec621da0ef11f933397265c99016aa
+// PORTED_FROM: render() sha256 8219c7ac28793531abfeac75a1f5136adf7b85fa8deb27d46704e5a7d41f4b5a
 // (sha256 of the render() source segment in core analysis_chart.py,
 // checked by scripts/sync-core.sh; update only after porting/reviewing
 // the render diff. Dec 18 2026: midpoint dots plain chosen color,
@@ -311,6 +311,15 @@
 // shrink, Indicators becomes the grid icon, short ticker) and
 // the tint active state; synced byte-identical, PORTED_FROM
 // updated. No behavior change: same controls, same order.
+// Automatic TPT setup overlay (Tony Dec 20 2026, core first):
+// active TPT setups paint entry/TP/SL/exit on the chart from
+// the mirror rows' overlay geometry (lib/setup_overlay.py),
+// no hand-saved chart copy, no P&L/qty. Watching glow+badge,
+// live solid direction ray + blue axis entry price. The mirror
+// query runs on chart load (not only Manage open), a stale
+// mirror labels STALE on the chart itself and auto-requests
+// one sync per snapshot (ADR-0028 freshness). A chart-local
+// live copy of an imported live setup does not double-paint.
 // Ellipsis management pane (Tony Dec 20 2026, read-only v1):
 // ellipsis replaces Refresh in the bar/header (bar stays fitted
 // no-scroll), Refresh moves inside the pane as a tool row. Pane:
@@ -639,13 +648,18 @@ import {
 import { computeMidDots, exactIdx, fractionalIdx, nearestIdx, type MidDot } from "./perf";
 import { DEFAULT_TOGGLES, mergeToggles, type Toggles } from "./prefs";
 import {
+  epochToLogical,
   fmtSetupDate,
   fmtTpPct,
   groupSetups,
+  isImportedLiveDuplicate,
   mirrorFreshness,
   mirrorFreshnessLabel,
+  overlayBadgeText,
+  overlayRowsForTicker,
   setupsForTicker,
   statusLabel,
+  type TptOverlay,
 } from "./manage";
 
 // Debug log master gate (config.ts DEBUG_LOG_ENABLED, or
@@ -864,6 +878,11 @@ interface Store {
   toggles: Toggles;
   drawings: LocalDrawing[];
   setups: Setup[];
+  // Automatic TPT overlay rows for the open ticker + the stale
+  // label to paint on-chart (null when fresh). Mirror-fed;
+  // geometry only, no P&L/qty (manage.ts TptOverlay).
+  tptOverlayRows: { id: string; overlay: TptOverlay }[];
+  tptStaleLabel: string | null;
   // Pick exit ray on chart (core exitPick): kind + candidate ray
   // id (negative while a drawn ray still saves) + setup ray id.
   exitPick: { kind: string; candidateId: number | null; setupId: number } | null;
@@ -1209,6 +1228,8 @@ export function App() {
     toggles: DEFAULT_TOGGLES,
     drawings: [],
     setups: [],
+    tptOverlayRows: [],
+    tptStaleLabel: null,
     exitPick: null,
     pricePick: null,
     pickG: { k: "idle" },
@@ -1777,14 +1798,33 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [setupsQuery.data]);
 
-  // TPT setups for the ellipsis pane: fetched on open (15s
-  // cache for close/reopen), never on chart load. Read-only.
+  // TPT setups: the automatic chart overlay and the ellipsis
+  // pane share this mirror read. Fetched on chart load (the
+  // overlay paints without opening Manage) and polled every
+  // 30s so an agent mirror import and the stale aging both
+  // land without a reload. Read-only.
   const tptSetupsQuery = useQuery({
     queryKey: ["tptSetups"],
     queryFn: () => api.listTptSetups({}),
-    enabled: manageOpen,
+    enabled: viewReady,
     staleTime: 15_000,
+    refetchInterval: 30_000,
   });
+  useEffect(() => {
+    const data = tptSetupsQuery.data;
+    if (!data) return;
+    S.tptOverlayRows = overlayRowsForTicker(data.setups, symbol).map(
+      (r) => ({ id: r.id, overlay: r.overlay }),
+    );
+    S.tptStaleLabel =
+      !data.error && mirrorFreshness(data).stale
+        ? mirrorFreshnessLabel(data)
+        : data.error
+          ? "STALE TPT setups unavailable"
+          : null;
+    draw();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tptSetupsQuery.data, symbol]);
 
   // Chart data store status for the pane Tools section: where the
   // chart user files live ($TPT_HOME/chart) and their counts, so
@@ -1845,17 +1885,17 @@ export function App() {
     : false;
   useEffect(() => {
     const data = tptSetupsQuery.data;
-    if (!manageOpen || !data || !tptMirrorStale) return;
+    if (!data || !tptMirrorStale) return;
     if (data.source === "files") return;
     const key = `${data.source}:${data.sourceHash ?? data.generatedAt ?? data.asOf}`;
     if (setupsAutoSyncRef.current === key) return;
     setupsAutoSyncRef.current = key;
     setSetupsSyncMsg(
-      "Mirror is stale; sync requested automatically. The agent re-mirrors the current setup files from the VM; reopen Manage to see them.",
+      "Mirror is stale; sync requested automatically. The agent re-mirrors the current setup files from the VM; the chart overlay and Manage update when it lands.",
     );
     setupsSyncMut.mutate();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [manageOpen, tptSetupsQuery.data, tptMirrorStale]);
+  }, [tptSetupsQuery.data, tptMirrorStale]);
 
   const mirrorSyncMut = useMutation({
     mutationFn: () => api.requestChartMirrorSync({}),
@@ -2810,7 +2850,11 @@ export function App() {
         ctx.fillText(text, bx + 7, by + 13);
       };
       const drawingById = new Map(S.drawings.map((x) => [x.id, x]));
+      const importedOverlays = S.tptOverlayRows.map((r) => r.overlay);
       for (const su of S.setups) {
+        // A hand-imported live copy of a TPT live setup paints
+        // once, as the imported overlay below.
+        if (isImportedLiveDuplicate(su, importedOverlays)) continue;
         const d = drawingById.get(su.drawingId);
         if (!d) continue;
         const live = su.status === "live";
@@ -3049,6 +3093,196 @@ export function App() {
             pts[3],
             live ? dirColor : expired ? "#b0bec5" : "#ffd54f",
           );
+      }
+      // Automatic TPT overlay (core drawTptSetups): geometry
+      // from the setup file via the mirror, anchored by epoch
+      // so it is timeframe-independent. Live solid direction
+      // ray + blue axis entry price; watching glow + badge;
+      // TP green / SL red axis prices; exit amber C-/C+. No
+      // P&L/qty ever. Setup files carry no fill timestamp, so
+      // the live ray spans the pane instead of inventing one.
+      const tptLinePoints = (
+        line: { time: number; price: number }[] | null,
+        factor = 1,
+      ): [number, number, number, number] | null => {
+        if (!line || line.length !== 2) return null;
+        const a = line[0];
+        const b = line[1];
+        if (!a || !b) return null;
+        const x1 = xAtFractionalLogical(epochToLogical(S.dataEpochs, a.time));
+        const x2 = xAtFractionalLogical(epochToLogical(S.dataEpochs, b.time));
+        const y1 = candles.priceToCoordinate(a.price * factor);
+        const y2 = candles.priceToCoordinate(b.price * factor);
+        if (x1 === null || x2 === null || y1 === null || y2 === null || x2 === x1)
+          return null;
+        return [x1, y1, rx, y2 + ((y2 - y1) * (rx - x2)) / (x2 - x1)];
+      };
+      const tptHLine = (
+        price: number,
+        color: string,
+        width: number,
+        dash: number[],
+      ): number | null => {
+        const y = candles.priceToCoordinate(price);
+        if (y === null) return null;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width;
+        ctx.setLineDash(dash);
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(rx, y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        return y;
+      };
+      for (const row of S.tptOverlayRows) {
+        const ov = row.overlay;
+        const live = ov.state === "live";
+        if (live && !t.positions) continue;
+        const dirColor = ov.direction === "long" ? "#00e676" : "#ff5252";
+        let badgeY: number | null = null;
+        const entryPts = tptLinePoints(ov.entryLine);
+        if (entryPts) {
+          ctx.strokeStyle = live
+            ? "rgba(209,212,220,0.35)"
+            : ov.direction === "long"
+              ? "rgba(0,230,118,0.35)"
+              : "rgba(255,82,82,0.35)";
+          ctx.lineWidth = live ? 1.5 : 6;
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(entryPts[0], entryPts[1]);
+          ctx.lineTo(entryPts[2], entryPts[3]);
+          ctx.stroke();
+          badgeY = entryPts[3];
+          if (!live && ov.entryKind === "line_limit" && (ov.bufferPct ?? 0) > 0) {
+            const twin = tptLinePoints(
+              ov.entryLine,
+              ov.direction === "long"
+                ? 1 + (ov.bufferPct ?? 0) / 100
+                : 1 - (ov.bufferPct ?? 0) / 100,
+            );
+            if (twin) {
+              ctx.strokeStyle = "rgba(255,255,255,0.55)";
+              ctx.lineWidth = 1;
+              ctx.setLineDash([2, 4]);
+              ctx.beginPath();
+              ctx.moveTo(twin[0], twin[1]);
+              ctx.lineTo(twin[2], twin[3]);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            }
+          }
+        }
+        if (ov.entryPrice !== null) {
+          const y = tptHLine(
+            ov.entryPrice,
+            live ? dirColor : "rgba(255,255,255,0.55)",
+            live ? 2 : 1,
+            live ? [] : [2, 4],
+          );
+          if (y !== null) {
+            badgeY = y;
+            if (live) {
+              if (y >= 0 && y <= paneH) {
+                libLabels.push({
+                  key: `entry:tpt:${row.id}`,
+                  price: ov.entryPrice,
+                  y,
+                  bg: "#2962ff",
+                  fg: "#ffffff",
+                });
+              } else {
+                axisLabels.push({
+                  price: ov.entryPrice,
+                  y,
+                  height: 17,
+                  bg: "#2962ff",
+                  fg: "#fff",
+                  text: `${Number(ov.entryPrice.toPrecision(8))}`,
+                  bold: false,
+                  fontSize: 12,
+                });
+              }
+            }
+          }
+        }
+        for (const [price, label, color, labelBg] of [
+          [ov.tp, "TP", "#00e676", "#00e676"],
+          [ov.sl, "SL", "#ff5252", C.candleBear],
+        ] as [number | null, string, string, string][]) {
+          if (price === null) continue;
+          const y = tptHLine(price, color, 1.5, live ? [9, 6] : [2, 4]);
+          if (y === null) continue;
+          if (y >= 0 && y <= paneH) {
+            libLabels.push({
+              key: `${label.toLowerCase()}:tpt:${row.id}`,
+              price,
+              y,
+              bg: labelBg,
+              fg: "#05070a",
+            });
+          } else if (live) {
+            axisLabels.push({
+              price,
+              y,
+              height: 17,
+              bg: labelBg,
+              fg: "#05070a",
+              text: `${Number(price.toPrecision(8))}`,
+              bold: false,
+              fontSize: 12,
+            });
+          }
+        }
+        const exitPts = tptLinePoints(ov.exitLine);
+        if (exitPts) {
+          ctx.strokeStyle = "rgba(255,183,77,0.9)";
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([7, 5]);
+          ctx.beginPath();
+          ctx.moveTo(exitPts[0], exitPts[1]);
+          ctx.lineTo(exitPts[2], exitPts[3]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          badge(
+            `Exit ${ov.direction === "long" ? "C-" : "C+"}${ov.exitTimeframe ? ` ${ov.exitTimeframe}` : ""}`,
+            exitPts[2],
+            exitPts[3],
+            "#ffb74d",
+          );
+        } else if (ov.exitPrice !== null) {
+          const y = tptHLine(ov.exitPrice, "rgba(255,183,77,0.9)", 1.5, [2, 4]);
+          if (y !== null)
+            badge(
+              `Exit ${ov.direction === "long" ? "C-" : "C+"} ${Number(ov.exitPrice.toPrecision(8))}`,
+              rx,
+              y,
+              "#ffb74d",
+            );
+        }
+        const badgeText = overlayBadgeText(ov);
+        if (badgeText)
+          badge(
+            badgeText,
+            rx,
+            badgeY === null ? 24 : badgeY,
+            live ? dirColor : "#ffd54f",
+          );
+      }
+      // Stale mirror labeled on the chart itself, not only in
+      // Manage: an old overlay must never read as current.
+      if (S.tptStaleLabel) {
+        ctx.font = "bold 11px system-ui";
+        const bw = ctx.measureText(S.tptStaleLabel).width + 14;
+        ctx.fillStyle = "#ff5252";
+        ctx.beginPath();
+        if (typeof ctx.roundRect === "function")
+          ctx.roundRect(8, 8, bw, 18, 9);
+        else ctx.rect(8, 8, bw, 18);
+        ctx.fill();
+        ctx.fillStyle = "#05070a";
+        ctx.fillText(S.tptStaleLabel, 15, 21);
       }
     }
     // TP/SL cursor: dotted line in the field color (TP green
