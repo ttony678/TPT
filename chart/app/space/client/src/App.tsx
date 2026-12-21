@@ -6,7 +6,7 @@
 // Do not fork logic here: land changes in core first, then re-sync
 // rendering. See SYNC.md. Wrapper-only: symbol/timeframe selection,
 // server-persisted drawings, touch placement.
-// PORTED_FROM: render() sha256 392d19f929db1ae44597797c6e3c48b7704069faf919fc5f7182decf83c81b1e
+// PORTED_FROM: render() sha256 7890fa22f1ecd211e3110277da8af904c6b5287817acece1b90ab20fb517b035
 // (sha256 of the render() source segment in core analysis_chart.py,
 // checked by scripts/sync-core.sh; update only after porting/reviewing
 // the render diff. Dec 18 2026: midpoint dots plain chosen color,
@@ -355,8 +355,8 @@
 // dotted price line stays) and ours paints as a DOM label
 // stacked with the other axis labels (axislabels.ts, 34px
 // box, price order, clear of entry/TP/SL/ray library
-// labels); rightPriceScale minimumWidth 84 widens the axis
-// so "3d 04:12:33" fits at the 12px axis font on every TF
+// labels); rightPriceScale minimumWidth 80 widens the axis
+// so "6d 23:59:59" fits at the 12px axis font on every TF
 // (no width jump switching TF). Own 500ms clock updates the
 // countdown text alone; paint() positions the box and sets
 // price/color. Space-first; core render() port + template
@@ -4013,7 +4013,7 @@ export function App() {
             ctx.measureText(l.text).width,
             l.subtext ? ctx.measureText(l.subtext).width : 0,
           );
-        while (fs > 8 && widest() + 17 > axisW) {
+        while (fs > 8 && widest() + (l.dom ? 5 : 17) > axisW) {
           fs -= 1;
           ctx.font = font();
         }
@@ -4021,7 +4021,7 @@ export function App() {
         if (l.dom) {
           // Current-price box (TV screenshot): fills the axis
           // width edge to edge like TV, price over countdown,
-          // tick at the price line. Position/color/price set
+          // no hyphen tick (axis tightening). Position/color/price set
           // here; countdown text also set here and then kept
           // current by its own clock between paints.
           const el = lastPriceLabelRef.current;
@@ -4251,12 +4251,14 @@ export function App() {
         mode: PriceScaleMode.Logarithmic,
         // Wider axis for the two-line current-price label
         // (Tony Dec 20 2026: countdown inside the price axis
-        // "even if it takes more chart real estate"): 84px
-        // fits the weekly "3d 04:12:33" countdown at the 12px
-        // axis font plus label padding, on every timeframe so
-        // the pane never jumps width switching TF. Long
-        // prices still widen it past the minimum.
-        minimumWidth: 84,
+        // "even if it takes more chart real estate"; axis
+        // tightening same day, screenshot: hyphen tick gone,
+        // label padding 11px -> 4px): 80px fits the weekly
+        // "6d 23:59:59" countdown at the 12px axis font plus
+        // the tightened padding, on every timeframe so the
+        // pane never jumps width switching TF. Long prices
+        // still widen it past the minimum.
+        minimumWidth: 80,
         // Tighter default vertical margins (Tony Dec 19 2026):
         // library default top 20% / bottom 10% wastes pane
         // height; 5%/5% makes candles taller, wicks still clear
@@ -7535,7 +7537,7 @@ export function App() {
               ref={lastPriceLabelRef}
               role="timer"
               aria-label={`Current price and time until the ${tf} candle closes`}
-              className="pointer-events-none absolute z-[6] overflow-hidden rounded-r-[2px] pl-[11px] tabular-nums"
+              className="pointer-events-none absolute z-[6] overflow-hidden rounded-r-[2px] pl-[4px] tabular-nums"
               style={{
                 display: "none",
                 fontFamily:
@@ -7544,10 +7546,6 @@ export function App() {
                 lineHeight: "17px",
               }}
             >
-              <span
-                aria-hidden="true"
-                className="absolute left-0 top-[8px] h-px w-[5px] bg-current"
-              />
               <span ref={lastPriceTextRef} className="block" />
               <span ref={countdownTextRef} className="block" />
             </div>
