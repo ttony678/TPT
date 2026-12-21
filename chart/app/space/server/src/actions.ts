@@ -69,6 +69,13 @@ const datasetSchema = z.object({
     }),
   ),
   color: z.string(),
+  // Lazy indicators (Tony Dec 20 2026): groups core actually
+  // computed for barKey. Optional so pre-lazy cached payloads
+  // (all groups computed) still parse; absent = all computed.
+  computedIndicators: z
+    .array(z.enum(["fvg", "trends", "opens"]))
+    .optional(),
+  barKey: z.string().optional(),
 });
 const themeSchema = z.record(
   z.string(),
@@ -474,12 +481,17 @@ export const Actions = {
 
   getChart: defineAction({
     description:
-      "Runs the core chart engine ({{TPT_DIR}}/chart/core/analysis_chart.py) for a symbol/timeframe and returns its dataset (candles with live bar, FVGs, trend candidates, defended opens, theme), serving the last good cache from $TPT_HOME/chart/cache.db labeled stale if the engine or Bitunix fails.",
+      "Runs the core chart engine ({{TPT_DIR}}/chart/core/analysis_chart.py) for a symbol/timeframe and returns its dataset (candles with live bar, only the selected indicator groups computed: FVGs, trend candidates, defended opens, theme), serving the last good cache from $TPT_HOME/chart/cache.db labeled stale if the engine or Bitunix fails. A toggle-on computes just the missing group from cached bars.",
     privileged: [privileged.coreChart, privileged.chartStore],
     request: z.object({
       symbol: symbolSchema,
       tf: tfSchema,
       force: z.boolean().optional(),
+      // Selected server indicator groups; only these compute.
+      // Absent = all (legacy callers).
+      indicators: z
+        .array(z.enum(["fvg", "trends", "opens"]))
+        .optional(),
     }),
     response: z.object({
       symbol: z.string(),
@@ -523,11 +535,53 @@ export const Actions = {
           };
         }
       }
+      // Lazy indicators: selected groups only. The cache row
+      // (one per symbol+tf, period-current) records which
+      // groups were computed for its barKey; a superset hit
+      // serves stripped to the selection with no core run, a
+      // missing group computes from the cached bars alone
+      // (toggle-on), and a new bar (cache no longer fresh)
+      // refetches candles computing only the selection.
+      const ALL_GROUPS = ["fvg", "trends", "opens"] as const;
+      type Group = (typeof ALL_GROUPS)[number];
+      const selected: Group[] = args.indicators
+        ? ALL_GROUPS.filter((g) => args.indicators?.includes(g))
+        : [...ALL_GROUPS];
+      type Dataset = z.infer<typeof datasetSchema>;
+      const computedOf = (ds: Dataset): Group[] =>
+        ds.computedIndicators
+          ? ALL_GROUPS.filter((g) => ds.computedIndicators?.includes(g))
+          : [...ALL_GROUPS]; // pre-lazy payload: all computed
+      const stripTo = (ds: Dataset, groups: Group[]): Dataset => ({
+        ...ds,
+        fvg: groups.includes("fvg") ? ds.fvg : [],
+        lines: groups.includes("trends") ? ds.lines : [],
+        opens: groups.includes("opens") ? ds.opens : [],
+        computedIndicators: groups,
+      });
+      const mergeGroups = (base: Dataset, extra: Dataset): Dataset => {
+        const union = ALL_GROUPS.filter(
+          (g) =>
+            computedOf(base).includes(g) || computedOf(extra).includes(g),
+        );
+        return {
+          ...base,
+          fvg: computedOf(extra).includes("fvg") ? extra.fvg : base.fvg,
+          lines: computedOf(extra).includes("trends")
+            ? extra.lines
+            : base.lines,
+          opens: computedOf(extra).includes("opens")
+            ? extra.opens
+            : base.opens,
+          computedIndicators: union,
+          barKey: base.barKey ?? extra.barKey,
+        };
+      };
       const parseCached = () => {
         if (!cached) return null;
         try {
           const parsed = JSON.parse(cached.payload) as {
-            dataset?: z.infer<typeof datasetSchema>;
+            dataset?: Dataset;
             theme?: z.infer<typeof themeSchema>;
             favorites?: string[];
             precision?: number;
@@ -556,19 +610,81 @@ export const Actions = {
           return null;
         }
       };
+      const putCache = async (payload: {
+        dataset: Dataset;
+        theme: z.infer<typeof themeSchema>;
+        favorites: string[];
+        precision: number;
+      }) => {
+        try {
+          await store(ctx, "cachePut", {
+            key,
+            payload: JSON.stringify(payload),
+          });
+        } catch {
+          // Cache is regenerable; a failed write never fails the
+          // chart Tony is looking at.
+        }
+      };
       // Period-current cache serves without re-running core;
       // freshness + contiguity are judged in chart_store.py.
       if (!args.force && cached?.fresh) {
         const hit = parseCached();
         if (hit && !hit.legacy) {
-          const { legacy: _legacy, ...rest } = hit;
-          return {
-            symbol: args.symbol,
-            tf: args.tf,
-            ...rest,
-            stale: false,
-            error: null,
-          };
+          const missing = selected.filter(
+            (g) => !computedOf(hit.dataset).includes(g),
+          );
+          if (missing.length === 0) {
+            const { legacy: _legacy, ...rest } = hit;
+            return {
+              symbol: args.symbol,
+              tf: args.tf,
+              ...rest,
+              dataset: stripTo(hit.dataset, selected),
+              stale: false,
+              error: null,
+            };
+          }
+          // Toggle-on inside the period: compute only the
+          // missing group(s) from cached bars, merge, and
+          // cache the union so the next flip is a hit.
+          try {
+            const extra = await ctx.executePrivileged(
+              privileged.coreChart,
+              {
+                symbol: args.symbol,
+                tf: args.tf,
+                limit: LIMIT,
+                indicators: missing,
+                rows: hit.dataset.data,
+              },
+            );
+            if (
+              hit.dataset.barKey &&
+              extra.dataset.barKey !== hit.dataset.barKey
+            ) {
+              throw new Error("bar rolled during toggle-on compute");
+            }
+            const merged = mergeGroups(hit.dataset, extra.dataset);
+            await putCache({
+              dataset: merged,
+              theme: hit.theme,
+              favorites: hit.favorites,
+              precision: hit.precision,
+            });
+            const { legacy: _legacy, ...rest } = hit;
+            return {
+              symbol: args.symbol,
+              tf: args.tf,
+              ...rest,
+              dataset: stripTo(merged, selected),
+              stale: false,
+              error: null,
+            };
+          } catch {
+            // Missing group stays empty under the stale label
+            // below via the full-fetch path; never invented.
+          }
         }
       }
       try {
@@ -577,21 +693,24 @@ export const Actions = {
             symbol: args.symbol,
             tf: args.tf,
             limit: LIMIT,
+            indicators: selected,
           });
         const asOf = new Date();
-        try {
-          await store(ctx, "cachePut", {
-            key,
-            payload: JSON.stringify({ dataset, theme, favorites, precision }),
-          });
-        } catch {
-          // Cache is regenerable; a failed write never fails the
-          // chart Tony is looking at.
-        }
+        // Same closed bar as the cache row: keep already-
+        // computed unselected groups in storage (toggle back
+        // on stays a hit); a new barKey discards them.
+        const hit = parseCached();
+        const stored =
+          hit &&
+          hit.dataset.barKey &&
+          dataset.barKey === hit.dataset.barKey
+            ? mergeGroups(dataset, hit.dataset)
+            : dataset;
+        await putCache({ dataset: stored, theme, favorites, precision });
         return {
           symbol: args.symbol,
           tf: args.tf,
-          dataset,
+          dataset: stripTo(dataset, selected),
           theme,
           favorites,
           precision,
@@ -603,10 +722,14 @@ export const Actions = {
         const hit = parseCached();
         if (hit) {
           const { legacy: _legacy, ...rest } = hit;
+          const available = selected.filter((g) =>
+            computedOf(hit.dataset).includes(g),
+          );
           return {
             symbol: args.symbol,
             tf: args.tf,
             ...rest,
+            dataset: stripTo(hit.dataset, available),
             stale: true,
             // Plain words only (Dec 20 2026 screenshot): the
             // raw urllib exception never reaches the chart;

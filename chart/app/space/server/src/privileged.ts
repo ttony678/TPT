@@ -26,6 +26,25 @@ export const privileged = definePrivilegedContracts({
       symbol: z.string().regex(/^[A-Z0-9!]{2,20}$/),
       tf: z.enum(["30m", "1h", "4h", "1d", "1w"]),
       limit: z.number().int().min(10).max(500),
+      // Lazy indicators (Tony Dec 20 2026): only selected
+      // server groups compute in core. rows, when present,
+      // are the period-current cached bars: a toggle-on
+      // computes just the missing group from them, no
+      // upstream candle refetch.
+      indicators: z
+        .array(z.enum(["fvg", "trends", "opens"]))
+        .optional(),
+      rows: z
+        .array(
+          z.object({
+            time: z.union([z.string(), z.number()]),
+            open: z.number(),
+            high: z.number(),
+            low: z.number(),
+            close: z.number(),
+          }),
+        )
+        .optional(),
     }),
     response: z.object({ dataset: z.object({
   data: z.array(
@@ -69,6 +88,10 @@ export const privileged = definePrivilegedContracts({
     }),
   ),
   color: z.string(),
+  // Which groups core actually computed + the closed-bar
+  // cache key they were computed for (lazy indicators).
+  computedIndicators: z.array(z.enum(["fvg", "trends", "opens"])),
+  barKey: z.string(),
 }), theme: z.record(
   z.string(),
   z.object({ hex: z.string(), opacity: z.number() }),
@@ -323,8 +346,22 @@ if req.get('mode') == 'tick':
     json.dump(ac.live_tick(req['symbol'], req['reconcile']), sys.stdout)
 elif req.get('mode') == 'search':
     json.dump(ac.search_catalog(req['query']), sys.stdout)
+elif req.get('rows'):
+    # Toggle-on: compute only the missing selected group(s)
+    # from the cached bars; candles/theme/favorites/precision
+    # ride along so the response shape is unchanged.
+    rows = req['rows']
+    json.dump({'dataset': ac.dataset(req['tf'], rows,
+                                     req.get('indicators'),
+                                     req['symbol']),
+               'theme': ac.THEME, 'favorites': ac.FAVORITES,
+               # actions keeps the cached catalog precision;
+               # this derived value only fills the shape.
+               'precision': ac.derive_precision(
+                   rows[-1]['close'])}, sys.stdout)
 else:
-    json.dump(ac.chart_payload(req['symbol'], req['tf'], req['limit']),
+    json.dump(ac.chart_payload(req['symbol'], req['tf'], req['limit'],
+                               req.get('indicators')),
               sys.stdout)
 `;
 

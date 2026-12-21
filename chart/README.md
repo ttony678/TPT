@@ -142,6 +142,19 @@ source. A Chart Space is a lightweight wrapper, never a fork:
   solid direction ray + blue axis entry price, exit amber
   C-/C+. The Space port consumes the same geometry from the
   mirror rows below.
+- Lazy indicators (Tony Dec 20 2026; `docs/adr/lazy-indicators.md`):
+  only selected groups compute. Core `dataset()` takes the
+  selected server groups (`fvg`/`trends`/`opens`; sub-toggles
+  share a group) and stamps `computedIndicators` + `barKey`
+  (closed-bar identity: count + last closed time + OHLC
+  fingerprint). Cache keyed symbol/timeframe/barKey/group in
+  core (`IndicatorCache`), in the Space dataset-cache row
+  (toggle-on computes just the missing group from cached
+  bars; a new bar refetches computing only the selection),
+  and client-side for midpoints (`MidDotsCache`). A static
+  `render(indicators=...)` computes only the selection and
+  disables unselected server toggles. Trends off took a
+  181-bar dataset from ~35ms to ~0.7ms.
 - Setup mirror (Manage pane + overlay, ADR-0028): the Space host cannot
   see VM `$TPT_HOME/setups`, so active setup rows cross via the
   explicit bridge `scripts/tpt_setups_rows.py` (VM) ->
@@ -163,6 +176,7 @@ python3 chart/tests/test_chart_store.py      # store rules
 python3 chart/tests/test_chart_sync.py       # mirror bridge
 python3 chart/tests/test_bootstrap.py        # init/doctor
 python3 chart/tests/test_app_template.py     # wrapper template
+python3 chart/tests/test_lazy_indicators.py  # lazy indicators
 ```
 
 The analysis tests fetch live Bitunix candles for a few symbols

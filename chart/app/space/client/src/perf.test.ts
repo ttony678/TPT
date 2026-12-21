@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { computeMidDots, exactIdx, fractionalIdx, nearestIdx } from "./perf";
+import {
+  computeMidDots,
+  exactIdx,
+  fractionalIdx,
+  MidDotsCache,
+  nearestIdx,
+} from "./perf";
 
 // Old per-paint O(n^2) defended scan, verbatim semantics:
 // live candle excluded as a defender (j < length - 1).
@@ -123,5 +129,44 @@ describe("fractionalIdx (live entry anchoring)", () => {
   });
   test("uneven spacing (weekly live-bar gap) interpolates by epoch", () => {
     expect(fractionalIdx([0, 100, 400], 250)).toBe(1.5);
+  });
+});
+
+describe("MidDotsCache (lazy midpoints)", () => {
+  test("unselected never computes; toggle on computes once per bar", () => {
+    const cache = new MidDotsCache();
+    const data = walk(181, 7);
+    expect(cache.ensure(false, "ETHUSDT", "1d", "bar1", data)).toEqual([]);
+    expect(cache.computations).toBe(0);
+    const dots = cache.ensure(true, "ETHUSDT", "1d", "bar1", data);
+    expect(dots).toEqual(computeMidDots(data));
+    expect(cache.computations).toBe(1);
+    // Toggle off/on and TF round trip inside the period: hit.
+    expect(cache.ensure(false, "ETHUSDT", "1d", "bar1", data)).toEqual([]);
+    expect(cache.ensure(true, "ETHUSDT", "1d", "bar1", data)).toBe(dots);
+    expect(cache.computations).toBe(1);
+    expect(cache.hits).toBe(1);
+  });
+
+  test("new bar / symbol / timeframe invalidates by key", () => {
+    const cache = new MidDotsCache();
+    const data = walk(60, 99);
+    cache.ensure(true, "ETHUSDT", "1d", "bar1", data);
+    cache.ensure(true, "ETHUSDT", "1d", "bar2", data);
+    cache.ensure(true, "BTCUSDT", "1d", "bar2", data);
+    cache.ensure(true, "BTCUSDT", "4h", "bar2", data);
+    expect(cache.computations).toBe(4);
+    expect(cache.size).toBe(4);
+  });
+
+  test("bounded: oldest entry evicts", () => {
+    const cache = new MidDotsCache(2);
+    const data = walk(10, 1);
+    cache.ensure(true, "A", "1d", "1", data);
+    cache.ensure(true, "A", "1d", "2", data);
+    cache.ensure(true, "A", "1d", "3", data);
+    expect(cache.size).toBe(2);
+    cache.ensure(true, "A", "1d", "1", data);
+    expect(cache.computations).toBe(4);
   });
 });

@@ -114,7 +114,9 @@ def test_favorites_and_dataset():
     # Core owns Favorites and dataset construction; Space consumes both.
     assert ac.FAVORITES==['BTCUSDT','ETHUSDT','LTCUSDT','XRPUSDT','MES1!']
     ds=ac.dataset('1d',rows)
-    assert set(ds)=={'data','fvg','lines','opens','color'} and ds['data'] is rows
+    assert set(ds)=={'data','fvg','lines','opens','color',
+        'computedIndicators','barKey'} and ds['data'] is rows
+    assert ds['computedIndicators']==['fvg','trends','opens']
     h=ac.render('ETHUSDT','1d',rows)
     assert 'tickerSearch' in h and 'MES1!' in h and 'Favorites' in h
     # UI polish (Dec 20 2026): mobile bottom bar never scrolls,
