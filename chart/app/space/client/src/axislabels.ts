@@ -4,18 +4,23 @@
 // price above lower, and a label only moves past another when
 // its price is actually greater or less. Pure so the stacking
 // decisions unit-test like cursor.ts / pick.ts; App.tsx
-// collects the labels it paints itself (cursor/snap, plus
+// collects the labels it paints itself (cursor/snap,
 // off-pane fallbacks for entry, live TP/SL, and the TP/SL
-// pick; horizontal-ray, entry, and TP/SL labels are library
-// price lines) and paints them at the centers returned here.
+// pick, plus the two-line current-price box; horizontal-ray,
+// entry, and TP/SL labels are library price lines) and
+// paints them at the centers returned here.
 //
-// The library's own labels cannot move (last price, plus the
-// ray/entry/TP/SL price-line labels, Tony Dec 20 2026
-// "reuse library objects when possible"), so they enter as
-// fixed obstacles: a painted label stacks in the band its
-// price falls in, above a library label priced below it and
-// below one priced at/above it, exactly the order TV shows
-// around its last-price label. Library labels priced within a
+// The library's own labels cannot move (the ray/entry/TP/SL
+// price-line labels, Tony Dec 20 2026 "reuse library objects
+// when possible"), so they enter as fixed obstacles: a
+// painted label stacks in the band its price falls in, above
+// a library label priced below it and below one priced
+// at/above it, exactly the order TV shows around its
+// last-price label. The last price itself is painted now
+// (Tony Dec 20 2026: two-line price-over-countdown box in
+// the axis, library label single-line only), a 34px painted
+// label stacking by the same rules. Library labels priced
+// within a
 // box height of each other merge into one obstacle spanning
 // both boxes; a painted label priced between two merged
 // library labels stacks clear of the union (nearer side)
@@ -36,7 +41,7 @@
 // center paint over each other. planLibraryLabels detects
 // any overlap the aligned centers still have and demotes
 // the less protected of our labels (entry protected over
-// TP/SL/pick over ray; last price never demotes) to the
+// TP/SL/pick over ray) to the
 // painted stack, which then slots it clear of every kept
 // library box. Normally nothing demotes and every label
 // stays a library price line.
@@ -51,8 +56,8 @@ export interface AxisLabelSpot {
 
 export interface FixedAxisLabel {
   price: number;
-  // Center y of the immovable label (library last price /
-  // price-line label at its true price coordinate).
+  // Center y of the immovable label (library price-line
+  // label at its aligned center).
   y: number;
   height: number;
 }
@@ -330,8 +335,7 @@ export function alignLibraryLabels(
 
 export interface LibraryLabelSpot extends FixedAxisLabel {
   key: string;
-  // Ours can fall back to the painted stack; the library
-  // last-price label cannot.
+  // Ours can fall back to the painted stack.
   demotable: boolean;
   // Lower is more protected when a pair overlaps: entry
   // over TP/SL/pick over ray.

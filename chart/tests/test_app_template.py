@@ -34,6 +34,10 @@ class AppTemplateTest(unittest.TestCase):
             'client/src/App.tsx',
             'server/src/actions.ts',
             'server/src/privileged.ts',
+            # actions.ts imports it; packaging without it would
+            # ship a template that cannot build (Dec 20 2026).
+            'server/src/upstream-error.ts',
+            'server/src/upstream-error.test.ts',
             'scripts/sync-core.sh',
             'scripts/tpt_setups_rows.py',
         ):

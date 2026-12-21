@@ -193,6 +193,27 @@ describe("stackAxisLabels", () => {
     const centers = stackAxisLabels(labels, 600, [fixed]);
     expectStacked(labels, centers, [fixed]);
   });
+
+  test("two-line current-price box stacks clear of the entry", () => {
+    // LTC live: entry 42.66 library label, current price
+    // 42.60 a few px under it, 34px price+countdown box
+    // (Tony Dec 20 2026 TV screenshot). The box slots under
+    // the entry, never covering it, price order kept.
+    const fixed = { price: 42.66, y: 300, height: 17 };
+    const labels = [label(42.6, 306, 34)];
+    const centers = stackAxisLabels(labels, 600, [fixed]);
+    expectStacked(labels, centers, [fixed]);
+    expect((centers[0] ?? 0) - 17).toBeGreaterThanOrEqual(300 + 17 / 2);
+  });
+
+  test("two-line box clamps inside the pane when price is off-scale", () => {
+    // Panned so the current price is above the pane: the
+    // countdown box pins to the top edge, fully visible.
+    const centers = stackAxisLabels([label(50, -120, 34)], 600, []);
+    expect(centers[0]).toBe(17);
+    const bottom = stackAxisLabels([label(50, 720, 34)], 600, []);
+    expect(bottom[0]).toBe(600 - 17);
+  });
 });
 
 // Library aligned centers (Tony Dec 20 2026: "It's

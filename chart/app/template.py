@@ -57,6 +57,8 @@ ALLOWLIST_FILES = (
     "server/tsconfig.json",
     "server/src/actions.ts",
     "server/src/privileged.ts",
+    "server/src/upstream-error.ts",
+    "server/src/upstream-error.test.ts",
     "server/src/schema.ts",
     "server/.generated/privileged.contract.ts",
     "scripts/sync-core.sh",

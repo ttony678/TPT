@@ -34,6 +34,28 @@ export function tickDelayMs(consecutiveFailures: number): number {
   );
 }
 
+// Full-chart retry cadence (Tony Dec 20 2026 screenshot): a
+// refused dataset fetch (Bitunix 403) used to dead-end in a
+// full-screen Retry over the painted chart. Now the chart
+// stays up under a banner and the fetch retries on its own,
+// backing off 15s -> 30s -> 60s -> 120s cap so a refusing
+// endpoint is probed gently, not hammered; a success resets
+// the count (TanStack fetchFailureCount). The stale-cache
+// serve keeps its flat 30s poll in App.tsx: that path is a
+// success carrying stale data, not a failure.
+export const CHART_RETRY_BASE_MS = 15_000;
+export const CHART_RETRY_MAX_MS = 120_000;
+
+export function chartRetryDelayMs(consecutiveFailures: number): number {
+  const failures = Number.isFinite(consecutiveFailures)
+    ? Math.max(1, Math.floor(consecutiveFailures))
+    : 1;
+  return Math.min(
+    CHART_RETRY_BASE_MS * 2 ** (failures - 1),
+    CHART_RETRY_MAX_MS,
+  );
+}
+
 // Mirror of core with_live()/closed_count() period lengths. The
 // weekly period is epoch-aligned (Thursday) in core, even though
 // Bitunix weekly bars start Monday; periodStart must match core
@@ -56,12 +78,18 @@ export function msUntilNextPeriod(tf: LiveTimeframe, nowMs: number): number {
   return (periodStart(tf, nowMs / 1000) + secs) * 1000 - nowMs;
 }
 
-// Candle-close countdown chip (Tony Dec 20 2026, TradingView
-// style; core render() candleCountdownText ported): time left
-// in the forming bar from the same epoch-aligned period math,
-// HH:MM:SS with a day count on 1w, ceil so it never reads zero
-// while the bar still forms. App.tsx paints it on its own
-// 500ms clock, hidden while picking an exit.
+// Candle-close countdown (Tony Dec 20 2026, TradingView
+// style; core render() candleCountdownText, same name/shape
+// as the template): time left in the forming bar from the
+// same epoch-aligned period math the dataset rollover uses,
+// so the timer hits zero when the bar actually closes.
+// HH:MM:SS under a day, with a day count in front for the
+// weekly bar ("3d 04:12:33"). Ceil to the next second so it
+// never reads 00:00:00 while the bar is still forming.
+// App.tsx paints it as the second line of the current-price
+// label inside the price axis (Tony Dec 20 2026 screenshot,
+// superseding the chip above the time axis), on its own
+// 500ms clock so it keeps counting while the tick backs off.
 export const COUNTDOWN_TICK_MS = 500;
 
 export function candleCountdownText(

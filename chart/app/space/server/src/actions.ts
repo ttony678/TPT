@@ -16,6 +16,7 @@ import {
 import { asc, eq } from "drizzle-orm";
 import { privileged } from "@space/privileged";
 import * as schema from "./schema";
+import { friendlyUpstreamError } from "./upstream-error";
 
 // "!" allowed for futures favorites like MES1! (core FAVORITES).
 const symbolSchema = z
@@ -607,13 +608,17 @@ export const Actions = {
             tf: args.tf,
             ...rest,
             stale: true,
-            error: e instanceof Error ? e.message : String(e),
+            // Plain words only (Dec 20 2026 screenshot): the
+            // raw urllib exception never reaches the chart;
+            // the stale cache stays up under a banner.
+            error: friendlyUpstreamError(e),
           };
         }
         throw new Error(
-          e instanceof Error && e.message
-            ? e.message
-            : `Couldn't load ${args.symbol} ${args.tf}.`,
+          friendlyUpstreamError(
+            e,
+            `Couldn't load ${args.symbol} ${args.tf}.`,
+          ),
         );
       }
     },
@@ -635,7 +640,16 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       try {
-        return await ctx.executePrivileged(privileged.coreSearch, args);
+        const catalog = await ctx.executePrivileged(
+          privileged.coreSearch,
+          args,
+        );
+        // Core's catalog error is a raw fetch exception on a
+        // stale/partial serve; same plain-words rule as the
+        // chart (never urllib in the pane).
+        return catalog.error
+          ? { ...catalog, error: friendlyUpstreamError(catalog.error) }
+          : catalog;
       } catch (e) {
         return {
           results: [],
@@ -643,7 +657,7 @@ export const Actions = {
           favorites: [],
           count: 0,
           stale: true,
-          error: e instanceof Error ? e.message : String(e),
+          error: friendlyUpstreamError(e),
           asOf: null,
         };
       }
@@ -682,7 +696,7 @@ export const Actions = {
           price: null,
           sub: null,
           asOf: new Date().toISOString(),
-          error: e instanceof Error ? e.message : String(e),
+          error: friendlyUpstreamError(e),
         };
       }
     },
