@@ -113,7 +113,9 @@ nothing.
    ticker search with favorites, timeframe row, indicator
    toggles, ray tools with undo/redo, make-setup pane, ellipsis
    Manage pane, phone bottom bar with no horizontal scroll.
-   Functional checks: search a ticker, switch timeframe, draw
+   Functional checks: search a ticker, switch timeframe,
+   flip Trends off/on (lazy indicators: off computes nothing,
+   on computes just that group from cached bars), draw
    and drag both ray types, undo/redo, open make-setup and
    Manage, confirm the live tick updates and pull-to-refresh
    does not fire. Run the wrapper unit tests

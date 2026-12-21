@@ -577,4 +577,34 @@ INCIDENTS = [
         )],
         "tests": ["journal/tests/test_lib.py"],
     },
+    {
+        "id": "lazy-indicators-eager-compute",
+        "date": "2026-12-20",
+        "fix": "Dec 20 2026 lazy indicators (chart ADR lazy-indicators)",
+        "description": "Every chart dataset computed FVGs, trend "
+                       "candidates, and defended opens whether "
+                       "or not Tony had them selected, and the "
+                       "client precomputed midpoint dots on "
+                       "every dataset; trendlines alone were "
+                       "~35ms of a ~35ms 181-bar dataset, paid "
+                       "even with Trends off. The fix computes "
+                       "only selected groups (sub-toggles share "
+                       "a group), stamps computedIndicators + "
+                       "barKey, caches per symbol/timeframe/"
+                       "barKey/group in core, the Space dataset "
+                       "cache, and the client midpoint cache; "
+                       "toggle-on computes just the missing "
+                       "group from cached bars and a new closed "
+                       "bar invalidates by barKey. Reverting "
+                       "dataset() to compute every group "
+                       "reproduces the eager cost.",
+        "revert": [(
+            "chart/core/analysis_chart.py",
+            "    selected=normalize_indicators(indicators)\n"
+            "    closed=closed_count(tf,rows)",
+            "    selected=INDICATOR_GROUPS  # eager compute reverted\n"
+            "    closed=closed_count(tf,rows)",
+        )],
+        "tests": ["chart/tests/test_lazy_indicators.py"],
+    },
 ]

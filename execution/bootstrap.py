@@ -393,7 +393,12 @@ To create the owner's Chart Space:
    came back different with the make-setup pane missing. Dataset,
    theme, favorites, catalog, live tick, and store rules come
    from core functions verbatim; the wrapper validates boundary
-   shape and forwards, re-declaring none of it.
+   shape and forwards, re-declaring none of it. Indicators
+   compute lazily: only selected groups (fvg/trends/opens in
+   core, midpoints client-side), cached per
+   symbol/timeframe/barKey/group; toggle-on computes just
+   the missing group from cached bars (chart ADR
+   lazy-indicators).
 3. The Space client JS is a checked port of `render()`, stamped
    `PORTED_FROM: render() sha256 <hash>`. If core `render()`
    changed since the port was checked, sync fails and prints the

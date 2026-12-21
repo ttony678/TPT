@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_TOGGLES, mergeToggles } from "./prefs";
+import {
+  DEFAULT_TOGGLES,
+  mergeToggles,
+  selectedIndicatorGroups,
+} from "./prefs";
 
 describe("mergeToggles", () => {
   test("no saved prefs = core defaults", () => {
@@ -28,5 +32,47 @@ describe("mergeToggles", () => {
       opens: null,
     } as never);
     expect(merged).toEqual(DEFAULT_TOGGLES);
+  });
+});
+
+describe("selectedIndicatorGroups (lazy indicators)", () => {
+  test("defaults select every server group", () => {
+    expect(selectedIndicatorGroups(DEFAULT_TOGGLES)).toEqual([
+      "fvg",
+      "trends",
+      "opens",
+    ]);
+  });
+
+  test("all trend sub-toggles off drops the trends group", () => {
+    const t = {
+      ...DEFAULT_TOGGLES,
+      activeTrends: false,
+      brokenTrends: false,
+      invalidatedTrends: false,
+    };
+    expect(selectedIndicatorGroups(t)).toEqual(["fvg", "opens"]);
+  });
+
+  test("one sub-toggle on keeps its group; overlays select nothing", () => {
+    const t = {
+      ...DEFAULT_TOGGLES,
+      fvg: false,
+      fvgInvalidated: true,
+      activeTrends: false,
+      brokenTrends: true,
+      invalidatedTrends: false,
+      opens: false,
+      positions: true,
+      pnlQty: true,
+    };
+    expect(selectedIndicatorGroups(t)).toEqual(["fvg", "trends"]);
+    const none = {
+      ...t,
+      fvgInvalidated: false,
+      brokenTrends: false,
+      midpoints: true,
+    };
+    expect(selectedIndicatorGroups(none)).toEqual([]);
   });
 });

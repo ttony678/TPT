@@ -386,15 +386,107 @@ def open_levels(rows):
         if any((bull and x['close']<r['open']) or (not bull and x['close']>r['open']) for x in rows[i+1:-1]): continue
         out.append({"start":r['time'],"idx":i,"price":r['open'],"bull":bull})
     return out[-12:]
-def dataset(tf,rows):
+# Lazy indicators (Tony Dec 20 2026): only selected groups
+# compute. Server groups are fvg/trends/opens; midpoints are
+# client-computed from the same bars (core JS + Space perf.ts)
+# and likewise compute only when selected. Sub-toggles share
+# their group (FVG invalidated is a paint subset of fvg;
+# broken/invalidated trends are paint subsets of trends), so
+# selecting any sub-toggle selects the group once.
+INDICATOR_GROUPS=('fvg','trends','opens')
+TOGGLE_GROUPS={'fvg':'fvg','fvgInvalidated':'fvg',
+    'activeTrends':'trends','brokenTrends':'trends',
+    'invalidatedTrends':'trends','opens':'opens'}
+def normalize_indicators(indicators):
+    """Selected server indicator groups, canonical order.
+    None = all (legacy callers); a dict is a toggle set; an
+    iterable names groups. Unknown names fail loud, never
+    silently compute everything or nothing."""
+    if indicators is None: return INDICATOR_GROUPS
+    if isinstance(indicators,dict):
+        return tuple(g for g in INDICATOR_GROUPS if any(
+            indicators.get(t) for t,grp in TOGGLE_GROUPS.items()
+            if grp==g))
+    selected=tuple(dict.fromkeys(indicators))
+    unknown=[g for g in selected if g not in INDICATOR_GROUPS]
+    if unknown:
+        raise ValueError('unknown indicator group(s): '+
+            ', '.join(map(str,unknown)))
+    return tuple(g for g in INDICATOR_GROUPS if g in selected)
+def bar_key(tf,rows,closed=None):
+    """Cache identity of the closed-bar set indicators decide
+    on: count + last closed time + OHLC fingerprint, so a new
+    bar (or a revised closed bar) invalidates, while the live
+    bar ticking inside the period does not."""
+    import datetime, hashlib
+    from array import array
+    if closed is None: closed=closed_count(tf,rows)
+    closed_rows=rows[:closed]
+    flat=array('d')
+    for r in closed_rows:
+        t=r['time']
+        if isinstance(t,str):
+            t=datetime.datetime.fromisoformat(t).replace(
+                tzinfo=datetime.timezone.utc).timestamp()
+        flat.extend((float(t),r['open'],r['high'],r['low'],
+                     r['close']))
+    digest=hashlib.sha256(flat.tobytes()).hexdigest()[:16]
+    last=closed_rows[-1]['time'] if closed_rows else None
+    return f"{closed}:{last}:{digest}"
+class IndicatorCache:
+    """Bounded per-process indicator cache keyed
+    (symbol, timeframe, bar_key, group). A toggle-on for a
+    group already computed this bar is a hit; a new bar is a
+    different key, so stale groups are never served as fresh.
+    The Space persists the same keying in its dataset cache
+    payload (computedIndicators + barKey); this class is the
+    core-side contract and serves render()/repeat calls."""
+    def __init__(self,max_entries=256):
+        from collections import OrderedDict
+        self.max_entries=max_entries
+        self._entries=OrderedDict()
+        self.hits=0;self.misses=0;self.computations=0
+    def get_or_compute(self,symbol,tf,key,group,compute):
+        cache_key=(symbol,tf,key,group)
+        if cache_key in self._entries:
+            self.hits+=1
+            self._entries.move_to_end(cache_key)
+            return self._entries[cache_key]
+        self.misses+=1;self.computations+=1
+        value=compute()
+        self._entries[cache_key]=value
+        while len(self._entries)>self.max_entries:
+            self._entries.popitem(last=False)
+        return value
+    def __len__(self): return len(self._entries)
+def dataset(tf,rows,indicators=None,symbol='',cache=None):
     """One timeframe's chart dataset. Single construction site:
     render() and the Chart Space both consume this, so no payload
-    logic is mirrored outside core."""
+    logic is mirrored outside core. Only selected indicator
+    groups compute; unselected groups ship empty and are named
+    absent from computedIndicators, never computed-then-hidden."""
+    selected=normalize_indicators(indicators)
     closed=closed_count(tf,rows)
-    return {"data":rows,"fvg":fvgs(rows,closed),
-        "lines":trendlines(rows,closed),"opens":open_levels(rows),
+    key=bar_key(tf,rows,closed)
+    compute={
+        'fvg':lambda:fvgs(rows,closed),
+        'trends':lambda:trendlines(rows,closed),
+        'opens':lambda:open_levels(rows),
+    }
+    values={}
+    for group in INDICATOR_GROUPS:
+        if group not in selected:
+            values[group]=[]
+        elif cache is not None:
+            values[group]=cache.get_or_compute(
+                symbol,tf,key,group,compute[group])
+        else:
+            values[group]=compute[group]()
+    return {"data":rows,"fvg":values['fvg'],
+        "lines":values['trends'],"opens":values['opens'],
+        "computedIndicators":list(selected),"barKey":key,
         "color":LINE_COLORS.get(tf,rgba('line_1d'))}
-def chart_payload(symbol,tf,limit):
+def chart_payload(symbol,tf,limit,indicators=None,cache=None):
     """One chart load for the Space: dataset + theme + favorites
     + price precision, all core-owned. A futures-only symbol
     fails honestly by name instead of a generic no-candles."""
@@ -411,7 +503,7 @@ def chart_payload(symbol,tf,limit):
                 f"{symbol} trades on Bitunix futures, but has no "
                 "Bitunix spot candles yet, so the chart can't load it.")
         raise
-    return {'dataset':dataset(tf,rows),'theme':THEME,
+    return {'dataset':dataset(tf,rows,indicators,symbol,cache),'theme':THEME,
             'favorites':FAVORITES,
             'precision':price_precision(symbol,rows[-1]['close'])}
 
@@ -463,11 +555,23 @@ def tpt_overlay_payload(symbol,setups_root=None):
     except Exception:
         return {'setups':[],'stale':True,'label':label,
                 'unreadable':unreadable}
-def render(symbol,tf,rows,datasets=None,catalog_entries=None,precision=None,tpt_overlay=None):
+def render(symbol,tf,rows,datasets=None,catalog_entries=None,precision=None,tpt_overlay=None,indicators=None):
     if precision is None:
         precision=derive_precision(rows[-1]['close'] if rows else None)
     if datasets is None: datasets={tf:rows}
-    payload={t:dataset(t,r) for t,r in datasets.items()}
+    # Lazy indicators: a static render computes only the
+    # selected server groups (default all, the core defaults).
+    # Unselected server toggles render disabled, never a silent
+    # empty paint; midpoints stay toggleable because the bars
+    # are embedded and dots compute lazily in JS on selection.
+    selected=normalize_indicators(indicators)
+    cache=IndicatorCache()
+    payload={t:dataset(t,r,selected,symbol,cache)
+             for t,r in datasets.items()}
+    def toggle_attrs(group,default_on):
+        if group not in selected:
+            return ' disabled title="Not computed in this render"'
+        return ' checked' if default_on else ''
     tf_buttons=''.join(f'<button class="tfBtn" data-tf="{t}">{t}</button>' for t in datasets)
     lib=open(os.path.join(os.path.dirname(__file__),
         'vendor/lightweight-charts-4.2.0.standalone.js')).read()
@@ -512,12 +616,12 @@ style="background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:6px;
 <div id="ohlc" style="font-size:13px;margin-top:2px"></div>
 <button id="indsBtn" style="display:none">Indicators</button><div id="inds" style="font-size:13px;margin-top:2px">
 <label><input type="checkbox" id="toggle" checked> Midpoints</label>
-<label><input type="checkbox" id="openToggle" checked> Opens</label>
-<label><input type="checkbox" id="fvgToggle" checked> FVG</label>
-<label><input type="checkbox" id="fvgInvToggle" checked> FVG 🚫</label>
-<label><input type="checkbox" id="lineToggle" checked> Trends</label>
-<label><input type="checkbox" id="brokenToggle"> Trends 💥</label>
-<label><input type="checkbox" id="invToggle" checked> Trends 🚫</label>
+<label><input type="checkbox" id="openToggle"{toggle_attrs('opens',True)}> Opens</label>
+<label><input type="checkbox" id="fvgToggle"{toggle_attrs('fvg',True)}> FVG</label>
+<label><input type="checkbox" id="fvgInvToggle"{toggle_attrs('fvg',True)}> FVG 🚫</label>
+<label><input type="checkbox" id="lineToggle"{toggle_attrs('trends',True)}> Trends</label>
+<label><input type="checkbox" id="brokenToggle"{toggle_attrs('trends',False)}> Trends 💥</label>
+<label><input type="checkbox" id="invToggle"{toggle_attrs('trends',True)}> Trends 🚫</label>
 <label><input type="checkbox" id="positionsToggle" checked> Positions</label>
 <label><input type="checkbox" id="pnlToggle"> P&amp;L / qty</label>
 </div></div><div id="tools">
@@ -696,13 +800,27 @@ trendLines=DATASETS[curTf].lines,LINE_COLOR=DATASETS[curTf].color;
 // bull defended iff no later closed close under the midpoint
 // (live candle excluded, it never undefends), bear mirrored.
 // Body-height >=6px still decides per paint (scale-dependent).
-let midDots=[],dataEpochs=[];
-function precomputeDataset(){{midDots=[];dataEpochs=data.map(r=>typeof r.time==='number'?r.time:Date.parse(r.time)/1000);
+let midDots=[],dataEpochs=[],midDotsKey=null;
+const midDotsCache=new Map();
+function datasetBarKey(){{const d=DATASETS[curTf];return curTf+':'+(d.barKey||data.length+':'+(data[data.length-2]?.time??''));}}
+function precomputeDataset(){{dataEpochs=data.map(r=>typeof r.time==='number'?r.time:Date.parse(r.time)/1000);}}
+// Lazy midpoints (Tony Dec 20 2026): dots compute only while
+// selected, cached per timeframe+closed-bar key; a TF switch
+// back or a toggle off/on inside the period is a cache hit,
+// a new closed bar is a new key and recomputes.
+function ensureMidDots(){{if(!on)return;
+const key=datasetBarKey();
+if(midDotsKey===key)return;
+if(midDotsCache.has(key)){{midDots=midDotsCache.get(key);midDotsKey=key;return;}}
+midDots=[];
 const sufMin=new Array(data.length+1).fill(Infinity),sufMax=new Array(data.length+1).fill(-Infinity);
 for(let j=data.length-2;j>=0;j--){{sufMin[j]=Math.min(data[j].close,sufMin[j+1]);sufMax[j]=Math.max(data[j].close,sufMax[j+1]);}}
 for(let i=0;i<data.length;i++){{const r=data[i],mid=(r.open+r.close)/2,bull=r.close>=r.open;
 const defended=bull?sufMin[i+1]>=mid:sufMax[i+1]<=mid;
-if(defended)midDots.push({{i:i,mid:mid,bull:bull,hi:Math.max(r.open,r.close),lo:Math.min(r.open,r.close)}});}}}}
+if(defended)midDots.push({{i:i,mid:mid,bull:bull,hi:Math.max(r.open,r.close),lo:Math.min(r.open,r.close)}});}}
+midDotsCache.set(key,midDots);
+if(midDotsCache.size>20)midDotsCache.delete(midDotsCache.keys().next().value);
+midDotsKey=key;}}
 precomputeDataset();
 function nearestIdx(epoch){{let lo=0,hi=dataEpochs.length-1;
 while(lo<hi){{const m=(lo+hi)>>1;if(dataEpochs[m]<epoch)lo=m+1;else hi=m;}}
@@ -764,7 +882,7 @@ const lg=chart.timeScale().coordinateToLogical(cursorX);
 if(lg!==null){{hoverIdx=Math.max(0,Math.min(data.length-1,Math.round(lg)));showOhlc(data[hoverIdx]);}}
 if(k>=1){{sticky=glide.target;glide=null;hoverIdx=sticky.idx;showOhlc(data[sticky.idx]);}}
 drawMids();if(glide)requestAnimationFrame(glideStep);}}
-function chartBaseline(){{chart.applyOptions({{handleScroll:{{mouseWheel:false,pressedMouseMove:!drawAim,horzTouchDrag:!drawAim,vertTouchDrag:!drawAim}},handleScale:{{mouseWheel:false,pinch:true,axisPressedMouseMove:true,axisDoubleClickReset:true}}}});}}let on=true,fvgOn=true,fvgInvOn=true,lineOn=true,brokenOn=false,invOn=true,openOn=true,positionsOn=true,pnlOn=false;
+function chartBaseline(){{chart.applyOptions({{handleScroll:{{mouseWheel:false,pressedMouseMove:!drawAim,horzTouchDrag:!drawAim,vertTouchDrag:!drawAim}},handleScale:{{mouseWheel:false,pinch:true,axisPressedMouseMove:true,axisDoubleClickReset:true}}}});}}let on=true,fvgOn={str('fvg' in selected).lower()},fvgInvOn={str('fvg' in selected).lower()},lineOn={str('trends' in selected).lower()},brokenOn=false,invOn={str('trends' in selected).lower()},openOn={str('opens' in selected).lower()},positionsOn=true,pnlOn=false;
 let savedDrawingsJson='',savedSetupsJson='';
 function saveDrawings(){{try{{const dj=JSON.stringify(drawings),sj=JSON.stringify(setups);
 if(dj!==savedDrawingsJson){{localStorage.setItem('drawings:'+'{symbol}',dj);savedDrawingsJson=dj;}}
@@ -1337,6 +1455,7 @@ ctx.fillStyle='#fff';ctx.fillText(snapText,10,snapTop+13);}}
 axisLabels.push({{price:snapPrice,y:sy,height:17,bg:'{THEME['border']['hex']}',fg:'#ffffff',text:fmtPrice(snapPrice)}});}}}}
 paintAxisLabels(ctx,PH,axisW,clipPane);
 if(!on||exitPick){{ctx.restore();return;}}
+ensureMidDots();
 for(const dot of midDots){{const x=chart.timeScale().logicalToCoordinate(dot.i);
 if(x===null)continue;
 const yTop=candles.priceToCoordinate(dot.hi);

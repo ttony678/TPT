@@ -119,3 +119,48 @@ export function exactIdx(epochs: number[], epoch: number): number {
   const i = nearestIdx(epochs, epoch);
   return epochs[i] === epoch ? i : -1;
 }
+
+// Lazy indicators (Tony Dec 20 2026): midpoint dots compute
+// only while selected, cached per symbol/timeframe/closed-bar
+// key (core dataset barKey). Toggle off/on or a symbol/TF
+// round trip inside the period is a hit; a new closed bar is
+// a new key, so stale dots are never served as fresh. Bounded
+// LRU-ish (insertion order, hits refresh recency).
+export class MidDotsCache {
+  private entries = new Map<string, MidDot[]>();
+  hits = 0;
+  computations = 0;
+
+  constructor(private maxEntries = 20) {}
+
+  ensure(
+    selected: boolean,
+    symbol: string,
+    tf: string,
+    barKey: string,
+    data: BarLike[],
+  ): MidDot[] {
+    if (!selected) return [];
+    const key = `${symbol}:${tf}:${barKey}:midpoints`;
+    const hit = this.entries.get(key);
+    if (hit) {
+      this.hits++;
+      this.entries.delete(key);
+      this.entries.set(key, hit);
+      return hit;
+    }
+    this.computations++;
+    const dots = computeMidDots(data);
+    this.entries.set(key, dots);
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+    return dots;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+}

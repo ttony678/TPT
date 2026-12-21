@@ -6,7 +6,7 @@
 // Do not fork logic here: land changes in core first, then re-sync
 // rendering. See SYNC.md. Wrapper-only: symbol/timeframe selection,
 // server-persisted drawings, touch placement.
-// PORTED_FROM: render() sha256 c0f3a2811b94bc564236b0c1a93f273e9aedc08a4e57e95f14ee055eb0d4d7eb
+// PORTED_FROM: render() sha256 392d19f929db1ae44597797c6e3c48b7704069faf919fc5f7182decf83c81b1e
 // (sha256 of the render() source segment in core analysis_chart.py,
 // checked by scripts/sync-core.sh; update only after porting/reviewing
 // the render diff. Dec 18 2026: midpoint dots plain chosen color,
@@ -615,6 +615,16 @@
 // through on defaults. Dataset cache capped at 50 rows
 // server-side, oldest-fetch eviction. Space-first; core sync
 // pending. ADR indicator-prefs.
+// Lazy indicators (Dec 20 2026, Tony yes): only selected
+// groups compute. Core dataset() takes the selected server
+// groups (fvg/trends/opens; sub-toggles share a group) and
+// stamps computedIndicators + barKey (closed-bar identity);
+// the server cache row merges groups per barKey, toggle-on
+// computes just the missing group from cached bars, a new
+// bar refetches computing only the selection. Midpoints
+// compute client-side only while selected, cached per
+// symbol/tf/barKey (perf.ts MidDotsCache). Core-first,
+// template synced same PR. ADR lazy-indicators.
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { OneScreen } from "@hatch/space-sdk/client";
@@ -699,8 +709,19 @@ import {
   needsFullRetry,
   tickDelayMs,
 } from "./live";
-import { computeMidDots, exactIdx, fractionalIdx, nearestIdx, type MidDot } from "./perf";
-import { DEFAULT_TOGGLES, mergeToggles, type Toggles } from "./prefs";
+import {
+  exactIdx,
+  fractionalIdx,
+  MidDotsCache,
+  nearestIdx,
+  type MidDot,
+} from "./perf";
+import {
+  DEFAULT_TOGGLES,
+  mergeToggles,
+  selectedIndicatorGroups,
+  type Toggles,
+} from "./prefs";
 import {
   computedLineCoincidesWithExit,
   epochLogical,
@@ -1037,6 +1058,10 @@ interface Store {
   // nearest, FVG/trend anchor indexes parallel to the dataset
   // arrays (-1 = anchor outside the loaded window).
   midDots: MidDot[];
+  // Lazy indicators: midpoint dots cache keyed
+  // symbol/tf/barKey; barKey is core's closed-bar identity.
+  midDotsCache: MidDotsCache;
+  barKey: string;
   dataEpochs: number[];
   fvgIdx: { start: number; end: number }[];
   trendIdx: { x1: number; x2: number }[];
@@ -1351,6 +1376,8 @@ export function App() {
     fitKey: "",
     raf: 0,
     midDots: [],
+    midDotsCache: new MidDotsCache(),
+    barKey: "",
     dataEpochs: [],
     fvgIdx: [],
     trendIdx: [],
@@ -1808,12 +1835,23 @@ export function App() {
   // and the server likewise serves its period-current cache
   // unless forced. Stale-cache payloads keep the 30s retry.
   const forceChartRef = useRef(false);
+  // Lazy indicators: the query carries only selected server
+  // groups; toggling a group on refetches (server computes
+  // just the missing group from cached bars), toggling off
+  // is a stripped cache hit. Midpoints never hit the server.
+  const indicatorGroups = selectedIndicatorGroups(toggles);
+  const indicatorKey = indicatorGroups.join(",");
   const chartQuery = useQuery({
-    queryKey: ["chart", symbol, tf],
+    queryKey: ["chart", symbol, tf, indicatorKey],
     queryFn: () => {
       const force = forceChartRef.current;
       forceChartRef.current = false;
-      return api.getChart({ symbol, tf, force });
+      return api.getChart({
+        symbol,
+        tf,
+        force,
+        indicators: indicatorGroups,
+      });
     },
     enabled: viewReady && prefsReady,
     staleTime: () => msUntilNextPeriod(tf, Date.now()),
@@ -4509,20 +4547,40 @@ export function App() {
     // Copy: the 1s tick mutates the live candle in place and
     // must not write into the query cache payload.
     S.data = payload.dataset.data.map((c) => ({ ...c }));
-    // Batch 3 precompute for this dataset (perf.ts): epochs,
-    // midpoint dots, FVG/trend anchor indexes.
+    // Batch 3 precompute, lazy indicators edition: epochs
+    // always (cursor/drawings need them); midpoint dots only
+    // while selected (cached per symbol/tf/barKey); FVG/trend
+    // anchor indexes only for groups core computed.
     S.dataEpochs = S.data.map(candleEpoch);
-    S.midDots = computeMidDots(S.data);
+    S.barKey =
+      payload.dataset.barKey ??
+      `${S.data.length}:${S.data[S.data.length - 2]?.time ?? ""}`;
+    S.midDots = S.midDotsCache.ensure(
+      S.toggles.midpoints,
+      payload.symbol,
+      payload.tf,
+      S.barKey,
+      S.data,
+    );
+    const computed = payload.dataset.computedIndicators ?? [
+      "fvg",
+      "trends",
+      "opens",
+    ];
     const epochOf = (time: string | number) =>
       typeof time === "number" ? time : Date.parse(time) / 1000;
-    S.fvgIdx = payload.dataset.fvg.map((b) => ({
-      start: exactIdx(S.dataEpochs, epochOf(b.start)),
-      end: exactIdx(S.dataEpochs, epochOf(b.end)),
-    }));
-    S.trendIdx = payload.dataset.lines.map((L) => ({
-      x1: exactIdx(S.dataEpochs, epochOf(L.x1)),
-      x2: exactIdx(S.dataEpochs, epochOf(L.x2)),
-    }));
+    S.fvgIdx = computed.includes("fvg")
+      ? payload.dataset.fvg.map((b) => ({
+          start: exactIdx(S.dataEpochs, epochOf(b.start)),
+          end: exactIdx(S.dataEpochs, epochOf(b.end)),
+        }))
+      : [];
+    S.trendIdx = computed.includes("trends")
+      ? payload.dataset.lines.map((L) => ({
+          x1: exactIdx(S.dataEpochs, epochOf(L.x1)),
+          x2: exactIdx(S.dataEpochs, epochOf(L.x2)),
+        }))
+      : [];
     const theme = payload.theme;
     S.chart.applyOptions({
       layout: { textColor: hex(theme, "text") },
@@ -4662,6 +4720,18 @@ export function App() {
 
   useEffect(() => {
     S.toggles = toggles;
+    // Toggle-on midpoints compute from bars already loaded
+    // (cache hit inside the period); server groups refetch
+    // through the chart query key above.
+    if (S.data.length > 0) {
+      S.midDots = S.midDotsCache.ensure(
+        toggles.midpoints,
+        S.symbol,
+        S.tf,
+        S.barKey,
+        S.data,
+      );
+    }
     draw();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [toggles]);

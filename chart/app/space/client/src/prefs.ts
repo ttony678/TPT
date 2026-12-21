@@ -42,3 +42,25 @@ export function mergeToggles(
   }
   return merged;
 }
+
+// Lazy indicators (Tony Dec 20 2026): server-computed groups
+// behind the toggles. Sub-toggles share a group (FVG
+// invalidated paints a subset of fvg; broken/invalidated
+// trends paint subsets of trends), so any sub-toggle on
+// selects the group once. Midpoints compute client-side from
+// the bars; positions/P&L are overlays, not indicators.
+export type IndicatorGroup = "fvg" | "trends" | "opens";
+export const INDICATOR_GROUPS: IndicatorGroup[] = [
+  "fvg",
+  "trends",
+  "opens",
+];
+
+export function selectedIndicatorGroups(t: Toggles): IndicatorGroup[] {
+  const selected: IndicatorGroup[] = [];
+  if (t.fvg || t.fvgInvalidated) selected.push("fvg");
+  if (t.activeTrends || t.brokenTrends || t.invalidatedTrends)
+    selected.push("trends");
+  if (t.opens) selected.push("opens");
+  return selected;
+}
