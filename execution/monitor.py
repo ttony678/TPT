@@ -74,6 +74,10 @@ process_setup). The work lives in lib/:
   report.py     Reporter: the Format 1 report, Bar line, heartbeat
   runlock.py    Run lock: the flock serializing runs and place.py
   edit.py       Edit: setup-edit validation, pending_op repair
+  setup_mirror.py  Setup mirror: canonical active-file hash, the
+                refresh marker, and the handoff's setup_mirror
+                verdict (the Chart Space Manage pane mirror is
+                refreshed on change, never silently stale)
   instrument.py / broker.py / venue.py: unchanged
 bin/place.py runs Placement at setup creation (W3).
 """
@@ -103,6 +107,7 @@ import report  # noqa: E402  (lib/report.py, the Reporter)
 import runlock  # noqa: E402  (lib/runlock.py, the run lock)
 import atomic  # noqa: E402  (lib/atomic.py, atomic state writes)
 import edit as edit_ops  # noqa: E402  (lib/edit.py, pending_op repair)
+import setup_mirror  # noqa: E402  (lib/setup_mirror.py, mirror freshness)
 from setup import PT, SetupError  # noqa: E402
 
 # --- Paths -----------------------------------------------------------------
@@ -557,6 +562,15 @@ def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
                   "(NEEDS AGENT)" % waited)
         return {"run_time": now.astimezone(PT).isoformat(),
                 "skipped": True, "reason": reason,
+                # The setup files may be mid-mutation under the
+                # lock holder, so the mirror hash is unknown and
+                # a refresh is needed once the holder finishes:
+                # labeled, never assumed fresh (ADR-0028).
+                "setup_mirror": setup_mirror.unknown_info(
+                    "monitor",
+                    "run skipped (lock held); setup mirror hash "
+                    "unknown until the lock holder finishes",
+                    now=now),
                 "errors": [{"setup_id": None,
                             "what": "run skipped: lock held",
                             "detail": reason}]}
@@ -962,6 +976,32 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
                     % (os.path.basename(path)[:-5], float(basis)))
     report_text = report.render_report(ctx)
     hb = report.heartbeat_line(ctx)
+    # Setup mirror freshness (ADR-0028): hash the active setup
+    # files as they stand AFTER this run's mutations/archival
+    # (rediscovered, so entries/exits/archives this run are in
+    # the hash), compare with the last recorded marker, and
+    # record a changed hash so the change is announced once.
+    # The cron agent refreshes the Chart Space mirror the same
+    # turn when refresh_needed; a dry run announces in its own
+    # handoff but writes no marker. The report text above is
+    # untouched: this rides the handoff only, never the frozen
+    # report format.
+    _mirror_entries = []
+    for _venue, _paths in discover_setups(setup_dir).items():
+        for _path in _paths:
+            try:
+                with open(_path, "rb") as _f:
+                    _raw = _f.read()
+            except OSError:
+                _raw = None
+            _mirror_entries.append(
+                (_venue, os.path.basename(_path), _raw))
+    mirror_info = setup_mirror.refresh_info(
+        "monitor", state_dir=hidden, entries=_mirror_entries,
+        now=now, write_marker=not dry_run)
+    # No run-log line: the verdict (and any error) rides the
+    # handoff's setup_mirror, and the report/log goldens stay
+    # byte-identical.
     handoff = {
         "run_time": now.astimezone(PT).isoformat(),
         "report": report_text,
@@ -970,6 +1010,7 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         "errors": ctx.errors,
         "log_path": log_path,
         "setups_changed": ctx.setups_changed,
+        "setup_mirror": mirror_info,
         "dry_run": dry_run,
         "dry_run_actions": ctx.dry_run_actions,
         "venue_status": {

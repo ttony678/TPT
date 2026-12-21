@@ -126,9 +126,18 @@ nothing.
      check`; the Manage pane's sync action asks the agent to run
      it). A conflict overwrites nothing.
    - TPT setups in the Manage pane: the agent runs
-     `scripts/tpt_setups_rows.py` on the VM and passes its output
-     to the Space action `importTptSetups`; display only, setup
-     files stay truth.
+     `scripts/tpt_setups_rows.py --trigger <monitor|create|
+     edit|close|manual|auto>` on the VM and passes its output
+     verbatim (rows + `generated_at`/`source_hash`/`trigger`
+     freshness metadata, ADR-0028) to the Space action
+     `importTptSetups`, then verifies `listTptSetups` reports
+     the same `sourceHash`. This happens automatically: after
+     a monitor handoff with `setup_mirror.refresh_needed` and
+     after every successful create/edit/close, same turn; the
+     pane also labels a mirror older than 35 minutes (or
+     unknown hash/age) STALE and auto-requests one sync on
+     open (deduped server-side). Display only, setup files
+     stay truth; never edit setup files during sync.
    - A fresh deployment starts with no drawings/setups/prefs;
      that is correct. Seed migration applies per file only while
      absent, which is why bootstrap init creates no chart JSON.

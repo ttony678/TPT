@@ -656,7 +656,7 @@ export const Actions = {
 
   listTptSetups: defineAction({
     description:
-      "Lists Tony's active TPT setups (watching/retry/live) for the ellipsis management pane, read-only: straight from the TPT setup files under $TPT_HOME/setups when the host can see them, else from the agent-mirrored setup rows in the Space DB (host and VM filesystems are separate), labeled mirrored with the import time; no files and no mirror returns an empty list with the error so the pane tools still work.",
+      "Lists Tony's active TPT setups (watching/retry/live) for the ellipsis management pane, read-only: straight from the TPT setup files under $TPT_HOME/setups when the host can see them, else from the agent-mirrored setup rows in the Space DB (host and VM filesystems are separate), labeled mirrored with the import time plus generatedAt/sourceHash/trigger freshness metadata (ADR-0028; null on a pre-contract mirror, which the pane labels STALE/unknown, never fresh); no files and no mirror returns an empty list with the error so the pane tools still work.",
     privileged: [privileged.tptSetups],
     request: z.object({}),
     response: z.object({
@@ -664,19 +664,23 @@ export const Actions = {
       unreadable: z.number(),
       asOf: z.string(),
       source: z.enum(["files", "mirror", "none"]),
+      generatedAt: z.string().nullable(),
+      sourceHash: z.string().nullable(),
+      trigger: z.string().nullable(),
       error: z.string().nullable(),
     }),
     async handler(ctx) {
       try {
-        const { setups, unreadable } = await ctx.executePrivileged(
-          privileged.tptSetups,
-          {},
-        );
+        const { setups, unreadable, generatedAt, sourceHash, trigger } =
+          await ctx.executePrivileged(privileged.tptSetups, {});
         return {
           setups,
           unreadable,
           asOf: new Date().toISOString(),
           source: "files" as const,
+          generatedAt,
+          sourceHash,
+          trigger,
           error: null,
         };
       } catch (filesError) {
@@ -696,6 +700,13 @@ export const Actions = {
               .object({
                 setups: z.array(tptSetupSchema),
                 unreadable: z.number(),
+                // Freshness metadata (ADR-0028). Optional so a
+                // mirror imported before the contract still
+                // serves, labeled unknown/STALE by the pane
+                // from the nulls, never dressed up as fresh.
+                generatedAt: z.string().nullable().optional(),
+                sourceHash: z.string().nullable().optional(),
+                trigger: z.string().nullable().optional(),
               })
               .parse(JSON.parse(mirror.payload));
             return {
@@ -703,6 +714,9 @@ export const Actions = {
               unreadable: parsed.unreadable,
               asOf: mirror.importedAt.toISOString(),
               source: "mirror" as const,
+              generatedAt: parsed.generatedAt ?? null,
+              sourceHash: parsed.sourceHash ?? null,
+              trigger: parsed.trigger ?? null,
               error: null,
             };
           } catch {
@@ -717,6 +731,9 @@ export const Actions = {
           unreadable: 0,
           asOf: new Date().toISOString(),
           source: "none" as const,
+          generatedAt: null,
+          sourceHash: null,
+          trigger: null,
           error: `${detail} No mirrored setups yet; sync TPT setups to bridge them from the VM.`,
         };
       }
@@ -725,17 +742,44 @@ export const Actions = {
 
   importTptSetups: defineAction({
     description:
-      "Mirrors Tony's active TPT setup rows (formatted on the VM from $TPT_HOME/setups by scripts/tpt_setups_rows.py with TPT's journal helpers) into the Space DB so listTptSetups can show them on the host, whose filesystem cannot see the VM setup files; display only, never writes setup files or places trades.",
+      "Mirrors Tony's active TPT setup rows (formatted on the VM from $TPT_HOME/setups by scripts/tpt_setups_rows.py with TPT's journal helpers, passed verbatim including generated_at/source_hash/trigger freshness metadata, ADR-0028) into the Space DB so listTptSetups can show them on the host, whose filesystem cannot see the VM setup files; display only, never writes setup files or places trades. A payload without the metadata still imports (back-compat) and is labeled STALE/unknown by the pane.",
     request: z.object({
       setups: z.array(tptSetupSchema).max(200),
       unreadable: z.number().int().nonnegative(),
+      generated_at: z.string().max(64).nullable().optional(),
+      source_hash: z
+        .string()
+        .regex(/^[0-9a-f]{64}$/)
+        .nullable()
+        .optional(),
+      trigger: z.string().max(32).nullable().optional(),
+      // Camel aliases, coalesced below, so an agent that
+      // re-keys the rows payload cannot drop the metadata.
+      generatedAt: z.string().max(64).nullable().optional(),
+      sourceHash: z
+        .string()
+        .regex(/^[0-9a-f]{64}$/)
+        .nullable()
+        .optional(),
     }),
-    response: z.object({ imported: z.number(), asOf: z.string() }),
+    response: z.object({
+      imported: z.number(),
+      asOf: z.string(),
+      generatedAt: z.string().nullable(),
+      sourceHash: z.string().nullable(),
+      trigger: z.string().nullable(),
+    }),
     async handler(ctx, args) {
       const now = new Date();
+      const generatedAt = args.generated_at ?? args.generatedAt ?? null;
+      const sourceHash = args.source_hash ?? args.sourceHash ?? null;
+      const trigger = args.trigger ?? null;
       const payload = JSON.stringify({
         setups: args.setups,
         unreadable: args.unreadable,
+        generatedAt,
+        sourceHash,
+        trigger,
       });
       await ctx
         .db<typeof schema>()
@@ -746,13 +790,19 @@ export const Actions = {
           set: { payload, importedAt: now },
         });
       ctx.invalidateQueries({ queryKey: ["tptSetups"] });
-      return { imported: args.setups.length, asOf: now.toISOString() };
+      return {
+        imported: args.setups.length,
+        asOf: now.toISOString(),
+        generatedAt,
+        sourceHash,
+        trigger,
+      };
     },
   }),
 
   requestTptSetupsSync: defineAction({
     description:
-      "Asks Tony's agent to mirror the current TPT setups from the VM into the Space now (rows script over $TPT_HOME/setups, then importTptSetups), so the Manage pane list matches the real setups.",
+      "Asks Tony's agent to mirror the current TPT setups from the VM into the Space now (rows script over $TPT_HOME/setups, then importTptSetups, verifying the imported sourceHash matches the rows source_hash), so the Manage pane list matches the real setups. Fired manually from the pane and automatically once when the pane sees a stale mirror (ADR-0028); server-side dedupe keeps one task in flight.",
     request: z.object({}),
     response: z.object({
       requested: z.boolean(),
@@ -767,11 +817,16 @@ export const Actions = {
           "reads setup files mirrored into the Space DB. Steps:",
           "1) Run: python3",
           "{{SPACE_DIR}}/scripts/tpt_setups_rows.py",
+          "--trigger auto",
           "2) Invoke the chart Space action importTptSetups",
-          "with that script's JSON output as its args, verbatim.",
-          "3) Invoke listTptSetups and report the source and each",
-          "setup's symbol and status. Never edit setup files",
-          "during sync; this bridge is display-only.",
+          "with that script's JSON output as its args, verbatim",
+          "(generated_at/source_hash/trigger included).",
+          "3) Invoke listTptSetups and verify its sourceHash",
+          "matches the rows script's source_hash exactly; report",
+          "the source, the hash, generatedAt, and each setup's",
+          "symbol and status. A hash mismatch is a failed sync:",
+          "report it, never call the mirror fresh. Never edit",
+          "setup files during sync; this bridge is display-only.",
         ].join(" "),
         { dedupeKey: "chart-tpt-setups-sync" },
       );

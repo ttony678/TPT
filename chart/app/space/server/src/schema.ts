@@ -111,7 +111,10 @@ export const setups = sqliteTable("setups", {
 // rows formatted on the VM (scripts/tpt_setups_rows.py, TPT
 // journal helpers) into this singleton row; listTptSetups
 // serves them labeled mirrored with the import time when the
-// host reader finds no setup files. Display only:
+// host reader finds no setup files. The payload also carries
+// generatedAt/sourceHash/trigger freshness metadata (ADR-0028;
+// absent on pre-contract imports, labeled STALE/unknown).
+// Display only:
 // the VM setup files stay truth, this copy never writes back.
 // Real $TPT_HOME/setups on the host, when it exists, wins.
 export const tptSetupsMirror = sqliteTable("tpt_setups_mirror", {

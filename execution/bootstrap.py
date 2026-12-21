@@ -428,7 +428,16 @@ owner, never by force-copying or by symlinking paths. Seed
 migration applies per file only while absent, which is why init
 creates no chart JSON. When hosting moves out of the Space, the
 app reads/writes VM `$TPT_HOME/chart` directly and the bridge
-deletes.
+deletes. The Manage pane setup mirror is the same explicit
+bridge shape (ADR-0028): the Space host cannot see VM
+`$TPT_HOME/setups`, so rows cross via `tpt_setups_rows.py` ->
+`importTptSetups` with generated_at/source_hash/trigger
+freshness metadata. After a monitor handoff with
+`setup_mirror.refresh_needed`, and after every successful
+create/edit/close, re-mirror the same turn and verify the
+imported sourceHash matches the announced source_hash; the
+pane labels a stale mirror STALE and auto-requests a sync as
+backstop. Display-only; setup files stay truth.
 
 ## 6. Cron and monitor setup (owner enables, bootstrap does not)
 

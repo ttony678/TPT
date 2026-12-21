@@ -312,9 +312,11 @@ On any checker error, unexpected API response, or state the script does not know
 
 #### Handoff, log, dry-run
 
-Each run writes `$TPT_HOME/state/last-run.json` (run time, report, heartbeat, errors, log path, setups changed, dry-run actions, venue status), a per-run copy queued at `$TPT_HOME/state/handoffs/run-<...>.json` for the watcher to drain losslessly, and a run log at `$TPT_HOME/state/run-<YYYY-MM-DD-HHMM>.log`, all atomically (temp file plus rename), so readers see the old run or the new one, never torn JSON. The run log records actions, not only outcomes (Dec 18, 2026): every trigger and exit evaluation with its verdict and the close/level judged, every entry and close submission with the venue response and order id (or the failure), position checks, and every history reconcile attempt with its row count, reported total, and found/missing result, so a close is accountable from the log alone. `monitor.py --dry-run` does everything except place, cancel, or modify any order and modify any setup file; instead it logs each action it WOULD take.
+Each run writes `$TPT_HOME/state/last-run.json` (run time, report, heartbeat, errors, log path, setups changed, `setup_mirror` freshness verdict, dry-run actions, venue status), a per-run copy queued at `$TPT_HOME/state/handoffs/run-<...>.json` for the watcher to drain losslessly, and a run log at `$TPT_HOME/state/run-<YYYY-MM-DD-HHMM>.log`, all atomically (temp file plus rename), so readers see the old run or the new one, never torn JSON. The run log records actions, not only outcomes (Dec 18, 2026): every trigger and exit evaluation with its verdict and the close/level judged, every entry and close submission with the venue response and order id (or the failure), position checks, and every history reconcile attempt with its row count, reported total, and found/missing result, so a close is accountable from the log alone. `monitor.py --dry-run` does everything except place, cancel, or modify any order and modify any setup file; instead it logs each action it WOULD take.
 
 A dry run writes its own handoff (`$TPT_HOME/state/last-run-dry.json`, marked `dry_run`) and log (`run-<...>-dry.log`) under its own lock (`monitor-dry.lock`), never the real handoff, so simulated transitions can never be published by the watcher or dedup-suppress the real entry message, and a dry run can never make a live run skip. Dry-run is how the system is verified without live orders. Two runs with the same setup files, bar data, and API responses produce identical outputs.
+
+The Chart Space Manage mirror auto-refreshes (ADR-0028). The Space host cannot see `$TPT_HOME/setups` (separate filesystem), so its Manage pane reads setup rows the agent mirrors into the Space DB. `lib/setup_mirror.py` hashes the active setup files canonically (raw bytes, terminal files excluded); the monitor handoff and every create/edit/close CLI result carry `setup_mirror {source_hash, generated_at, trigger, refresh_needed, previous_source_hash, marker_updated}`, with `$TPT_HOME/state/setup-mirror.json` recording the last announced hash (live runs and successful mutations mark it; dry-runs and refusals never do). After a handoff with `refresh_needed`, and after every successful create/edit/close, the agent runs the Space's `scripts/tpt_setups_rows.py --trigger <monitor|create|edit|close>` on the VM, passes its JSON verbatim (freshness metadata included) to the Space action `importTptSetups`, and verifies `listTptSetups` reports the same `sourceHash` before calling the mirror fresh. The pane shows mirrored time + short hash, labels a mirror older than 35 minutes (or unknown hash/age) STALE, and auto-requests one sync on open as backstop. Setup files stay truth; the mirror is display-only and no refresh path writes a setup file or an order. The report and run log carry none of this: goldens stay byte-identical.
 
 #### Heartbeat and silence
 
@@ -612,6 +614,7 @@ The roles the assistant plays, kept separate: the Trade Assistant chat writes se
   - `execution/crons/` — the schedule definitions (monitor every 30 min, decorate reminder, ssh-config guard).
   - `data/setups/<venue>/examples/` — the only committed runtime-shaped files: example setups showing one setup per entry type. Everything else user-shaped lives under TPT_HOME (below), never in the repo.
   - `lib/paths.py` — the one TPT_HOME resolver every user-file path goes through.
+  - `lib/setup_mirror.py` — Chart Manage mirror freshness: canonical active-setup hash, refresh marker, handoff/CLI verdicts (ADR-0028).
   - `execution/tpt_home.py` — `doctor` (read-only: resolved home, missing pieces, unmigrated legacy data) and `migrate` (copy + verify from the legacy repo `data/` layout; never deletes the source).
   - `execution/bootstrap.py` — whole-system fresh-clone entry point (ADR-0027): `init` (full `$TPT_HOME` layout, dirs only), `doctor` (read-only aggregate of the tpt_home and chart doctors), `ai-brief` (generated markdown setup brief for another AI, env var names only). Map: `BOOTSTRAP.md` at the repo root.
 - `bitunix/` — the Bitunix venue: checker and signer.
@@ -654,7 +657,8 @@ $TPT_HOME/
   setups/<venue>/   setup files (+ completed/, chart images beside them)
   chart/            chart user files (drawings, setup copies, prefs, caches, renders)
   journal/          local journal mirror / sync staging payload
-  state/            last-run.json, handoffs/, run logs, locks, outbox.db
+  state/            last-run.json, handoffs/, run logs, locks, outbox.db,
+                    setup-mirror.json (last announced mirror hash)
   config/           bitunix-defaults.json, display-timezone.json, ignore-ibkr
 ```
 

@@ -90,7 +90,11 @@ tick-rounded stated price), price_adjustments [{field, stated,
 placed, tick}], images (entries attached by
 this invocation), reason, saved, pending_op,
 notes (each adjustment also as a stated -> placed line),
-main_notes, dry_run_actions, log. Exit code 0 when edited
+main_notes, dry_run_actions, log, setup_mirror {source_hash,
+generated_at, trigger, refresh_needed, previous_source_hash,
+marker_updated} (ADR-0028: the Chart Space Manage mirror refresh
+verdict; marker recorded only when this invocation saved, never
+on dry-run). Exit code 0 when edited
 (in dry-run: would edit), 1 when refused, 2 on an error.
 """
 
@@ -111,6 +115,7 @@ import instrument  # noqa: E402  (lib/instrument.py)
 import paths  # noqa: E402  (lib/paths.py, TPT_HOME resolver)
 import runlock  # noqa: E402  (lib/runlock.py, the run lock)
 import setup as store  # noqa: E402  (lib/setup.py; `setup` is the setup dict)
+import setup_mirror  # noqa: E402  (lib/setup_mirror.py, mirror freshness)
 
 # Same bound and reasoning as creation placement (place.py): a monitor
 # run normally takes seconds; 120s covers a slow run. Past the bound
@@ -179,7 +184,7 @@ def edit_setup(path, sets, unsets, now=None, dry_run=False,
            "price_adjustments": [], "images": [],
            "reason": None, "saved": False, "pending_op": None,
            "notes": [], "main_notes": [], "dry_run_actions": [],
-           "log": []}
+           "log": [], "setup_mirror": None}
 
     def finish(code, result, reason=None, ctx=None):
         out["result"] = result
@@ -189,6 +194,28 @@ def edit_setup(path, sets, unsets, now=None, dry_run=False,
             out["main_notes"] = list(ctx.main_notes)
             out["dry_run_actions"] = list(ctx.dry_run_actions)
             out["log"] = list(ctx.log_lines)
+        # Setup mirror freshness (ADR-0028): the verdict over the
+        # active setup files as they stand now. The marker is
+        # recorded only when this invocation actually saved
+        # (a completed pending_op repair counts, even if the edit
+        # then refused; a dry-run never marks). The root derives
+        # from the setup path / state dir, never the live home,
+        # so a stray path cannot mark the real setups.
+        root = setup_mirror.setups_root_for(
+            path=path, state_dir=lock_dir)
+        if root is None:
+            out["setup_mirror"] = setup_mirror.unknown_info(
+                "edit",
+                "cannot derive setups root from %s; mirror hash "
+                "unknown, refresh the Chart Space mirror and "
+                "verify by hash" % path, now=now)
+        else:
+            out["setup_mirror"] = setup_mirror.refresh_info(
+                "edit", setups_root=root,
+                state_dir=os.path.join(os.path.dirname(root),
+                                       "state"),
+                now=now,
+                write_marker=bool(out["saved"]) and not dry_run)
         return code, out
 
     timeout = LOCK_TIMEOUT_SECONDS if lock_timeout is None else lock_timeout
@@ -716,6 +743,12 @@ def main(argv=None):
                          "(testing only; default %g)"
                          % LOCK_TIMEOUT_SECONDS)
     args = ap.parse_args(argv)
+    def _guard_mirror():
+        home = (os.path.abspath(os.path.expanduser(args.tpt_home))
+                if args.tpt_home else paths.tpt_home())
+        return setup_mirror.refresh_info(
+            "edit", setups_root=paths.setups_dir(home=home),
+            state_dir=paths.state_dir(home=home))
     # Flag pairing is part of the contract: one label and one role
     # per image, in order. A mismatch refuses loudly; guessing
     # which label or role belongs to which screenshot would
@@ -731,7 +764,8 @@ def main(argv=None):
                       "nothing applied"
                       % (len(args.image), len(args.image_label),
                          len(args.image_role)),
-            "saved": False, "images": []}, indent=2))
+            "saved": False, "images": [],
+            "setup_mirror": _guard_mirror()}, indent=2))
         return 1
     images = [{"source": source, "label": args.image_label[i],
                "role": args.image_role[i]}
@@ -760,7 +794,8 @@ def main(argv=None):
                       "<venue>/; the edit CLI only edits live setup "
                       "files (completed/ for decoration), never a "
                       "backup or stray copy" % args.setup_path,
-            "saved": False}, indent=2))
+            "saved": False,
+            "setup_mirror": _guard_mirror()}, indent=2))
         return 1
     now = store.parse_iso(args.now) if args.now else None
     venue_mock = monitor.load_mock(args.mock_venue) if args.mock_venue else None
@@ -774,7 +809,8 @@ def main(argv=None):
             "setup_id": os.path.basename(args.setup_path)[:-5],
             "path": args.setup_path, "result": "refused",
             "reason": str(e), "saved": False, "images": [],
-            "price_adjustments": []}, indent=2))
+            "price_adjustments": [],
+            "setup_mirror": _guard_mirror()}, indent=2))
         return 1
     code, out = edit_setup(
         args.setup_path, args.set, args.unset, now=now,

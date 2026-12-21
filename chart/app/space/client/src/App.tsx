@@ -642,6 +642,8 @@ import {
   fmtSetupDate,
   fmtTpPct,
   groupSetups,
+  mirrorFreshness,
+  mirrorFreshnessLabel,
   setupsForTicker,
   statusLabel,
 } from "./manage";
@@ -1122,9 +1124,15 @@ export function App() {
   // silent overwrite either way.
   const [mirrorSyncMsg, setMirrorSyncMsg] = useState("");
   // TPT setups bridge (Dec 20 2026): host cannot see
-  // $TPT_HOME/setups, so the pane list is mirrored setup files
-  // labeled with import time; Sync asks the agent to re-mirror.
+  // $TPT_HOME/setups, so the pane list is mirrored setup files.
+  // Freshness (ADR-0028): the mirror carries generatedAt +
+  // sourceHash; stale (>35m, or unknown from a pre-contract
+  // import) is labeled STALE in the header and banner, and
+  // opening Manage auto-requests one sync per stale snapshot
+  // (server dedupe keeps one agent task in flight). The Sync
+  // button remains the manual path.
   const [setupsSyncMsg, setSetupsSyncMsg] = useState("");
+  const setupsAutoSyncRef = useRef<string | null>(null);
   const [tfMenuOpen, setTfMenuOpen] = useState(false);
   // 1s live tick pauses while hidden/backgrounded (Tony Dec 20
   // 2026): visibilitychange covers tab switch and app
@@ -1827,6 +1835,27 @@ export function App() {
       );
     },
   });
+
+  // Auto-refresh a stale mirror once per stale snapshot: the
+  // key is the snapshot identity (hash, else generatedAt/asOf),
+  // so a failed sync does not loop and a fresh import (new
+  // hash/time) re-arms. Manual Sync stays available either way.
+  const tptMirrorStale = tptSetupsQuery.data
+    ? mirrorFreshness(tptSetupsQuery.data).stale
+    : false;
+  useEffect(() => {
+    const data = tptSetupsQuery.data;
+    if (!manageOpen || !data || !tptMirrorStale) return;
+    if (data.source === "files") return;
+    const key = `${data.source}:${data.sourceHash ?? data.generatedAt ?? data.asOf}`;
+    if (setupsAutoSyncRef.current === key) return;
+    setupsAutoSyncRef.current = key;
+    setSetupsSyncMsg(
+      "Mirror is stale; sync requested automatically. The agent re-mirrors the current setup files from the VM; reopen Manage to see them.",
+    );
+    setupsSyncMut.mutate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [manageOpen, tptSetupsQuery.data, tptMirrorStale]);
 
   const mirrorSyncMut = useMutation({
     mutationFn: () => api.requestChartMirrorSync({}),
@@ -7051,9 +7080,22 @@ export function App() {
                 </div>
                 <div className="text-[12px] leading-tight text-[#787b86]">
                   TPT setups, read-only
-                  {tptSetupsQuery.data && !tptSetupsQuery.data.error
-                    ? ` · ${tptSetupsQuery.data.source === "mirror" ? "mirrored" : "as of"} ${new Date(tptSetupsQuery.data.asOf).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
-                    : ""}
+                  {tptSetupsQuery.data && !tptSetupsQuery.data.error ? (
+                    <>
+                      {" · "}
+                      <span
+                        className={
+                          mirrorFreshness(tptSetupsQuery.data).stale
+                            ? "font-semibold text-[#ffb74d]"
+                            : undefined
+                        }
+                      >
+                        {mirrorFreshnessLabel(tptSetupsQuery.data)}
+                      </span>
+                    </>
+                  ) : (
+                    ""
+                  )}
                 </div>
               </div>
               <button
@@ -7076,6 +7118,19 @@ export function App() {
                 </p>
               ) : (
                 <>
+                  {tptSetupsQuery.data?.source === "mirror" &&
+                    tptMirrorStale && (
+                      <p
+                        role="alert"
+                        className="mb-2 rounded-xl bg-[#ffb74d]/10 px-3 py-2.5 text-sm font-semibold leading-snug text-[#ffb74d]"
+                      >
+                        STALE mirror:{" "}
+                        {mirrorFreshnessLabel(tptSetupsQuery.data)}.
+                        Sync requested automatically; this list may
+                        not match the current setup files until the
+                        agent re-mirrors them.
+                      </p>
+                    )}
                   <h2 className="text-[13px] font-semibold text-[#787b86]">
                     This ticker · {symbol}
                   </h2>
