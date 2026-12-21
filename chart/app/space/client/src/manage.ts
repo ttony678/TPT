@@ -244,6 +244,43 @@ export function linePriceAtEpoch(
   return a.price * factor * Math.exp(slope * (epoch - a.time));
 }
 
+// Duplicate-under-exit suppression (Tony Dec 20 2026, solid
+// amber exit): a computed trend candidate or hand ray that is
+// the same line as a painted exit (imported TPT or chart-local)
+// does not paint under it, so the exit reads as one solid line
+// instead of a muddy double. Coincident means price agreement
+// within 0.3% at both ends: both lines priced at the
+// candidate's two anchor epochs (the exit's anchors when the
+// candidate is a horizontal ray, one price check when both
+// are). Anything edited away from the exit paints beside it,
+// visibly, like isDuplicateLocalLive. Selection and exit-pick
+// are exempt at the call site: the ray stays reachable.
+export const EXIT_COINCIDENT_TOLERANCE = 0.003;
+
+export function coincidentWithExit(
+  candidate: TptOverlayLine,
+  exits: readonly TptOverlayLine[],
+  tolerance: number = EXIT_COINCIDENT_TOLERANCE,
+): boolean {
+  return exits.some((exit) => {
+    const times =
+      candidate.a.time !== candidate.b.time
+        ? [candidate.a.time, candidate.b.time]
+        : [exit.a.time, exit.b.time];
+    return times.every((time) => {
+      const cand = linePriceAtEpoch(candidate, time);
+      const ex = linePriceAtEpoch(exit, time);
+      return (
+        Number.isFinite(cand) &&
+        Number.isFinite(ex) &&
+        cand > 0 &&
+        ex > 0 &&
+        Math.abs(cand / ex - 1) <= tolerance + 1e-9 // float edge at exactly 0.3%
+      );
+    });
+  });
+}
+
 // TP distance from the entry reference, signed, one decimal
 // (+2.9%). Null stays null: no invented percentage.
 export function fmtTpPct(pct: number | null): string | null {

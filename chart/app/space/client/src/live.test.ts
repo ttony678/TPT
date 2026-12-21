@@ -5,6 +5,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   applyTick,
+  candleCountdownText,
+  COUNTDOWN_TICK_MS,
   LIVE_TICK_MAX_BACKOFF_MS,
   LIVE_TICK_MS,
   msUntilNextPeriod,
@@ -120,5 +122,28 @@ describe("tickDelayMs", () => {
     expect(tickDelayMs(20)).toBe(30_000);
     expect(tickDelayMs(-1)).toBe(1_000);
     expect(tickDelayMs(Number.NaN)).toBe(1_000);
+  });
+});
+
+describe("candleCountdownText", () => {
+  test("own 500ms clock, ceil never reads zero mid-bar", () => {
+    expect(COUNTDOWN_TICK_MS).toBe(500);
+    // 27m left in the 30m bar at NOW (08:03 UTC).
+    expect(candleCountdownText("30m", NOW * 1000)).toBe("00:27:00");
+    // Half a second before the close still reads 00:00:01.
+    expect(candleCountdownText("30m", (NOW + 27 * 60) * 1000 - 500)).toBe(
+      "00:00:01",
+    );
+    // Exactly on the boundary the next bar starts full.
+    expect(candleCountdownText("30m", (NOW + 27 * 60) * 1000)).toBe(
+      "00:30:00",
+    );
+  });
+  test("daily counts to UTC midnight, weekly carries a day count", () => {
+    expect(candleCountdownText("1d", NOW * 1000)).toBe("15:57:00");
+    // Epoch-aligned week opened Thu Dec 17, closes Thu Dec 24.
+    expect(candleCountdownText("1w", NOW * 1000)).toBe("3d 15:57:00");
+    expect(candleCountdownText("4h", NOW * 1000)).toBe("03:57:00");
+    expect(candleCountdownText("1h", NOW * 1000)).toBe("00:57:00");
   });
 });

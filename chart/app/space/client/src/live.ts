@@ -56,6 +56,30 @@ export function msUntilNextPeriod(tf: LiveTimeframe, nowMs: number): number {
   return (periodStart(tf, nowMs / 1000) + secs) * 1000 - nowMs;
 }
 
+// Candle-close countdown chip (Tony Dec 20 2026, TradingView
+// style; core render() candleCountdownText ported): time left
+// in the forming bar from the same epoch-aligned period math,
+// HH:MM:SS with a day count on 1w, ceil so it never reads zero
+// while the bar still forms. App.tsx paints it on its own
+// 500ms clock, hidden while picking an exit.
+export const COUNTDOWN_TICK_MS = 500;
+
+export function candleCountdownText(
+  tf: LiveTimeframe,
+  nowMs: number,
+): string {
+  const secs = TF_SECS[tf];
+  const now = nowMs / 1000;
+  let left = Math.ceil((Math.floor(now / secs) + 1) * secs - now);
+  if (left < 0) left = 0;
+  const d = Math.floor(left / 86400);
+  const h = Math.floor((left % 86400) / 3600);
+  const m = Math.floor((left % 3600) / 60);
+  const ss = left % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d > 0 ? `${d}d ` : ""}${pad(h)}:${pad(m)}:${pad(ss)}`;
+}
+
 export interface LiveCandleLike {
   epoch: number;
   open: number;
