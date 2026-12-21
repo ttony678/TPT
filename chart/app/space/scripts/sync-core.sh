@@ -9,7 +9,7 @@
 # render diff (previous synced copy vs core) so the port gets the
 # look. Port/review it, update PORTED_FROM in App.tsx, rerun.
 set -euo pipefail
-CORE="${TPT_CORE_DIR:-{{TPT_DIR}}/chart/core}"
+CORE="${TPT_CORE_DIR:-${HOME}/workspace/tpt/chart/core}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$ROOT/server/src/core"
 APP="$ROOT/client/src/App.tsx"

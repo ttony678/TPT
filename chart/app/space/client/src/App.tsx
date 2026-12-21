@@ -6,7 +6,7 @@
 // Do not fork logic here: land changes in core first, then re-sync
 // rendering. See SYNC.md. Wrapper-only: symbol/timeframe selection,
 // server-persisted drawings, touch placement.
-// PORTED_FROM: render() sha256 8219c7ac28793531abfeac75a1f5136adf7b85fa8deb27d46704e5a7d41f4b5a
+// PORTED_FROM: render() sha256 17266729889ac417d352810f273e70991d2d8d804750a26227bed2ffafbd5636
 // (sha256 of the render() source segment in core analysis_chart.py,
 // checked by scripts/sync-core.sh; update only after porting/reviewing
 // the render diff. Dec 18 2026: midpoint dots plain chosen color,
@@ -69,13 +69,13 @@
 // the OHLC line, and the trash-count button is desktop-only
 // (mobile: tap a line for trash, remove-all in Indicators sheet). Also: sheet/TF
 // backdrop dismiss, long-press menu, 20px touch hit threshold,
-// pinch clamped to the wheel 10..500 bar bounds, canvas realloc
+// pinch clamped to the wheel 4..500 bar bounds, canvas realloc
 // only on size/DPR change, OHLC deduped per candle and returning
 // to the live candle on pointer leave, landscape safe-area sides.)
 // TV gestures sync (Dec 18 2026): Tony wants TradingView behavior:
 // one finger scrolls, long-press (450ms still) gives an inspect
 // cursor following the finger with the chart locked, release
-// returns OHLC to the live candle; pinch zooms clamped 10..500.
+// returns OHLC to the live candle; pinch zooms clamped 4..500.
 // Tap selects a drawing (trash menu), a moved touch is a scroll
 // never a tap, long-press is never the menu (mobile remove-all
 // moves into the Indicators sheet). Armed tool: touch-drag
@@ -311,15 +311,6 @@
 // shrink, Indicators becomes the grid icon, short ticker) and
 // the tint active state; synced byte-identical, PORTED_FROM
 // updated. No behavior change: same controls, same order.
-// Automatic TPT setup overlay (Tony Dec 20 2026, core first):
-// active TPT setups paint entry/TP/SL/exit on the chart from
-// the mirror rows' overlay geometry (lib/setup_overlay.py),
-// no hand-saved chart copy, no P&L/qty. Watching glow+badge,
-// live solid direction ray + blue axis entry price. The mirror
-// query runs on chart load (not only Manage open), a stale
-// mirror labels STALE on the chart itself and auto-requests
-// one sync per snapshot (ADR-0028 freshness). A chart-local
-// live copy of an imported live setup does not double-paint.
 // Ellipsis management pane (Tony Dec 20 2026, read-only v1):
 // ellipsis replaces Refresh in the bar/header (bar stays fitted
 // no-scroll), Refresh moves inside the pane as a tool row. Pane:
@@ -330,6 +321,27 @@
 // edit/delete, venue mutation is a separate decision. Space
 // wrapper only: core static HTML has no Refresh slot and cannot
 // read TPT files. Grouping/labels pure in manage.ts.
+// Deep zoom + exit/live contrast (Tony Dec 20 2026): zoom
+// floor 10 -> 4 bars on pinch/wheel/Ctrl-Cmd+arrows/range
+// guard/TF restore (4 candles on screen); exit ray theme
+// setup_exit #ffc400 2.5px [10,4] over dark halo, badge
+// matches, live setup line alpha 0.65. Core/theme first.
+// Setup overlay import (ADR-0029, Dec 20 2026): active TPT
+// setups paint on the chart automatically from the mirror
+// rows' overlay geometry (entry/TP/SL/exit only, no size/P&L
+// field exists). Watching = direction glow on the entry
+// line/price + line-limit twin at the stored buffer + 👁
+// WATCHING/RETRY badge; live = solid direction entry ray
+// across the pane + blue axis entry price, no LIVE badge,
+// TP/SL longer dashes, Positions toggle hides live only; TP
+// green / SL red axis prices; exit amber line/price + Exit
+// C-/C+ badge. Anchors paint by epoch, extrapolating outside
+// the loaded window. The mirror query runs on chart load and
+// polls every 30s; a stale/unknown mirror paints a red STALE
+// label on the chart and auto-requests one sync per stale
+// snapshot. A chart-local live copy matching an imported live
+// setup (direction + entry + TP) is suppressed, no
+// double-paint. Helpers pure in manage.ts.
 // Segmented pickers + instrument sync (Dec 18 2026, Tony voice
 // feedback): core landed first, Make setup dropdowns are now
 // side-by-side one-tap buttons (Long green/Short red, trigger,
@@ -400,7 +412,8 @@
 // zoomed out only ~22%, doubling zoomed in ~65%), so pinch
 // is ours now, 1:1 like TV: visible width scales by
 // startDist/dist, anchored at the finger midpoint (midpoint
-// travel pans 1:1), clamped 10..500, works with sticky up
+// travel pans 1:1), clamped 4..500 (deep zoom Dec 20 2026:
+// down to 4 candles on screen, Tony), works with sticky up
 // and during TP/SL pick (cursor kept), armed tool still
 // owns the touch. Library pinch off everywhere. Wheel is
 // delta-proportional like TV (100 wheel px = spacing x1.1,
@@ -648,18 +661,19 @@ import {
 import { computeMidDots, exactIdx, fractionalIdx, nearestIdx, type MidDot } from "./perf";
 import { DEFAULT_TOGGLES, mergeToggles, type Toggles } from "./prefs";
 import {
-  epochToLogical,
+  epochLogical,
   fmtSetupDate,
   fmtTpPct,
   groupSetups,
-  isImportedLiveDuplicate,
+  isDuplicateLocalLive,
+  linePriceAtEpoch,
+  logicalEpoch,
   mirrorFreshness,
   mirrorFreshnessLabel,
-  overlayBadgeText,
-  overlayRowsForTicker,
+  overlaySetupsForTicker,
   setupsForTicker,
   statusLabel,
-  type TptOverlay,
+  type TptOverlayLine,
 } from "./manage";
 
 // Debug log master gate (config.ts DEBUG_LOG_ENABLED, or
@@ -715,6 +729,8 @@ const FALLBACK_THEME: Theme = {
   open_bear: { hex: "#FF8A65", opacity: 1 },
   line_broken_bull: { hex: "#00e676", opacity: 0.5 },
   line_broken_bear: { hex: "#ff5252", opacity: 0.5 },
+  setup_exit: { hex: "#ffc400", opacity: 1 },
+  setup_live_line: { hex: "#d1d4dc", opacity: 0.65 },
 };
 
 function hex(theme: Theme, name: string): string {
@@ -878,11 +894,15 @@ interface Store {
   toggles: Toggles;
   drawings: LocalDrawing[];
   setups: Setup[];
-  // Automatic TPT overlay rows for the open ticker + the stale
-  // label to paint on-chart (null when fresh). Mirror-fed;
-  // geometry only, no P&L/qty (manage.ts TptOverlay).
-  tptOverlayRows: { id: string; overlay: TptOverlay }[];
-  tptStaleLabel: string | null;
+  // Loaded symbol/timeframe, for filtering the imported TPT
+  // overlay to this ticker and pricing its lines by epoch.
+  symbol: string;
+  tf: Timeframe;
+  // Imported TPT setup rows (ADR-0029 overlay + Manage list)
+  // and whether their mirror is stale, for the on-chart red
+  // STALE label. Synced from listTptSetups on load + 30s poll.
+  tptSetups: TptSetup[];
+  tptStale: boolean;
   // Pick exit ray on chart (core exitPick): kind + candidate ray
   // id (negative while a drawn ray still saves) + setup ray id.
   exitPick: { kind: string; candidateId: number | null; setupId: number } | null;
@@ -1228,8 +1248,10 @@ export function App() {
     toggles: DEFAULT_TOGGLES,
     drawings: [],
     setups: [],
-    tptOverlayRows: [],
-    tptStaleLabel: null,
+    symbol: "ETHUSDT",
+    tf: "1d",
+    tptSetups: [],
+    tptStale: false,
     exitPick: null,
     pricePick: null,
     pickG: { k: "idle" },
@@ -1798,11 +1820,11 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [setupsQuery.data]);
 
-  // TPT setups: the automatic chart overlay and the ellipsis
-  // pane share this mirror read. Fetched on chart load (the
-  // overlay paints without opening Manage) and polled every
-  // 30s so an agent mirror import and the stale aging both
-  // land without a reload. Read-only.
+  // TPT setups for the ellipsis pane and the automatic chart
+  // overlay (ADR-0029): fetched on chart load and polled
+  // every 30s, so an imported setup paints without opening
+  // Manage and a mirror going stale labels itself on-chart.
+  // Read-only.
   const tptSetupsQuery = useQuery({
     queryKey: ["tptSetups"],
     queryFn: () => api.listTptSetups({}),
@@ -1813,18 +1835,11 @@ export function App() {
   useEffect(() => {
     const data = tptSetupsQuery.data;
     if (!data) return;
-    S.tptOverlayRows = overlayRowsForTicker(data.setups, symbol).map(
-      (r) => ({ id: r.id, overlay: r.overlay }),
-    );
-    S.tptStaleLabel =
-      !data.error && mirrorFreshness(data).stale
-        ? mirrorFreshnessLabel(data)
-        : data.error
-          ? "STALE TPT setups unavailable"
-          : null;
+    S.tptSetups = data.setups;
+    S.tptStale = mirrorFreshness(data).stale;
     draw();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tptSetupsQuery.data, symbol]);
+  }, [tptSetupsQuery.data]);
 
   // Chart data store status for the pane Tools section: where the
   // chart user files live ($TPT_HOME/chart) and their counts, so
@@ -1876,7 +1891,8 @@ export function App() {
     },
   });
 
-  // Auto-refresh a stale mirror once per stale snapshot: the
+  // Auto-refresh a stale mirror once per stale snapshot
+  // (ADR-0029: on chart load too, not only Manage open): the
   // key is the snapshot identity (hash, else generatedAt/asOf),
   // so a failed sync does not loop and a fresh import (new
   // hash/time) re-arms. Manual Sync stays available either way.
@@ -1891,7 +1907,7 @@ export function App() {
     if (setupsAutoSyncRef.current === key) return;
     setupsAutoSyncRef.current = key;
     setSetupsSyncMsg(
-      "Mirror is stale; sync requested automatically. The agent re-mirrors the current setup files from the VM; the chart overlay and Manage update when it lands.",
+      "Mirror is stale; sync requested automatically. The agent re-mirrors the current setup files from the VM; the chart overlay and Manage list update when it lands.",
     );
     setupsSyncMut.mutate();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2505,6 +2521,11 @@ export function App() {
       // The current bearish price label's own background
       // (series downColor); the SL axis label copies it.
       candleBear: hex(theme, "candle_bear"),
+      // Exit ray (Tony Dec 20 2026: yellow barely visible):
+      // theme setup_exit bright yellow, painted 2.5px [10,4]
+      // over a dark halo; live setup line alpha 0.65.
+      setupExit: hex(theme, "setup_exit"),
+      setupLiveLine: rgba(theme, "setup_live_line"),
     };
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     fctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -2702,7 +2723,7 @@ export function App() {
                   : "rgba(255,183,77,0.85)"
                 : "rgba(255,255,255,0.35)"
           : suForLine && suForLine.status === "live" && t.positions
-              ? "rgba(209,212,220,0.35)" // muted: line that put us in
+              ? C.setupLiveLine // muted but readable: line that put us in
               : "#ffffff"; // diagram color: white (blue is the aim cursor)
       ctx.lineWidth = isCand
         ? 3
@@ -2850,14 +2871,16 @@ export function App() {
         ctx.fillText(text, bx + 7, by + 13);
       };
       const drawingById = new Map(S.drawings.map((x) => [x.id, x]));
-      const importedOverlays = S.tptOverlayRows.map((r) => r.overlay);
+      // Imported TPT setups for this ticker (ADR-0029): the
+      // setup file is truth, painted automatically from the
+      // mirror geometry. Computed before the local loop so a
+      // hand-saved live copy of the same trade is suppressed.
+      const imported = overlaySetupsForTicker(S.tptSetups, S.symbol);
       for (const su of S.setups) {
-        // A hand-imported live copy of a TPT live setup paints
-        // once, as the imported overlay below.
-        if (isImportedLiveDuplicate(su, importedOverlays)) continue;
         const d = drawingById.get(su.drawingId);
         if (!d) continue;
         const live = su.status === "live";
+        if (isDuplicateLocalLive(su, imported)) continue;
         if (live && !t.positions) continue;
         const dirColor = su.direction === "long" ? "#00e676" : "#ff5252";
         const pts = linePoints(d);
@@ -3019,13 +3042,18 @@ export function App() {
         if (exitD) {
           const ep = linePoints(exitD);
           if (ep) {
-            ctx.strokeStyle = "rgba(255,183,77,0.9)";
-            ctx.lineWidth = 1.5;
-            ctx.setLineDash([7, 5]);
-            ctx.beginPath();
-            ctx.moveTo(ep[0], ep[1]);
-            ctx.lineTo(ep[2], ep[3]);
-            ctx.stroke();
+            for (const [col, wid] of [
+              ["rgba(5,7,10,0.85)", 5],
+              [C.setupExit, 2.5],
+            ] as [string, number][]) {
+              ctx.strokeStyle = col;
+              ctx.lineWidth = wid;
+              ctx.setLineDash([10, 4]);
+              ctx.beginPath();
+              ctx.moveTo(ep[0], ep[1]);
+              ctx.lineTo(ep[2], ep[3]);
+              ctx.stroke();
+            }
             ctx.setLineDash([]);
             // Condensed exit badge (Tony Dec 20 2026): C- =
             // close under the line (long exit), C+ = close
@@ -3034,25 +3062,30 @@ export function App() {
               `Exit ${su.direction === "long" ? "C-" : "C+"}`,
               ep[2],
               ep[3],
-              "#ffb74d",
+              C.setupExit,
             );
           }
         } else if (su.exitPrice) {
           const y = candles.priceToCoordinate(su.exitPrice);
           if (y !== null) {
-            ctx.strokeStyle = "rgba(255,183,77,0.9)";
-            ctx.lineWidth = 1.5;
-            ctx.setLineDash([2, 4]);
-            ctx.beginPath();
-            ctx.moveTo(startX, y);
-            ctx.lineTo(rx, y);
-            ctx.stroke();
+            for (const [col, wid] of [
+              ["rgba(5,7,10,0.85)", 5],
+              [C.setupExit, 2.5],
+            ] as [string, number][]) {
+              ctx.strokeStyle = col;
+              ctx.lineWidth = wid;
+              ctx.setLineDash([10, 4]);
+              ctx.beginPath();
+              ctx.moveTo(startX, y);
+              ctx.lineTo(rx, y);
+              ctx.stroke();
+            }
             ctx.setLineDash([]);
             badge(
               `Exit ${su.direction === "long" ? "C-" : "C+"} ${Number(su.exitPrice.toPrecision(8))}`,
               rx,
               y,
-              "#ffb74d",
+              C.setupExit,
             );
           }
         }
@@ -3094,116 +3127,134 @@ export function App() {
             live ? dirColor : expired ? "#b0bec5" : "#ffd54f",
           );
       }
-      // Automatic TPT overlay (core drawTptSetups): geometry
-      // from the setup file via the mirror, anchored by epoch
-      // so it is timeframe-independent. Live solid direction
-      // ray + blue axis entry price; watching glow + badge;
-      // TP green / SL red axis prices; exit amber C-/C+. No
-      // P&L/qty ever. Setup files carry no fill timestamp, so
-      // the live ray spans the pane instead of inventing one.
-      const tptLinePoints = (
-        line: { time: number; price: number }[] | null,
+      // Imported TPT overlay (ADR-0029): same visuals as the
+      // chart-local setup overlay above, geometry from the
+      // setup file via the mirror. Anchors paint by epoch and
+      // extrapolate outside the loaded window; the live ray
+      // spans the pane (setup files store no fill timestamp,
+      // so no fill point is invented). No size/P&L exists in
+      // the geometry, so none can paint.
+      const rightLogical = fractionalLogicalAt(rx);
+      const rightEpoch =
+        rightLogical === null
+          ? null
+          : logicalEpoch(S.dataEpochs, rightLogical, S.tf);
+      const overlayLinePoints = (
+        line: TptOverlayLine,
         factor = 1,
       ): [number, number, number, number] | null => {
-        if (!line || line.length !== 2) return null;
-        const a = line[0];
-        const b = line[1];
-        if (!a || !b) return null;
-        const x1 = xAtFractionalLogical(epochToLogical(S.dataEpochs, a.time));
-        const x2 = xAtFractionalLogical(epochToLogical(S.dataEpochs, b.time));
-        const y1 = candles.priceToCoordinate(a.price * factor);
-        const y2 = candles.priceToCoordinate(b.price * factor);
-        if (x1 === null || x2 === null || y1 === null || y2 === null || x2 === x1)
-          return null;
-        return [x1, y1, rx, y2 + ((y2 - y1) * (rx - x2)) / (x2 - x1)];
+        const logical = epochLogical(S.dataEpochs, line.a.time, S.tf);
+        if (logical === null || rightEpoch === null) return null;
+        const x1 = xAtFractionalLogical(logical);
+        const y1 = candles.priceToCoordinate(line.a.price * factor);
+        const y2 = candles.priceToCoordinate(
+          linePriceAtEpoch(line, rightEpoch, factor),
+        );
+        if (x1 === null || y1 === null || y2 === null) return null;
+        return [x1, y1, rx, y2];
       };
-      const tptHLine = (
+      const overlayAxisLabel = (
+        key: string,
         price: number,
-        color: string,
-        width: number,
-        dash: number[],
-      ): number | null => {
+        bg: string,
+        fg: string,
+        fallback: boolean,
+      ) => {
         const y = candles.priceToCoordinate(price);
-        if (y === null) return null;
-        ctx.strokeStyle = color;
-        ctx.lineWidth = width;
-        ctx.setLineDash(dash);
-        ctx.beginPath();
-        ctx.moveTo(0, y);
-        ctx.lineTo(rx, y);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        return y;
+        if (y === null) return;
+        if (y >= 0 && y <= paneH) {
+          libLabels.push({ key, price, y, bg, fg });
+        } else if (fallback) {
+          axisLabels.push({
+            price,
+            y,
+            height: 17,
+            bg,
+            fg,
+            text: `${Number(price.toPrecision(8))}`,
+            bold: false,
+            fontSize: 12,
+          });
+        }
       };
-      for (const row of S.tptOverlayRows) {
+      for (const row of imported) {
         const ov = row.overlay;
         const live = ov.state === "live";
         if (live && !t.positions) continue;
         const dirColor = ov.direction === "long" ? "#00e676" : "#ff5252";
+        let startX = 0;
         let badgeY: number | null = null;
-        const entryPts = tptLinePoints(ov.entryLine);
-        if (entryPts) {
-          ctx.strokeStyle = live
-            ? "rgba(209,212,220,0.35)"
-            : ov.direction === "long"
-              ? "rgba(0,230,118,0.35)"
-              : "rgba(255,82,82,0.35)";
-          ctx.lineWidth = live ? 1.5 : 6;
-          ctx.setLineDash([]);
-          ctx.beginPath();
-          ctx.moveTo(entryPts[0], entryPts[1]);
-          ctx.lineTo(entryPts[2], entryPts[3]);
-          ctx.stroke();
-          badgeY = entryPts[3];
-          if (!live && ov.entryKind === "line_limit" && (ov.bufferPct ?? 0) > 0) {
-            const twin = tptLinePoints(
-              ov.entryLine,
-              ov.direction === "long"
-                ? 1 + (ov.bufferPct ?? 0) / 100
-                : 1 - (ov.bufferPct ?? 0) / 100,
-            );
-            if (twin) {
-              ctx.strokeStyle = "rgba(255,255,255,0.55)";
-              ctx.lineWidth = 1;
-              ctx.setLineDash([2, 4]);
-              ctx.beginPath();
-              ctx.moveTo(twin[0], twin[1]);
-              ctx.lineTo(twin[2], twin[3]);
-              ctx.stroke();
+        if (live) {
+          if (ov.entryPrice) {
+            const y = candles.priceToCoordinate(ov.entryPrice);
+            if (y !== null) {
+              ctx.strokeStyle = dirColor;
+              ctx.lineWidth = 2;
               ctx.setLineDash([]);
+              ctx.beginPath();
+              ctx.moveTo(0, y);
+              ctx.lineTo(rx, y);
+              ctx.stroke();
+              badgeY = y;
             }
+            overlayAxisLabel(
+              `tpt-entry:${row.id}`,
+              ov.entryPrice,
+              "#2962ff",
+              "#ffffff",
+              true,
+            );
           }
-        }
-        if (ov.entryPrice !== null) {
-          const y = tptHLine(
-            ov.entryPrice,
-            live ? dirColor : "rgba(255,255,255,0.55)",
-            live ? 2 : 1,
-            live ? [] : [2, 4],
-          );
-          if (y !== null) {
-            badgeY = y;
-            if (live) {
-              if (y >= 0 && y <= paneH) {
-                libLabels.push({
-                  key: `entry:tpt:${row.id}`,
-                  price: ov.entryPrice,
-                  y,
-                  bg: "#2962ff",
-                  fg: "#ffffff",
-                });
-              } else {
-                axisLabels.push({
-                  price: ov.entryPrice,
-                  y,
-                  height: 17,
-                  bg: "#2962ff",
-                  fg: "#fff",
-                  text: `${Number(ov.entryPrice.toPrecision(8))}`,
-                  bold: false,
-                  fontSize: 12,
-                });
+        } else {
+          const pts = ov.entryLine ? overlayLinePoints(ov.entryLine) : null;
+          if (pts) {
+            ctx.strokeStyle =
+              ov.direction === "long"
+                ? "rgba(0,230,118,0.35)"
+                : "rgba(255,82,82,0.35)";
+            ctx.lineWidth = 6;
+            ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.moveTo(pts[0], pts[1]);
+            ctx.lineTo(pts[2], pts[3]);
+            ctx.stroke();
+            startX = Math.max(0, Math.min(pts[0], rx));
+            badgeY = pts[3];
+            if (
+              ov.entryKind === "line_limit" &&
+              ov.entryLine &&
+              ov.lineLimitBufferPct
+            ) {
+              const factor =
+                ov.direction === "long"
+                  ? 1 + ov.lineLimitBufferPct / 100
+                  : 1 - ov.lineLimitBufferPct / 100;
+              const twin = overlayLinePoints(ov.entryLine, factor);
+              if (twin) {
+                ctx.strokeStyle = "rgba(255,255,255,0.55)";
+                ctx.lineWidth = 1;
+                ctx.setLineDash([2, 4]);
+                ctx.beginPath();
+                ctx.moveTo(twin[0], twin[1]);
+                ctx.lineTo(twin[2], twin[3]);
+                ctx.stroke();
+                ctx.setLineDash([]);
               }
+            }
+          } else if (ov.entryPrice) {
+            const y = candles.priceToCoordinate(ov.entryPrice);
+            if (y !== null) {
+              ctx.strokeStyle =
+                ov.direction === "long"
+                  ? "rgba(0,230,118,0.35)"
+                  : "rgba(255,82,82,0.35)";
+              ctx.lineWidth = 6;
+              ctx.setLineDash([]);
+              ctx.beginPath();
+              ctx.moveTo(0, y);
+              ctx.lineTo(rx, y);
+              ctx.stroke();
+              badgeY = y;
             }
           }
         }
@@ -3211,79 +3262,85 @@ export function App() {
           [ov.tp, "TP", "#00e676", "#00e676"],
           [ov.sl, "SL", "#ff5252", C.candleBear],
         ] as [number | null, string, string, string][]) {
-          if (price === null) continue;
-          const y = tptHLine(price, color, 1.5, live ? [9, 6] : [2, 4]);
+          if (!price) continue;
+          const y = candles.priceToCoordinate(price);
           if (y === null) continue;
-          if (y >= 0 && y <= paneH) {
-            libLabels.push({
-              key: `${label.toLowerCase()}:tpt:${row.id}`,
-              price,
-              y,
-              bg: labelBg,
-              fg: "#05070a",
-            });
-          } else if (live) {
-            axisLabels.push({
-              price,
-              y,
-              height: 17,
-              bg: labelBg,
-              fg: "#05070a",
-              text: `${Number(price.toPrecision(8))}`,
-              bold: false,
-              fontSize: 12,
-            });
-          }
-        }
-        const exitPts = tptLinePoints(ov.exitLine);
-        if (exitPts) {
-          ctx.strokeStyle = "rgba(255,183,77,0.9)";
+          ctx.strokeStyle = color;
           ctx.lineWidth = 1.5;
-          ctx.setLineDash([7, 5]);
+          ctx.setLineDash(live ? [9, 6] : [2, 4]);
           ctx.beginPath();
-          ctx.moveTo(exitPts[0], exitPts[1]);
-          ctx.lineTo(exitPts[2], exitPts[3]);
+          ctx.moveTo(startX, y);
+          ctx.lineTo(rx, y);
           ctx.stroke();
           ctx.setLineDash([]);
-          badge(
-            `Exit ${ov.direction === "long" ? "C-" : "C+"}${ov.exitTimeframe ? ` ${ov.exitTimeframe}` : ""}`,
-            exitPts[2],
-            exitPts[3],
-            "#ffb74d",
+          overlayAxisLabel(
+            `tpt-${label.toLowerCase()}:${row.id}`,
+            price,
+            labelBg,
+            "#05070a",
+            live,
           );
-        } else if (ov.exitPrice !== null) {
-          const y = tptHLine(ov.exitPrice, "rgba(255,183,77,0.9)", 1.5, [2, 4]);
-          if (y !== null)
+        }
+        if (ov.exitLine) {
+          const ep = overlayLinePoints(ov.exitLine);
+          if (ep) {
+            for (const [col, wid] of [
+              ["rgba(5,7,10,0.85)", 5],
+              [C.setupExit, 2.5],
+            ] as [string, number][]) {
+              ctx.strokeStyle = col;
+              ctx.lineWidth = wid;
+              ctx.setLineDash([10, 4]);
+              ctx.beginPath();
+              ctx.moveTo(ep[0], ep[1]);
+              ctx.lineTo(ep[2], ep[3]);
+              ctx.stroke();
+            }
+            ctx.setLineDash([]);
+            badge(
+              `Exit ${ov.direction === "long" ? "C-" : "C+"}`,
+              ep[2],
+              ep[3],
+              C.setupExit,
+            );
+          }
+        } else if (ov.exitPrice) {
+          const y = candles.priceToCoordinate(ov.exitPrice);
+          if (y !== null) {
+            for (const [col, wid] of [
+              ["rgba(5,7,10,0.85)", 5],
+              [C.setupExit, 2.5],
+            ] as [string, number][]) {
+              ctx.strokeStyle = col;
+              ctx.lineWidth = wid;
+              ctx.setLineDash([10, 4]);
+              ctx.beginPath();
+              ctx.moveTo(startX, y);
+              ctx.lineTo(rx, y);
+              ctx.stroke();
+            }
+            ctx.setLineDash([]);
             badge(
               `Exit ${ov.direction === "long" ? "C-" : "C+"} ${Number(ov.exitPrice.toPrecision(8))}`,
               rx,
               y,
-              "#ffb74d",
+              C.setupExit,
             );
+          }
         }
-        const badgeText = overlayBadgeText(ov);
-        if (badgeText)
-          badge(
-            badgeText,
-            rx,
-            badgeY === null ? 24 : badgeY,
-            live ? dirColor : "#ffd54f",
-          );
+        if (!live && badgeY !== null) {
+          const parts = [
+            `${ov.status === "trigger_retry" ? "👁 RETRY" : "👁 WATCHING"} ${ov.direction.toUpperCase()}${ov.timeframe ? ` ${ov.timeframe}` : ""}`,
+          ];
+          const expMs = row.expiresAt ? Date.parse(row.expiresAt) : Number.NaN;
+          if (!Number.isNaN(expMs)) parts.push(`exp ${fmtExpiryShort(expMs)}`);
+          badge(parts.join(" · "), rx, badgeY, "#ffd54f");
+        }
       }
-      // Stale mirror labeled on the chart itself, not only in
-      // Manage: an old overlay must never read as current.
-      if (S.tptStaleLabel) {
-        ctx.font = "bold 11px system-ui";
-        const bw = ctx.measureText(S.tptStaleLabel).width + 14;
-        ctx.fillStyle = "#ff5252";
-        ctx.beginPath();
-        if (typeof ctx.roundRect === "function")
-          ctx.roundRect(8, 8, bw, 18, 9);
-        else ctx.rect(8, 8, bw, 18);
-        ctx.fill();
-        ctx.fillStyle = "#05070a";
-        ctx.fillText(S.tptStaleLabel, 15, 21);
-      }
+      // Stale mirror labels itself on the chart (ADR-0029),
+      // not only in Manage: the overlay above may be old, and
+      // the auto-sync effect has already asked for a refresh.
+      if (S.tptStale) badge("STALE", rx, 18, "#ff5252");
     }
     // TP/SL cursor: dotted line in the field color (TP green
     // profit, SL red loser), always up while picking (centered
@@ -4012,11 +4069,12 @@ export function App() {
           120,
         );
       scheduleDraw();
-      // Pinch cap, same bounds as wheel zoom: 10..500 bars wide.
+      // Pinch cap, same bounds as wheel zoom: 4..500 bars wide
+      // (deep zoom Dec 20 2026, 4 candles on screen).
       if (!range || clamping) return;
       const wdt = range.to - range.from;
       if (wdt >= 10 && wdt <= 500) return;
-      const nw = Math.max(10, Math.min(500, wdt));
+      const nw = Math.max(4, Math.min(500, wdt));
       const center = (range.from + range.to) / 2;
       clamping = true;
       chart.timeScale().setVisibleLogicalRange({ from: center - nw / 2, to: center + nw / 2 });
@@ -4193,7 +4251,7 @@ export function App() {
         chart.timeScale().setVisibleLogicalRange({ from: r.from + pan, to: r.to + pan });
         return;
       }
-      const nw = Math.max(10, Math.min(500, wdt * Math.pow(1.1, px / 100)));
+      const nw = Math.max(4, Math.min(500, wdt * Math.pow(1.1, px / 100)));
       if (e.ctrlKey || S.ctrl) {
         const rect = el.getBoundingClientRect();
         const logical = chart.timeScale().coordinateToLogical(e.clientX - rect.left);
@@ -4233,6 +4291,8 @@ export function App() {
     const prevN = S.data.length;
     S.theme = payload.theme;
     S.precision = payload.precision;
+    S.symbol = payload.symbol;
+    S.tf = payload.tf;
     S.dataset = payload.dataset;
     // Copy: the 1s tick mutates the live candle in place and
     // must not write into the query cache payload.
@@ -4323,7 +4383,7 @@ export function App() {
       ) {
         // TF switch preserves visible bar count + right offset
         // (Tony Dec 18, core loadTf).
-        const wdt = Math.max(10, Math.min(500, range.to - range.from));
+        const wdt = Math.max(4, Math.min(500, range.to - range.from));
         const to = S.data.length + (range.to - prevN);
         S.chart.timeScale().setVisibleLogicalRange({ from: to - wdt, to });
       } else if (isMobileRef.current && S.data.length > 0) {
@@ -4514,7 +4574,7 @@ export function App() {
           e.preventDefault();
           const wdt = r.to - r.from;
           const nw = Math.max(
-            10,
+            4,
             Math.min(500, wdt * (e.key === "ArrowUp" ? 1 / 1.1 : 1.1)),
           );
           S.chart.timeScale().setVisibleLogicalRange({ from: r.to - nw, to: r.to });
@@ -5668,7 +5728,7 @@ export function App() {
     if (dist < 24) return;
     const midX = (p0.x + p1.x) / 2;
     const paneW = Math.max(1, rect.width - S.axisW);
-    const nw = Math.max(10, Math.min(500, (pinch.width * pinch.dist) / dist));
+    const nw = Math.max(4, Math.min(500, (pinch.width * pinch.dist) / dist));
     const frac = pinch.frac + (midX - pinch.midX) / paneW;
     const from = pinch.anchor - frac * nw;
     e.preventDefault();

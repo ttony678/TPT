@@ -11,7 +11,10 @@ never included), formats rows with TPT's own journal helpers
 host reader in server/src/privileged.ts does, and prints
 {"setups": [...], "unreadable": n, "generated_at": iso,
 "source_hash": sha256, "trigger": name} for the agent to pass
-verbatim to the chart Space action importTptSetups. The
+verbatim to the chart Space action importTptSetups. Each row
+also carries overlay geometry (ADR-0029: entry/TP/SL/exit
+only, no size/P&L) so active setups paint on the chart
+automatically. The
 freshness metadata (lib/setup_mirror.py, ADR-0028) hashes the
 exact raw bytes formatted here, so the Manage pane can label
 the mirror STALE instead of silently aging, and the agent can
@@ -24,6 +27,7 @@ privileged.ts (same rows either path).
 """
 import glob
 import json
+from datetime import datetime, timezone
 import os
 import sys
 
@@ -74,7 +78,6 @@ from journal import lib
 from journal.render import trigger_term
 from setup import parse_max_wait, parse_iso
 import setup_mirror
-import setup_overlay
 
 TERMINAL = {'closed_past_target', 'closed_exit', 'closed_tp',
             'closed_other', 'closed_manual', 'trigger_failed',
@@ -87,6 +90,85 @@ def num(v):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     return float(v)
+
+
+# Overlay geometry (ADR-0029): entry/TP/SL/exit only, no size,
+# margin, leverage, quantity, or P&L field exists in the shape.
+# Malformed anchors paint no line (TP/SL/exit still paint);
+# geometry is never guessed. Keep in step with the other
+# formatter (scripts/tpt_setups_rows.py / privileged.ts).
+def pos(v):
+    n = num(v)
+    return n if n is not None and n > 0 else None
+
+def overlay_anchor(v):
+    if not isinstance(v, dict):
+        return None
+    price = pos(v.get('price'))
+    if price is None:
+        return None
+    try:
+        dt = datetime.strptime(str(v.get('time_utc')),
+                               '%Y-%m-%d %H:%M').replace(
+                                   tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return None
+    return {'time': dt.timestamp(), 'price': price}
+
+def overlay_line(cfg):
+    if not isinstance(cfg, dict):
+        return None
+    a = overlay_anchor(cfg.get('anchor1'))
+    b = overlay_anchor(cfg.get('anchor2'))
+    if a is None or b is None:
+        return None
+    return {'a': a, 'b': b}
+
+def overlay_for(s, status, direction):
+    if direction not in ('long', 'short'):
+        return None
+    entry_kind = 'market'
+    entry_line = None
+    buffer_pct = None
+    entry_price = None
+    if s.get('line_limit') is not None:
+        entry_kind = 'line_limit'
+        entry_line = overlay_line(s.get('line_limit'))
+        cfg = s.get('line_limit')
+        buf = num(cfg.get('buffer_pct')) if isinstance(cfg, dict) else None
+        buffer_pct = buf if buf is not None and 0 <= buf < 100 else 0.0
+        entry_price = pos(s.get('line_limit_price'))
+    elif s.get('line') is not None:
+        entry_kind = 'line'
+        entry_line = overlay_line(s.get('line'))
+    elif s.get('limit_price') is not None:
+        entry_kind = 'limit'
+        entry_price = pos(s.get('limit_price'))
+    elif s.get('trigger_price') is not None:
+        entry_kind = 'trigger_price'
+        entry_price = pos(s.get('trigger_price'))
+    if status == 'in_trade':
+        # The fill is the live entry; never dress a resting
+        # price up as a fill when entry_price is missing.
+        entry_price = pos(s.get('entry_price'))
+    ex = s.get('exit') if isinstance(s.get('exit'), dict) else {}
+    tf = text(s.get('timeframe'))
+    exit_tf = text(ex.get('timeframe')) or tf
+    return {
+        'state': 'live' if status == 'in_trade' else 'watching',
+        'status': status,
+        'direction': direction,
+        'timeframe': tf.lower() if tf else None,
+        'entryKind': entry_kind,
+        'entryPrice': entry_price,
+        'entryLine': entry_line,
+        'lineLimitBufferPct': buffer_pct,
+        'tp': pos(s.get('target')),
+        'sl': pos(s.get('stop')),
+        'exitPrice': pos(ex.get('price')),
+        'exitLine': overlay_line(ex.get('line')),
+        'exitTimeframe': exit_tf.lower() if exit_tf else None,
+    }
 
 rows = []
 unreadable = 0
@@ -176,9 +258,7 @@ for venue, name, raw in entries:
         'createdAt': created,
         'expiresAt': expires,
         'note': text(s.get('note')),
-        # Automatic chart overlay geometry (entry/TP/SL/exit,
-        # live vs watching; no size/P&L by construction).
-        'overlay': setup_overlay.overlay_for_setup(s),
+        'overlay': overlay_for(s, status, direction),
     })
 
 payload = {"setups": rows, "unreadable": unreadable}

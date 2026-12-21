@@ -150,7 +150,10 @@ export const privileged = definePrivilegedContracts({
   // same helpers; keep the two formatters in step). Both
   // paths carry generatedAt/sourceHash/trigger freshness
   // metadata (lib/setup_mirror.py, ADR-0028): a mirror is
-  // labeled STALE in the pane, never silently old.
+  // labeled STALE in the pane and on the chart, never
+  // silently old. Rows also carry overlay geometry
+  // (ADR-0029) so active setups paint on the chart
+  // automatically; geometry only, no size/P&L field exists.
   tptSetups: {
     request: z.object({}),
     response: z.object({
@@ -180,35 +183,50 @@ export const privileged = definePrivilegedContracts({
             .object({
               state: z.enum(["live", "watching"]),
               status: z.string(),
-              direction: z.string(),
+              direction: z.enum(["long", "short"]),
               timeframe: z.string().nullable(),
-              entryKind: z.string(),
+              entryKind: z
+                .enum([
+                  "line",
+                  "line_limit",
+                  "limit",
+                  "trigger_price",
+                  "market",
+                ])
+                .nullable(),
               entryPrice: z.number().positive().nullable(),
               entryLine: z
-                .array(
-                  z.object({
-                    time: z.number(),
+                .object({
+                  a: z.object({
+                    time: z.number().positive(),
                     price: z.number().positive(),
                   }),
-                )
-                .length(2)
+                  b: z.object({
+                    time: z.number().positive(),
+                    price: z.number().positive(),
+                  }),
+                })
                 .nullable(),
-              bufferPct: z.number().nonnegative().nullable(),
+              lineLimitBufferPct: z.number().min(0).max(100).nullable(),
               tp: z.number().positive().nullable(),
               sl: z.number().positive().nullable(),
               exitPrice: z.number().positive().nullable(),
               exitLine: z
-                .array(
-                  z.object({
-                    time: z.number(),
+                .object({
+                  a: z.object({
+                    time: z.number().positive(),
                     price: z.number().positive(),
                   }),
-                )
-                .length(2)
+                  b: z.object({
+                    time: z.number().positive(),
+                    price: z.number().positive(),
+                  }),
+                })
                 .nullable(),
               exitTimeframe: z.string().nullable(),
             })
-            .nullable(),
+            .nullable()
+            .optional(),
         }),
       ),
       unreadable: z.number().int().nonnegative(),
@@ -362,6 +380,7 @@ function runCore<T>(args: Record<string, unknown>, timeout: number): Promise<T> 
 // ({{TPT_HOME}}) wins over the generic default.
 const TPT_SCRIPT = `
 import sys, os, json, glob
+from datetime import datetime, timezone
 req = json.load(sys.stdin)
 tpt = req['tptDir']
 tpt_home = (os.environ.get('TPT_HOME') or '').strip()
@@ -394,7 +413,6 @@ from journal import lib
 from journal.render import trigger_term
 from setup import parse_max_wait, parse_iso
 import setup_mirror
-import setup_overlay
 
 TERMINAL = {'closed_past_target', 'closed_exit', 'closed_tp',
             'closed_other', 'closed_manual', 'trigger_failed',
@@ -407,6 +425,85 @@ def num(v):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     return float(v)
+
+
+# Overlay geometry (ADR-0029): entry/TP/SL/exit only, no size,
+# margin, leverage, quantity, or P&L field exists in the shape.
+# Malformed anchors paint no line (TP/SL/exit still paint);
+# geometry is never guessed. Keep in step with the other
+# formatter (scripts/tpt_setups_rows.py / privileged.ts).
+def pos(v):
+    n = num(v)
+    return n if n is not None and n > 0 else None
+
+def overlay_anchor(v):
+    if not isinstance(v, dict):
+        return None
+    price = pos(v.get('price'))
+    if price is None:
+        return None
+    try:
+        dt = datetime.strptime(str(v.get('time_utc')),
+                               '%Y-%m-%d %H:%M').replace(
+                                   tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return None
+    return {'time': dt.timestamp(), 'price': price}
+
+def overlay_line(cfg):
+    if not isinstance(cfg, dict):
+        return None
+    a = overlay_anchor(cfg.get('anchor1'))
+    b = overlay_anchor(cfg.get('anchor2'))
+    if a is None or b is None:
+        return None
+    return {'a': a, 'b': b}
+
+def overlay_for(s, status, direction):
+    if direction not in ('long', 'short'):
+        return None
+    entry_kind = 'market'
+    entry_line = None
+    buffer_pct = None
+    entry_price = None
+    if s.get('line_limit') is not None:
+        entry_kind = 'line_limit'
+        entry_line = overlay_line(s.get('line_limit'))
+        cfg = s.get('line_limit')
+        buf = num(cfg.get('buffer_pct')) if isinstance(cfg, dict) else None
+        buffer_pct = buf if buf is not None and 0 <= buf < 100 else 0.0
+        entry_price = pos(s.get('line_limit_price'))
+    elif s.get('line') is not None:
+        entry_kind = 'line'
+        entry_line = overlay_line(s.get('line'))
+    elif s.get('limit_price') is not None:
+        entry_kind = 'limit'
+        entry_price = pos(s.get('limit_price'))
+    elif s.get('trigger_price') is not None:
+        entry_kind = 'trigger_price'
+        entry_price = pos(s.get('trigger_price'))
+    if status == 'in_trade':
+        # The fill is the live entry; never dress a resting
+        # price up as a fill when entry_price is missing.
+        entry_price = pos(s.get('entry_price'))
+    ex = s.get('exit') if isinstance(s.get('exit'), dict) else {}
+    tf = text(s.get('timeframe'))
+    exit_tf = text(ex.get('timeframe')) or tf
+    return {
+        'state': 'live' if status == 'in_trade' else 'watching',
+        'status': status,
+        'direction': direction,
+        'timeframe': tf.lower() if tf else None,
+        'entryKind': entry_kind,
+        'entryPrice': entry_price,
+        'entryLine': entry_line,
+        'lineLimitBufferPct': buffer_pct,
+        'tp': pos(s.get('target')),
+        'sl': pos(s.get('stop')),
+        'exitPrice': pos(ex.get('price')),
+        'exitLine': overlay_line(ex.get('line')),
+        'exitTimeframe': exit_tf.lower() if exit_tf else None,
+    }
 
 rows = []
 unreadable = 0
@@ -496,7 +593,7 @@ for venue, name, raw in entries:
             'createdAt': created,
             'expiresAt': expires,
             'note': text(s.get('note')),
-            'overlay': setup_overlay.overlay_for_setup(s),
+            'overlay': overlay_for(s, status, direction),
         })
 _meta = setup_mirror.payload_metadata('files', entries=entries)
 json.dump({'setups': rows, 'unreadable': unreadable,

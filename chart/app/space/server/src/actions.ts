@@ -145,31 +145,38 @@ const setupSchema = z.object({
 // helpers in the privileged reader. Display only; the chart's
 // own setup copies (setups.json in $TPT_HOME/chart) are a
 // different thing and never merge into this list.
-const overlayAnchorSchema = z.object({
-  time: z.number(),
+//
+// Setup overlay import (ADR-0029, Dec 20 2026): each row also
+// carries numeric entry/TP/SL/exit geometry so the setup
+// paints on the chart automatically. Geometry only: no size,
+// margin, leverage, quantity, or P&L field exists in the
+// shape. Optional on the row so a mirror imported before the
+// contract still serves Manage (chart paints nothing for
+// those rows; the stale label covers why).
+const tptOverlayAnchorSchema = z.object({
+  time: z.number().positive(),
   price: z.number().positive(),
 });
-// Automatic chart overlay geometry (lib/setup_overlay.py is the
-// canonical extractor): entry/TP/SL/exit only. No size, margin,
-// leverage, quantity, or P&L field exists in this shape, so no
-// renderer can paint them. Optional on the row for back-compat:
-// a mirror imported before the overlay contract serves rows
-// without it (Manage still lists them; the chart paints nothing
-// for them and the stale label says why).
+const tptOverlayLineSchema = z.object({
+  a: tptOverlayAnchorSchema,
+  b: tptOverlayAnchorSchema,
+});
 const tptOverlaySchema = z.object({
   state: z.enum(["live", "watching"]),
-  status: z.string(),
-  direction: z.string(),
-  timeframe: z.string().nullable(),
-  entryKind: z.string(),
+  status: z.string().max(64),
+  direction: z.enum(["long", "short"]),
+  timeframe: z.string().max(16).nullable(),
+  entryKind: z
+    .enum(["line", "line_limit", "limit", "trigger_price", "market"])
+    .nullable(),
   entryPrice: z.number().positive().nullable(),
-  entryLine: z.array(overlayAnchorSchema).length(2).nullable(),
-  bufferPct: z.number().nonnegative().nullable(),
+  entryLine: tptOverlayLineSchema.nullable(),
+  lineLimitBufferPct: z.number().min(0).max(100).nullable(),
   tp: z.number().positive().nullable(),
   sl: z.number().positive().nullable(),
   exitPrice: z.number().positive().nullable(),
-  exitLine: z.array(overlayAnchorSchema).length(2).nullable(),
-  exitTimeframe: z.string().nullable(),
+  exitLine: tptOverlayLineSchema.nullable(),
+  exitTimeframe: z.string().max(16).nullable(),
 });
 const tptSetupSchema = z.object({
   id: z.string(),
@@ -683,7 +690,7 @@ export const Actions = {
 
   listTptSetups: defineAction({
     description:
-      "Lists Tony's active TPT setups (watching/retry/live) for the ellipsis management pane, read-only: straight from the TPT setup files under $TPT_HOME/setups when the host can see them, else from the agent-mirrored setup rows in the Space DB (host and VM filesystems are separate), labeled mirrored with the import time plus generatedAt/sourceHash/trigger freshness metadata (ADR-0028; null on a pre-contract mirror, which the pane labels STALE/unknown, never fresh); no files and no mirror returns an empty list with the error so the pane tools still work.",
+      "Lists Tony's active TPT setups (watching/retry/live) for the ellipsis management pane and the automatic chart overlay (ADR-0029: each row carries entry/TP/SL/exit geometry, no size or P&L), read-only: straight from the TPT setup files under $TPT_HOME/setups when the host can see them, else from the agent-mirrored setup rows in the Space DB (host and VM filesystems are separate), labeled mirrored with the import time plus generatedAt/sourceHash/trigger freshness metadata (ADR-0028; null on a pre-contract mirror, which the pane and chart label STALE/unknown, never fresh); no files and no mirror returns an empty list with the error so the pane tools still work.",
     privileged: [privileged.tptSetups],
     request: z.object({}),
     response: z.object({
@@ -769,7 +776,7 @@ export const Actions = {
 
   importTptSetups: defineAction({
     description:
-      "Mirrors Tony's active TPT setup rows (formatted on the VM from $TPT_HOME/setups by scripts/tpt_setups_rows.py with TPT's journal helpers, passed verbatim including generated_at/source_hash/trigger freshness metadata, ADR-0028) into the Space DB so listTptSetups can show them on the host, whose filesystem cannot see the VM setup files; display only, never writes setup files or places trades. A payload without the metadata still imports (back-compat) and is labeled STALE/unknown by the pane.",
+      "Mirrors Tony's active TPT setup rows (formatted on the VM from $TPT_HOME/setups by scripts/tpt_setups_rows.py with TPT's journal helpers, passed verbatim including per-row overlay geometry, ADR-0029, and generated_at/source_hash/trigger freshness metadata, ADR-0028) into the Space DB so listTptSetups can show them in Manage and paint them on the chart on the host, whose filesystem cannot see the VM setup files; display only, never writes setup files or places trades. A payload without the metadata still imports (back-compat) and is labeled STALE/unknown by the pane.",
     request: z.object({
       setups: z.array(tptSetupSchema).max(200),
       unreadable: z.number().int().nonnegative(),
@@ -829,7 +836,7 @@ export const Actions = {
 
   requestTptSetupsSync: defineAction({
     description:
-      "Asks Tony's agent to mirror the current TPT setups from the VM into the Space now (rows script over $TPT_HOME/setups, then importTptSetups, verifying the imported sourceHash matches the rows source_hash), so the Manage pane list matches the real setups. Fired manually from the pane and automatically once when the pane sees a stale mirror (ADR-0028); server-side dedupe keeps one task in flight.",
+      "Asks Tony's agent to mirror the current TPT setups from the VM into the Space now (rows script over $TPT_HOME/setups, then importTptSetups, verifying the imported sourceHash matches the rows source_hash), so the Manage pane list and chart overlay match the real setups. Fired manually from the pane and automatically once when the chart or pane sees a stale mirror (ADR-0028/0029); server-side dedupe keeps one task in flight.",
     request: z.object({}),
     response: z.object({
       requested: z.boolean(),
@@ -841,7 +848,7 @@ export const Actions = {
           "TPT setups mirror sync (Space slug: chart). The Space",
           "host filesystem cannot see the VM's",
           "{{TPT_HOME}}/setups, so the Manage pane",
-          "reads setup files mirrored into the Space DB. Steps:",
+          "reads setup files mirrored into the Space DB and paints them as the chart overlay. Steps:",
           "1) Run: python3",
           "{{SPACE_DIR}}/scripts/tpt_setups_rows.py",
           "--trigger auto",
