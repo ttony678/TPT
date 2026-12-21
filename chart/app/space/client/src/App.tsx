@@ -4073,7 +4073,7 @@ export function App() {
       // (deep zoom Dec 20 2026, 4 candles on screen).
       if (!range || clamping) return;
       const wdt = range.to - range.from;
-      if (wdt >= 10 && wdt <= 500) return;
+      if (wdt >= 4 && wdt <= 500) return;
       const nw = Math.max(4, Math.min(500, wdt));
       const center = (range.from + range.to) / 2;
       clamping = true;
