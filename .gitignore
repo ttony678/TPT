@@ -16,6 +16,10 @@ data/setups/bitunix/*
 data/setups/ibkr/*
 !data/setups/ibkr/examples/
 **/hidden_files/
+# Chart user files live under $TPT_HOME/chart, never in the repo
+# (ADR-0026): no chart/data, no renders in the clone.
+chart/data/
+chart/renders/
 # Python bytecode.
 __pycache__/
 *.pyc

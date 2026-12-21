@@ -1,0 +1,91 @@
+//@version=5
+indicator("Tony Chart [Midpoints Opens FVG]", overlay=true, max_boxes_count=500, max_labels_count=500, max_lines_count=500)
+
+showMid = input.bool(true, "Midpoints")
+showOpen = input.bool(true, "Opens")
+showFvg = input.bool(true, "FVG")
+showFvgInv = input.bool(true, "FVG 🚫")
+
+midBull = input.color(#00e676, "Midpoint/Open Bull")
+midBear = input.color(#FF8A65, "Midpoint/Open Bear")
+fvgBull = input.color(color.new(#089981, 55), "FVG Bull")
+fvgBear = input.color(color.new(#f23645, 55), "FVG Bear")
+fvgBullInv = input.color(color.new(#a5d6a7, 85), "FVG 🚫 Bull")
+fvgBearInv = input.color(color.new(#f23645, 90), "FVG 🚫 Bear")
+
+mid = (open + close) / 2
+isBull = close >= open
+bodyPct = math.abs(close / open - 1)
+engulf = (isBull and close > open[1] and open <= close[1]) or (not isBull and close < open[1] and open >= close[1])
+
+var label[] dots = array.new<label>()
+var float[] mids = array.new<float>()
+var bool[] bulls = array.new<bool>()
+var label[] openLines = array.new<label>()
+var float[] opens = array.new<float>()
+var bool[] openBulls = array.new<bool>()
+
+if barstate.isconfirmed
+    if array.size(dots) > 0
+        for i = array.size(dots) - 1 to 0
+            crossed = array.get(bulls, i) ? close < array.get(mids, i) : close > array.get(mids, i)
+            if crossed or not showMid
+                label.delete(array.get(dots, i))
+                array.remove(dots, i)
+                array.remove(mids, i)
+                array.remove(bulls, i)
+    if showMid and math.abs(close - open) > 0
+        dot = label.new(bar_index, mid, "•", xloc.bar_index, yloc.price,
+             color=color.new(color.black, 100),
+             textcolor=isBull ? midBull : midBear,
+             style=label.style_label_center, size=size.normal)
+        array.push(dots, dot)
+        array.push(mids, mid)
+        array.push(bulls, isBull)
+
+    if array.size(openLines) > 0
+        for i = array.size(openLines) - 1 to 0
+            crossed = array.get(openBulls, i) ? close < array.get(opens, i) : close > array.get(opens, i)
+            if crossed or not showOpen
+                label.delete(array.get(openLines, i))
+                array.remove(openLines, i)
+                array.remove(opens, i)
+                array.remove(openBulls, i)
+    if showOpen and (bodyPct >= 0.025 or engulf)
+        ln = label.new(bar_index, open, "▬", xloc.bar_index, yloc.price,
+             color=color.new(color.black, 100), textcolor=isBull ? midBull : midBear,
+             style=label.style_label_center, size=size.large)
+        array.push(openLines, ln)
+        array.push(opens, open)
+        array.push(openBulls, isBull)
+
+type FvgBox
+    box bx
+    float lo
+    float hi
+    bool bull
+    int mitBar
+
+var FvgBox[] boxes = array.new<FvgBox>()
+bullFvg = low > high[2] and close[1] > high[2]
+bearFvg = high < low[2] and close[1] < low[2]
+
+if barstate.isconfirmed and (bullFvg or bearFvg) and (showFvg or showFvgInv)
+    lo = bullFvg ? high[2] : high
+    hi = bullFvg ? low : low[2]
+    bx = box.new(bar_index - 2, hi, bar_index, lo,
+         border_color=color.new(color.black, 100),
+         bgcolor=showFvg ? (bullFvg ? fvgBull : fvgBear) : color.new(color.black, 100))
+    array.push(boxes, FvgBox.new(bx, lo, hi, bullFvg, na))
+
+if array.size(boxes) > 0
+    for i = array.size(boxes) - 1 to 0
+        f = array.get(boxes, i)
+        if na(f.mitBar) and barstate.isconfirmed and ((f.bull and close < f.lo) or (not f.bull and close > f.hi))
+            f.mitBar := bar_index
+            box.set_bgcolor(f.bx, showFvgInv ? (f.bull ? fvgBullInv : fvgBearInv) : color.new(color.black, 100))
+        if not na(f.mitBar) and bar_index - f.mitBar > 5
+            box.delete(f.bx)
+            array.remove(boxes, i)
+        else
+            box.set_right(f.bx, bar_index)

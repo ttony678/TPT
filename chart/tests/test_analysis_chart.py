@@ -1,0 +1,587 @@
+import subprocess,sys,os,re
+CORE=os.path.join(os.path.dirname(__file__),'..','core')
+sys.path.insert(0,CORE)
+import analysis_chart as ac
+rows=[{'time':'2026-12-01','open':100,'high':110,'low':99,'close':108},
+{'time':'2026-12-02','open':109,'high':120,'low':108,'close':118},
+{'time':'2026-12-03','open':119,'high':125,'low':115,'close':122}]
+def test_fvg_after_third():
+    assert len(ac.fvgs(rows))==1
+    assert ac.fvgs(rows,closed=2)==[]
+    live=rows+[{'time':'2026-12-04','open':90,'high':95,'low':88,'close':92}]
+    assert ac.fvgs(live,closed=3)[0]['mitigated'] is False
+def test_open_idx():
+    big=[dict(r) for r in rows];big[0]['close']=103
+    assert all('idx' in o for o in ac.open_levels(big))
+def test_open_levels_equal_open_engulf():
+    # Tony Dec 19 2026: BTC Dec 17 engulf had no open tick. Body
+    # 1.82% (< 2.5%) and open 44040.66 exactly equaled Dec 16 close
+    # (continuous feed: open always equals prior close), so the
+    # strict open<prev-close engulf test never fired on any bar.
+    # Equal open counts, both directions; a small body that does
+    # not close past the prior open still does not qualify.
+    def bar(t,o,c): return {'time':t,'open':o,'high':max(o,c),'low':min(o,c),'close':c}
+    bull=[bar('2026-12-16',100,99),bar('2026-12-17',99,100.5),
+          bar('2026-12-18',100.5,100.2),bar('2026-12-19',100.2,100.4)]
+    assert [o['price'] for o in ac.open_levels(bull)]==[99]
+    bear=[bar('2026-12-16',100,101),bar('2026-12-17',101,99.5),
+          bar('2026-12-18',99.5,99.8),bar('2026-12-19',99.8,99.6)]
+    assert [o['price'] for o in ac.open_levels(bear)]==[101]
+    small=[bar('2026-12-16',100,99),bar('2026-12-17',99,99.5),
+           bar('2026-12-18',99.5,99.3),bar('2026-12-19',99.3,99.4)]
+    assert ac.open_levels(small)==[]
+def test_theme_objects():
+    import json
+    t=json.load(open(os.path.join(CORE,'theme.json')))
+    assert all(isinstance(v,dict) and 'hex' in v and 'opacity' in v for v in t.values())
+    assert t['midpoint_bear']['hex']=='#FF8A65'
+def test_render_invariants(tmp_path=None):
+    out='/tmp/chart-test.html'
+    subprocess.run([sys.executable,os.path.join(CORE,'analysis_chart.py'),'ETHUSDT','1d','30',out],check=True,capture_output=True)
+    h=open(out).read()
+    assert "upColor:'#26a69a'" in h and 'rgba(38,166,154,0.7)' not in h
+    assert 'fvgCanvas' in h and 'z-index:1' in h and 'z-index:2' in h
+    assert 'chartEl.offsetTop' in h
+    assert 'logicalToCoordinate(o.idx)' in h
+    # Midpoint dot must map arithmetic mid price through log scale,
+    # not average body pixels (that is the geometric midpoint, drifts on big bodies)
+    assert 'priceToCoordinate(dot.mid)' in h and '(yTop+yBot)/2' not in h
+    js=re.findall(r'<script>(.*?)</script>',h,re.S)[-1]
+    open('/tmp/chart-test.js','w').write(js)
+    subprocess.run(['node','--check','/tmp/chart-test.js'],check=True)
+    assert 'rgba(165,214,167,0.15)' in h
+
+def test_fixture_invariants():
+    import json
+    d=json.load(open(os.path.join(os.path.dirname(__file__),'fixtures/eth-1d4h-20261218.json')))
+    rows=d['1d']['data']
+    big=[r for r in rows if r['time']=='2026-12-04'][0]
+    mid=(big['open']+big['close'])/2
+    assert abs(mid-1514.425)<0.01, mid
+    src=open(os.path.join(CORE,'analysis_chart.py')).read()
+    assert 'priceToCoordinate(dot.mid)' in src
+    assert '(yTop+yBot)/2' not in src
+    assert 'logicalToCoordinate(dot.i)' in src
+    assert 'logicalToCoordinate(o.idx)' in src
+    assert src.count("addEventListener('pointerdown'")==1
+    assert src.count("addEventListener('wheel'")==1
+    assert 'subscribeVisibleLogicalRangeChange(r=>{{drawMids();' in src  # pinch clamp + redraw
+    assert 'sufMin' in src  # live candle excluded from suffix: never undefends midpoint
+
+
+def test_symbols():
+    for sym in ('BTCUSDT','XRPUSDT','LTCUSDT','ETHUSDT'):
+        out=f'/tmp/chart-{sym}.html'
+        subprocess.run([sys.executable,os.path.join(CORE,'analysis_chart.py'),sym,'1d,4h','60',out],check=True,capture_output=True)
+        h=open(out).read()
+        assert sym in h and 'toolT' in h and 'ctxRemoveAll' in h
+        js=re.findall(r'<script>(.*?)</script>',h,re.S)[-1]
+        open('/tmp/chart-sym.js','w').write(js)
+        subprocess.run(['node','--check','/tmp/chart-sym.js'],check=True)
+
+def test_shift_wheel_pan():
+    # Shift+wheel pans (downscroll left, upscroll right), zoom unchanged;
+    # deltaX fallback because Chromium maps shift+wheel to horizontal delta.
+    # Pan free, zoom cap 500.
+    src=open(os.path.join(CORE,'analysis_chart.py')).read()
+    assert 'e.shiftKey' in src and '(e.deltaY||e.deltaX)>0?-1:1' in src
+    assert 'clampRange(r.from+pan,r.to+pan)' in src
+    assert 'Math.min(500' in src
+
+def test_ctrl_wheel_anchored_zoom():
+    # Ctrl+wheel zooms anchored on the bar under the cursor: the anchor's
+    # fraction of the visible range is preserved, so that bar stays under
+    # cursor zoom either direction, cap 500.
+    src=open(os.path.join(CORE,'analysis_chart.py')).read()
+    assert 'e.ctrlKey' in src
+    assert 'coordinateToLogical(e.clientX-rect.left)' in src
+    assert 'Math.max(-0.5,Math.min(data.length-0.5,logical))' in src
+    assert 'const frac=(anchor-r.from)/w;const from=anchor-frac*nw;' in src
+    assert 'clampRange(from,from+nw)' in src
+
+def test_favorites_and_dataset():
+    # Core owns Favorites and dataset construction; Space consumes both.
+    assert ac.FAVORITES==['BTCUSDT','ETHUSDT','LTCUSDT','XRPUSDT','MES1!']
+    ds=ac.dataset('1d',rows)
+    assert set(ds)=={'data','fvg','lines','opens','color'} and ds['data'] is rows
+    h=ac.render('ETHUSDT','1d',rows)
+    assert 'tickerSearch' in h and 'MES1!' in h and 'Favorites' in h
+    # UI polish (Dec 20 2026): mobile bottom bar never scrolls,
+    # controls flex to fit, active state is a green tint.
+    assert 'overflow-x:auto' not in h and 'overflow:hidden;background:#0b0e14' in h
+    assert 'rgba(0,230,118,.15)' in h and "replace(/USDT$/,'')" in h
+
+def test_catalog_search_precision():
+    # All Bitunix tickers (Dec 20 2026): futures OPEN + spot open
+    # merge, spot precision wins, futures-only stays honest,
+    # Favorites pinned, tiny prices keep decimals, stale cache
+    # serves when the fetch fails. Network faked at _get_json.
+    import json,tempfile
+    fut={'data':[
+        {'symbol':'BTCUSDT','base':'BTC','quote':'USDT','quotePrecision':1,'symbolStatus':'OPEN'},
+        {'symbol':'BTCUSDC','base':'BTC','quote':'USDC','quotePrecision':1,'symbolStatus':'OPEN'},
+        {'symbol':'1000PEPEUSDT','base':'1000PEPE','quote':'USDT','quotePrecision':7,'symbolStatus':'OPEN'},
+        {'symbol':'DEADUSDT','base':'DEAD','quote':'USDT','quotePrecision':2,'symbolStatus':'STOP'}]}
+    spot={'data':[
+        {'symbol':'btcusdt','base':'BTC','quote':'USDT','quotePrecision':2,'isOpen':1,'fullName':'Bitcoin'},
+        {'symbol':'pepeusdt','base':'PEPE','quote':'USDT','quotePrecision':10,'isOpen':1,'fullName':'Pepe'},
+        {'symbol':'goneusdt','base':'GONE','quote':'USDT','quotePrecision':2,'isOpen':0,'fullName':'Gone'}]}
+    orig=ac._get_json
+    ac._get_json=lambda u: fut if 'fapi' in u else spot
+    try:
+        entries,error=ac.fetch_catalog()
+        assert error is None
+        by={e['symbol']:e for e in entries}
+        assert set(by)=={'BTCUSDT','BTCUSDC','1000PEPEUSDT','PEPEUSDT'}
+        assert by['BTCUSDT']['precision']==2 and by['BTCUSDT']['spot']
+        assert by['BTCUSDT']['futures'] and by['BTCUSDT']['name']=='Bitcoin'
+        assert by['1000PEPEUSDT']['futures'] and not by['1000PEPEUSDT']['spot']
+        assert by['PEPEUSDT']['precision']==10 and not by['PEPEUSDT']['futures']
+        cat={'entries':entries,'favorites':ac.FAVORITES,'asOf':'t',
+             'stale':False,'error':None,'count':len(entries)}
+        # Empty query: pinned Favorites, MES1! synthetic entry.
+        favs=ac.search_catalog('',cat=cat)['results']
+        assert [f['symbol'] for f in favs]==ac.FAVORITES
+        assert favs[-1]['name']=='Micro E-mini S&P 500'
+        # Bare base: spot USDT exact first, then USDC.
+        assert [r['symbol'] for r in ac.search_catalog('btc',cat=cat)['results']]==['BTCUSDT','BTCUSDC']
+        # PEPE spot beats 1000PEPE futures-only; name search works.
+        assert [r['symbol'] for r in ac.search_catalog('pepe',cat=cat)['results']]==['PEPEUSDT','1000PEPEUSDT']
+        assert ac.search_catalog('bitcoin',cat=cat)['results'][0]['symbol']=='BTCUSDT'
+        assert ac.search_catalog('mes',cat=cat)['results'][0]['symbol']=='MES1!'
+        assert ac.search_catalog('zzzz',cat=cat)['results']==[]
+        assert ac.price_precision('PEPEUSDT',cat=cat)==10
+        assert ac.fmt_price(0.0000040238,10)=='0.0000040238'
+        assert ac.derive_precision(46525.66)==2
+        assert ac.derive_precision(0.000004)==9
+        # Cache: fresh serves without fetch; stale + fetch failure
+        # serves stale labeled; partial fetch keeps fuller cache.
+        path=os.path.join(tempfile.mkdtemp(),'catalog.json')
+        fresh=ac.catalog(path=path)
+        assert fresh['count']==4 and not fresh['stale']
+        ac._get_json=lambda u: (_ for _ in ()).throw(OSError('down'))
+        assert ac.catalog(path=path)['count']==4  # fresh cache, no fetch
+        d=json.load(open(path));d['fetchedAt']=0;json.dump(d,open(path,'w'))
+        stale=ac.catalog(path=path)
+        assert stale['stale'] and stale['count']==4 and 'down' in stale['error']
+        ac._get_json=lambda u: spot if 'openapi' in u else (_ for _ in ()).throw(OSError('fapi down'))
+        partial=ac.catalog(path=path)
+        assert partial['stale'] and partial['count']==4  # fuller cache kept
+        # No cache + both down raises honestly.
+        ac._get_json=lambda u: (_ for _ in ()).throw(OSError('down'))
+        try:
+            ac.catalog(path=os.path.join(tempfile.mkdtemp(),'catalog.json'))
+            assert False
+        except ValueError as e:
+            assert 'ticker catalog' in str(e)
+    finally:
+        ac._get_json=orig
+    # Render: precision + fmtPrice + search pane embedded.
+    tiny=[{'time':'2026-12-01','open':0.000004,'high':0.0000042,'low':0.0000039,'close':0.0000041}]
+    h=ac.render('PEPEUSDT','1d',tiny,catalog_entries=entries,precision=10)
+    assert 'const PRECISION=10' in h and 'fmtPrice' in h
+    assert "priceFormat:{type:'price',precision:PRECISION" in h
+    assert 'Search all Bitunix tickers' in h and '1000PEPEUSDT' in h
+    assert 'futures only' in h and 'tickerTier' in h
+    js=re.findall(r'<script>(.*?)</script>',h,re.S)[-1]
+    open('/tmp/chart-catalog.js','w').write(js)
+    subprocess.run(['node','--check','/tmp/chart-catalog.js'],check=True)
+
+def test_live_candle_first_30m():
+    # First 30m of a new period: forming 30m bar absent from Bitunix
+    # history, so with_live synthesizes the live candle flat at the
+    # last closed close instead of rendering no new candle at all.
+    import datetime
+    now=datetime.datetime.now(datetime.timezone.utc)
+    start=int(now.timestamp()//86400*86400)
+    yday=(now-datetime.timedelta(days=1)).date().isoformat()
+    closed=[{'time':yday,'open':1400,'high':1550,'low':1400,'close':1516.03}]
+    orig=ac.candles
+    ac.candles=lambda s,tf,l:[{'time':start-1800,'open':1518.18,'high':1521.32,'low':1515.54,'close':1516.03}]
+    try:
+        out=ac.with_live('ETHUSDT','1d',closed)
+    finally:
+        ac.candles=orig
+    assert len(out)==2 and out[-1]['time']==now.date().isoformat()
+    assert out[-1]['open']==out[-1]['high']==out[-1]['low']==out[-1]['close']==1516.03
+
+def test_live_tick_minimal():
+    # 5s tick (Tony Dec 20 2026): last price only, no bar history;
+    # reconcile adds exactly one closed 30m bar for exact high/low.
+    import io,json
+    seen=[]
+    def fake_urlopen(req,timeout=None):
+        seen.append(req.full_url)
+        return io.BytesIO(json.dumps({'code':'0','data':'46521.06','success':True}).encode())
+    orig_open,orig_candles=ac.urllib.request.urlopen,ac.candles
+    ac.urllib.request.urlopen=fake_urlopen
+    ac.candles=lambda s,tf,l:[{'time':1,'open':1,'high':2,'low':0.5,'close':1.5}] if (tf,l)==('30m',1) else (_ for _ in ()).throw(AssertionError((tf,l)))
+    try:
+        assert ac.live_tick('BTCUSDT')=={'price':46521.06,'sub':None}
+        tick=ac.live_tick('BTCUSDT',reconcile=True)
+        assert tick['price']==46521.06 and tick['sub']['high']==2
+        assert seen==['https://openapi.bitunix.com/api/spot/v1/market/last_price?symbol=BTCUSDT']*2
+        ac.urllib.request.urlopen=lambda req,timeout=None: io.BytesIO(b'{"code":"0","data":null}')
+        try:
+            ac.last_price('MES1!');assert False
+        except ValueError as e:
+            assert 'no last price for MES1!' in str(e)
+    finally:
+        ac.urllib.request.urlopen,ac.candles=orig_open,orig_candles
+
+def test_drawing_menu_trash_only():
+    # Drawing menu (click or right-click a drawing) is Make setup +
+    # trash (Dec 18 make-setup); the Remove X drawings text shows
+    # only on empty-area right-click.
+    src=open(os.path.join(CORE,'analysis_chart.py')).read()
+    assert "ctxRemoveAll').style.display='none'" in src  # click-select
+    assert "ctxRemoveAll').style.display=hit>=0?'none':'block'" in src  # contextmenu
+    assert "ctxDelete').style.display=hit>=0?'inline-flex':'none'" in src
+
+def test_mobile_tv_gestures():
+    # TV gestures (Tony Dec 18): one finger scrolls, long-press gives an
+    # inspect cursor that follows the finger, pinch zooms clamped
+    # 10..500, touch drawing drag-preview/release-place, TF switch
+    # preserves visible bar count with active state, DPR-sharp overlay.
+    src=open(os.path.join(CORE,'analysis_chart.py')).read()
+    assert "addEventListener('pointerdown'" in src and "addEventListener('pointerup'" in src
+    assert 'inspecting=true' in src and '}},450);' in src  # long-press timer
+    assert 'horzTouchDrag:true' in src and 'pinch:true' in src
+    assert 'pinching=true' in src and 'w>=10&&w<=500' in src  # pinch clamp
+    assert 'devicePixelRatio' in src and 'setTransform(dpr' in src
+    assert 'prevRange.to-prevRange.from' in src  # TF preserve bar count
+    assert "classList.toggle('active',b.dataset.tf===t)" in src
+    assert 'touch?20:8' in src and 'touch?22:10' in src and 'touch?24:14' in src
+    assert "Date.now()-lastTouchAt<1000" in src  # long-press is not menu
+    h=ac.render('ETHUSDT','1d',rows,{'1d':rows,'4h':rows})
+    js=re.findall(r'<script>(.*?)</script>',h,re.S)[-1]
+    open('/tmp/chart-gesture.js','w').write(js)
+    subprocess.run(['node','--check','/tmp/chart-gesture.js'],check=True)
+
+def test_sticky_cursor():
+    # Sticky cursor (Tony Dec 18): long-press place/move, release
+    # stays, tap glides, tap on cursor dismisses only.
+    src=open(os.path.join(CORE,'analysis_chart.py')).read()
+    assert 'let sticky=null,glide=null' in src
+    assert 'setSticky({{clientX:cx,clientY:cy}})' in src  # long-press places
+    assert 'updateCursor(ev,true);setSticky(ev)' in src  # move (relative ev)
+    assert 'if(inspecting&&touch){{inspecting=false;chartBaseline()' in src  # release stays
+    assert 'Math.hypot(a.x-sx,a.y-sy)<28' in src and 'dismissSticky()' in src
+    assert 'else glideTo(e)' in src and 'requestAnimationFrame(glideStep)' in src
+    assert 'sticky.idx=best' in src  # TF remap by time
+    assert 'glideDrag=true' in src and 'glideFrom.sx+(e.clientX-glideFrom.x)' in src  # relative glide anywhere
+    # Relative glide only (Tony Dec 18, jump on continue): with a
+    # sticky cursor up, long-press never re-places at the finger;
+    # anchor is exact (fractional logical, unsnapped price) so
+    # release does not jump to candle center / snapped level.
+    assert 'if(!sticky&&!exitPick)lpTimer=setTimeout' in src  # no inspect while picking exit ray
+    assert 'logical:chart.timeScale().coordinateToLogical(a.x)??a.idx' in src
+    assert 'price:candles.coordinateToPrice(a.y)??a.price' in src
+    assert 'logicalToCoordinate(sticky.logical??sticky.idx)' in src
+    assert 'sticky.logical=best' in src  # TF remap
+    # Resume exact (Tony Dec 18, still jumping): glide origin resets
+    # at the 10px threshold crossing, so the first delta is zero and
+    # the cursor resumes from exactly where it was left instead of
+    # teleporting by the threshold distance on activation.
+    assert 'if(glideFrom){{glideFrom.x=e.clientX;glideFrom.y=e.clientY;}}' in src
+    # Library crosshair guard (Tony Dec 18, still not working; Claude
+    # root cause): lightweight-charts fires subscribeCrosshairMove for
+    # touch too, overwriting the touch-owned cursor with the finger's
+    # absolute point during inspect/glide and right after release.
+    # The handler is mouse-only: it returns while a touch is active
+    # and for 800ms after the last touch.
+    assert 'subscribeCrosshairMove(p=>{{if(drawAim)return;if(touchActive||Date.now()-lastTouchAt<800)return;' in src  # aim hover no-op Dec 20
+
+def test_static_drawings_localstorage():
+    # Static chart save drawings (Tony Dec 18): per-symbol
+    # localStorage, guarded load (corrupt/blocked storage never
+    # breaks the chart), save on every drawMids so create/drag/
+    # delete/clear all persist, anchors remap idx by time on
+    # load and TF switch (bar window shifts between sessions).
+    src=open(os.path.join(CORE,'analysis_chart.py')).read()
+    assert "localStorage.getItem('drawings:'+'{symbol}')" in src
+    assert "localStorage.setItem('drawings:'+'{symbol}',dj)" in src  # dirty-checked save
+    assert 'Array.isArray(saved)' in src and '}}catch(_){{}}' in src
+    assert 'function paintMids(){{remapDrawings();saveDrawings();' in src  # coalesced paint still saves
+    assert 'function remapDrawings()' in src and 'an.idx=nearestIdx(an.time)' in src
+    assert 'data=d.data;precomputeDataset();remapDrawings();' in src  # TF switch
+    h=ac.render('ETHUSDT','1d',rows,{'1d':rows,'4h':rows})
+    assert "localStorage.getItem('drawings:'+'ETHUSDT')" in h
+    assert "localStorage.setItem('drawings:'+'ETHUSDT'" in h
+    js=re.findall(r'<script>(.*?)</script>',h,re.S)[-1]
+    open('/tmp/chart-drawings.js','w').write(js)
+    subprocess.run(['node','--check','/tmp/chart-drawings.js'],check=True)
+
+
+def test_make_setup():
+    # Make setup (Tony Dec 18): right-click/tap a drawing offers
+    # Make setup beside trash; form collects direction, trigger,
+    # timeframe, TP, size, category (direction/category never
+    # defaulted silently) and copies a spec with anchor
+    # nomenclature for Trade Assistant confirmation. It never
+    # creates a trade or setup itself.
+    src=open(os.path.join(CORE,'analysis_chart.py')).read()
+    # Icon only beside trash (Tony Dec 18: text not the best):
+    # crosshair/target glyph, name kept in title/aria-label.
+    assert 'id="ctxMakeSetup" title="Make setup" aria-label="Make setup"><svg' in src
+    assert '>Make setup</button>' not in src
+    assert "ctxMakeSetup').style.display=hit>=0?'inline-flex':'none'" in src
+    # Sticky footer (Tony Dec 18): Save/Cancel/Copy always
+    # visible, footer padding clears the Muse bottom taskbar.
+    assert 'id="suFooter" style="position:sticky;bottom:0' in src
+    assert '>Save</button>' in src and 'Save setup</button>' not in src
+    assert '>Copy</button>' in src and 'Copy setup spec</button>' not in src
+    for fid in ('suDirection','suTrigger','suTf','suTp','suSize','suCategory','suCopy'):
+        assert f'id="{fid}"' in src
+    # Segmented one-tap pickers (Tony Dec 18): Long/Short side by
+    # side, same for trigger, trigger timeframe, category; no
+    # dropdowns left except the dynamic exit-line list.
+    # Direction/category still start unpicked (hidden input
+    # value ''), Long paints green, Short red.
+    for fid in ('suDirection','suTrigger','suTf','suCategory'):
+        assert f'data-seg="{fid}"' in src, fid
+        assert f'<select id="{fid}"' not in src, fid
+        assert f'<input type="hidden" id="{fid}">' in src, fid
+    assert 'data-val="long" data-on="#00e676"' in src
+    assert 'data-val="short" data-on="#ff5252"' in src
+    for tf in ('30m','1h','4h','1d','1w'):
+        assert f'data-seg="suTf" data-val="{tf}"' in src, tf
+    assert 'function paintSegs()' in src and "aria-pressed" in src
+    assert '<select id="suExitLine"' not in src  # pick on chart, no dropdown
+    assert '<input type="hidden" id="suExitLine">' in src
+    # Exit trigger radios (Tony Dec 18): clean radio list instead
+    # of wrapping segmented buttons; same values feed #suExit.
+    assert 'data-seg="suExit"' not in src
+    assert '<input type="hidden" id="suExit">' in src
+    assert 'role="radiogroup" aria-label="Exit trigger"' in src
+    for v in ('none','existing','draw_t','draw_h','price'):
+        assert f'name="suExitRadio" value="{v}"' in src, v
+    assert 'accent-color:#2962ff' in src
+    assert '>Existing ray</label>' in src and 'Existing line' not in src
+    # Expiry chips capitalized labels (Tony Dec 18), values stay
+    # lowercase max_wait durations.
+    for lab in ('2 Days','1 Week','2 Weeks','1 Month','2 Months'):
+        assert f'>{lab}</button>' in src, lab
+    # OHLC readout (Tony Dec 18): no M midpoint value up top.
+    assert "' M'+v(" not in src
+    assert "' C'+v(fmtPrice(r.close))+' '+v(sign" in src  # fmtPrice: tiny prices (Dec 20 catalog)
+    # No status picker at all (Tony Dec 18): system derives
+    # Watching/Live from the entry price (blank = watching/not in
+    # position, filled = live/in position).
+    assert 'suStatus' not in src
+    assert "const status=entry!==''?'live':'watching';" in src
+    assert 'Filled = live, in position. Blank = watching, not in position yet.' in src
+    # Instrument polymorphic (Tony Dec 18): Spot/Futures buttons;
+    # Spot quantity only, Futures margin + leverage, unpicked
+    # shows neither and blocks save/copy.
+    assert 'data-seg="suInstrument" data-val="spot"' in src
+    assert 'data-seg="suInstrument" data-val="futures"' in src
+    for fid in ('suSizeWrap','suFutWrap','suMargin','suLeverage'):
+        assert f'id="{fid}"' in src, fid
+    assert "err('Pick Spot or Futures.')" in src
+    assert "err('Quantity must be a number above 0.')" in src
+    assert "err('Margin must be a number above 0.')" in src
+    assert "err('Leverage must be a number above 0.')" in src
+    assert "size:inst==='spot'?Number(size):null" in src
+    assert "margin:inst==='futures'?Number(margin):null" in src
+    assert "'Margin: '+su.margin+' USDT, leverage '" in src
+    assert "existing.instrument||'spot'" in src  # legacy = spot qty
+    # Trigger names (Tony Dec 18): Close trigger vs Limit, one
+    # word each; internal values stay close/line_limit.
+    assert '>Close</button>' in src and '>Limit</button>' in src  # buttons exactly Close/Limit
+    assert 'Candle close through line' not in src
+    assert "'Close trigger, '+su.tf+' close '" in src
+    assert "'Limit, resting inside the '" in src
+    # Expiry (Tony Dec 18): quick chips + calendar picker in the
+    # pane; backend max_wait is a duration from created, so the
+    # calendar converts a picked date to a whole-day duration and
+    # the spec carries max_wait, not a bare date. Default chip =
+    # timeframe default (1w 60d, 1d 14d, intraday 2d).
+    for fid in ('suMaxWait','suExpiry','suExpiryHint'):
+        assert f'id="{fid}"' in src, fid
+    for v in ('2 days','1 week','2 weeks','1 month','2 months'):
+        assert f'data-seg="suMaxWait" data-val="{v}"' in src, v
+    assert 'type="datetime-local"' in src
+    assert 'function maxWaitDays(mw,tf)' in src
+    assert "tf==='1w'?60:tf==='1d'?14:2" in src
+    assert 'fmtMaxWaitMs(waitMs)' in src  # calendar keeps hour/minute
+    assert "'Max wait: '" in src and 'from created, expires ' in src
+    assert 'maxWait:v(' in src and 'createdAt:' in src
+    assert '⌛ EXPIRED' in src and "parts.push('exp '+" in src  # badge parts join with ·
+    assert 'setupPaneDrag' not in src  # pane static, not draggable
+    # No trigger preselect; timeframe defaults 1d only (Tony).
+    assert "suTrigger').value=existing?existing.trigger:''" in src
+    assert "suTf').value=existing?existing.tf:'1d'" in src
+    assert "err('Pick Close or Limit.')" in src
+    assert 'function anchorLabel(d)' in src and 'function buildSetupSpec()' in src
+    assert 'Make setup (confirm before creating):' in src
+    assert 'nothing created yet' in src
+    # TPT_HOME cutover (Dec 20 2026, TPT ADR-0025): the copied spec
+    # names the create CLI invocation and where the file lands.
+    assert 'Create via execution/create_setup.py with TPT_HOME set' in src
+    assert '$TPT_HOME/setups/<venue>/' in src
+    # Fresh form for a new setup; reopening a saved setup edits its
+    # saved values (not a silent default).
+    assert "suDirection').value=existing?existing.direction:''" in src
+    assert "suCategory').value=existing?existing.category:''" in src
+    assert 'Number(an.price.toPrecision(8))' in src  # no raw-float anchors
+    h=ac.render('ETHUSDT','1d',rows,{'1d':rows,'4h':rows})
+    assert 'BITUNIX:ETHUSDT (Bitunix spot)' in h
+    js=re.findall(r'<script>(.*?)</script>',h,re.S)[-1]
+    open('/tmp/chart-setup.js','w').write(js)
+    subprocess.run(['node','--check','/tmp/chart-setup.js'],check=True)
+
+
+def test_setup_overlay():
+    # Setup overlay (Tony Dec 18): watching badge + glow, live entry
+    # ray green/red with fill marker and muted setup line, TP/SL
+    # dotted, Positions toggle, P&L/qty hidden by default, exit
+    # pick existing/draw/price/none in Make setup, reanchor updates
+    # setup (overlay geometry derives from the drawing). No auto
+    # trade: saving is chart-local only.
+    src=open(os.path.join(CORE,'analysis_chart.py')).read()
+    for fid in ('positionsToggle','pnlToggle','suSl','suEntry',
+                'suExit','suExitLine','suExitPrice','suSave'):
+        assert f'id="{fid}"' in src, fid
+    assert 'id="pnlToggle">' in src  # unchecked: hidden by default
+    assert 'positionsOn=true,pnlOn=false' in src
+    # No LIVE badge since Dec 20 2026: entry ray color means live.
+    assert 'WATCHING' in src and '● LIVE' not in src
+    assert "su.direction==='long'?'#00e676':'#ff5252'" in src  # entry ray color
+    # No ENTRY word since Dec 20 2026: blue axis price label only.
+    assert "'ENTRY '+" not in src and 'rgba(209,212,220,0.35)' in src  # muted live line
+    assert 'ctx.setLineDash(live?[9,6]:[2,4])' in src  # live TP/SL longer dash
+    assert 'if(pnlOn){{parts.push(' in src  # qty/pnl only behind toggle
+    assert "localStorage.getItem('setups:'+'{symbol}')" in src
+    assert 'pendingExitSetupId' not in src  # draw exit happens in-pane pick flow now
+    assert 'function linePoints(d,factor)' in src  # reanchor derives geometry
+    assert 'never\n// places a trade' in src or 'never places a trade' in src.replace('// ','')
+    h=ac.render('ETHUSDT','1d',rows,{'1d':rows,'4h':rows})
+    js=re.findall(r'<script>(.*?)</script>',h,re.S)[-1]
+    open('/tmp/chart-overlay.js','w').write(js)
+    subprocess.run(['node','--check','/tmp/chart-overlay.js'],check=True)
+
+def test_exit_pick_on_chart():
+    # Pick exit ray on chart (Tony Dec 18 2026): Existing ray /
+    # Draw trend ray / Draw horizontal ray collapse the setup pane
+    # to a small horizontal context bar (X cancel, check appears
+    # once a ray is tapped or drawn and confirms either kind),
+    # bar/tools/OHLC + indicators hide so the limited UI reads
+    # purposeful, rays highlight amber, draw arms its tool, pane
+    # returns with state; cancel restores the prior exit and
+    # discards an unconfirmed drawn ray.
+    src=open(os.path.join(CORE,'analysis_chart.py')).read()
+    for fid in ('exitPickBar','exitPickLabel','exitPickCancel','exitPickConfirm'):
+        assert f'id="{fid}"' in src, fid
+    assert 'aria-label="Cancel exit pick"' in src
+    assert 'aria-label="Confirm exit ray"' in src
+    assert 'body.pickExit #bar,body.pickExit #tools,body.pickExit #ohlc{{display:none}}' in src
+    assert "document.body.classList.add('pickExit')" in src
+    assert "document.body.classList.remove('pickExit')" in src
+    assert 'function startExitPick(kind)' in src
+    assert "startDrawAim(kind==='draw_t'?'t':'h')" in src  # center aim auto-armed Dec 20
+    assert 'function cancelExitPick()' in src and 'function confirmExitPick()' in src
+    assert "document.getElementById('exitPickConfirm').style.display=cand?'inline-flex':'none'" in src
+    assert 'exitPick.candidateId=nd.id' in src  # drawn ray becomes candidate
+    assert "drawings[hit].id!==exitPick.setupId" in src  # setup ray not pickable
+    assert 'pick.priorExit' in src and 'pick.priorLine' in src  # cancel restores
+    assert 'if(!exitPick)for(const b of fvgBoxes)' in src  # indicators hide
+    assert 'if(!exitPick)drawSetups(ctx)' in src
+    assert "rgba(255,183,77,0.85)" in src  # eligible rays highlight amber
+    assert "startExitPick(r.value)" in src  # radio enters pick; re-tap re-picks
+    h=ac.render('ETHUSDT','1d',rows,{'1d':rows,'4h':rows})
+    js=re.findall(r'<script>(.*?)</script>',h,re.S)[-1]
+    open('/tmp/chart-exitpick.js','w').write(js)
+    subprocess.run(['node','--check','/tmp/chart-exitpick.js'],check=True)
+
+
+def test_pane_clip_and_margins():
+    # Tony Dec 19 2026: midpoint dots (and drawings/trends) crossed
+    # into the price axis when scrolling left, because the overlay
+    # canvas spans the axes and only FVG was clipped; anchors past
+    # the pane edge still get coordinates, so unclipped content
+    # paints over the axis. drawMids now clips the overlay ctx to
+    # the pane (PW x PH, time-axis footer excluded), axis labels
+    # restore/unclip around themselves, FVG clipPath gains the
+    # bottom inset, badges clamp to pane height, bar label clamps
+    # inside pane width. Tighter default vertical margins same
+    # turn: scaleMargins 5%/5% (library default 20%/10%) for
+    # taller candles, wicks still clear of header/footer.
+    src=open(os.path.join(CORE,'analysis_chart.py')).read()
+    assert 'scaleMargins:{{top:0.05,bottom:0.05}}' in src
+    assert "fvgCanvas.style.clipPath='inset(0 '+axisW+'px '+timeH+'px 0)'" in src
+    assert 'PW=Math.max(0,OW-axisW);PH=Math.max(0,OH-timeH)' in src
+    assert 'const clipPane=()=>{{ctx.save();ctx.beginPath();ctx.rect(0,0,PW,PH);ctx.clip();}};' in src
+    assert src.count('clipPane();')>=3  # initial + date pill + paintAxisLabels re-clip (Dec 20 labels)
+    assert 'if(!on||exitPick){{ctx.restore();return;}}' in src
+    assert 'const lx=Math.max(0,Math.min(cursorX-w/2,PW-w));' in src
+    assert 'let by=Math.max(2,Math.min(y-9,(PH||OH)-20));' in src
+    h=ac.render('ETHUSDT','1d',rows,{'1d':rows,'4h':rows})
+    js=re.findall(r'<script>(.*?)</script>',h,re.S)[-1]
+    open('/tmp/chart-paneclip.js','w').write(js)
+    subprocess.run(['node','--check','/tmp/chart-paneclip.js'],check=True)
+
+
+def test_perf_batches_1_to_4():
+    # Dec 20 2026 audit batches: (1) price-axis watch rAF loop,
+    # (2) paints coalesced to one per frame, (3) precompute
+    # (midpoint dots suffix scan, epochs, spacing, id maps),
+    # (4) dataset cache is Space-side (wrapper), core trendlines
+    # prune keeps identical candidates (checked live vs the old
+    # algorithm on 20 symbol/TF datasets when landed).
+    src=open(os.path.join(CORE,'analysis_chart.py')).read()
+    assert 'function paintMids()' in src and 'paintRaf=requestAnimationFrame' in src
+    assert 'startAxisWatch(e.pointerId)' in src and 'axisSentinel' in src
+    assert 'precomputeDataset()' in src and 'sufMin' in src and 'for(const dot of midDots)' in src
+    assert 'j<data.length-1' not in src  # O(n^2) defended scan gone
+    assert 'savedDrawingsJson' in src  # localStorage write only when dirty
+    # Trendlines: synthetic downtrend on highs is found, broken
+    # only by a closed close through it (live bar never breaks).
+    import math
+    rows=[]
+    for i in range(40):
+        hi=200*math.exp(-0.01*i)
+        rows.append({'time':i,'open':hi*0.99,'high':hi,'low':hi*0.98,'close':hi*0.985})
+    lines=ac.trendlines(rows,closed=39)
+    assert any(l['kind']=='high' and not l['broken'] for l in lines), lines
+
+def test_labels_center_drawing_undo():
+    # Tony Dec 20 2026, Space-first then synced into core:
+    # (1) axis labels stack, horizontal-ray white/black + entry
+    # blue/white + TP green / SL bearish-red black-text library
+    # price lines, no ENTRY word/fill dot, no LIVE badge,
+    # Exit C-/C+; (2) center-seeded drawing, blue placement
+    # cursor, solid blue anchor dot r3, selected ray stays
+    # white; (3) drawing edit polish: ray-body drag, Delete
+    # key, undo/redo for create/delete/clear/move.
+    src=open(os.path.join(CORE,'analysis_chart.py')).read()
+    for needle in [
+        'function stackAxisLabels','function planLibraryLabels',
+        'function paintAxisLabels','candles.createPriceLine',
+        "key:'ray:'+d.id,price:d.a.price,y:y,bg:'#ffffff',fg:'#000000'",
+        "key:'entry:'+su.id,price:su.entryPrice,y:ey,bg:'#2962ff',fg:'#ffffff'",
+        "labelBg] of [[su.tp,'TP','#00e676','#00e676'],[su.sl,'SL','#ff5252'",
+        "ctx.setLineDash(live?[9,6]:[2,4])",
+        "'Exit '+(su.direction==='long'?'C-':'C+')",
+        'function startDrawAim','function seedAimCursor',
+        'function confirmAimAnchor','function drawDown(e)',
+        "drawAim.cursor=aimSnapAt(Math.max(0,OW-axisW)/2",
+        "ctx.arc(ax,ay,3,0,7)",
+        "ctx.fillStyle=isCand?'#ffb74d':'#2962ff'",
+        'function armRayDrag','function applyRayDrag',
+        'function undoDrawings','function redoDrawings',
+        'function deleteSelectedDrawing','function removeAllDrawings',
+        "e.key==='Delete'||e.key==='Backspace'",
+        'id="toolUndo"','id="toolRedo"','id="aimBar"',
+    ]:
+        assert needle in src, needle
+    for gone in ['drawMode','pendingAnchor',"'ENTRY '+","'● LIVE '",
+                 "'EXIT '+(su.direction"]:
+        assert gone not in src, gone
+    h=ac.render('ETHUSDT','1d',rows,{'1d':rows,'4h':rows})
+    js=re.findall(r'<script>(.*?)</script>',h,re.S)[-1]
+    open('/tmp/chart-labels.js','w').write(js)
+    subprocess.run(['node','--check','/tmp/chart-labels.js'],check=True)
+
+if __name__=='__main__':
+    test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_render_invariants();test_fixture_invariants();test_symbols();test_favorites_and_dataset();test_catalog_search_precision();test_shift_wheel_pan();test_ctrl_wheel_anchored_zoom();test_live_candle_first_30m();test_drawing_menu_trash_only();test_mobile_tv_gestures();test_sticky_cursor();test_static_drawings_localstorage();test_make_setup();test_setup_overlay();test_exit_pick_on_chart();test_pane_clip_and_margins();test_perf_batches_1_to_4();test_labels_center_drawing_undo();print('all chart tests pass')

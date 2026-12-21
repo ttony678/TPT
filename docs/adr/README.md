@@ -50,3 +50,4 @@ Keep records short and concrete. Engineering reasoning only: no hostnames, accou
 | [0023](0023-stated-price-tick-rounding.md) | User-stated order prices tick-round favorable-side at create/edit | 2026-12-20 | accepted |
 | [0024](0024-manual-market-close-cli.md) | Single-setup manual market close is a CLI, closed_manual | 2026-12-20 | accepted |
 | [0025](0025-tpt-home-user-files.md) | User files live under TPT_HOME, outside the repo | 2026-12-20 | accepted |
+| [0026](0026-chart-core-in-repo.md) | Chart core packaged in the repo, user files in TPT_HOME | 2026-12-20 | accepted |

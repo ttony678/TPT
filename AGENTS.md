@@ -22,4 +22,5 @@ Instructions for any coding agent working in this repo.
 - The monitor report format is frozen. It changes only on the owner's word, and any proposed change is presented as at least three options to pick from.
 - Agents read freely and write their own artifacts, but mutations of shared runtime state or venue state go through a CLI that locks, validates, executes, and reports (ADR-0011). Do not mutate files unless absolutely necessary.
 - Setup files are user data, never committed. User files live under `TPT_HOME` outside the repo (ADR-0025; `lib/paths.py` is the one resolver, `execution/tpt_home.py doctor|migrate` the bridge from legacy `data/`); only the committed example setups remain under `data/`.
+- Chart core lives in `chart/core/` (ADR-0026; `chart/README.md` is the packaging spec, `render()` the one render source, Space wrappers sync verbatim and never fork). Chart user files live under `$TPT_HOME/chart/`; never create `chart/data/` in the repo.
 - Secrets never enter this repo: no exchange keys, webhook URLs, bot tokens, hostnames, account IDs, or chat IDs. This repo is public; when in doubt, generalize.

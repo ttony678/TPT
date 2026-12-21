@@ -1,0 +1,117 @@
+# Chart core
+
+The analysis chart engine, packaged in the TPT repo (Tony,
+Dec 20 2026; ADR-0026). Initial hosting is baked into the agent
+VM: another Muse clones TPT, bootstraps a `TPT_HOME`, and creates
+its own Space on top of this core. Later the chart can be hosted
+as a web app + server outside a Space; it reads the same core and
+the same user files, so that move changes hosting, not layout.
+
+## Layout
+
+```text
+chart/
+  core/
+    analysis_chart.py   engine + render(): the ONE render source
+    chart_store.py      user-data store over $TPT_HOME/chart
+    chart_sync.py       host/VM mirror bridge (hash-guarded)
+    theme.json          all chart colors
+    vendor/             TradingView Lightweight Charts 4.2.0
+                        (Apache-2.0, inlined into output, no CDN)
+    ports/pine/         TradingView Pine port of midpoint/FVG
+  bootstrap.py          init | doctor (fresh-clone entry point)
+  tests/                core tests + fixtures
+  docs/adr/             chart decision records
+  PINS.md               named known-good chart versions
+```
+
+There is no `chart/data/` in the repo, ever. User files live
+under `$TPT_HOME/chart/` (ADR-0025):
+
+```text
+$TPT_HOME/chart/
+  drawings.json   hand-drawn rays, all symbols, stable ids
+  setups.json     chart-local setup copies (overlay; the TPT
+                  setup files under $TPT_HOME/setups stay truth)
+  prefs.json      last view + indicator toggles
+  cache.db        candle cache, regenerable, capped
+  catalog.json    ticker catalog cache, regenerable
+  renders/        standalone HTML renders (default CLI output)
+  .sync-manifest.json  host/VM bridge hashes (when bridged)
+```
+
+## Bootstrap (fresh clone)
+
+```bash
+export TPT_HOME=~/tpt_user_files   # or your deployment's home
+python3 chart/bootstrap.py init    # creates $TPT_HOME/chart dirs
+python3 chart/bootstrap.py doctor  # read-only health + fingerprints
+python3 chart/core/analysis_chart.py ETHUSDT 1d,4h
+# -> $TPT_HOME/chart/renders/ethusdt-1d,4h.html, self-contained
+```
+
+`init` creates directories only, never `drawings.json` /
+`setups.json` / `prefs.json`: the store creates them on demand,
+and an empty file would block a Space seed migration (seed
+applies per file only while absent). Re-running is a no-op.
+`doctor` verifies the packaged core, reports the resolved home
+and user-file state, refuses a repo `chart/data/`, and prints
+sha256 fingerprints of the core files and of `render()`.
+
+Home resolution is `lib/paths.py` (ADR-0025): `TPT_HOME` env when
+set, else `~/tpt_user_files`. There is no deployment-path guard:
+a deployment whose home is not the generic default sets
+`TPT_HOME` in every process that runs core, Space host included.
+
+## One render source, Space wrapper sync
+
+`render()` in `chart/core/analysis_chart.py` is the only render
+source. A Chart Space is a lightweight wrapper, never a fork:
+
+- Dataset, theme, favorites, catalog search, live tick, and all
+  store business rules come from core functions verbatim
+  (`chart_payload`, `live_tick`, `search_catalog`, `THEME`,
+  `FAVORITES`, `chart_store.handle`). The wrapper validates
+  boundary shape and forwards; it re-declares none of it.
+- The Space client JS is a checked port of `render()`, stamped
+  with `PORTED_FROM: render() sha256 <hash>` (the hash
+  `bootstrap.py doctor` prints). If core `render()` changed since
+  the port was checked, sync fails and prints the render diff;
+  the port is reviewed/updated and the stamp bumped before sync
+  proceeds. The port is never edited ahead of core.
+- Core location, in order: the live clone's `chart/core/` when
+  mounted (core changes reach the Space on next fetch, no sync
+  step), else a verbatim synced copy inside the Space
+  (`server/src/core/`: `analysis_chart.py`, `theme.json`,
+  `chart_store.py`, `vendor/lightweight-charts-4.2.0.standalone.js`),
+  byte-identical, never edited by hand. The wrapper's sync script
+  copies those files from the clone, verifies the port stamp,
+  and `cmp`-checks every file; `doctor` fingerprints prove the
+  copy matches this core.
+- Changes land in core first, then sync the wrapper the same
+  turn. A fix made only in the wrapper is a bug.
+- The synced copy has no repo around it, so `chart_store`
+  mirrors `lib/paths.py` semantics inline there; the wrapper
+  sets `TPT_HOME` explicitly in its host environment.
+- Host/VM bridge: a Space host filesystem is not the VM
+  filesystem. Until the chart is hosted from TPT itself, the
+  host store is operational truth for the UI and the VM
+  `$TPT_HOME/chart` files are a hash-guarded mirror
+  (`chart_sync.py apply-export | import-payload | check`;
+  conflict overwrites nothing). When hosting moves out of the
+  Space, the app reads/writes `$TPT_HOME/chart` directly and the
+  bridge + seed plumbing delete. See `docs/adr/chart-data-home.md`.
+
+## Tests
+
+```bash
+python3 chart/tests/test_analysis_chart.py   # engine + render
+python3 chart/tests/test_chart_store.py      # store rules
+python3 chart/tests/test_chart_sync.py       # mirror bridge
+python3 chart/tests/test_bootstrap.py        # init/doctor
+```
+
+The analysis tests fetch live Bitunix candles for a few symbols
+(the render invariants run the real CLI); the rest are offline.
+Decisions live in `docs/adr/`; read them before chart work and
+append/update an ADR the same turn as any new decision.

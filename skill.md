@@ -5,7 +5,7 @@ description: Watches the user's per-setup trade plans and executes them. Crypto 
 
 # Trading
 
-**Repo root:** `~/workspace/tpt` (Tony's checkout; code only). **User files:** `$TPT_HOME` (ADR-0025; Tony's deployment sets `TPT_HOME=~/workspace/tpt_user_files` in the environment, generic default `~/tpt_user_files`): `setups/`, `chart/`, `journal/`, `state/`, `config/`. All code paths in this skill are relative to the repo root unless stated otherwise; setup/state/config paths are under `$TPT_HOME`. Before any live CLI run, confirm `TPT_HOME` is set in the shell (`python3 execution/tpt_home.py doctor` reports the resolved home); never fall back to repo `data/` paths.
+**Repo root:** `~/workspace/tpt` (Tony's checkout; code only). **User files:** `$TPT_HOME` (ADR-0025; Tony's deployment sets `TPT_HOME=~/workspace/tpt_user_files` in the environment, generic default `~/tpt_user_files`): `setups/`, `chart/`, `journal/`, `state/`, `config/`. All code paths in this skill are relative to the repo root unless stated otherwise; setup/state/config paths are under `$TPT_HOME`. Before any live CLI run, confirm `TPT_HOME` is set in the shell (`python3 execution/tpt_home.py doctor` reports the resolved home); never fall back to repo `data/` paths. Chart core is `chart/core/` in the repo (ADR-0026, `chart/README.md`); chart user files are `$TPT_HOME/chart/`, never `chart/data/` in the clone.
 
 ## Purpose and scope
 
