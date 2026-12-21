@@ -55,11 +55,18 @@ chat/account IDs, or hostnames: env var names only.
    one render source (ADR-0026). A Chart Space is a lightweight
    wrapper, never a fork: core functions verbatim, client JS a
    checked port stamped with the `render()` sha, synced core
-   copy byte-identical and cmp-checked, `TPT_HOME` set explicitly
-   in the host environment. Until hosting moves out of the
-   Space, the host store is UI truth and `$TPT_HOME/chart` is a
-   hash-guarded mirror; a bridge conflict overwrites nothing.
-   Full spec: `chart/README.md`.
+   copy byte-identical and cmp-checked. Platform fact (verified
+   Dec 20, 2026): each Space runs on a separate host/container
+   with its own filesystem and DB, not the agent VM filesystem.
+   Same absolute paths are shadow copies. Symlinks resolve inside
+   the Space host and never reach VM user files. Bridges must
+   export/import explicitly with hashes and conflict handling
+   until a shared mount or hosted server exists. Setting the same
+   `TPT_HOME` string in a Space does not share files.
+   Until hosting moves out of the Space, the Space-host store is
+   UI truth and the VM `$TPT_HOME/chart` is a hash-guarded mirror;
+   a bridge conflict overwrites nothing. Full spec:
+   `chart/README.md`.
 7. **Schedules last, owner-enabled.** Bootstrap creates no
    crons. The shape is monitor :01/:31 (+ feed), watcher
    :10/:40, worker every 5 min, digest 20:00, sync :15/:45,

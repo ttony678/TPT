@@ -66,7 +66,13 @@ sha256 fingerprints of the core files and of `render()`.
 Home resolution is `lib/paths.py` (ADR-0025): `TPT_HOME` env when
 set, else `~/tpt_user_files`. There is no deployment-path guard:
 a deployment whose home is not the generic default sets
-`TPT_HOME` in every process that runs core, Space host included.
+`TPT_HOME` in every VM process that runs core. Platform fact (verified Dec 20, 2026): each Space runs on a separate
+host/container with its own filesystem and DB, not the agent VM
+filesystem. Same absolute paths are shadow copies. Symlinks resolve
+inside the Space host and never reach VM user files. Bridges must
+export/import explicitly with hashes and conflict handling until a
+shared mount or hosted server exists. Setting the same `TPT_HOME`
+string in a Space does not share files.
 
 ## One render source, Space wrapper sync
 
@@ -84,9 +90,9 @@ source. A Chart Space is a lightweight wrapper, never a fork:
   the port was checked, sync fails and prints the render diff;
   the port is reviewed/updated and the stamp bumped before sync
   proceeds. The port is never edited ahead of core.
-- Core location, in order: the live clone's `chart/core/` when
-  mounted (core changes reach the Space on next fetch, no sync
-  step), else a verbatim synced copy inside the Space
+- Core location: a verbatim synced copy inside the Space (the
+  platform fact above means the live clone is not mounted into
+  the Space host; only a future shared mount could change this)
   (`server/src/core/`: `analysis_chart.py`, `theme.json`,
   `chart_store.py`, `vendor/lightweight-charts-4.2.0.standalone.js`),
   byte-identical, never edited by hand. The wrapper's sync script
@@ -96,11 +102,11 @@ source. A Chart Space is a lightweight wrapper, never a fork:
 - Changes land in core first, then sync the wrapper the same
   turn. A fix made only in the wrapper is a bug.
 - The synced copy has no repo around it, so `chart_store`
-  mirrors `lib/paths.py` semantics inline there; the wrapper
-  sets `TPT_HOME` explicitly in its host environment.
-- Host/VM bridge: a Space host filesystem is not the VM
-  filesystem. Until the chart is hosted from TPT itself, the
-  host store is operational truth for the UI and the VM
+  mirrors `lib/paths.py` semantics inline there. A `TPT_HOME`
+  value in the Space host only names the Space-local shadow
+  tree; it never points at VM files.
+- Host/VM bridge: until the chart is hosted from TPT itself, the
+  Space-host store is operational truth for the UI and the VM
   `$TPT_HOME/chart` files are a hash-guarded mirror
   (`chart_sync.py apply-export | import-payload | check`;
   conflict overwrites nothing). When hosting moves out of the

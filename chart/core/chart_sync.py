@@ -1,8 +1,13 @@
 """VM side of the chart host/VM bridge (Dec 20 2026).
 
-The Chart Space privileged host filesystem is not the VM
-filesystem: host writes to $TPT_HOME/chart never reach the real
-the VM $TPT_HOME/chart. Until the chart is hosted from
+Platform fact (verified Dec 20, 2026): each Space runs on a
+separate host/container with its own filesystem and DB, not the
+agent VM filesystem. Same absolute paths are shadow copies, and
+symlinks resolve inside the Space host, never reaching VM user
+files: host writes to $TPT_HOME/chart never reach the VM
+$TPT_HOME/chart. This bridge is the explicit export/import path,
+hash- and conflict-checked, until a shared mount or hosted
+server exists. Until the chart is hosted from
 TPT itself, the host store is the operational truth for the chart
 UI and the VM files are an exported mirror. This script is the
 deterministic half of the bridge; the agent only carries bytes
