@@ -21,6 +21,7 @@ import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import checker as checker_runner  # lib/checker.py
+import paths  # lib/paths.py (TPT_HOME resolver)
 import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
 import venue as venue_api  # lib/venue.py
 from instrument import InstrumentError, venue_label
@@ -29,11 +30,13 @@ from setup import SetupError, fmt_pt_time, parse_iso
 # --- Paths -----------------------------------------------------------------
 
 # The repo root, derived from this file's location (lib/ lives at the
-# repo root). Every runtime path in the system derives from it; nothing
-# hardcodes the deployment layout. (Migration: TPT is the source of
-# truth; the live workspace layout is retired.)
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_HIDDEN = os.path.join(ROOT, "data", "state")
+# repo root). Code paths derive from it; USER files never do: they
+# resolve through lib/paths.py under TPT_HOME (ADR-0025), outside the
+# repo. DEFAULT_HIDDEN is an import-time snapshot of the state dir
+# for compatibility (tests patch it); runtime callers resolve
+# paths.state_dir() at call time.
+ROOT = paths.repo_root()
+DEFAULT_HIDDEN = paths.state_dir()
 
 
 # Venue status enum (§4 health line, Nov 26): the internal status is
@@ -126,7 +129,7 @@ def classify_down_error(e):
 def read_bitunix_defaults(path):
     """Read the global Bitunix leverage/margin-mode defaults (Nov 26).
 
-    The file is `hidden_files/bitunix-defaults.json`, e.g.
+    The file is `$TPT_HOME/config/bitunix-defaults.json`, e.g.
     `{"leverage": 5, "margin_mode": "CROSS"}`. Returns a dict with the
     keys present (missing keys simply do not default that field). A
     missing file, an unparseable file, or a non-dict JSON value returns
@@ -155,7 +158,7 @@ DISPLAY_TIMEZONE_DEFAULT = "America/Los_Angeles"
 def read_display_timezone(path):
     """Read the display timezone config (Dec 18, 2026).
 
-    `data/state/display-timezone.json`, beside the Bitunix
+    `$TPT_HOME/config/display-timezone.json`, beside the Bitunix
     leverage defaults, e.g. {"timezone": "America/Los_Angeles"}.
     Stored anchor times are UTC; intraday anchors convert to
     this zone at display time and the suffix (PST/PDT/...) is
@@ -226,7 +229,8 @@ def read_previous_venue_status(hidden_dir):
 
 def check_connectivity(now, setup_files, force_down=None, force_expired=None,
                        checker_cache=None, ibkr_paused=False,
-                       venue_client=None, checker_mock=None):
+                       venue_client=None, checker_mock=None,
+                       state_dir=None):
     """Connectivity first (§4 run order). Returns {venue: VenueStatus}.
     (1) Bitunix signer responds. (2) IBKR GET /iserver/accounts returns the
     account. (3) Bar feed fresh per timeframe: the newest closed bar is no
@@ -247,7 +251,11 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
     unmocked one) directly, not through a Broker. checker_mock is the
     run's checker mock (testing only)."""
     client = venue_client or venue_api.VenueClient()
-    prev = read_previous_venue_status(DEFAULT_HIDDEN)
+    # Previous statuses come from the run logs in the state dir the
+    # caller writes to (the monitor passes its out/state dir), so a
+    # test run never reads live history. Direct callers fall back to
+    # the resolved TPT_HOME state dir.
+    prev = read_previous_venue_status(state_dir or DEFAULT_HIDDEN)
     out = {}
     for venue, display in ((v, venue_label(v)) for v in ("ibkr", "bitunix")):
         vs = VenueStatus(display)

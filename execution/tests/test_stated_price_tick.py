@@ -153,9 +153,11 @@ class CreateEditCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="tick-")
         self.root = self.tmp.name
-        self.state = os.path.join(self.root, "data", "state")
+        self.state = os.path.join(self.root, "state")
+        self.config = os.path.join(self.root, "config")
         os.makedirs(self.state)
-        with open(os.path.join(self.state, "bitunix-defaults.json"),
+        os.makedirs(self.config)
+        with open(os.path.join(self.config, "bitunix-defaults.json"),
                   "w", encoding="utf-8") as f:
             json.dump({"leverage": 5, "margin_mode": "CROSS"}, f)
 
@@ -164,7 +166,7 @@ class CreateEditCase(unittest.TestCase):
 
     def create(self, setup, **kw):
         kw.setdefault("now", NOW)
-        kw.setdefault("repo_root", self.root)
+        kw.setdefault("tpt_home", self.root)
         kw.setdefault("lock_timeout", 0.2)
         kw.setdefault("quote_precision_fn", fake_precision)
         return create_setup.create_setup(setup, **kw)
@@ -228,7 +230,7 @@ class TestCreateTickRounding(CreateEditCase):
         self.assertEqual((code, out["result"]), (1, "refused"), out)
         self.assertIn("stop", [e["field"] for e in out["errors"]])
         self.assertFalse(os.path.exists(os.path.join(
-            self.root, "data", "setups", "bitunix",
+            self.root, "setups", "bitunix",
             setup["id"] + ".json")))
 
     def test_unreadable_precision_refuses_nothing_written(self):
@@ -271,7 +273,7 @@ class TestCreateTickRounding(CreateEditCase):
         proc = subprocess.run(
             [sys.executable,
              os.path.join(EXECUTION_DIR, "create_setup.py"),
-             "--repo-root", self.root, "--no-place",
+             "--tpt-home", self.root, "--no-place",
              "--mock-quote-precision", "BTCUSDT=1", "-"],
             input=json.dumps(intent()), capture_output=True,
             text=True, timeout=60)
@@ -440,7 +442,7 @@ class TestEditTickRounding(CreateEditCase):
         self.assertNotIn("pending_op", saved)
 
     def test_cli_subprocess_mock_precision(self):
-        directory = os.path.join(self.root, "data", "setups",
+        directory = os.path.join(self.root, "setups",
                                  "bitunix")
         os.makedirs(directory)
         path = os.path.join(directory, "s.json")
@@ -450,7 +452,7 @@ class TestEditTickRounding(CreateEditCase):
             [sys.executable,
              os.path.join(EXECUTION_DIR, "edit_setup.py"), path,
              "--set", "target=47442.56",
-             "--repo-root", self.root, "--lock-dir", self.state,
+             "--tpt-home", self.root, "--lock-dir", self.state,
              "--lock-timeout", "5",
              "--mock-quote-precision", "BTCUSDT=1"],
             capture_output=True, text=True, timeout=60)

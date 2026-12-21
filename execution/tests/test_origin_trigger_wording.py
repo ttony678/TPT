@@ -125,14 +125,14 @@ class TestOriginCreateEdit(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="origin-")
         self.root = self.tmp.name
-        os.makedirs(os.path.join(self.root, "data", "state"))
+        os.makedirs(os.path.join(self.root, "state"))
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def create(self, setup):
         return create_setup.create_setup(
-            setup, now=NOW, repo_root=self.root, place=False,
+            setup, now=NOW, tpt_home=self.root, place=False,
             lock_timeout=0.2)
 
     def test_create_intent_ai_round_trip(self):
@@ -156,14 +156,14 @@ class TestOriginCreateEdit(unittest.TestCase):
                          (1, "refused", False), out)
         self.assertIn("origin", [e["field"] for e in out["errors"]])
         self.assertFalse(os.path.exists(os.path.join(
-            self.root, "data", "setups", "bitunix",
+            self.root, "setups", "bitunix",
             "eth-long-1d-20261218.json")))
 
     def test_edit_cli_sets_and_unsets_origin(self):
         code, out = self.create(intent())
         self.assertEqual(code, 0, out)
         path = out["path"]
-        lock_dir = os.path.join(self.root, "data", "state")
+        lock_dir = os.path.join(self.root, "state")
         code, out = edit_setup.edit_setup(
             path, [("origin", "ai")], [], now=NOW,
             lock_dir=lock_dir, lock_timeout=0.2)

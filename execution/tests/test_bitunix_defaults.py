@@ -1,6 +1,6 @@
 """Inheritance unit tests for the Bitunix leverage default (Nov 26).
 
-The global default lives in hidden_files/bitunix-defaults.json
+The global default lives in $TPT_HOME/config/bitunix-defaults.json
 ({"leverage": 5, "margin_mode": "CROSS"}). BitunixBroker.ensure_account resolves
 the effective leverage/margin mode per field: the setup's declared value
 wins when present, otherwise the default. A missing/unparseable defaults

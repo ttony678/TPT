@@ -4,8 +4,8 @@ Lean instructions for the periodic `trading-monitor` job, and nothing else. The 
 
 ## The run
 
-- Every 30 minutes at :01 and :31 PT, run the deterministic script from the repo root: `python3 execution/monitor.py`. No flags in a live run. Testing flags (`--dry-run`, `--setup-dir`, `--mock-checker`, and the rest) are for verification only, when the user asks.
-- Then publish the run to Telegram, the monitor feed destination: `set -a; . "$HOME/.config/tpt/credentials.env"; set +a; python3 outbox/feed.py`. It reads the handoff (`data/state/last-run.json`), applies the silence, report, and heartbeat rules below, enqueues the report verbatim as a telegram-only outbox message, and delivers it immediately. Routine reports no longer go to the Trade Monitor chat; main chat gets nothing from the monitor, and setups, decorations, and analysis belong to the Trade Assistant chat, never here.
+- Every 30 minutes at :01 and :31 PT, run the deterministic script from the repo root: `python3 execution/monitor.py`, with `TPT_HOME` set in the job environment (user files live there, ADR-0025; `python3 execution/tpt_home.py doctor` reports the resolved home). No flags in a live run. Testing flags (`--dry-run`, `--setup-dir`, `--mock-checker`, and the rest) are for verification only, when the user asks.
+- Then publish the run to Telegram, the monitor feed destination: `set -a; . "$HOME/.config/tpt/credentials.env"; set +a; python3 outbox/feed.py`. It reads the handoff (`$TPT_HOME/state/last-run.json`), applies the silence, report, and heartbeat rules below, enqueues the report verbatim as a telegram-only outbox message, and delivers it immediately. Routine reports no longer go to the Trade Monitor chat; main chat gets nothing from the monitor, and setups, decorations, and analysis belong to the Trade Assistant chat, never here.
 - The scripts decide; the agent relays only escalations. Never re-decide a decision a script made, never reformat the report. The report format is frozen; it changes only on the user's word, with any proposed change presented as at least three options. The report body goes to Telegram with its wording verbatim; the publisher renders bold markers as HTML bold at send time.
 - Silence when nothing is happening: 0 watching, 0 in trade, no errors, and all venues ok or paused means emit nothing, no report and no message. The feed enforces this; a silent run publishes nothing and needs no chat message.
 - Heartbeat: at the 20:01 PT run, one line goes to Telegram even if the run would otherwise be silent: `Heartbeat: alive, N watching, M in trade` (N counts `watching` plus `trigger_retry`; M counts `in_trade`). If that run already has a report, the heartbeat is a separate one-line message alongside it.
@@ -15,7 +15,7 @@ Lean instructions for the periodic `trading-monitor` job, and nothing else. The 
 
 ## Never
 
-- Never invent a trade. The setup file is the authorization: the user defined the trigger, size, price rule, target, and exit, and the monitor executes exactly that. Active setups live in `data/setups/<venue>/` (top level only); never read `data/setups/<venue>/completed/`.
+- Never invent a trade. The setup file is the authorization: the user defined the trigger, size, price rule, target, and exit, and the monitor executes exactly that. Active setups live in `$TPT_HOME/setups/<venue>/` (top level only); never read `$TPT_HOME/setups/<venue>/completed/`.
 - Never create or edit a setup file, and never place, cancel, or modify an order by hand. Execution belongs to the script; setup edits belong to the edit CLI in the Trade Assistant chat, not to this job.
 - Never place a second order for a setup. Retries are the script's business, gated by its idempotency checks; the agent does not retry placements.
 - Never guess on unknown state, and never treat an error or an unreachable venue as a signal.

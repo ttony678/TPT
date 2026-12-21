@@ -1,6 +1,9 @@
-# Runtime state: per-user data, never checked in.
-# Setup files (active and completed) are the user's trade state, like a
-# database. They live on the deployment VM, never in this repo.
+# User files live under TPT_HOME, outside this repo (ADR-0025), so
+# git clean -fdx here cannot remove them. These patterns are the
+# belt-and-braces guard for the legacy layout and for a TPT_HOME
+# mistakenly placed inside the clone: setup files are the user's
+# trade state, like a database, never checked in.
+tpt_user_files/
 **/setups/
 # Runtime state under data/ is never checked in, except the example setups.
 data/*
@@ -21,7 +24,7 @@ __pycache__/
 *.key
 .env
 credentials.json
-# The outbox database and run logs (live on the deployment VM).
+# The outbox database and run logs (live under TPT_HOME/state).
 *.db
 *.sqlite3
 *.log

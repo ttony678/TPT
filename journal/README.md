@@ -18,7 +18,10 @@ login, no secrets, no write endpoints. Standard library only.
   rules never drift between the two deployments.
 - `store.py` — loads the synced setup files, the outbox mirror, and the
   sync metadata. Read-only.
-- `config.py` — data dir, host/port, staleness. Env-overridable.
+- `config.py` — data dir, host/port, staleness. Env-overridable:
+  `TPT_JOURNAL_DATA_DIR` wins; else `$TPT_HOME/journal` when
+  `TPT_HOME` is set (local mirror, ADR-0025); else the journal
+  host default `/opt/journal/data`.
 - `tests/test_journal.py` — renders the real setup files and a real
   backfilled outbox through the actual HTTP server.
 - `tests/test_lib.py` — the trade helpers, including the margin rule

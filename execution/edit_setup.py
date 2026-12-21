@@ -21,7 +21,7 @@ fields (id, symbol, venue, direction, timeframe, entry type, ...)
 are refused with nothing applied.
 
 Run lock: the edit takes the monitor's run lock
-(data/state/monitor.lock, lib/runlock.py) before it reads the setup,
+($TPT_HOME/state/monitor.lock, lib/runlock.py) before it reads the setup,
 with the same bounded wait as creation placement, and holds it
 across the whole read-validate-execute-writeback sequence. No lock,
 no edit: the result says so and nothing is touched. Dry-run takes
@@ -108,6 +108,7 @@ import monitor  # noqa: E402  (RunContext; puts lib/ on sys.path)
 import edit as edit_ops  # noqa: E402  (lib/edit.py)
 import image_ingest  # noqa: E402  (lib/image_ingest.py, shared ingest)
 import instrument  # noqa: E402  (lib/instrument.py)
+import paths  # noqa: E402  (lib/paths.py, TPT_HOME resolver)
 import runlock  # noqa: E402  (lib/runlock.py, the run lock)
 import setup as store  # noqa: E402  (lib/setup.py; `setup` is the setup dict)
 
@@ -191,7 +192,7 @@ def edit_setup(path, sets, unsets, now=None, dry_run=False,
         return code, out
 
     timeout = LOCK_TIMEOUT_SECONDS if lock_timeout is None else lock_timeout
-    lock_dir = lock_dir or monitor.DEFAULT_HIDDEN
+    lock_dir = lock_dir or paths.state_dir()
     try:
         os.makedirs(lock_dir, exist_ok=True)
         lock_fd = runlock.acquire(
@@ -245,7 +246,7 @@ def _edit_setup_locked(path, sets, unsets, images, now, dry_run,
     ctx = monitor.RunContext(now, dry_run, venue_mock=venue_mock)
     ctx.brokers.update(brokers or {})
     ctx.setup_paths = {sid: path}
-    ctx.ibkr_paused = os.path.exists(monitor.IGNORE_IBKR_FLAG)
+    ctx.ibkr_paused = os.path.exists(paths.ignore_ibkr_flag())
     ctx.bitunix_defaults = {}
 
     # Repair an existing write-ahead record first, and persist the
@@ -706,9 +707,10 @@ def main(argv=None):
                          "(testing only)")
     ap.add_argument("--lock-dir", default=None,
                     help="directory holding the monitor run lock "
-                         "(testing only; default data/state)")
-    ap.add_argument("--repo-root", default=None,
-                    help="repo root holding data/setups (testing only)")
+                         "(testing only; default $TPT_HOME/state)")
+    ap.add_argument("--tpt-home", default=None,
+                    help="TPT_HOME holding setups/ (testing only; "
+                         "default env TPT_HOME, else ~/tpt_user_files)")
     ap.add_argument("--lock-timeout", type=float, default=None,
                     help="seconds to wait for the monitor run lock "
                          "(testing only; default %g)"
@@ -735,13 +737,14 @@ def main(argv=None):
                "role": args.image_role[i]}
               for i, source in enumerate(args.image)]
     # Path restriction (Batch F item 18): the CLI edits only live
-    # setup files under data/setups/<venue>/ (completed/ allowed
+    # setup files under $TPT_HOME/setups/<venue>/ (completed/ allowed
     # for terminal decoration: review/note by --set, images by
     # flag). A backup or stray copy elsewhere would diverge
     # silently from the file the monitor trades.
-    repo_root = args.repo_root or os.path.dirname(BIN_DIR)
+    home = (os.path.abspath(os.path.expanduser(args.tpt_home))
+            if args.tpt_home else paths.tpt_home())
     target = os.path.realpath(args.setup_path)
-    allowed = [os.path.join(repo_root, "data", "setups", venue)
+    allowed = [os.path.realpath(paths.setups_dir(venue, home=home))
                for venue in ("bitunix", "ibkr")]
     def _under(path, root):
         rel = os.path.relpath(path, root)
@@ -753,7 +756,7 @@ def main(argv=None):
         print(json.dumps({
             "setup_id": os.path.basename(target)[:-5],
             "path": args.setup_path, "result": "refused",
-            "reason": "setup path %s is outside data/setups/"
+            "reason": "setup path %s is outside $TPT_HOME/setups/"
                       "<venue>/; the edit CLI only edits live setup "
                       "files (completed/ for decoration), never a "
                       "backup or stray copy" % args.setup_path,

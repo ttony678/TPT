@@ -2,7 +2,7 @@
 """Tests for creation-time placement taking the monitor run lock.
 
 execution/place.py acquires the same flock the monitor holds for its
-whole run (data/state/monitor.lock, lib/runlock.py) before it reads
+whole run ($TPT_HOME/state/monitor.lock, lib/runlock.py) before it reads
 the setup, and holds it across the read-place-writeback sequence, so
 creation placement can never interleave with a monitor run. It waits
 for the lock up to a bounded timeout (a monitor run normally takes

@@ -1,7 +1,7 @@
 """Monitor feed: publish the 30-minute monitor report to Telegram.
 
 Run right after each monitor run. Reads the handoff
-(data/state/last-run.json), applies the runbook's silence / report /
+($TPT_HOME/state/last-run.json), applies the runbook's silence / report /
 heartbeat rules, enqueues the report body verbatim as a telegram-only
 outbox message, and delivers pending telegram deliveries immediately
 through the worker (claim-before-send, at-least-once) instead of

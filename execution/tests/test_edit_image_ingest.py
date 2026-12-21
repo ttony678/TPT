@@ -473,7 +473,7 @@ class ContentHashTests(ImageEditCase):
 
 class CliTests(ImageEditCase):
     def live_path(self, completed=False):
-        d = os.path.join(self.dir, "data", "setups", "bitunix",
+        d = os.path.join(self.dir, "setups", "bitunix",
                          *(["completed"] if completed else []))
         os.makedirs(d, exist_ok=True)
         self.path = os.path.join(d, "s.json")
@@ -481,7 +481,7 @@ class CliTests(ImageEditCase):
 
     def run_cli(self, *args):
         return subprocess.run(
-            [sys.executable, EDIT_CLI, self.path, "--repo-root",
+            [sys.executable, EDIT_CLI, self.path, "--tpt-home",
              self.dir, "--lock-dir", self.lock_dir,
              "--lock-timeout", "5"] + list(args),
             capture_output=True, text=True, timeout=60)

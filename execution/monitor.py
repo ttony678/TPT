@@ -13,7 +13,7 @@ the 20:01 PT heartbeat, and the offline/expired/stale "since" times, which are c
 forward from the previous run's log).
 
 The cron agent runs this script, reads the handoff file
-(hidden_files/last-run.json), posts the report/notes/heartbeat, and handles only
+($TPT_HOME/state/last-run.json), posts the report/notes/heartbeat, and handles only
 what the script flags. The agent does not re-decide the script's decisions.
 
 Error rule (the most important part): on ANY checker error, unexpected API
@@ -30,11 +30,12 @@ Usage:
   --dry-run: do everything except place/cancel orders and modify setup files.
              Each action the script WOULD take is logged and recorded in the
              handoff file as a `dry_run_actions` list.
-  --setup-dir: scan setup files from DIR instead of data/setups.
+  --setup-dir: scan setup files from DIR instead of $TPT_HOME/setups.
                DIR must contain `bitunix/` and `ibkr/` subdirs, or be a
                single venue's setups dir. (The old nested form,
                `<venue>/setups/` under DIR, is also accepted.)
-  --out-dir: write last-run.json and the run log to DIR instead of data/state.
+  --out-dir: write last-run.json and the run log to DIR instead of
+             $TPT_HOME/state.
   --force-venue-down: simulate a venue being unreachable (testing only).
   --force-venue-expired: simulate a venue answering 401, session expired
              (testing only).
@@ -55,7 +56,7 @@ Usage:
          real flag file (testing only). Lets a scenario test the paused
          state with a throwaway flag file.
   --bitunix-defaults-file PATH: read the Bitunix leverage defaults from
-         PATH instead of hidden_files/bitunix-defaults.json (testing
+         PATH instead of $TPT_HOME/config/bitunix-defaults.json (testing
          only). Lets a scenario test inheritance with a throwaway
          defaults file, or no defaults with a nonexistent path.
 
@@ -96,6 +97,7 @@ import venue as venue_api  # noqa: E402  (lib/venue.py; aliased: `venue` is a co
 import setup as store  # noqa: E402  (lib/setup.py, Store + Setup; aliased: `setup` is the setup dict)
 import checker as checker_runner  # noqa: E402  (lib/checker.py; aliased: `checker` is a path)
 import health  # noqa: E402  (lib/health.py)
+import paths  # noqa: E402  (lib/paths.py, TPT_HOME resolver)
 import position as position_mgr  # noqa: E402  (lib/position.py; aliased: `position` is a payload)
 import report  # noqa: E402  (lib/report.py, the Reporter)
 import runlock  # noqa: E402  (lib/runlock.py, the run lock)
@@ -105,20 +107,23 @@ from setup import PT, SetupError  # noqa: E402
 
 # --- Paths -----------------------------------------------------------------
 
-DEFAULT_HIDDEN = health.DEFAULT_HIDDEN  # <root>/data/state
+# Import-time snapshots for compatibility; runtime defaults resolve
+# through lib/paths.py at call time, so the process environment
+# (TPT_HOME) is the one source of truth (ADR-0025).
+DEFAULT_HIDDEN = paths.state_dir()  # $TPT_HOME/state
 # IBKR skip flag (Feature 2): when this file exists, the monitor skips all
 # IBKR flows (no connectivity check, no setup evaluation, no orders). The
 # Trader agent creates/deletes it on the user's word; the monitor only reads
 # it, never creates or deletes it. A --ignore-ibkr-file path (testing only)
 # overrides it.
-IGNORE_IBKR_FLAG = os.path.join(DEFAULT_HIDDEN, "ignore-ibkr")
+IGNORE_IBKR_FLAG = paths.ignore_ibkr_flag()  # $TPT_HOME/config/ignore-ibkr
 # Global Bitunix leverage/margin-mode defaults (Nov 26). Read once at
 # startup, the same way the ignore-ibkr flag is read. The monitor only
 # reads it; the Trader agent edits it on the user's word. A
 # --bitunix-defaults-file path (testing only) overrides it.
-BITUNIX_DEFAULTS_FILE = os.path.join(DEFAULT_HIDDEN, "bitunix-defaults.json")
-BITUNIX_SETUPS = os.path.join(health.ROOT, "data", "setups", "bitunix")
-IBKR_SETUPS = os.path.join(health.ROOT, "data", "setups", "ibkr")
+BITUNIX_DEFAULTS_FILE = paths.bitunix_defaults_file()
+BITUNIX_SETUPS = paths.setups_dir("bitunix")
+IBKR_SETUPS = paths.setups_dir("ibkr")
 
 
 # Run lock (Item 2): the lockfile a run holds for its whole duration,
@@ -453,7 +458,8 @@ def discover_setups(setup_dir):
                     os.path.join(d2, f) for f in os.listdir(d2)
                     if f.endswith(".json"))
     else:
-        for venue, base in (("ibkr", IBKR_SETUPS), ("bitunix", BITUNIX_SETUPS)):
+        for venue in ("ibkr", "bitunix"):
+            base = paths.setups_dir(venue)
             if os.path.isdir(base):
                 out[venue] = sorted(
                     os.path.join(base, f) for f in os.listdir(base)
@@ -526,7 +532,7 @@ def _release_run_lock(fd):
 def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
         force_expired=None, ignore_ibkr_file=None,
         bitunix_defaults_file=None, checker_mock=None, venue_mock=None,
-        lock_timeout=None):
+        lock_timeout=None, display_timezone_file=None):
     """One monitor run (see _run_inner). Serialized by an flock on
     <hidden>/monitor.lock, held for the whole run. A run colliding
     with another holder (a slow run, creation placement, an edit,
@@ -538,7 +544,7 @@ def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
     dry run takes its own lock (monitor-dry.lock) and writes its
     own handoff/log, so it can never make a live run skip or
     clobber the real handoff the outbox watcher publishes from."""
-    hidden = out_dir or DEFAULT_HIDDEN
+    hidden = out_dir or paths.state_dir()
     os.makedirs(hidden, exist_ok=True)
     lock_fd = _acquire_run_lock(hidden, dry_run=dry_run,
                                 timeout=lock_timeout)
@@ -557,30 +563,32 @@ def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
     try:
         return _run_inner(now, dry_run, setup_dir, out_dir, force_down,
                           force_expired, ignore_ibkr_file,
-                          bitunix_defaults_file, checker_mock, venue_mock)
+                          bitunix_defaults_file, checker_mock, venue_mock,
+                          display_timezone_file=display_timezone_file)
     finally:
         _release_run_lock(lock_fd)
 
 
 def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
         force_expired=None, ignore_ibkr_file=None,
-        bitunix_defaults_file=None, checker_mock=None, venue_mock=None):
+        bitunix_defaults_file=None, checker_mock=None, venue_mock=None,
+        display_timezone_file=None):
     """One monitor run. Returns the handoff dict. Writes the run log and
-    last-run.json to out_dir (default data/state). ignore_ibkr_file is the
-    path of the IBKR skip flag (testing only); the default is the real flag
-    file (data/state/ignore-ibkr). bitunix_defaults_file is the path of
-    the Bitunix leverage defaults (testing only); the default is the real
-    file (data/state/bitunix-defaults.json). checker_mock / venue_mock
-    are the --mock-checker / --mock-venue contents (testing only), carried
-    on the RunContext."""
-    hidden = out_dir or DEFAULT_HIDDEN
+    last-run.json to out_dir (default $TPT_HOME/state). ignore_ibkr_file
+    is the path of the IBKR skip flag (testing only); the default is the
+    real flag file ($TPT_HOME/config/ignore-ibkr). bitunix_defaults_file
+    is the path of the Bitunix leverage defaults (testing only); the
+    default is the real file ($TPT_HOME/config/bitunix-defaults.json).
+    checker_mock / venue_mock are the --mock-checker / --mock-venue
+    contents (testing only), carried on the RunContext."""
+    hidden = out_dir or paths.state_dir()
     os.makedirs(hidden, exist_ok=True)
     ctx = RunContext(now, dry_run, checker_mock=checker_mock,
                      venue_mock=venue_mock)
     ctx.setup_paths = {}
     # IBKR skip flag (Feature 2): read once at startup. The monitor only
     # reads it; the Trader agent creates/deletes it on the user's word.
-    flag_path = ignore_ibkr_file or IGNORE_IBKR_FLAG
+    flag_path = ignore_ibkr_file or paths.ignore_ibkr_flag()
     ctx.ibkr_paused = os.path.exists(flag_path)
     if ctx.ibkr_paused:
         ctx.log("IBKR paused (flag file %s exists)" % flag_path)
@@ -588,15 +596,19 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
     # same way as the ignore flag. The monitor only reads it; the Trader
     # agent edits it on the user's word. Missing or unparseable -> {} (no
     # default; only set what the setup declares, as before).
-    defaults_path = bitunix_defaults_file or BITUNIX_DEFAULTS_FILE
+    defaults_path = bitunix_defaults_file or paths.bitunix_defaults_file()
     ctx.bitunix_defaults = health.read_bitunix_defaults(defaults_path)
     if ctx.bitunix_defaults:
         ctx.log("Bitunix defaults: %s" % ctx.bitunix_defaults)
     # Display timezone (Dec 18, 2026): intraday anchor display
     # converts stored UTC through this zone. Beside the leverage
-    # defaults in data/state; missing is America/Los_Angeles.
-    ctx.display_zone, _tz_error = health.read_display_timezone(
-        os.path.join(hidden, "display-timezone.json"))
+    # defaults in $TPT_HOME/config; missing is America/Los_Angeles.
+    # An explicit out_dir (testing seam) keeps the old hermetic
+    # behavior: the config is read from that dir, never live config.
+    tz_path = display_timezone_file or (
+        os.path.join(hidden, "display-timezone.json") if out_dir
+        else paths.display_timezone_file())
+    ctx.display_zone, _tz_error = health.read_display_timezone(tz_path)
     if _tz_error:
         ctx.log("NEEDS AGENT: " + _tz_error)
     run_start = dt.datetime.now(dt.timezone.utc)
@@ -711,7 +723,8 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
             now, active_setup_files, force_down=force_down,
             force_expired=force_expired,
             checker_cache=ctx.checker_cache, ibkr_paused=ctx.ibkr_paused,
-            venue_client=ctx.venue, checker_mock=ctx.checker_mock)
+            venue_client=ctx.venue, checker_mock=ctx.checker_mock,
+            state_dir=hidden)
     except Exception as e:  # systemic: both venues unreachable in a way the
         # connectivity check did not already handle
         raise SystemicError("connectivity check failed: %s" % e)
@@ -1036,6 +1049,10 @@ def main():
     ap.add_argument("--bitunix-defaults-file", default=None,
                     help="path of the Bitunix leverage defaults file to read "
                          "instead of the real defaults file (testing only)")
+    ap.add_argument("--display-timezone-file", default=None,
+                    help="path of the display timezone config to read "
+                         "instead of $TPT_HOME/config/display-timezone.json "
+                         "(testing only)")
     args = ap.parse_args()
     now = store.parse_iso(args.now) if args.now else dt.datetime.now(dt.timezone.utc)
     checker_mock = load_mock(args.mock_checker) if args.mock_checker else None
@@ -1046,7 +1063,8 @@ def main():
                       force_expired=args.force_venue_expired,
                       ignore_ibkr_file=args.ignore_ibkr_file,
                       bitunix_defaults_file=args.bitunix_defaults_file,
-                      checker_mock=checker_mock, venue_mock=venue_mock)
+                      checker_mock=checker_mock, venue_mock=venue_mock,
+                      display_timezone_file=args.display_timezone_file)
     except SystemicError as e:
         print("SYSTEMIC ERROR: %s" % e, file=sys.stderr)
         return 2

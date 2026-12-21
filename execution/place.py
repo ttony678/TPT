@@ -31,7 +31,7 @@ run handles it as it always has. Nothing else is written: no run log,
 no handoff.
 
 Run lock: placement takes the monitor's run lock
-(data/state/monitor.lock, lib/runlock.py) before it reads the setup,
+($TPT_HOME/state/monitor.lock, lib/runlock.py) before it reads the setup,
 and holds it across the whole read-place-writeback sequence, so it can
 never interleave with a monitor run. A monitor run normally takes
 seconds, so placement waits for the lock up to a bounded timeout
@@ -50,7 +50,7 @@ Usage:
   --dry-run: place nothing and do not modify the setup file; the
              actions it WOULD take are listed in dry_run_actions.
   --lock-dir / --lock-timeout: run-lock location and wait bound
-             (testing only; defaults are data/state and
+             (testing only; defaults are $TPT_HOME/state and
              LOCK_TIMEOUT_SECONDS).
   The other flags are the monitor's testing flags (see bin/monitor.py).
 
@@ -73,6 +73,7 @@ import monitor  # noqa: E402  (RunContext; puts lib/ on sys.path)
 import checker as checker_runner  # noqa: E402  (lib/checker.py)
 import health  # noqa: E402  (lib/health.py)
 import instrument  # noqa: E402  (lib/instrument.py)
+import paths  # noqa: E402  (lib/paths.py, TPT_HOME resolver)
 import placement  # noqa: E402  (lib/placement.py)
 import runlock  # noqa: E402  (lib/runlock.py, the run lock)
 import setup as store  # noqa: E402  (lib/setup.py; `setup` is the setup dict)
@@ -121,7 +122,7 @@ def place_setup(path, now=None, dry_run=False, checker_mock=None,
     result_dict). `brokers` (testing only) seeds ctx.brokers with fake
     Brokers, like the monitor's run-context injection. `lock_dir` /
     `lock_timeout` (testing only) override the run lock's location
-    (default data/state) and wait bound (default
+    (default $TPT_HOME/state) and wait bound (default
     LOCK_TIMEOUT_SECONDS).
 
     The monitor run lock is acquired before the setup file is read and
@@ -151,7 +152,7 @@ def place_setup(path, now=None, dry_run=False, checker_mock=None,
         return code, out
 
     timeout = LOCK_TIMEOUT_SECONDS if lock_timeout is None else lock_timeout
-    lock_dir = lock_dir or monitor.DEFAULT_HIDDEN
+    lock_dir = lock_dir or paths.state_dir()
     if lock_held:
         return _place_setup_locked(
             path, now, dry_run, checker_mock, venue_mock,
@@ -254,7 +255,7 @@ def _place_setup_locked(path, now, dry_run, checker_mock, venue_mock,
                         "duplicate setup id %s also in %s; neither "
                         "places until resolved (NEEDS AGENT)"
                         % (sid, _p))
-    flag_path = ignore_ibkr_file or monitor.IGNORE_IBKR_FLAG
+    flag_path = ignore_ibkr_file or paths.ignore_ibkr_flag()
     ibkr_paused = os.path.exists(flag_path)
     if venue == "ibkr" and ibkr_paused:
         return finish(1, "refused", "IBKR is paused (ignore-ibkr flag set)")
@@ -265,7 +266,7 @@ def _place_setup_locked(path, now, dry_run, checker_mock, venue_mock,
     ctx.setup_paths = {sid: path}
     ctx.ibkr_paused = ibkr_paused
     ctx.bitunix_defaults = health.read_bitunix_defaults(
-        bitunix_defaults_file or monitor.BITUNIX_DEFAULTS_FILE)
+        bitunix_defaults_file or paths.bitunix_defaults_file())
     ctx.venues = {v: health.VenueStatus(instrument.venue_label(v))
                   for v in ("ibkr", "bitunix")}
     ctx.in_trade_count[venue] = _count_cap_slots(path)
@@ -325,7 +326,7 @@ def main(argv=None):
                          "(testing only)")
     ap.add_argument("--lock-dir", default=None,
                     help="directory holding the monitor run lock "
-                         "(testing only; default data/state)")
+                         "(testing only; default $TPT_HOME/state)")
     ap.add_argument("--lock-timeout", type=float, default=None,
                     help="seconds to wait for the monitor run lock "
                          "(testing only; default %g)"

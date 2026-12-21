@@ -32,7 +32,7 @@ Keep records short and concrete. Engineering reasoning only: no hostnames, accou
 | [0005](0005-above-1h-triggers-bitunix-only.md) | Above-1h close triggers are Bitunix-only | 2026-11-27 | accepted |
 | [0006](0006-journal-readonly-outbox-addon.md) | Journal is a read-only mirror; publishing is a separate outbox add-on | 2026-12-06 | accepted |
 | [0007](0007-instrument-broker-entry-abstractions.md) | Instrument, Broker, and Entry abstractions; checker dispatch by instrument | 2026-12-10 | accepted |
-| [0008](0008-repo-is-source-of-truth.md) | The repo is the source of truth; the live system runs from the clone | 2026-12-11 | accepted |
+| [0008](0008-repo-is-source-of-truth.md) | The repo is the source of truth; the live system runs from the clone | 2026-12-11 | accepted (data half superseded by ADR-0025) |
 | [0009](0009-readme-spec-skill-rulebook.md) | README is the human spec; skill.md is the execution rulebook | 2026-12-11 | accepted |
 | [0010](0010-reconciliation-outbox-write-ahead-intent.md) | Reconciliation for trading, outbox for publishing, write-ahead intent for multi-step venue operations | 2026-12-11 | accepted |
 | [0011](0011-agent-boundary-cli-mutations.md) | Agent boundary: mutations go through CLIs | 2026-12-11 | accepted |
@@ -49,3 +49,4 @@ Keep records short and concrete. Engineering reasoning only: no hostnames, accou
 | [0022](0022-close-intent-per-action-logging.md) | Exit-close intent for attribution; per-action run logging | 2026-12-18 | accepted |
 | [0023](0023-stated-price-tick-rounding.md) | User-stated order prices tick-round favorable-side at create/edit | 2026-12-20 | accepted |
 | [0024](0024-manual-market-close-cli.md) | Single-setup manual market close is a CLI, closed_manual | 2026-12-20 | accepted |
+| [0025](0025-tpt-home-user-files.md) | User files live under TPT_HOME, outside the repo | 2026-12-20 | accepted |

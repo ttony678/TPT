@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__)))))
 
 from journal import lib
+from lib import paths
 
 PASS = 0
 FAIL = 0
@@ -133,11 +134,18 @@ def main():
         check("exit headline %s" % want, lib.build_exit_body(setup)[0], want)
 
     # The real setup files: margin and the test-trade rule.
-    setups_dir = os.path.expanduser(
-        "~/workspace/custom-connectors/custom.bitunix/setups/completed")
-    defaults, defaults_mtime = lib.load_bitunix_defaults(os.path.expanduser(
-        "~/workspace/goals/trading-setup-monitoring-and-paper-trading/"
-        "hidden_files/bitunix-defaults.json"))
+    # $TPT_HOME once migrated (ADR-0025), legacy live layout until
+    # the cutover lands.
+    setups_dir = os.path.join(paths.setups_dir("bitunix"), "completed")
+    if not os.path.isdir(setups_dir):
+        setups_dir = os.path.expanduser(
+            "~/workspace/custom-connectors/custom.bitunix/setups/completed")
+    defaults_path = paths.bitunix_defaults_file()
+    if not os.path.exists(defaults_path):
+        defaults_path = os.path.expanduser(
+            "~/workspace/goals/trading-setup-monitoring-and-paper-trading/"
+            "hidden_files/bitunix-defaults.json")
+    defaults, defaults_mtime = lib.load_bitunix_defaults(defaults_path)
     shown, hidden = [], []
     margins = {}
     for path in sorted(glob.glob(os.path.join(setups_dir, "*.json"))):

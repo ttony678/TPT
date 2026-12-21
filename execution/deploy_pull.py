@@ -5,7 +5,7 @@ A `git pull` landing during a monitor run creates a mixed-version
 run: the monitor process keeps the code it loaded, while checker
 subprocesses spawned mid-run load the new code. This script takes
 the same run lock the monitor and creation-time placement hold
-(data/state/monitor.lock, lib/runlock.py) with a bounded wait, runs
+($TPT_HOME/state/monitor.lock, lib/runlock.py) with a bounded wait, runs
 `git pull --ff-only` in the repo root, and releases the lock on
 every path, so a deploy can never interleave with a run.
 
@@ -25,8 +25,10 @@ file's location; no host, chat, or account specifics.
 Usage:
   deploy_pull.py [--lock-dir DIR] [--lock-timeout SECONDS]
                  [--repo-root DIR]
-  The flags are testing seams; defaults are the repo root, its
-  data/state dir, and LOCK_TIMEOUT_SECONDS.
+  The flags are testing seams; defaults are the repo root (code),
+  $TPT_HOME/state for the lock, and LOCK_TIMEOUT_SECONDS. The lock
+  lives with the user files, not the repo (ADR-0025), so a deploy
+  pull and a monitor run still serialize on the same lock.
 """
 
 import argparse
@@ -37,6 +39,7 @@ import sys
 EXECUTION_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(EXECUTION_DIR)
 sys.path.insert(0, os.path.join(ROOT, "lib"))
+import paths  # noqa: E402  (lib/paths.py, TPT_HOME resolver)
 import runlock  # noqa: E402  (lib/runlock.py, the run lock)
 
 # How long a deploy waits for the run lock before declining to pull.
@@ -60,7 +63,7 @@ def deploy_pull(repo_root=None, lock_dir=None, lock_timeout=None,
     pulled, or pulled-but-unverified reported loudly), otherwise
     git's exit code."""
     repo_root = repo_root or ROOT
-    lock_dir = lock_dir or os.path.join(repo_root, "data", "state")
+    lock_dir = lock_dir or paths.state_dir()
     timeout = LOCK_TIMEOUT_SECONDS if lock_timeout is None else lock_timeout
     try:
         os.makedirs(lock_dir, exist_ok=True)

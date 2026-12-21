@@ -40,7 +40,7 @@ the checker; trigger/exit/anchor levels are not order prices and
 are never tick-rounded.
 
 The duplicate-id scan (both venue dirs and completed/, Batch G
-semantics), the atomic write into data/setups/<venue>/<id>.json,
+semantics), the atomic write into $TPT_HOME/setups/<venue>/<id>.json,
 and creation placement for limit/line-limit setups all run under
 the monitor run lock, so creation can never interleave with a
 monitor run, an edit, or another creation. Placement reuses
@@ -100,6 +100,7 @@ import atomic  # noqa: E402  (lib/atomic.py)
 import edit as edit_ops  # noqa: E402  (field classification)
 import image_ingest  # noqa: E402  (lib/image_ingest.py, shared ingest)
 import instrument  # noqa: E402  (lib/instrument.py, tick rounding)
+import paths  # noqa: E402  (lib/paths.py, TPT_HOME resolver)
 import place as placement_cli  # noqa: E402  (execution/place.py)
 import runlock  # noqa: E402  (lib/runlock.py, the run lock)
 import setup as store  # noqa: E402  (lib/setup.py)
@@ -417,7 +418,7 @@ def _duplicate_path(setups_root, sid):
 
 def create_setup(intent, now=None, dry_run=False, place=True,
                  checker_mock=None, venue_mock=None, brokers=None,
-                 repo_root=None, lock_dir=None, lock_timeout=None,
+                 tpt_home=None, lock_dir=None, lock_timeout=None,
                  ignore_ibkr_file=None, bitunix_defaults_file=None,
                  images=None, quote_precision_fn=None):
     """Create one setup from intent, optionally ingesting creation
@@ -431,10 +432,11 @@ def create_setup(intent, now=None, dry_run=False, place=True,
     now = now or dt.datetime.now(dt.timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=store.PT)
-    repo_root = os.path.abspath(
-        repo_root or os.path.dirname(BIN_DIR))
-    setups_root = os.path.join(repo_root, "data", "setups")
-    state_dir = os.path.join(repo_root, "data", "state")
+    home = (os.path.abspath(os.path.expanduser(tpt_home))
+            if tpt_home else paths.tpt_home())
+    setups_root = paths.setups_dir(home=home)
+    state_dir = paths.state_dir(home=home)
+    config_dir = paths.config_dir(home=home)
     lock_dir = lock_dir or state_dir
     out = {"setup_id": None, "path": None, "dry_run": dry_run,
            "result": None, "status": None, "entry_type": None,
@@ -600,9 +602,9 @@ def create_setup(intent, now=None, dry_run=False, place=True,
                 path, now=now, dry_run=False,
                 checker_mock=checker_mock, venue_mock=venue_mock,
                 ignore_ibkr_file=ignore_ibkr_file or os.path.join(
-                    state_dir, "ignore-ibkr"),
+                    config_dir, "ignore-ibkr"),
                 bitunix_defaults_file=bitunix_defaults_file
-                or os.path.join(state_dir, "bitunix-defaults.json"),
+                or os.path.join(config_dir, "bitunix-defaults.json"),
                 brokers=brokers, lock_dir=lock_dir,
                 lock_timeout=lock_timeout, lock_held=True)
         except Exception as e:  # setup exists; say so loudly
@@ -694,10 +696,10 @@ def main(argv=None):
                          "(testing only)")
     ap.add_argument("--lock-dir", default=None,
                     help="directory holding the monitor run lock "
-                         "(testing only; default data/state)")
-    ap.add_argument("--repo-root", default=None,
-                    help="repo root holding data/setups (testing "
-                         "only)")
+                         "(testing only; default $TPT_HOME/state)")
+    ap.add_argument("--tpt-home", default=None,
+                    help="TPT_HOME holding setups/ (testing only; "
+                         "default env TPT_HOME, else ~/tpt_user_files)")
     ap.add_argument("--lock-timeout", type=float, default=None,
                     help="seconds to wait for the monitor run lock "
                          "(testing only; default %g)"
@@ -759,7 +761,7 @@ def main(argv=None):
     code, out = create_setup(
         intent, now=now, dry_run=args.dry_run,
         place=not args.no_place, checker_mock=checker_mock,
-        venue_mock=venue_mock, repo_root=args.repo_root,
+        venue_mock=venue_mock, tpt_home=args.tpt_home,
         lock_dir=args.lock_dir, lock_timeout=args.lock_timeout,
         ignore_ibkr_file=args.ignore_ibkr_file,
         bitunix_defaults_file=args.bitunix_defaults_file,

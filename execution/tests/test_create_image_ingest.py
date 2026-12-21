@@ -35,9 +35,11 @@ class ImageCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="img-ingest-")
         self.root = self.tmp.name
-        self.state = os.path.join(self.root, "data", "state")
+        self.state = os.path.join(self.root, "state")
+        self.config = os.path.join(self.root, "config")
         os.makedirs(self.state)
-        with open(os.path.join(self.state, "bitunix-defaults.json"),
+        os.makedirs(self.config)
+        with open(os.path.join(self.config, "bitunix-defaults.json"),
                   "w", encoding="utf-8") as f:
             json.dump({"leverage": 5, "margin_mode": "CROSS"}, f)
         self.src_dir = os.path.join(self.root, "uploads")
@@ -54,13 +56,13 @@ class ImageCase(unittest.TestCase):
 
     def create(self, setup, images=None, **kw):
         kw.setdefault("now", NOW)
-        kw.setdefault("repo_root", self.root)
+        kw.setdefault("tpt_home", self.root)
         kw.setdefault("lock_timeout", 0.2)
         kw.setdefault("place", False)
         return create_setup.create_setup(setup, images=images, **kw)
 
     def venue_dir(self, setup):
-        return os.path.join(self.root, "data", "setups",
+        return os.path.join(self.root, "setups",
                             setup["venue"])
 
     def assert_nothing_written(self, setup):
@@ -119,7 +121,7 @@ class HappyPathTests(ImageCase):
         setup = intent("market")
         src = self.source()
         proc = subprocess.run(
-            [sys.executable, CREATE, "--repo-root", self.root,
+            [sys.executable, CREATE, "--tpt-home", self.root,
              "--image", src, "--image-label", "my chart", "-"],
             input=json.dumps(setup), capture_output=True, text=True,
             timeout=60)
@@ -134,7 +136,7 @@ class HappyPathTests(ImageCase):
     def test_cli_flag_mismatch_refuses(self):
         setup = intent("market")
         proc = subprocess.run(
-            [sys.executable, CREATE, "--repo-root", self.root,
+            [sys.executable, CREATE, "--tpt-home", self.root,
              "--image", self.source(), "-"],
             input=json.dumps(setup), capture_output=True, text=True,
             timeout=60)
