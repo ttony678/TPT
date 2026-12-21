@@ -1,0 +1,127 @@
+import { describe, expect, test } from "bun:test";
+import { computeMidDots, exactIdx, fractionalIdx, nearestIdx } from "./perf";
+
+// Old per-paint O(n^2) defended scan, verbatim semantics:
+// live candle excluded as a defender (j < length - 1).
+function oldDots(data: { open: number; close: number }[]) {
+  const out: { i: number; mid: number }[] = [];
+  for (let i = 0; i < data.length - 1; i++) {
+    const r = data[i];
+    if (!r) continue;
+    const mid = (r.open + r.close) / 2;
+    let defended = true;
+    for (let j = i + 1; j < data.length - 1; j++) {
+      const rj = data[j];
+      if (!rj) continue;
+      if (r.close >= r.open ? rj.close < mid : rj.close > mid) {
+        defended = false;
+        break;
+      }
+    }
+    if (defended) out.push({ i, mid });
+  }
+  return out;
+}
+
+// Deterministic pseudo-random walk, no fixture dependency.
+function walk(n: number, seed: number) {
+  let s = seed;
+  const rnd = () => {
+    s = (s * 1103515245 + 12345) % 2147483648;
+    return s / 2147483648;
+  };
+  const bars: { open: number; close: number }[] = [];
+  let price = 100;
+  for (let i = 0; i < n; i++) {
+    const open = price;
+    price = Math.max(1, price * (1 + (rnd() - 0.48) * 0.04));
+    bars.push({ open, close: price });
+  }
+  return bars;
+}
+
+describe("computeMidDots", () => {
+  test("matches the old O(n^2) scan on random walks", () => {
+    for (const [n, seed] of [
+      [181, 7],
+      [181, 1234],
+      [60, 99],
+      [500, 2026],
+    ] as const) {
+      const data = walk(n, seed);
+      expect(computeMidDots(data).map(({ i, mid }) => ({ i, mid }))).toEqual(
+        oldDots(data),
+      );
+    }
+  });
+
+  test("live candle never undefends, and gets no precomputed dot", () => {
+    const data = [
+      { open: 100, close: 110 }, // bull, mid 105
+      { open: 110, close: 108 }, // closed, above mid
+      { open: 108, close: 50 }, // live crash through mid
+    ];
+    const dots = computeMidDots(data);
+    expect(dots.map((d) => d.i)).toContain(0);
+    expect(dots.map((d) => d.i)).not.toContain(2);
+  });
+
+  test("bear defended mirrored, empty/short data safe", () => {
+    expect(computeMidDots([])).toEqual([]);
+    expect(computeMidDots([{ open: 10, close: 9 }])).toEqual([]);
+    const data = [
+      { open: 110, close: 100 }, // bear, mid 105
+      { open: 100, close: 102 },
+      { open: 102, close: 103 }, // live
+    ];
+    expect(computeMidDots(data).map((d) => d.i)).toContain(0);
+  });
+});
+
+describe("nearestIdx / exactIdx", () => {
+  const epochs = [0, 60, 120, 180, 240];
+  test("nearest with ties to the earlier bar", () => {
+    expect(nearestIdx(epochs, 0)).toBe(0);
+    expect(nearestIdx(epochs, 90)).toBe(1); // tie 60/120 -> earlier
+    expect(nearestIdx(epochs, 91)).toBe(2);
+    expect(nearestIdx(epochs, -50)).toBe(0);
+    expect(nearestIdx(epochs, 9999)).toBe(4);
+    expect(nearestIdx([], 10)).toBe(0);
+  });
+  test("exact only on a real bar epoch", () => {
+    expect(exactIdx(epochs, 120)).toBe(2);
+    expect(exactIdx(epochs, 121)).toBe(-1);
+    expect(exactIdx([], 0)).toBe(-1);
+  });
+});
+
+describe("fractionalIdx (live entry anchoring)", () => {
+  // 30m bars; BTC fill Dec 19 21:53:40 PT = 05:53:40 UTC sits
+  // 1420s into its 05:30 bar, 79% across, never snapped to the
+  // 06:00 bar start the way nearestIdx would put it.
+  const bar = 1797744600; // 2026-12-20 05:30 UTC
+  const epochs30m = [bar - 3600, bar - 1800, bar, bar + 1800, bar + 3600];
+  test("fill paints inside its own bar, proportionally", () => {
+    expect(fractionalIdx(epochs30m, bar + 1420)).toBeCloseTo(2 + 1420 / 1800, 10);
+    expect(fractionalIdx(epochs30m, bar)).toBe(2);
+    expect(fractionalIdx(epochs30m, bar + 900)).toBe(2.5);
+  });
+  test("same fill on the daily is inside the day bar, not its start", () => {
+    const day = 1797724800; // 2026-12-20 00:00 UTC
+    const epochs1d = [day - 86400, day, day + 86400];
+    expect(fractionalIdx(epochs1d, bar + 1420)).toBeCloseTo(
+      1 + (bar + 1420 - day) / 86400,
+      10,
+    );
+  });
+  test("clamps before the window, caps one bar past the live bar", () => {
+    expect(fractionalIdx(epochs30m, bar - 99999)).toBe(0);
+    expect(fractionalIdx(epochs30m, bar + 3600 + 900)).toBe(4.5);
+    expect(fractionalIdx(epochs30m, bar + 999999)).toBe(5);
+    expect(fractionalIdx([], 10)).toBe(0);
+    expect(fractionalIdx([100], 100)).toBe(0);
+  });
+  test("uneven spacing (weekly live-bar gap) interpolates by epoch", () => {
+    expect(fractionalIdx([0, 100, 400], 250)).toBe(1.5);
+  });
+});
