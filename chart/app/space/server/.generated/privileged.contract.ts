@@ -154,6 +154,39 @@ export const privileged = definePrivilegedContracts({
           createdAt: z.string().nullable(),
           expiresAt: z.string().nullable(),
           note: z.string().nullable(),
+          overlay: z
+            .object({
+              state: z.enum(["live", "watching"]),
+              status: z.string(),
+              direction: z.string(),
+              timeframe: z.string().nullable(),
+              entryKind: z.string(),
+              entryPrice: z.number().positive().nullable(),
+              entryLine: z
+                .array(
+                  z.object({
+                    time: z.number(),
+                    price: z.number().positive(),
+                  }),
+                )
+                .length(2)
+                .nullable(),
+              bufferPct: z.number().nonnegative().nullable(),
+              tp: z.number().positive().nullable(),
+              sl: z.number().positive().nullable(),
+              exitPrice: z.number().positive().nullable(),
+              exitLine: z
+                .array(
+                  z.object({
+                    time: z.number(),
+                    price: z.number().positive(),
+                  }),
+                )
+                .length(2)
+                .nullable(),
+              exitTimeframe: z.string().nullable(),
+            })
+            .nullable(),
         }),
       ),
       unreadable: z.number().int().nonnegative(),

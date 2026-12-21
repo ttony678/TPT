@@ -461,6 +461,59 @@ def test_setup_overlay():
     open('/tmp/chart-overlay.js','w').write(js)
     subprocess.run(['node','--check','/tmp/chart-overlay.js'],check=True)
 
+def test_tpt_setup_overlay_import():
+    # Automatic TPT overlay (Tony Dec 20 2026): active setup
+    # files paint entry/TP/SL/exit without a hand-saved chart
+    # copy. Watching glow+badge vs live solid ray, stale labeled
+    # on-chart, no P&L/qty in the imported shape.
+    import json, tempfile
+    src=open(os.path.join(CORE,'analysis_chart.py')).read()
+    assert 'function drawTptSetups(ctx)' in src
+    assert 'drawTptSetups(ctx);' in src
+    assert 'STALE TPT setups unavailable' in src
+    assert 'tpt_overlay=tpt_overlay_payload(symbol)' in src
+    # Imported badge never carries pnl/qty parts.
+    imported=src.split('function drawTptSetups')[1].split('function drawSetups')[0]
+    assert 'pnlOn' not in imported and 'parts.push' not in imported
+    ov={'setups':[{'id':'ltc-1','overlay':{
+        'state':'watching','status':'watching','direction':'long',
+        'timeframe':'1d','entryKind':'line_limit','entryPrice':41.84,
+        'entryLine':[{'time':1764892800,'price':31.16},
+                     {'time':1766016000,'price':40.12}],
+        'bufferPct':0.3,'tp':43.9,'sl':None,'exitPrice':None,
+        'exitLine':[{'time':1759536000,'price':72.28},
+                    {'time':1765843200,'price':42.93}],
+        'exitTimeframe':'1d'}}],
+        'stale':True,'label':'STALE mirrored 8:01 PM'}
+    h=ac.render('LTCUSDT','1d',rows,tpt_overlay=ov)
+    assert 'STALE mirrored 8:01 PM' in h and 'ltc-1' in h
+    js=re.findall(r'<script>(.*?)</script>',h,re.S)[-1]
+    open('/tmp/chart-tpt-overlay.js','w').write(js)
+    subprocess.run(['node','--check','/tmp/chart-tpt-overlay.js'],check=True)
+    # Payload builder: matching active only, terminal excluded,
+    # missing home stale-labeled, never silent.
+    with tempfile.TemporaryDirectory() as home:
+        venue=os.path.join(home,'setups','bitunix')
+        os.makedirs(venue)
+        base={'symbol':'LTCUSDT','chart_symbol':'LTCUSDT',
+              'direction':'long','status':'watching','timeframe':'1d',
+              'limit_price':41.0,'target':43.9,'stop':'none',
+              'size':26.45,'leverage':50}
+        json.dump(dict(base,id='ltc-watch'),
+                  open(os.path.join(venue,'a.json'),'w'))
+        json.dump(dict(base,id='ltc-old',status='closed_tp'),
+                  open(os.path.join(venue,'b.json'),'w'))
+        json.dump(dict(base,id='btc-watch',symbol='BTCUSDT',
+                       chart_symbol='BTCUSDT'),
+                  open(os.path.join(venue,'c.json'),'w'))
+        payload=ac.tpt_overlay_payload(
+            'LTCUSDT',setups_root=os.path.join(home,'setups'))
+        assert [x['id'] for x in payload['setups']]==['ltc-watch']
+        assert payload['stale'] is False
+        assert 'size' not in payload['setups'][0]['overlay']
+    missing=ac.tpt_overlay_payload('LTCUSDT',setups_root='/nope')
+    assert missing['stale'] is True and missing['setups']==[]
+
 def test_exit_pick_on_chart():
     # Pick exit ray on chart (Tony Dec 18 2026): Existing ray /
     # Draw trend ray / Draw horizontal ray collapse the setup pane
@@ -584,4 +637,4 @@ def test_labels_center_drawing_undo():
     subprocess.run(['node','--check','/tmp/chart-labels.js'],check=True)
 
 if __name__=='__main__':
-    test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_render_invariants();test_fixture_invariants();test_symbols();test_favorites_and_dataset();test_catalog_search_precision();test_shift_wheel_pan();test_ctrl_wheel_anchored_zoom();test_live_candle_first_30m();test_drawing_menu_trash_only();test_mobile_tv_gestures();test_sticky_cursor();test_static_drawings_localstorage();test_make_setup();test_setup_overlay();test_exit_pick_on_chart();test_pane_clip_and_margins();test_perf_batches_1_to_4();test_labels_center_drawing_undo();print('all chart tests pass')
+    test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_render_invariants();test_fixture_invariants();test_symbols();test_favorites_and_dataset();test_catalog_search_precision();test_shift_wheel_pan();test_ctrl_wheel_anchored_zoom();test_live_candle_first_30m();test_drawing_menu_trash_only();test_mobile_tv_gestures();test_sticky_cursor();test_static_drawings_localstorage();test_make_setup();test_setup_overlay();test_tpt_setup_overlay_import();test_exit_pick_on_chart();test_pane_clip_and_margins();test_perf_batches_1_to_4();test_labels_center_drawing_undo();print('all chart tests pass')

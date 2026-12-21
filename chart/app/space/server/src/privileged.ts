@@ -176,6 +176,39 @@ export const privileged = definePrivilegedContracts({
           createdAt: z.string().nullable(),
           expiresAt: z.string().nullable(),
           note: z.string().nullable(),
+          overlay: z
+            .object({
+              state: z.enum(["live", "watching"]),
+              status: z.string(),
+              direction: z.string(),
+              timeframe: z.string().nullable(),
+              entryKind: z.string(),
+              entryPrice: z.number().positive().nullable(),
+              entryLine: z
+                .array(
+                  z.object({
+                    time: z.number(),
+                    price: z.number().positive(),
+                  }),
+                )
+                .length(2)
+                .nullable(),
+              bufferPct: z.number().nonnegative().nullable(),
+              tp: z.number().positive().nullable(),
+              sl: z.number().positive().nullable(),
+              exitPrice: z.number().positive().nullable(),
+              exitLine: z
+                .array(
+                  z.object({
+                    time: z.number(),
+                    price: z.number().positive(),
+                  }),
+                )
+                .length(2)
+                .nullable(),
+              exitTimeframe: z.string().nullable(),
+            })
+            .nullable(),
         }),
       ),
       unreadable: z.number().int().nonnegative(),
@@ -361,6 +394,7 @@ from journal import lib
 from journal.render import trigger_term
 from setup import parse_max_wait, parse_iso
 import setup_mirror
+import setup_overlay
 
 TERMINAL = {'closed_past_target', 'closed_exit', 'closed_tp',
             'closed_other', 'closed_manual', 'trigger_failed',
@@ -462,6 +496,7 @@ for venue, name, raw in entries:
             'createdAt': created,
             'expiresAt': expires,
             'note': text(s.get('note')),
+            'overlay': setup_overlay.overlay_for_setup(s),
         })
 _meta = setup_mirror.payload_metadata('files', entries=entries)
 json.dump({'setups': rows, 'unreadable': unreadable,

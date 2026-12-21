@@ -211,3 +211,113 @@ export function mirrorFreshnessLabel(
   }
   return `STALE mirrored ${timeLabel ?? ""}${hash}`.trim();
 }
+
+// Automatic TPT setup overlay (Tony Dec 20 2026): the mirror rows
+// carry entry/TP/SL/exit geometry (lib/setup_overlay.py, the one
+// extractor) so active setups paint on the chart without a
+// hand-saved chart copy. No size/margin/leverage/quantity/P&L
+// field exists in this shape. Rows mirrored before the overlay
+// contract have no overlay: Manage still lists them, the chart
+// paints nothing for them, and the stale label covers why.
+export interface TptOverlayAnchor {
+  time: number; // epoch seconds
+  price: number;
+}
+
+export interface TptOverlay {
+  state: "live" | "watching";
+  status: string;
+  direction: string;
+  timeframe: string | null;
+  entryKind: string;
+  entryPrice: number | null;
+  entryLine: TptOverlayAnchor[] | null;
+  bufferPct: number | null;
+  tp: number | null;
+  sl: number | null;
+  exitPrice: number | null;
+  exitLine: TptOverlayAnchor[] | null;
+  exitTimeframe: string | null;
+}
+
+export interface TptOverlayRow extends TptSetupRow {
+  overlay?: TptOverlay | null;
+}
+
+// Overlay rows for the open ticker, live first (setupsForTicker
+// ordering), dropping rows with no geometry to paint.
+export function overlayRowsForTicker<T extends TptOverlayRow>(
+  setups: T[],
+  symbol: string,
+): (T & { overlay: TptOverlay })[] {
+  return setupsForTicker(setups, symbol).filter(
+    (s): s is T & { overlay: TptOverlay } => s.overlay != null,
+  );
+}
+
+// Watching/retry badge text; live returns null (the solid
+// direction ray means live, no badge, Tony Dec 20 2026) unless
+// the entry price is missing, when the badge is the only live
+// signal left. Never carries P&L or quantity.
+export function overlayBadgeText(overlay: TptOverlay): string | null {
+  const dir = overlay.direction.toUpperCase();
+  const tf = overlay.timeframe ? ` ${overlay.timeframe}` : "";
+  if (overlay.state === "live") {
+    return overlay.entryPrice === null ? `LIVE ${dir}${tf}` : null;
+  }
+  const kind = overlay.status === "trigger_retry" ? "RETRY" : "WATCHING";
+  return `👁 ${kind} ${dir}${tf}`;
+}
+
+// Epoch -> fractional bar index, extrapolating outside the
+// loaded window (an old anchor must not clamp and bend the ray;
+// perf.ts fractionalIdx clamps for fill anchoring, a different
+// job). Inside the window it interpolates between bar opens.
+export function epochToLogical(epochs: number[], epoch: number): number {
+  const n = epochs.length;
+  if (n === 0) return 0;
+  const first = epochs[0] ?? 0;
+  const last = epochs[n - 1] ?? first;
+  const headSpacing =
+    n > 1 && (epochs[1] ?? first) > first ? (epochs[1] ?? first) - first : 3600;
+  if (epoch <= first) return (epoch - first) / headSpacing;
+  if (epoch >= last) {
+    const prev = epochs[n - 2];
+    const spacing = prev !== undefined && last > prev ? last - prev : headSpacing;
+    return n - 1 + (epoch - last) / spacing;
+  }
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const m = (lo + hi) >> 1;
+    if ((epochs[m] ?? Infinity) <= epoch) lo = m + 1;
+    else hi = m;
+  }
+  const i = lo - 1;
+  const start = epochs[i] ?? first;
+  const end = epochs[i + 1] ?? start + 1;
+  return end > start ? i + (epoch - start) / (end - start) : i;
+}
+
+// A chart-local live copy of an imported live setup (the old
+// manual importLiveTrade path) must not double-paint entry/TP:
+// same direction, same entry price, same TP means same trade.
+export function isImportedLiveDuplicate(
+  local: {
+    status: string;
+    direction: string;
+    entryPrice: number | null;
+    tp: number | null;
+  },
+  overlays: TptOverlay[],
+): boolean {
+  if (local.status !== "live") return false;
+  return overlays.some(
+    (o) =>
+      o.state === "live" &&
+      o.direction === local.direction &&
+      o.entryPrice !== null &&
+      o.entryPrice === local.entryPrice &&
+      (o.tp ?? null) === (local.tp ?? null),
+  );
+}

@@ -183,6 +183,15 @@ class RowsScriptTests(unittest.TestCase):
             self.assertEqual(payload["trigger"], "monitor")
             self.assertEqual(len(payload["setups"]), 1)
             self.assertEqual(payload["unreadable"], 0)
+            # Automatic overlay geometry rides the same payload:
+            # entry/TP/exit numeric, no size/P&L fields.
+            overlay = payload["setups"][0]["overlay"]
+            self.assertEqual(overlay["state"], "watching")
+            self.assertEqual(overlay["entryKind"], "limit")
+            self.assertEqual(overlay["entryPrice"], 47000.0)
+            self.assertEqual(overlay["tp"], 50000)
+            self.assertEqual(overlay["exitPrice"], 46000)
+            self.assertNotIn("size", overlay)
             self.assertTrue(payload["generated_at"])
             self.assertEqual(
                 payload["source_hash"],

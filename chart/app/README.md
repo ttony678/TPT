@@ -125,7 +125,8 @@ nothing.
      (`chart/core/chart_sync.py apply-export | import-payload |
      check`; the Manage pane's sync action asks the agent to run
      it). A conflict overwrites nothing.
-   - TPT setups in the Manage pane: the agent runs
+   - TPT setups in the Manage pane and automatic chart
+     overlay (ADR-0029): the agent runs
      `scripts/tpt_setups_rows.py --trigger <monitor|create|
      edit|close|manual|auto>` on the VM and passes its output
      verbatim (rows + `generated_at`/`source_hash`/`trigger`
@@ -134,9 +135,11 @@ nothing.
      the same `sourceHash`. This happens automatically: after
      a monitor handoff with `setup_mirror.refresh_needed` and
      after every successful create/edit/close, same turn; the
-     pane also labels a mirror older than 35 minutes (or
-     unknown hash/age) STALE and auto-requests one sync on
-     open (deduped server-side). Display only, setup files
+     pane and chart also label a mirror older than 35
+     minutes (or unknown hash/age) STALE and auto-request
+     one sync per stale snapshot (deduped server-side); the
+     overlay query runs on chart load, not only Manage open.
+     Display only, setup files
      stay truth; never edit setup files during sync.
    - A fresh deployment starts with no drawings/setups/prefs;
      that is correct. Seed migration applies per file only while

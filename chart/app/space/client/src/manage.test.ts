@@ -220,3 +220,99 @@ describe("mirrorFreshness", () => {
     expect(fresh.includes("STALE")).toBe(false);
   });
 });
+
+import {
+  epochToLogical,
+  isImportedLiveDuplicate,
+  overlayBadgeText,
+  overlayRowsForTicker,
+  type TptOverlay,
+} from "./manage";
+
+const overlay = (over: Partial<TptOverlay>): TptOverlay => ({
+  state: "watching",
+  status: "watching",
+  direction: "long",
+  timeframe: "1d",
+  entryKind: "line_limit",
+  entryPrice: 41.84,
+  entryLine: [
+    { time: 1764892800, price: 31.16 },
+    { time: 1766016000, price: 40.12 },
+  ],
+  bufferPct: 0.3,
+  tp: 43.9,
+  sl: null,
+  exitPrice: null,
+  exitLine: null,
+  exitTimeframe: "1d",
+  ...over,
+});
+
+describe("automatic TPT overlay", () => {
+  test("rows for ticker keep live first, drop overlay-less rows", () => {
+    const rows = [
+      { ...row({ id: "watch" }), overlay: overlay({}) },
+      {
+        ...row({ id: "live", status: "in_trade" }),
+        overlay: overlay({ state: "live", status: "in_trade" }),
+      },
+      { ...row({ id: "legacy" }), overlay: null },
+      {
+        ...row({ id: "btc", symbol: "BTCUSDT", chartSymbol: "BTCUSDT" }),
+        overlay: overlay({}),
+      },
+    ];
+    expect(overlayRowsForTicker(rows, "LTCUSDT").map((r) => r.id)).toEqual([
+      "live",
+      "watch",
+    ]);
+  });
+
+  test("badge: watching/retry labeled, live ray speaks, no pnl/qty", () => {
+    expect(overlayBadgeText(overlay({}))).toBe("👁 WATCHING LONG 1d");
+    expect(
+      overlayBadgeText(overlay({ status: "trigger_retry" })),
+    ).toBe("👁 RETRY LONG 1d");
+    expect(
+      overlayBadgeText(
+        overlay({ state: "live", status: "in_trade", entryPrice: 42.66 }),
+      ),
+    ).toBeNull();
+    expect(
+      overlayBadgeText(
+        overlay({ state: "live", status: "in_trade", entryPrice: null }),
+      ),
+    ).toBe("LIVE LONG 1d");
+  });
+
+  test("epochToLogical extrapolates instead of clamping", () => {
+    const epochs = [1000, 2000, 3000];
+    expect(epochToLogical(epochs, 500)).toBe(-0.5);
+    expect(epochToLogical(epochs, 1500)).toBe(0.5);
+    expect(epochToLogical(epochs, 4000)).toBe(3);
+    expect(epochToLogical([], 4000)).toBe(0);
+  });
+
+  test("manual live copy of an imported live setup is a duplicate", () => {
+    const live = overlay({
+      state: "live",
+      status: "in_trade",
+      entryPrice: 42.66,
+      tp: 43.9,
+    });
+    const local = {
+      status: "live",
+      direction: "long",
+      entryPrice: 42.66,
+      tp: 43.9,
+    };
+    expect(isImportedLiveDuplicate(local, [live])).toBe(true);
+    expect(
+      isImportedLiveDuplicate({ ...local, entryPrice: 42.0 }, [live]),
+    ).toBe(false);
+    expect(
+      isImportedLiveDuplicate({ ...local, status: "watching" }, [live]),
+    ).toBe(false);
+  });
+});
