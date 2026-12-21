@@ -51,3 +51,4 @@ Keep records short and concrete. Engineering reasoning only: no hostnames, accou
 | [0024](0024-manual-market-close-cli.md) | Single-setup manual market close is a CLI, closed_manual | 2026-12-20 | accepted |
 | [0025](0025-tpt-home-user-files.md) | User files live under TPT_HOME, outside the repo | 2026-12-20 | accepted |
 | [0026](0026-chart-core-in-repo.md) | Chart core packaged in the repo, user files in TPT_HOME | 2026-12-20 | accepted |
+| [0027](0027-bootstrap-ai-brief.md) | Whole-system bootstrap CLI and generated AI setup brief | 2026-12-20 | accepted |

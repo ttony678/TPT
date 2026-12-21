@@ -27,6 +27,7 @@ This README is the map. It is written so that any LLM assistant (Muse, Grok, Cla
 - [What is deterministic, what is the assistant](#what-is-deterministic-what-is-the-assistant)
 - [Repo layout](#repo-layout)
 - [TPT_HOME: where user files live](#tpt_home-where-user-files-live)
+- [Bootstrap: a fresh copy](#bootstrap-a-fresh-copy)
 - [Mirroring this system](#mirroring-this-system-for-a-friends-assistant)
 - [Secrets inventory](#secrets-inventory)
 - [What this system is not](#what-this-system-is-not)
@@ -612,6 +613,7 @@ The roles the assistant plays, kept separate: the Trade Assistant chat writes se
   - `data/setups/<venue>/examples/` — the only committed runtime-shaped files: example setups showing one setup per entry type. Everything else user-shaped lives under TPT_HOME (below), never in the repo.
   - `lib/paths.py` — the one TPT_HOME resolver every user-file path goes through.
   - `execution/tpt_home.py` — `doctor` (read-only: resolved home, missing pieces, unmigrated legacy data) and `migrate` (copy + verify from the legacy repo `data/` layout; never deletes the source).
+  - `execution/bootstrap.py` — whole-system fresh-clone entry point (ADR-0027): `init` (full `$TPT_HOME` layout, dirs only), `doctor` (read-only aggregate of the tpt_home and chart doctors), `ai-brief` (generated markdown setup brief for another AI, env var names only). Map: `BOOTSTRAP.md` at the repo root.
 - `bitunix/` — the Bitunix venue: checker and signer.
   - `bitunix/check_setup.py`, `bitunix/bitunix.py`
 - `ibkr/` — the IBKR venue: checker and gateway tickle.
@@ -660,9 +662,22 @@ Non-secret config only: exchange keys, webhook URLs, and bot tokens stay in secu
 
 `python3 execution/tpt_home.py doctor` is read-only: it reports the resolved home, missing layout dirs, absent optional config (valid), and legacy repo `data/` files not yet in TPT_HOME, exiting nonzero when anything is missing or mismatched. `python3 execution/tpt_home.py migrate --dry-run` prints the copy plan and writes nothing; `migrate` creates the layout, copies and verifies each legacy file (sha256; SQLite backup API + integrity + row counts for `.db`), preserves mtimes, holds the monitor lock on both sides, never deletes the source, and never overwrites differing content (a conflict aborts before anything copies). Lock files, SQLite sidecars, and committed `examples/` never copy. Cutover order: pause the monitor/outbox crons, run migrate, run doctor, verify the active setup file hash and its venue order, set `TPT_HOME` for every cron and shell, update any external reader (chart Manage pane) to `$TPT_HOME/setups`, then unpause. Rollback before unpausing is unsetting `TPT_HOME` and running the previous code against the untouched legacy `data/`; the source is never deleted by the migration.
 
+## Bootstrap: a fresh copy
+
+Another Muse setting up its own copy starts at [`BOOTSTRAP.md`](BOOTSTRAP.md) and the whole-system CLI (ADR-0027):
+
+```bash
+export TPT_HOME=~/tpt_user_files   # or the deployment's home
+python3 execution/bootstrap.py init      # full layout, directories only
+python3 execution/bootstrap.py doctor    # read-only aggregate health
+python3 execution/bootstrap.py ai-brief  # markdown setup brief for an AI
+```
+
+`init` creates the `$TPT_HOME` layout and nothing else: no setup, config, or chart user JSON (absent config is valid; an empty chart file would block a Space seed), idempotent, and it refuses a `TPT_HOME` inside the clone. `doctor` aggregates `execution/tpt_home.py doctor` and `chart/bootstrap.py doctor` plus the Python floor (>= 3.10, stdlib only, nothing to install), separating problems from warnings for unconfigured optional pieces (unset `TPT_HOME` env, absent publisher credential names, missing SSH signer-host alias). `ai-brief` generates the end-to-end setup instructions another AI follows (clone/read order, TPT_HOME rules, credential boundaries by env var name only, core-first chart and Space creation with the mirror-bridge caveats, cron/monitor caveats, first-trade safety) with a doctor snapshot embedded and no secret values, chat/account IDs, or hostnames. Bootstrap creates no accounts, keys, aliases, or schedules and never enables the monitor; those stay explicit owner steps.
+
 ## Mirroring this system (for a friend's assistant)
 
-A friend who wants their own copy needs these, and nothing else:
+A friend who wants their own copy needs these, and nothing else. Their assistant follows [`BOOTSTRAP.md`](BOOTSTRAP.md) and the generated `ai-brief` for the order and caveats:
 
 1. **Their own VM, outside their LLM assistant. This is required, not optional.** A persistent machine that runs crons, holds the state (setup files, run logs, outbox), and signs the trades: the Bitunix signer lives on this VM, holds the API keys, and signs every private request, so without it no Bitunix trade can be placed. It survives while the assistant is not in a conversation. The assistant does not run the monitor; the VM does.
 2. **A Bitunix account and API credentials.** Real money, no paper mode, HEDGE position mode. The credentials live on the VM's signer, never in the repo, never in chat. IBKR is out of scope for a mirror; ignore it.
