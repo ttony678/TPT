@@ -42,6 +42,11 @@ $TPT_HOME/chart/
 
 ## Bootstrap (fresh clone)
 
+Whole-system setup (layout, credentials boundaries, Space
+creation, schedules) starts at `BOOTSTRAP.md` and
+`execution/bootstrap.py init|doctor|ai-brief` (ADR-0027); this
+section is the chart-scoped piece it delegates to.
+
 ```bash
 export TPT_HOME=~/tpt_user_files   # or your deployment's home
 python3 chart/bootstrap.py init    # creates $TPT_HOME/chart dirs
