@@ -607,10 +607,14 @@ body.m #aimBar{{bottom:calc(68px + env(safe-area-inset-bottom))}}
    current price over candle-close countdown in the bull/bear
    box inside the axis. DOM, not canvas, so the countdown
    ticks on its own 500ms clock without repainting;
-   paintAxisLabels positions/colors it in the axis stack. */
-#lastPriceLabel{{display:none;position:absolute;z-index:6;pointer-events:none;overflow:hidden;box-sizing:border-box;border-radius:0 2px 2px 0;padding-left:11px;font-family:-apple-system,BlinkMacSystemFont,'Trebuchet MS',Roboto,Ubuntu,sans-serif;font-size:12px;line-height:17px;font-variant-numeric:tabular-nums}}
+   paintAxisLabels positions/colors it in the axis stack.
+   Axis tightening (Tony Dec 20 2026 screenshot): no hyphen
+   tick at the box's left edge, padding-left 4px (was 11px
+   for the tick), axis minimumWidth 80 (was 84); the weekly
+   "6d 23:59:59" countdown still fits at the 12px font. */
+#lastPriceLabel{{display:none;position:absolute;z-index:6;pointer-events:none;overflow:hidden;box-sizing:border-box;border-radius:0 2px 2px 0;padding-left:4px;font-family:-apple-system,BlinkMacSystemFont,'Trebuchet MS',Roboto,Ubuntu,sans-serif;font-size:12px;line-height:17px;font-variant-numeric:tabular-nums}}
 #lastPriceLabel span{{display:block}}
-#lastPriceLabel .tick{{position:absolute;left:0;top:8px;width:5px;height:1px;background:currentColor}}</style></head>
+</style></head>
 <body><div id="bar"><input id="tickerSearch" value="{symbol}" readonly
 style="background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:6px;padding:6px 10px;font-weight:700;width:110px;cursor:pointer">{tf_buttons} <span style="opacity:.6">Bitunix spot, log</span>
 <div id="ohlc" style="font-size:13px;margin-top:2px"></div>
@@ -690,7 +694,7 @@ style="background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:6px;
 <button id="suCancel" style="flex:1;margin:0;padding:8px 12px">Cancel</button>
 <button id="suCopy" style="flex:1;margin:0;padding:8px 12px">Copy</button></div>
 <div id="suDone" style="opacity:.75;font-size:13px;margin-top:8px"></div></div>
-</div></div><div id="exitPickBar" role="dialog" aria-label="Pick exit ray"><span id="exitPickLabel" style="font-size:14px">Tap exit ray</span><button id="exitPickCancel" title="Cancel" aria-label="Cancel exit pick"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button><button id="exitPickConfirm" title="Confirm exit ray" aria-label="Confirm exit ray" style="display:none"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5" fill="none" stroke="#05070a" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div><div id="chart"><div id="lastPriceLabel" role="timer" aria-label="Current price and time until the candle closes"><span class="tick" aria-hidden="true"></span><span id="lastPriceText"></span><span id="candleCountdown"></span></div></div>
+</div></div><div id="exitPickBar" role="dialog" aria-label="Pick exit ray"><span id="exitPickLabel" style="font-size:14px">Tap exit ray</span><button id="exitPickCancel" title="Cancel" aria-label="Cancel exit pick"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button><button id="exitPickConfirm" title="Confirm exit ray" aria-label="Confirm exit ray" style="display:none"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5" fill="none" stroke="#05070a" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div><div id="chart"><div id="lastPriceLabel" role="timer" aria-label="Current price and time until the candle closes"><span id="lastPriceText"></span><span id="candleCountdown"></span></div></div>
 <div id="aimBar" role="dialog" aria-label="Draw ray"><span id="aimLabel"></span><button id="aimCancel" title="Cancel" aria-label="Cancel drawing"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button></div>
 <script>
 const FAVORITES={json.dumps(FAVORITES)};
@@ -829,7 +833,7 @@ return lo;}}
 const chart=LightweightCharts.createChart(document.getElementById('chart'),
 {{layout:{{background:{{color:'transparent'}},textColor:'{THEME['text']['hex']}'}},
 grid:{{vertLines:{{color:'{THEME['grid']['hex']}'}},horzLines:{{visible:false}}}},
-rightPriceScale:{{mode:LightweightCharts.PriceScaleMode.Logarithmic,minimumWidth:84,scaleMargins:{{top:0.05,bottom:0.05}}}},crosshair:{{horzLine:{{visible:false,labelVisible:false}},vertLine:{{visible:false,labelVisible:false}}}},handleScroll:{{mouseWheel:false,pressedMouseMove:true,horzTouchDrag:true,vertTouchDrag:true}},handleScale:{{mouseWheel:false,pinch:true,axisPressedMouseMove:true,axisDoubleClickReset:true}}}});
+rightPriceScale:{{mode:LightweightCharts.PriceScaleMode.Logarithmic,minimumWidth:80,scaleMargins:{{top:0.05,bottom:0.05}}}},crosshair:{{horzLine:{{visible:false,labelVisible:false}},vertLine:{{visible:false,labelVisible:false}}}},handleScroll:{{mouseWheel:false,pressedMouseMove:true,horzTouchDrag:true,vertTouchDrag:true}},handleScale:{{mouseWheel:false,pinch:true,axisPressedMouseMove:true,axisDoubleClickReset:true}}}});
 const candles=chart.addCandlestickSeries({{upColor:'{THEME['candle_bull']['hex']}',downColor:'{THEME['candle_bear']['hex']}',
 wickUpColor:'{THEME['candle_bull']['hex']}',wickDownColor:'{THEME['candle_bear']['hex']}',borderVisible:false,lastValueVisible:false,
 priceFormat:{{type:'price',precision:PRECISION,minMove:Math.pow(10,-PRECISION)}}}});
@@ -1079,7 +1083,7 @@ const font=()=>fs+"px -apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto,
 ctx.font=font();
 const widest=()=>Math.max(ctx.measureText(l.text).width,
 l.subtext?ctx.measureText(l.subtext).width:0);
-while(fs>8&&widest()+17>axisW){{fs-=1;ctx.font=font();}}
+while(fs>8&&widest()+(l.dom?5:17)>axisW){{fs-=1;ctx.font=font();}}
 const axisX=OW-axisW;
 if(l.dom){{const box=document.getElementById('lastPriceLabel');
 if(box){{box.style.display='block';box.style.left=(axisX+1)+'px';

@@ -1,7 +1,7 @@
 {
   "template": "chart-app",
   "version": 1,
-  "ported_from_render_sha256": "392d19f929db1ae44597797c6e3c48b7704069faf919fc5f7182decf83c81b1e",
+  "ported_from_render_sha256": "7890fa22f1ecd211e3110277da8af904c6b5287817acece1b90ab20fb517b035",
   "placeholders": {
     "{{TPT_DIR}}": "absolute path of the TPT clone on the agent VM",
     "{{TPT_HOME}}": "absolute path of the deployment TPT_HOME on the agent VM",
@@ -20,7 +20,7 @@
     "bunfig.toml": "77c99038fe2cbbdb274e3b324fc20cd0a02a3d3c1db2674d8703e0d2c8b7145e",
     "client/build.mjs": "e828666e5d505cbc481c7ddddd0d16000832fc26faf4177f3e312db2fdf1c4cc",
     "client/index.html": "ca9cfb113a4dd103d8022b9b6c8c16b56d9f3cad2496710dd495b6c38a350fe2",
-    "client/src/App.tsx": "3eb80265363bf588b8dd1e9e904da3f402c7446eb0ea6cbc426c118713faa57e",
+    "client/src/App.tsx": "8f45e3a11abc920ac2ac2d04c8108e0f2a097b8a4c718603721de481c7692360",
     "client/src/api.ts": "b37eff4d0ae161ae983d7fe49eab48f352dd64b832deb93d6298d7e689885f69",
     "client/src/axislabels.test.ts": "2515215a974e636916d11b91404a08047401473fe7f7d269b1cfefb0d6c34064",
     "client/src/axislabels.ts": "6b797d0e878046060112a8ce9b57b53e1c060d3ae0818bbd44be8808ab6fd3fd",

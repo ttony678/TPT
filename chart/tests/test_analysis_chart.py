@@ -496,7 +496,10 @@ def test_tpt_setup_overlay_import():
     # axis (TradingView style, Space-first, core port): the
     # chip is gone; current price over countdown paints as a
     # 34px DOM box in the axis stack, library last-value
-    # label off, axis minimumWidth 84 on every TF.
+    # label off, axis minimumWidth 80 on every TF (axis
+    # tightening Dec 20 2026: hyphen tick removed, label
+    # padding-left 11px -> 4px, weekly countdown still fits
+    # at 12px; shrink threshold counts the tight padding).
     import json as _json
     theme=_json.load(open(os.path.join(CORE,'theme.json')))
     assert theme['setup_exit']['hex']=='#ffc400'
@@ -510,7 +513,10 @@ def test_tpt_setup_overlay_import():
     assert 'id="candleCountdown"' in src
     assert 'function candleCountdownText()' in src
     assert 'setInterval(paintCandleCountdown,500)' in src
-    assert 'minimumWidth:84' in src
+    assert 'minimumWidth:80' in src
+    assert 'class="tick"' not in src  # hyphen bar gone
+    assert 'padding-left:4px' in src
+    assert 'widest()+(l.dom?5:17)>axisW' in src
     assert 'lastValueVisible:false' in src
     assert 'height:34' in src and 'dom:true' in src
     assert 'subtext:candleCountdownText()' in src
