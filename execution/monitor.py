@@ -107,6 +107,7 @@ import report  # noqa: E402  (lib/report.py, the Reporter)
 import runlock  # noqa: E402  (lib/runlock.py, the run lock)
 import atomic  # noqa: E402  (lib/atomic.py, atomic state writes)
 import edit as edit_ops  # noqa: E402  (lib/edit.py, pending_op repair)
+import feed_retry  # noqa: E402  (lib/feed_retry.py, ADR-0036)
 import setup_mirror  # noqa: E402  (lib/setup_mirror.py, mirror freshness)
 from setup import PT, SetupError  # noqa: E402
 
@@ -188,6 +189,11 @@ class RunContext:
         self.waiting = []           # waiting limit entries (for the report)
         self.skipped = []           # skipped-this-run entries (SKIP, §4)
         self.error_items = []       # error-this-run entries (ERROR, §4)
+        # Feed-down reasons this run (ADR-0036): a needed bar feed
+        # stale, or an open position's checker feed down. Non-empty
+        # at run end schedules five-minute retries until the next
+        # regular poll.
+        self.feed_down_reasons = []
         self.main_notes = []        # main-chat one-liners
         self.errors = []            # {setup_id, what, detail}
         self.setups_changed = []    # {setup_id, old_status, new_status}
@@ -280,6 +286,24 @@ class RunContext:
 # Testing only: venue -> Broker that every new RunContext starts with, so
 # a test of monitor.run() can inject a fake Broker. None in production.
 _BROKER_MOCK = None
+
+
+# Feed-down ERROR reasons (ADR-0036): short, frozen wording. The
+# retry clause is part of the reason so the report itself says the
+# monitor comes back in five minutes, not at the next poll.
+FEED_STALE_REASON = ("Bar feed stale, exit not checked; "
+                     "retrying every 5m until the next poll")
+FEED_DOWN_REASON = ("Feed down, exit not checked; "
+                    "retrying every 5m until the next poll")
+
+
+def _note_feed_down(ctx, sid, venue, detail):
+    """Mark this run feed-down for the retry schedule (ADR-0036),
+    once per setup."""
+    if not any(r.get("setup_id") == sid
+               for r in ctx.feed_down_reasons):
+        ctx.feed_down_reasons.append(
+            {"setup_id": sid, "venue": venue, "detail": detail})
 
 
 # --- Setup processing ------------------------------------------------------
@@ -578,7 +602,8 @@ def _release_run_lock(fd):
 def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
         force_expired=None, ignore_ibkr_file=None,
         bitunix_defaults_file=None, checker_mock=None, venue_mock=None,
-        lock_timeout=None, display_timezone_file=None):
+        lock_timeout=None, display_timezone_file=None,
+        feed_retry_only=False):
     """One monitor run (see _run_inner). Serialized by an flock on
     <hidden>/monitor.lock, held for the whole run. A run colliding
     with another holder (a slow run, creation placement, an edit,
@@ -616,6 +641,20 @@ def run(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None,
                             "what": "run skipped: lock held",
                             "detail": reason}]}
     try:
+        if feed_retry_only:
+            # Five-minute feed retry (ADR-0036): run only while a
+            # retry window is pending and due. Otherwise this is a
+            # silent no-op: no handoff, log, or queue write, so the
+            # feed publisher dedupes the previous handoff and
+            # nothing repeats. The gate reads state under the run
+            # lock, so it cannot race the run that wrote it.
+            state = feed_retry.read_state(hidden)
+            if not feed_retry.due(state, now):
+                return {"run_time": now.astimezone(PT).isoformat(),
+                        "skipped": True,
+                        "reason": "no feed retry due",
+                        "feed_retry": {"pending": state is not None},
+                        "errors": []}
         return _run_inner(now, dry_run, setup_dir, out_dir, force_down,
                           force_expired, ignore_ibkr_file,
                           bitunix_defaults_file, checker_mock, venue_mock,
@@ -853,13 +892,15 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         # order API, so it skips bar evaluation only. A valid blind
         # setup still runs order lifecycle (max-wait expiry,
         # pending_op repair, fill detection) via process_setup
-        # (blind=True); it reports exactly as a blocked setup did
-        # (health line loud every run, in-trade LIVE unverified,
-        # still-watching omitted) unless lifecycle transitions it.
-        # A blocked venue/timeframe's IN-TRADE setups are still listed
-        # as LIVE (unverified) — the position exists, it just cannot
-        # be verified this run (Bug 3, Nov 26). Blocked watching
-        # setups stay omitted (they are not positions).
+        # (blind=True). Reporting (ADR-0036): health line loud every
+        # run; a position whose exit feed is stale renders in ERROR
+        # (feed stale, exit not checked), never LIVE (unverified)
+        # and never nowhere; still-watching setups stay omitted
+        # unless a partial is held. Any blind blocked setup marks
+        # the run feed-down, scheduling five-minute retries until
+        # the next regular poll. Offline/expired in-trade setups
+        # keep LIVE (unverified): the venue itself is unreachable,
+        # a different fault with its own health line.
         #
         # By role (ADR-0033): only the bars the setup's status needs
         # can block it, so a stale trigger feed never stops an open
@@ -890,6 +931,13 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
                             or os.path.basename(path)[:-5],
                             "setup file unreadable",
                             str(store.SetupValidationError(_errors))[:300])
+                if vs.status == "blind" and not _errors:
+                    _note_feed_down(
+                        ctx,
+                        _st.get("id")
+                        or os.path.basename(path)[:-5],
+                        venue,
+                        "bar feed stale (%s)" % stale_tf)
                 if vs.status == "blind" and not _errors and _st.get(
                         "status") in ("watching", "trigger_retry",
                                       "in_trade"):
@@ -904,7 +952,14 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
                                else "partial exit evaluation",
                                venue, stale_tf))
                 else:
-                    if vs.status in ("offline", "expired", "blind") \
+                    if vs.status == "blind" and (
+                            _st.get("status") == "in_trade"
+                            or store.partial_held(_st)):
+                        _st.setdefault(
+                            "id", os.path.basename(path)[:-5])
+                        report.collect_feed_error(
+                            ctx, _st, venue, FEED_STALE_REASON)
+                    elif vs.status in ("offline", "expired") \
                             and _st.get("status") == "in_trade":
                         report.collect_unverified_live(
                             ctx, _st, venue, path)
@@ -942,6 +997,16 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
             # checker failure did before dispatch moved to the
             # instrument.
             ctx.error(sid, "setup stopped", str(e)[:300])
+            # Feed down in trade (ADR-0036): a checker error on a
+            # setup holding exposure lists it in ERROR instead of
+            # dropping the position from the report, and schedules
+            # five-minute retries. Other checker errors (a waiting
+            # trigger, an invalid file) keep the old reporting.
+            if "checker" in str(e).lower() and (
+                    old_status == "in_trade"
+                    or store.partial_held(before_setup)):
+                report.collect_feed_error(
+                    ctx, before_setup, venue, FEED_DOWN_REASON)
             _persist_checker_streak(ctx, path, before_setup, setup,
                                     dry_run)
             continue
@@ -977,17 +1042,24 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         # run); a setup that entered this run renders as a LIVE block on
         # the entry run (unrealized 0.0; the next run reads the real one).
         # A blind setup that is still watching stays omitted, as a
-        # blocked watching setup always was; a blind in-trade setup
-        # still lists LIVE (unverified). Lifecycle transitions
-        # (entered, terminal) report normally.
+        # blocked watching setup always was, unless a partial is
+        # held and its exit feed is the stale one. A blind in-trade
+        # setup lists in ERROR (ADR-0036), including a fill found
+        # by lifecycle detection while blind: its exit was not
+        # checked either. Lifecycle transitions to terminal report
+        # normally.
         try:
+            if exit_blind and new_status == "watching" \
+                    and store.partial_held(setup):
+                report.collect_feed_error(
+                    ctx, setup, venue, FEED_STALE_REASON)
             if new_status == "watching" and not blind:
                 report.collect_waiting(ctx, setup, venue, path)
-            if new_status == "in_trade" and old_status != "in_trade":
+            if blind and new_status == "in_trade":
+                report.collect_feed_error(
+                    ctx, setup, venue, FEED_STALE_REASON)
+            elif new_status == "in_trade" and old_status != "in_trade":
                 report.collect_entered(ctx, setup, venue, path)
-            elif blind and new_status == "in_trade" \
-                    and old_status == "in_trade":
-                report.collect_unverified_live(ctx, setup, venue, path)
         except store.SetupError as e:
             # A collector refusing corrupt state must not kill
             # the run or skip persisting this setup's mutations.
@@ -1055,6 +1127,24 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
     mirror_info = setup_mirror.refresh_info(
         "monitor", state_dir=hidden, entries=_mirror_entries,
         now=now, write_marker=not dry_run)
+    # Feed-down retry window (ADR-0036): a live run that found a
+    # needed feed stale or an open position's checker feed down
+    # records the retry state the five-minute retry job gates on;
+    # a recovered feed clears it. A dry run writes no state, like
+    # the mirror marker. The verdict rides the handoff; the report
+    # ERROR block already carries the retry wording.
+    if dry_run:
+        feed_retry_info = {"pending": bool(ctx.feed_down_reasons),
+                           "dry_run": True,
+                           "reasons": ctx.feed_down_reasons}
+    else:
+        feed_retry_info = feed_retry.update(
+            hidden, now, ctx.feed_down_reasons)
+    if feed_retry_info.get("pending"):
+        ctx.log("Feed retry: pending, next retry %s, until %s"
+                % (feed_retry_info.get("next_retry_at")
+                   or "next poll",
+                   feed_retry_info.get("deadline")))
     # No run-log line: the verdict (and any error) rides the
     # handoff's setup_mirror, and the report/log goldens stay
     # byte-identical.
@@ -1067,6 +1157,7 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         "log_path": log_path,
         "setups_changed": ctx.setups_changed,
         "setup_mirror": mirror_info,
+        "feed_retry": feed_retry_info,
         "dry_run": dry_run,
         "dry_run_actions": ctx.dry_run_actions,
         "venue_status": {
@@ -1122,6 +1213,11 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="log actions instead of placing/cancelling orders "
                          "and modifying setup files")
+    ap.add_argument("--feed-retry-only", action="store_true",
+                    help="five-minute feed retry (ADR-0036): run only "
+                         "while a feed-down retry window is pending "
+                         "and due; otherwise exit skipped, writing "
+                         "nothing")
     ap.add_argument("--setup-dir", default=None,
                     help="scan setups from DIR instead of the live dirs")
     ap.add_argument("--out-dir", default=None,
@@ -1161,7 +1257,8 @@ def main():
                       ignore_ibkr_file=args.ignore_ibkr_file,
                       bitunix_defaults_file=args.bitunix_defaults_file,
                       checker_mock=checker_mock, venue_mock=venue_mock,
-                      display_timezone_file=args.display_timezone_file)
+                      display_timezone_file=args.display_timezone_file,
+                      feed_retry_only=args.feed_retry_only)
     except SystemicError as e:
         print("SYSTEMIC ERROR: %s" % e, file=sys.stderr)
         return 2

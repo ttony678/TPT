@@ -416,7 +416,8 @@ def anchor_check(setup):
     is a line, the exit line (`setup["exit"]["line"]`) on the EXIT
     timeframe, which may differ from the trigger timeframe. Each
     anchor result carries a `line` label ("entry" or "exit"). Prints
-    the result JSON; exit 0 on ok, 1 on refusal."""
+    the result JSON; exit 0 on ok, 1 on refusal, and 1 with status
+    "error" when the anchor bars could not be read (ADR-0035)."""
     symbol = setup.get("symbol")
     setup_id = setup.get("id")
     if not isinstance(symbol, str) or not symbol:
@@ -536,7 +537,10 @@ def anchor_check(setup):
                 bars = fetch_bars(symbol, tf, bar_source, limit=5,
                                   end_time_s=end_s)
             except Exception as e:
-                return [], True, ("bitunix %s unreachable: %s" % (bar_source, e))
+                # No answer is not a refusal: a refusal uses the
+                # trigger up, an error retries it (ADR-0035).
+                err("bitunix %s unreachable: %s" % (bar_source, e),
+                    setup=setup_id)
             bar = None
             for b in bars:
                 if b["open_utc"] == a_time:

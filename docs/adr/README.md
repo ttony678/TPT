@@ -59,3 +59,5 @@ Keep records short and concrete. Engineering reasoning only: no hostnames, accou
 | [0032](0032-order-and-partial-fill-safety.md) | Unresolved orders settle first; a partial is never a full entry or an archive | 2026-12-22 | accepted |
 | [0033](0033-exit-coverage-by-role.md) | Bars needed, probed, and blocked by role; TP/SL closes checked while blind | 2026-12-22 | accepted |
 | [0034](0034-one-order-submit-path.md) | One order-submit path; a move sizes its replacement after the cancel | 2026-12-22 | accepted |
+| [0035](0035-end-to-end-fake-venue.md) | Whole-trade tests on a fake venue; unknown orders, short fills, unseen closes, refusals | 2026-12-22 | accepted |
+| [0036](0036-feed-down-error-and-retry.md) | Feed-down positions render in ERROR; retries every five minutes until the next poll | 2026-12-22 | accepted |

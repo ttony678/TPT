@@ -5,8 +5,8 @@ Bar-feed freshness is probed once per distinct timeframe present on a
 venue. A stale timeframe marks the venue blind for that timeframe
 only: setups on fresh timeframes still process, while stale-timeframe
 setups skip bar evaluation (order lifecycle still runs, Batch C
-item 10) and stale-timeframe in-trade setups render LIVE
-(unverified). All exchange/checker calls are faked.
+item 10) and stale-timeframe in-trade setups render ERROR
+(ADR-0036). All exchange/checker calls are faked.
 """
 import datetime as dt
 import json
@@ -387,16 +387,16 @@ class PartialBlindMonitorRunTests(unittest.TestCase):
             self.assertIn("**WAIT:** ETHUSDT long @3100.0", report_text)
             self.assertNotIn("BTCUSDT long @95000", report_text)
             # Fresh 1h live setup is verified; stale 30m live setup
-            # is listed unverified.
+            # is listed in ERROR (ADR-0036).
             self.assertIn("XRPUSDT long", report_text)
-            self.assertIn("SOLUSDT long (unverified)", report_text)
+            self.assertIn("**ERROR:** SOLUSDT long", report_text)
             blocks = report_text.split("\n\n")
             xrp_block = next(b for b in blocks
                              if b.startswith("**XRPUSDT long"))
             sol_block = next(b for b in blocks
                              if b.startswith("**SOLUSDT long"))
             self.assertNotIn("Unverified this run", xrp_block)
-            self.assertIn("Unverified this run", sol_block)
+            self.assertIn("Bar feed stale, exit not checked", sol_block)
             with open(handoff["log_path"], encoding="utf-8") as f:
                 log = f.read()
             self.assertIn("Connectivity: Bitunix blind (bar feed stale: "

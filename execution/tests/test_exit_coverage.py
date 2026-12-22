@@ -257,7 +257,9 @@ class BlockByRoleTests(RunCase):
         self.assertEqual(s["status"], "in_trade")
         self.assertNotIn("close_market", broker.names())
         self.assertEqual(s["watermarks"], {"30m": WM})
-        self.assertIn("(unverified)", self.handoff["report"])
+        self.assertIn("**ERROR:** BTC long", self.handoff["report"])
+        self.assertIn("Bar feed stale, exit not checked",
+                      self.handoff["report"])
 
     def partial_broker(self):
         return FakeBroker(
@@ -319,7 +321,7 @@ class BlindCloseCheckTests(RunCase):
         s = self.run_monitor(in_trade(), self.BLIND, broker)
         self.assertEqual(s["status"], "closed_other")
 
-    def test_open_position_stays_unverified_without_checker(self):
+    def test_open_position_stays_listed_without_checker(self):
         broker = FakeBroker("bitunix", positions=[POS])
         ctx = ctx_for(in_trade(), broker, NOW)
         s = in_trade()
@@ -336,7 +338,9 @@ class BlindCloseCheckTests(RunCase):
         s = self.run_monitor(in_trade(), self.BLIND, broker)
         self.assertEqual(s, in_trade())
         self.assertIn("NEEDS AGENT", self.handoff["errors"][0]["detail"])
-        self.assertIn("(unverified)", self.handoff["report"])
+        self.assertIn("**ERROR:** BTC long", self.handoff["report"])
+        self.assertIn("Bar feed stale, exit not checked",
+                      self.handoff["report"])
 
     def test_offline_reads_nothing(self):
         broker = FakeBroker("bitunix", history=[HISTORY_TP])

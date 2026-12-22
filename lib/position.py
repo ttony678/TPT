@@ -525,9 +525,9 @@ def manage(ctx, setup):
 
 
 def _find_open_bitunix_position(ctx, setup, brk):
-    """This setup's open position, or None when its recorded position is
-    gone (it closed; the caller reconciles). Raises when no position_id
-    is recorded and none can be adopted."""
+    """This setup's open position, or None when its position is gone (it
+    closed; the caller reconciles by position_id). Raises when no
+    position_id is recorded and none can be attributed."""
     sid = setup["id"]
     positions = brk.positions(setup["symbol"])
     mine = store.find_by_position_id(positions, setup.get("position_id"))
@@ -555,10 +555,9 @@ def _find_open_bitunix_position(ctx, setup, brk):
                 ctx.log("%s: adopted open position %s (no position_id was "
                         "recorded at entry)" % (sid, mine["positionId"]))
         if mine is None:
-            # No position_id recorded and no position found: ambiguous. Do
-            # not guess; flag it.
-            raise SetupError("no position found for %s and no position_id "
-                             "recorded" % sid)
+            # It filled short, or closed before any run saw it: go by
+            # what the entry order filled (ADR-0035).
+            mine = placement.find_own_position(ctx, setup, brk, positions)
     return mine
 
 
@@ -571,8 +570,8 @@ def check_close_blind(ctx, setup):
 
     A read that fails or cannot be reconciled flags NEEDS AGENT and
     leaves the setup as it was, still "in_trade" so the run loop lists
-    it LIVE (unverified) instead of dropping an open position from the
-    report. IBKR reads nothing: a filled leg is only one of its close
+    it in ERROR (ADR-0036) instead of dropping an open position from
+    the report. IBKR reads nothing: a filled leg is only one of its close
     signals and the path is unproven live (paused, paper)."""
     if setup["venue"] != "bitunix":
         return "in_trade"
@@ -896,11 +895,14 @@ def manage_partial(ctx, setup):
         checker_out = checker_runner.run_checker_cached(ctx, sid)
     except Exception as e:
         reason = ("Partial position exists (filled %s of %s); "
+                  "feed down, exit not checked; retrying every "
+                  "5m until the next poll")
+        report.collect_feed_error(
+            ctx, setup, setup["venue"],
+            reason % (setup.get("filled_qty"), setup.get("size")))
+        ctx.error(sid, "partial position exit",
                   "checker error, exit not evaluated: %s "
-                  "(NEEDS AGENT)"
-                  % (setup.get("filled_qty"), setup.get("size"), e))
-        report.collect_error(ctx, setup, reason)
-        ctx.error(sid, "partial position exit", reason)
+                  "(NEEDS AGENT)" % e)
         return "watching"
     if checker_out.get("exit_evaluation_incomplete"):
         raise SetupError(str(checker_out["exit_evaluation_incomplete"]))

@@ -80,6 +80,7 @@ replacement and wedged the setup in watching (found in review).
   absent. If the venue answers any other way, every lost response
   stays NEEDS AGENT until a human settles it, now on every run rather
   than only when the trigger fires.
+  Code 20007 is one of those other answers since ADR-0035 (2026-12-22).
 - The status table holds only statuses with evidence in this repo. A
   status we have not met stops that setup, which blocks its fill
   detection until the table is extended.
