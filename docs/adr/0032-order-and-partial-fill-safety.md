@@ -92,3 +92,4 @@ replacement and wedged the setup in watching (found in review).
 - Still open: a line-limit move sizes its replacement from the fill
   read before the cancel, so a fill in that gap can over-place by the
   same amount.
+  Closed by ADR-0034 (2026-12-22).

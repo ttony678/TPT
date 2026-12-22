@@ -1045,4 +1045,57 @@ INCIDENTS = [
         )],
         "tests": ["execution/tests/test_order_exit_interactions.py"],
     },
+    {
+        "id": "move-over-places-fill-under-cancel",
+        "date": "2026-12-22",
+        "fix": "ADR-0034 a move re-reads the fill after its cancel "
+               "(lib/placement.py)",
+        "description": "Found by code review. A line-limit move sized "
+                       "its replacement from the fill read before the "
+                       "cancel, so quantity that filled in between was "
+                       "placed again and the position could exceed the "
+                       "setup size. The revert skips the second read.",
+        "revert": [(
+            "lib/placement.py",
+            "        if not ctx.dry_run:\n"
+            "            # The fill read in step 3 may be stale",
+            "        if False:\n"
+            "            # The fill read in step 3 may be stale",
+        )],
+        "tests": ["execution/tests/test_submit_path.py"],
+    },
+    {
+        "id": "move-crash-keeps-cancelled-order-id",
+        "date": "2026-12-22",
+        "fix": "ADR-0034 the old order_id leaves the file in the save "
+               "that counts its fill (lib/placement.py)",
+        "description": "Found while merging the submit paths. A run that "
+                       "died between a move's cancel and recording its "
+                       "replacement left the cancelled order_id on file, "
+                       "and the next run archived the setup or counted "
+                       "the old fill wrongly. The revert keeps the id.",
+        "revert": [(
+            "lib/placement.py",
+            "    setup.pop(\"order_id\", None)\n"
+            "    sent = submit_order(",
+            "    sent = submit_order(",
+        )],
+        "tests": ["execution/tests/test_submit_path.py"],
+    },
+    {
+        "id": "remainder-quantity-float-noise",
+        "date": "2026-12-22",
+        "fix": "ADR-0034 remainder rounded to 9 decimals "
+               "(lib/placement.py remaining_qty)",
+        "description": "Found by the over-place test. size - filled went "
+                       "to the venue unrounded, so 0.02 - 0.015 was sent "
+                       "as 0.005000000000000001. The revert drops the "
+                       "rounding.",
+        "revert": [(
+            "lib/placement.py",
+            "    remainder = round(float(setup[\"size\"]) - filled, 9)",
+            "    remainder = float(setup[\"size\"]) - filled",
+        )],
+        "tests": ["execution/tests/test_submit_path.py"],
+    },
 ]

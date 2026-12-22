@@ -340,6 +340,114 @@ class MoveCrashTests(unittest.TestCase):
                     self.assertNotIn("placement_intent", s)
 
 
+class FillUnderMoveCancelTests(unittest.TestCase):
+    """The old order fills between the move's read and its cancel.
+    The replacement must cover only what is still unfilled."""
+
+    def run_move(self, caller, before, after, position_qty="same",
+                 **over):
+        venue = SubmitVenue()
+        s, move = CALLERS[caller](venue, before > 0)
+        s["order_checked_at"] = tbd.NOW.isoformat()  # the fill check ran
+        s.update(over)
+        old = venue.orders[s["order_id"]]
+        if before:
+            venue.positions.append(position(before))
+
+        def at_cancel(method, path, **kw):
+            if path.endswith("/trade/cancel_orders"):
+                old["tradeQty"] = after
+                held = after if position_qty == "same" else position_qty
+                venue.positions[:] = [position(held)] if held else []
+            return venue(method, path, **kw)
+
+        ctx = tbd.ctx_with(venue, s)
+        ctx.broker_for(s).signer = at_cancel
+        self.ctx, self.setup, self.venue = ctx, s, venue
+        return move(ctx, s)
+
+    def sent(self):
+        return [c[3] for c in self.venue.calls
+                if c[1].endswith("/trade/place_order")]
+
+    def test_replacement_is_sized_after_the_cancel(self):
+        for caller in ("line move", "plain move"):
+            for before, after, rest in ((0, "0.005", 0.015),
+                                        (0.008, "0.015", 0.005)):
+                with self.subTest(caller=caller, before=before):
+                    result = self.run_move(caller, before, after)
+                    self.assertEqual(result.status, "watching")
+                    self.assertEqual(self.sent()[0]["qty"], str(rest))
+                    s = self.setup
+                    self.assertEqual(s["filled_qty"], float(after))
+                    self.assertEqual(s["filled_qty_base"], float(after))
+                    # A live position from here on: attributed, with
+                    # its exit walk seeded.
+                    self.assertEqual(s["position_id"], "pos-1")
+                    self.assertIn("entry_price", s)
+                    self.assertIn("1d", s["watermarks"])
+
+    def test_intent_on_disk_carries_the_final_quantity(self):
+        venue = SubmitVenue("lost")
+        s, move = CALLERS["line move"](venue, False)
+        old = venue.orders[s["order_id"]]
+        ctx = tbd.ctx_with(venue, s)
+        venue.path = ctx._setup_path
+
+        def at_cancel(method, path, **kw):
+            if path.endswith("/trade/cancel_orders"):
+                old["tradeQty"] = "0.005"
+                venue.positions[:] = [position("0.005")]
+            return venue(method, path, **kw)
+
+        ctx.broker_for(s).signer = at_cancel
+        move(ctx, s)
+        self.assertAlmostEqual(
+            venue.file_at_send["placement_intent"]["qty"], 0.015)
+        # The reply was lost; the next run adopts that same order.
+        adopted = placement.reconcile_placement_intent(
+            tbd.ctx_with(venue, s), s)
+        self.assertEqual(s["order_id"], str(adopted))
+        self.assertEqual(venue.place_calls, 1)
+
+    def test_complete_fill_places_nothing(self):
+        result = self.run_move("line move", 0, "0.02")
+        self.assertEqual(result.status, "in_trade")
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.setup["position_id"], "pos-1")
+        self.assertNotIn("placement_intent", self.setup)
+        self.assertEqual(self.ctx.in_trade_count["bitunix"], 1)
+
+    def test_unsizable_remainder_stops_before_sending(self):
+        # The fill unreadable after the cancel, or the position not
+        # what the fills say: nothing is sent, and the intent that
+        # was never sent does not stay on disk.
+        for after, held in ((None, None), ("0.005", None),
+                            ("0.005", "0.011")):
+            with self.subTest(fill=after, position=held):
+                with self.assertRaisesRegex(SetupError, "NEEDS AGENT"):
+                    self.run_move("line move", 0, after,
+                                  position_qty=held)
+                self.assertEqual(self.sent(), [])
+                on_disk = tbd.read_file(self.ctx)
+                self.assertNotIn("placement_intent", on_disk)
+                self.assertIn("order_id", on_disk)
+
+    def test_next_run_after_a_stop_manages_the_partial(self):
+        with self.assertRaises(SetupError):
+            self.run_move("line move", 0, "0.005", position_qty=None,
+                          created=tbd.NOW.isoformat())
+        self.venue.positions[:] = [position("0.005")]
+        left = tbd.read_file(self.ctx)
+        ctx = tbd.ctx_with(self.venue, left)
+        ctx.checker_mock[left["id"]] = ter.checker_out(
+            "no_trigger", 47500.0, line_limit_price=47000.0)
+        self.assertEqual(
+            monitor.process_setup(ctx, left, ctx._setup_path), "in_trade")
+        self.assertEqual(left["filled_qty"], 0.005)
+        self.assertEqual(self.sent(), [])
+
+
 if __name__ == "__main__":
     if os.environ.get("TPT_RECORD_SUBMIT_PATH"):
         record()

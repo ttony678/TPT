@@ -1302,7 +1302,9 @@ def remaining_qty(setup):
         return None
     if filled <= 0:
         return None
-    remainder = float(setup["size"]) - filled
+    # Rounded: 0.02 - 0.015 is 0.005000000000000001, which would go to
+    # the venue as written.
+    remainder = round(float(setup["size"]) - filled, 9)
     if remainder <= 0:
         raise SetupError(
             "setup %s already filled %s of %s; refusing to place "
@@ -2003,6 +2005,30 @@ def _record_bracket_legs(ctx, setup, tp_id, stop_id):
         setup.pop("bracket_legs_missing", None)
 
 
+def _count_fill_under_cancel(ctx, setup, oid, known):
+    """Total filled now that `oid` is verified cancelled, where
+    `known` is the total read before the cancel (None: unreadable).
+    A fill in between is a live position: it is recorded and must
+    match the venue position before a remainder is sized from it.
+    Raises NEEDS AGENT when that cannot be established."""
+    detail = broker_for_setup(ctx, setup).order_detail(oid)
+    total = total_filled_qty(setup, detail)
+    if total is None:
+        if setup["venue"] != "bitunix":
+            return known  # IBKR's filled field is unproven live
+        raise SetupError(
+            "cannot read the filled quantity of cancelled order %s; not "
+            "placing its replacement (NEEDS AGENT)" % oid)
+    if total > (known or 0) + 1e-9:
+        ctx.log("%s: order %s filled %s more under the cancel"
+                % (setup["id"], oid, round(total - (known or 0), 9)))
+        setup["filled_qty"] = total
+        if held_partial_qty(setup) is not None:
+            require_partial_position(ctx, setup)
+            _record_partial_position(ctx, setup, detail)
+    return total
+
+
 # submit_order's status when the venue has the order and the caller
 # still has to record what it owns (stored price, fill, cap slot).
 SUBMITTED = "submitted"
@@ -2459,6 +2485,23 @@ def move_limit(ctx, setup, price, label="line-limit",
                 ctx, setup, e, label + " re-place", "watching",
                 resting_order=True)
             return PlacementResult(False, status)
+        if not ctx.dry_run:
+            # The fill read in step 3 may be stale: the order could
+            # still fill until the cancel took (ADR-0034).
+            try:
+                total_filled = _count_fill_under_cancel(
+                    ctx, setup, oid, total_filled)
+            except (RuntimeError, SetupError):
+                # Nothing was sent, so no intent may say otherwise.
+                # order_id stays: the next run reads this order's fill.
+                _clear_placement_intent(setup)
+                _persist_setup(ctx, setup)
+                raise
+            if total_filled and total_filled >= float(setup["size"]) - 1e-9:
+                _clear_placement_intent(setup)
+                adopt_filled_position(ctx, setup, checker_out, label,
+                                      filled_qty=total_filled)
+                return PlacementResult(False, "in_trade")
     # The old order is off the exchange and its fill is counted in
     # filled_qty, which submit_order makes the base. Its id goes in the
     # same save: read again beside the new base, that fill would count

@@ -224,7 +224,8 @@ class RecordingSigner:
             return {"code": 0, "data": {}}
         if "get_order_detail" in path:
             status = "CANCELED" if self.cancelled else "NEW_"
-            return {"code": 0, "data": {"status": status}}
+            return {"code": 0, "data": {"status": status,
+                                         "tradeQty": "0"}}
         if "cancel_orders" in path:
             self.cancelled = True
             return {"code": 0, "data": {}}
@@ -351,7 +352,12 @@ class FakeBroker:
         if ctx.dry_run:
             ctx.would(setup["id"], "cancel order %s (%s)" % (order_id, reason))
             return None
-        self.order_details[order_id] = {"status": "CANCELED"}
+        # The row keeps its fill, as the venue's does: only the status
+        # changes. No fill on record reads as an explicit zero.
+        filled = "filled" if self.venue == "ibkr" else "tradeQty"
+        self.order_details[order_id] = {
+            filled: "0", **self.order_details.get(order_id, {}),
+            "status": "CANCELED"}
         return True
 
     def cancel_tpsl(self, ctx, setup):
