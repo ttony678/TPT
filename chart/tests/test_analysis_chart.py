@@ -804,3 +804,25 @@ def test_labels_center_drawing_undo():
 
 if __name__=='__main__':
     test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_render_invariants();test_fixture_invariants();test_symbols();test_favorites_and_dataset();test_catalog_search_precision();test_shift_wheel_pan();test_deep_zoom_four_candles();test_ctrl_wheel_anchored_zoom();test_live_candle_first_30m();test_drawing_menu_trash_only();test_mobile_tv_gestures();test_sticky_cursor();test_static_drawings_localstorage();test_make_setup();test_setup_overlay();test_tpt_setup_overlay_import();test_exit_pick_on_chart();test_pane_clip_and_margins();test_perf_batches_1_to_4();test_labels_center_drawing_undo();test_no_loading_text_fade_only_pinned();print('all chart tests pass')
+
+def test_tp_sl_percent_label_pinned():
+    # Tony Dec 21 2026: TP/SL left label while moved reads
+    # "TP +2.9% H" (percent from entry, one decimal max,
+    # snap letter only when snapped). Core render() is the
+    # canonical helper; Space pick.ts ports it. Core has no
+    # TP/SL pick yet, so core paints the percent beside the
+    # form fields; entry ref = fill, else entry line at the
+    # latest bar with the line-limit buffer.
+    src=open(os.path.join(CORE,"analysis_chart.py")).read()
+    for needle in [
+        "function fmtPctFromEntry(price,entryRef,direction)",
+        "function tpSlPickLabel(field,price,entryRef,direction,snapLabel,chosen)",
+        "one decimal",
+        "max (+3% not +3.0%, zero unsigned)",
+        "if(/^[OHLCM]$/.test(snapLabel||''))parts.push(snapLabel);",
+        "function setupEntryRef()",
+        "function syncTpSlPct()",
+        'id="suTpPct"',
+        'id="suSlPct"',
+    ]:
+        assert needle in src, needle

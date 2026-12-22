@@ -286,10 +286,16 @@ export function computedLineCoincidesWithExit(
 }
 
 // TP distance from the entry reference, signed, one decimal
-// (+2.9%). Null stays null: no invented percentage.
+// max (+2.9%, +3% not +3.0%, zero unsigned; Tony Dec 21
+// 2026). Null stays null: no invented percentage.
 export function fmtTpPct(pct: number | null): string | null {
   if (pct === null || !Number.isFinite(pct)) return null;
-  return `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
+  const rounded = Math.round(pct * 10) / 10;
+  if (rounded === 0) return "0%";
+  const text = Number.isInteger(rounded)
+    ? String(Math.abs(rounded))
+    : Math.abs(rounded).toFixed(1);
+  return `${rounded > 0 ? "+" : "-"}${text}%`;
 }
 
 // Short PT date for created/expiry meta ("Jan 2", year added

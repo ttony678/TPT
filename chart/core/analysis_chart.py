@@ -754,9 +754,9 @@ style="background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:6px;
 <label style="display:block;margin:10px 0">Or pick an expiry date
 <input id="suExpiry" type="datetime-local" aria-label="Expiry date" style="display:block;width:100%;box-sizing:border-box;margin-top:4px;padding:10px;font-size:16px;background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:8px;color-scheme:dark"></label>
 <div id="suExpiryHint" style="opacity:.65;font-size:12px;margin:6px 0"></div></div>
-<label style="display:block;margin:10px 0">TP (optional, blank = no TP)
+<label style="display:block;margin:10px 0">TP (optional, blank = no TP) <span id="suTpPct" style="color:#00e676;font-weight:700"></span>
 <input id="suTp" inputmode="decimal" placeholder="No TP" style="display:block;width:100%;box-sizing:border-box;margin-top:4px;padding:10px;font-size:16px;background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:8px"></label>
-<label style="display:block;margin:10px 0">SL (optional, blank = no SL)
+<label style="display:block;margin:10px 0">SL (optional, blank = no SL) <span id="suSlPct" style="color:#ff5252;font-weight:700"></span>
 <input id="suSl" inputmode="decimal" placeholder="No SL" style="display:block;width:100%;box-sizing:border-box;margin-top:4px;padding:10px;font-size:16px;background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:8px"></label>
 <label style="display:block;margin:10px 0">Entry price (fill, blank = watching)
 <input id="suEntry" inputmode="decimal" placeholder="Blank = not in position" style="display:block;width:100%;box-sizing:border-box;margin-top:4px;padding:10px;font-size:16px;background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:8px"></label>
@@ -2210,7 +2210,43 @@ document.getElementById('suExpiry').value=toLocalInput(exp);
 document.getElementById('suExpiryHint').textContent=
 (mw?'max_wait '+mw:'Default for '+tf+': max_wait '+fmtMaxWait(maxWaitDays('',tf)))+
 ' from created, expires '+fmtExpiry(exp)+'. Watching only; live setups do not expire.';}}
-function syncSetupSubfields(){{const exit=document.getElementById('suExit').value;
+// TP/SL percent label (Tony Dec 21 2026): canonical shape
+// "TP +2.9% H" / "SL -1.2%" / "TP" while TP/SL is moved on
+// chart (Space pick left label ports this verbatim as
+// pick.ts tpSlPickLabel; core has no TP/SL pick yet, so here
+// it paints the percent beside the TP/SL form fields as they
+// are typed). Percent is direction-adjusted from the entry
+// reference (fill when live, else the entry line priced at
+// the latest bar, line-limit buffer applied), one decimal
+// max (+3% not +3.0%, zero unsigned). Snap letter (OHLC+M)
+// only when snapped; percent only once a price is chosen
+// (the centered blank cursor invents no percentage).
+function fmtPctFromEntry(price,entryRef,direction){{if(!(price>0)||!(entryRef>0))return null;
+let pct=(price/entryRef-1)*100;if(direction==='short')pct=-pct;
+const rounded=Math.round(pct*10)/10;if(rounded===0)return '0%';
+const text=Number.isInteger(rounded)?String(Math.abs(rounded)):Math.abs(rounded).toFixed(1);
+return (rounded>0?'+':'-')+text+'%';}}
+function tpSlPickLabel(field,price,entryRef,direction,snapLabel,chosen){{
+const parts=[field.toUpperCase()];
+if(chosen){{const pct=fmtPctFromEntry(price,entryRef,direction);if(pct)parts.push(pct);}}
+if(/^[OHLCM]$/.test(snapLabel||''))parts.push(snapLabel);
+return parts.join(' ');}}
+function setupEntryRef(){{const fill=Number(document.getElementById('suEntry').value);
+if(document.getElementById('suEntry').value.trim()!==''&&fill>0)return fill;
+const d=setupDrawing;if(!d||!data.length)return null;
+let linePrice=d.a.price;
+if(d.type!=='h'&&d.b){{const slope=(Math.log(d.b.price)-Math.log(d.a.price))/(d.b.idx-d.a.idx||1);
+linePrice=d.a.price*Math.exp(slope*(data.length-1-d.a.idx));}}
+const buffer=document.getElementById('suTrigger').value==='line_limit'
+?(document.getElementById('suDirection').value==='short'?0.997:1.003):1;
+return linePrice>0?linePrice*buffer:null;}}
+function syncTpSlPct(){{const ref=setupEntryRef();
+const dir=document.getElementById('suDirection').value;
+for(const [field,input,span] of [['tp','suTp','suTpPct'],['sl','suSl','suSlPct']]){{
+const raw=document.getElementById(input).value.trim();
+const pct=raw!==''?fmtPctFromEntry(Number(raw),ref,dir):null;
+document.getElementById(span).textContent=pct||'';}}}}
+function syncSetupSubfields(){{syncTpSlPct();const exit=document.getElementById('suExit').value;
 // Confirmed exit ray summary; tapping the option again re-picks.
 const exitD=drawings.find(x=>x.id===document.getElementById('suExitLine').value);
 const showExitRay=(exit==='existing'||exit==='draw_t'||exit==='draw_h')&&exitD;

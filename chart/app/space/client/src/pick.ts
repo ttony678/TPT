@@ -81,6 +81,49 @@ export function snapLevel(
     : { snapPrice: null, snapLabel: "" };
 }
 
+// TP/SL left label while picking/moving (Tony Dec 21 2026,
+// core render() tpSlPickLabel is the canonical shape; this is
+// the Space port): "TP +2.9% H" / "SL -1.2%" / "TP". Percent
+// is direction-adjusted from the entry reference (fill when
+// live, else the entry line priced at the latest bar, line-
+// limit buffer applied), one decimal max (+3% not +3.0%,
+// zero unsigned). Snap letter (OHLC+M) only when snapped.
+// Percent only once a price is chosen (seeded/moved/typed):
+// the centered blank cursor has chosen nothing, so its center
+// price must not invent a percentage.
+export function fmtPctFromEntry(
+  price: number,
+  entryRef: number | null,
+  direction: string,
+): string | null {
+  if (!(price > 0) || entryRef === null || !(entryRef > 0)) return null;
+  let pct = (price / entryRef - 1) * 100;
+  if (direction === "short") pct = -pct;
+  const rounded = Math.round(pct * 10) / 10;
+  if (rounded === 0) return "0%";
+  const text = Number.isInteger(rounded)
+    ? String(Math.abs(rounded))
+    : Math.abs(rounded).toFixed(1);
+  return `${rounded > 0 ? "+" : "-"}${text}%`;
+}
+
+export function tpSlPickLabel(
+  field: "tp" | "sl",
+  price: number,
+  entryRef: number | null,
+  direction: string,
+  snapLabel: string,
+  chosen: boolean,
+): string {
+  const parts = [field.toUpperCase()];
+  if (chosen) {
+    const pct = fmtPctFromEntry(price, entryRef, direction);
+    if (pct) parts.push(pct);
+  }
+  if (/^[OHLCM]$/.test(snapLabel)) parts.push(snapLabel);
+  return parts.join(" ");
+}
+
 export type PickDownEffect =
   | "pinch" // second finger: begin pinch, cursor kept
   | "pending" // pointer down: wait for tap (no-op) vs drag

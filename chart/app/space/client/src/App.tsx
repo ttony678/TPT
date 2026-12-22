@@ -6,7 +6,7 @@
 // Do not fork logic here: land changes in core first, then re-sync
 // rendering. See SYNC.md. Wrapper-only: symbol/timeframe selection,
 // server-persisted drawings, touch placement.
-// PORTED_FROM: render() sha256 ab9cc30321e4ee2831635b8d88ed344dcf986aea0cf4e605186a0043707ae47e
+// PORTED_FROM: render() sha256 e1844e32f46e05bc8977e3c389597dc9a599e8d52090e36acff42aa35d990659
 // (sha256 of the render() source segment in core analysis_chart.py,
 // checked by scripts/sync-core.sh; update only after porting/reviewing
 // the render diff. Dec 18 2026: midpoint dots plain chosen color,
@@ -662,6 +662,7 @@ import {
   pickMoveTransition,
   pickUpTransition,
   snapLevel,
+  tpSlPickLabel,
   type PickG,
 } from "./pick";
 import {
@@ -1041,7 +1042,18 @@ interface Store {
   // existing price), so there is no parallel copy to diverge.
   // Cursor price = sticky.snapPrice ?? sticky.price, snap
   // label = sticky.snapLabel, anchor = sticky.logical.
-  pricePick: { field: "tp" | "sl"; setupId: number } | null;
+  pricePick: {
+    field: "tp" | "sl";
+    setupId: number;
+    // Entry reference + direction captured at pick start for
+    // the left label percent (core tpSlPickLabel): fill when
+    // live, else entry line at the latest bar (buffer applied
+    // for line-limit). chosen = seeded/moved/typed price; the
+    // centered blank cursor shows no percent.
+    entryRef: number | null;
+    direction: string;
+    chosen: boolean;
+  } | null;
   // Pick gesture owner (pick.ts): the single state machine
   // pickDown/pickMove/pickUp drive; generic handlers return
   // before touching shared glide/inspect state while picking.
@@ -4130,13 +4142,14 @@ export function App() {
     }
     // TP/SL cursor: dotted line in the field color (TP green
     // profit, SL red loser), always up while picking (centered
-    // blank until moved/typed). Left label is TP/SL + snap
-    // letter only; the price numeral lives on the right axis
-    // label (Tony, Dec 19 2026: keep the price axis label).
+    // blank until moved/typed). Left label is TP/SL + percent
+    // from entry (one decimal max) + snap letter when snapped
+    // (Tony Dec 21 2026, core tpSlPickLabel); the price
+    // numeral lives on the right axis label (Tony, Dec 19
+    // 2026: keep the price axis label).
     if (pp) {
       const rx = w - axisW;
       const color = pp.field === "tp" ? "#00e676" : "#ff5252";
-      const name = pp.field.toUpperCase();
       const priceLine = (
         price: number,
         label: string,
@@ -4155,7 +4168,14 @@ export function App() {
         ctx.stroke();
         ctx.setLineDash([]);
         ctx.font = "bold 11px system-ui";
-        const lt = label ? `${name} ${label}` : name;
+        const lt = tpSlPickLabel(
+          pp.field,
+          price,
+          pp.entryRef,
+          pp.direction,
+          label,
+          pp.chosen,
+        );
         ctx.fillStyle = "rgba(5,7,10,0.8)";
         ctx.fillRect(5, y - 18, ctx.measureText(lt).width + 6, 15);
         ctx.fillStyle = color;
@@ -4164,7 +4184,7 @@ export function App() {
         // sl lines?"): a library price line, price only like
         // the saved TP/SL labels (TP green, SL bearish-red,
         // black text both); the left label above still
-        // reads TP/SL + snap letter.
+        // reads TP/SL + percent + snap letter.
         // The diff sync below moves it with applyOptions as
         // the drag changes the price. Off-pane (snap level
         // outside the visible range) it falls back to the
@@ -6115,6 +6135,7 @@ export function App() {
   // unmoved centered cursor never writes the textbox.
   function mirrorPricePick() {
     if (!S.pricePick) return;
+    S.pricePick.chosen = true;
     const cursorPrice = stickyCursorPrice();
     const text =
       cursorPrice !== null
@@ -6154,7 +6175,42 @@ export function App() {
       setupId,
     });
     S.snapOverride = false;
-    S.pricePick = { field, setupId };
+    // Entry reference for the left-label percent: the fill
+    // when live, else the entry line priced at the latest
+    // bar (projected entry now), line-limit buffer applied
+    // inside the line like the resting twin. Direction flips
+    // the sign for shorts (TP reads +, SL reads -).
+    const fill = Number(suEntry);
+    let entryRef: number | null =
+      suEntry.trim() !== "" && fill > 0 ? fill : null;
+    if (entryRef === null) {
+      const d =
+        S.drawings.find((x) => x.id === setupId) ?? setupFor.drawing;
+      const last = S.data[S.data.length - 1];
+      if (d && last) {
+        const linePrice =
+          d.type === "h" || !d.b
+            ? d.a.price
+            : linePriceAtEpoch(
+                { a: d.a, b: d.b },
+                candleEpoch(last),
+              );
+        const buffer =
+          suTrigger === "line_limit"
+            ? suDirection === "short"
+              ? 0.997
+              : 1.003
+            : 1;
+        if (linePrice > 0) entryRef = linePrice * buffer;
+      }
+    }
+    S.pricePick = {
+      field,
+      setupId,
+      entryRef,
+      direction: suDirection,
+      chosen: seeded !== null,
+    };
     S.pickG = { k: "idle" };
     // No finger is on the chart while tapping the pane textbox;
     // dropping tracked touches keeps a stale id from reading as
@@ -6237,6 +6293,11 @@ export function App() {
     const num = Number(text);
     if (S.pricePick && S.sticky && text.trim() !== "" && num > 0) {
       S.sticky = { ...S.sticky, price: num, snapLabel: "", snapPrice: null };
+      S.pricePick.chosen = true;
+    } else if (S.pricePick && text.trim() === "") {
+      // Cleared textbox: no chosen price, no percent (the
+      // cursor itself stands, per the centered paradigm).
+      S.pricePick.chosen = false;
     }
     S.cursorX = null;
     S.cursorY = null;
@@ -6403,6 +6464,7 @@ export function App() {
         if (hit) S.sticky = hit.sticky;
       }
     }
+    if (S.pricePick) S.pricePick.chosen = true;
     debugLog("pick-move", `${debugEventDetail(e)} effect=${t.effect}`);
     scheduleDraw();
     // Movement is the only chart writer of the textbox.
