@@ -661,4 +661,40 @@ INCIDENTS = [
         )],
         "tests": ["execution/tests/test_instrument.py"],
     },
+    {
+        "id": "health-probe-blind-after-synth",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 health probe reads newest bar identity "
+               "and the same synthesis/source directly "
+               "(lib/checker.py, lib/health.py)",
+        "description": "Still blind Dec 22, 2026 at 00:17 PT "
+                       "after the synthesis merge: the health "
+                       "probe's newest closed bar read 00:00 UTC "
+                       "(257 min old) after all 5 retries, though "
+                       "fetch_bars synthesis had the 04:00 bar "
+                       "from complete 30m sub-bars. The probe "
+                       "verdict never saw synthesis: "
+                       "newest_closed_bar preferred "
+                       "closed_bar_utc, the EVALUATED bar (the "
+                       "creation bar when it triggered first), "
+                       "over the bar identity carrying the newest "
+                       "fetched bar. The fix reads the bar "
+                       "identity first (closed_bar_utc only as "
+                       "fallback) and, before blinding, the probe "
+                       "reads the same synthesis/source directly "
+                       "through the setup's Instrument, re-running "
+                       "the checker once so the cached probe "
+                       "carries the fresh bar. Reverting the "
+                       "identity precedence reproduces the blind "
+                       "probe on a fresh feed.",
+        "revert": [(
+            "lib/checker.py",
+            "    candidates = [bar.get(\"open_utc\")]\n"
+            "    bars = checker_out.get(\"bars\") or []\n"
+            "    if bars and isinstance(bars[0], dict):\n"
+            "        candidates.append(bars[0].get(\"open_utc\"))",
+            "    candidates = []  # identity precedence reverted",
+        )],
+        "tests": ["execution/tests/test_health.py"],
+    },
 ]

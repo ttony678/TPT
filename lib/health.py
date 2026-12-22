@@ -22,6 +22,7 @@ import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import checker as checker_runner  # lib/checker.py
+import instrument as instrument_api  # lib/instrument.py
 import paths  # lib/paths.py (TPT_HOME resolver)
 import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
 import venue as venue_api  # lib/venue.py
@@ -247,6 +248,35 @@ def _retry_sleep(seconds):
     time.sleep(seconds)
 
 
+def _synthesis_probe_bars(path, timeframe):
+    """Closed bars for the probe setup straight from its Instrument
+    (lib/instrument.py fetch_bars): the same source and the same
+    publish-lag synthesis the checker evaluates on, read directly
+    by the health probe. A named function so tests patch it with a
+    fake feed instead of the network."""
+    setup = store.load_setup(path, validate=False)
+    inst = instrument_api.instrument_for(setup)
+    return inst.fetch_bars(timeframe, limit=10)
+
+
+def _synthesis_fresh(now, timeframe, path, interval):
+    """True when a direct instrument fetch (synthesis included)
+    shows a fresh newest closed bar for the probe setup. Any error
+    reads not-fresh: synthesis never un-blinds on a guess."""
+    try:
+        bars = _synthesis_probe_bars(path, timeframe)
+    except Exception:
+        return False
+    if not bars or not isinstance(bars[0], dict):
+        return False
+    newest = bars[0].get("open_utc")
+    if newest is None:
+        return False
+    age = (now - (newest + dt.timedelta(seconds=interval))
+           ).total_seconds()
+    return age <= interval
+
+
 def _probe_staleness(now, timeframe, probe):
     """(newest_closed_open, age_seconds, interval_seconds) for a
     checker probe, or None when the probe carries no closed bar.
@@ -377,6 +407,7 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
                     # retry that errors keeps the stale verdict: an
                     # error never un-blinds a timeframe.
                     retries = 0
+                    synth_recovered = False
                     if venue == "bitunix":
                         for delay in STALE_PROBE_RETRY_DELAYS:
                             if age <= interval:
@@ -399,6 +430,40 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
                             if staleness is None:
                                 break
                             newest, age, interval = staleness
+                    # Dec 22, 2026 00:17 PT: still blind after the
+                    # retries (newest closed read 00:00 UTC, 257 min
+                    # old) though fetch_bars synthesis had the
+                    # 04:00 bar from complete 30m sub-bars; the
+                    # probe verdict never saw it. Before blinding,
+                    # the probe reads the same synthesis/source
+                    # directly through the setup's Instrument. A
+                    # fresh synthesized bar re-runs the checker once
+                    # so the cached probe the loop evaluates carries
+                    # the fresh bar too; the timeframe un-blinds
+                    # only when that refreshed probe is fresh, so
+                    # evaluation never runs on stale bars the probe
+                    # merely believes are fresh.
+                    if venue == "bitunix" and age > interval \
+                            and _synthesis_fresh(now, timeframe, path,
+                                                 interval):
+                        try:
+                            probe = checker_runner.run_checker(
+                                path, checker_mock=checker_mock)
+                        except (SetupError, InstrumentError):
+                            probe = None
+                        if probe is not None:
+                            checker_cache[path] = probe
+                            staleness = _probe_staleness(
+                                now, timeframe, probe)
+                            if staleness is not None:
+                                newest, age, interval = staleness
+                                if age <= interval:
+                                    synth_recovered = True
+                                    vs.detail += (
+                                        " (%s bar feed recovered via "
+                                        "synthesized closed bar)"
+                                        % (timeframe
+                                           or "unknown timeframe"))
                     if age > interval:
                         vs.stale_timeframes.add(timeframe)
                         stale_details.append(
@@ -408,7 +473,7 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
                                int(age // 60),
                                (" after %d retries" % retries)
                                if retries else ""))
-                    elif retries:
+                    elif retries and not synth_recovered:
                         vs.detail += (
                             " (%s bar feed recovered after %d "
                             "stale-probe %s)"
