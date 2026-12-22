@@ -33,14 +33,12 @@ INCIDENTS = [
                        "the venue.",
         "revert": [(
             "lib/placement.py",
-            '    if status in ("NEW_", "PART_FILLED"):\n'
             '        if position is not None:\n'
             '            _require_partial_quantity(setup, oid, detail, position)\n'
-            '        return "live"',
-            '    if status in ("NEW_", "PART_FILLED"):\n'
+            '    return "live"',
             '        if position is not None:\n'
             '            return "filled"\n'
-            '        return "live"',
+            '    return "live"',
         )],
         "tests": ["execution/tests/test_partial_replace_repair.py"],
     },
@@ -778,5 +776,109 @@ INCIDENTS = [
             "import instrument  # noqa: E402",
         )],
         "tests": ["execution/tests/test_checker_import_path.py"],
+    },
+    {
+        "id": "lost-entry-response-forgotten",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 order and partial-fill safety (ADR-0032)",
+        "description": "Found by code reading, not seen live. A market "
+                       "entry whose response was lost was only looked "
+                       "for when the trigger fired again: no_trigger "
+                       "went back to watching and past_target or "
+                       "expiry could archive the setup over a live "
+                       "position. The gate settles the intent before "
+                       "anything else runs.",
+        "revert": [(
+            'execution/monitor.py',
+            '            and placement.resolve_placement_intent(\n                ctx, setup) == "in_trade":',
+            '            and False:',
+        )],
+        "tests": ["execution/tests/test_order_safety.py"],
+    },
+    {
+        "id": "order-status-read-two-ways",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 order and partial-fill safety (ADR-0032)",
+        "description": "Found by code reading, not seen live. REJECTED "
+                       "read as gone before a re-place but as still "
+                       "resting in fill detection and expiry, so a "
+                       "rejected limit was watched forever. One "
+                       "classifier, order_state, reads every status.",
+        "revert": [(
+            'lib/broker.py',
+            '                "cancelled": "gone", "rejected": "gone"},\n    "ibkr"',
+            '                "cancelled": "gone", "rejected": "resting"},\n    "ibkr"',
+        )],
+        "tests": ["execution/tests/test_order_safety.py"],
+    },
+    {
+        "id": "partial-read-as-full-entry",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 order and partial-fill safety (ADR-0032)",
+        "description": "Found by code reading, not seen live. A move "
+                       "whose cancel worked and re-place was rejected "
+                       "leaves a partial with no resting order. "
+                       "Idempotency saw the position and called the "
+                       "entry complete (line limit) or still resting "
+                       "(plain limit), so the remainder was never "
+                       "placed.",
+        "revert": [(
+            'lib/placement.py',
+            '        require_partial_position(ctx, setup)\n        return False\n',
+            '        pass  # the position alone decides\n',
+        )],
+        "tests": ["execution/tests/test_order_safety.py"],
+    },
+    {
+        "id": "partial-archived-at-max-wait",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 order and partial-fill safety (ADR-0032)",
+        "description": "Found by code reading, not seen live. Expiry "
+                       "only looked for a partial when an order_id "
+                       "existed, so a partial whose re-place was "
+                       "rejected was archived as expired with the "
+                       "position open and unmanaged.",
+        "revert": [(
+            'lib/position.py',
+            '    elif placement.holds_fill(setup):\n',
+            '    elif False:\n',
+        ), (
+            'execution/monitor.py',
+            '        placement.refuse_archive_with_partial(\n            setup, "as %s" % new_status)\n',
+            '        pass  # backstop removed\n',
+        )],
+        "tests": ["execution/tests/test_order_safety.py"],
+    },
+    {
+        "id": "fill-during-cancel-archived",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 order and partial-fill safety (ADR-0032)",
+        "description": "Found by code reading, not seen live. A fill "
+                       "landing between the last order read and the "
+                       "expiry (or past-target) cancel was never "
+                       "looked at, so the setup was archived over the "
+                       "filled part.",
+        "revert": [(
+            'lib/placement.py',
+            '    return total_filled_qty(setup, detail) or 0\n',
+            '    return 0  # trust the read from before the cancel\n',
+        )],
+        "tests": ["execution/tests/test_order_safety.py"],
+    },
+    {
+        "id": "partial-exit-stale-quantity",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 order and partial-fill safety (ADR-0032)",
+        "description": "Found by code reading, not seen live. A "
+                       "partial exit read the position quantity before "
+                       "cancelling the remainder; a fill in between "
+                       "left a leftover position with its TP/SL "
+                       "already cancelled.",
+        "revert": [(
+            'lib/position.py',
+            '            mine = _reread_partial(ctx, setup, brk, mine)\n',
+            '            pass  # close the quantity read before the cancel\n',
+        )],
+        "tests": ["execution/tests/test_order_safety.py"],
     },
 ]

@@ -325,6 +325,11 @@ def process_setup(ctx, setup, path, blind=False):
     hold slots, so expiry/cancel frees one exactly like a close)."""
     counted_before = placement.cap_counted(setup)
     new_status = _process_setup(ctx, setup, path, blind=blind)
+    if new_status in ("expired", "trigger_failed",
+                      "closed_past_target"):
+        # Backstop for every no-entry outcome (ADR-0032).
+        placement.refuse_archive_with_partial(
+            setup, "as %s" % new_status)
     if new_status in store.TERMINAL_STATUSES:
         if not placement.release_cap_slot(ctx, setup) \
                 and counted_before:
@@ -354,18 +359,38 @@ def _process_setup(ctx, setup, path, blind=False):
     status = setup.get("status")
     if status not in store.KNOWN_STATUSES:
         raise SetupError("unrecognized status: %r" % (status,))
+    expired = status in ("watching", "trigger_retry") \
+        and store.max_wait_expired(setup, ctx.now)
+    # Unresolved placement intent first (ADR-0032), blind or not: its
+    # order may be live, so neither expiry nor a bar verdict may act
+    # before it is settled. A pending entry move settles its own intent
+    # in repair below, which knows an adopted replacement already is
+    # the move; settling it here would move that order again. Expiry
+    # makes the move moot, so an expired watch settles here.
+    op = setup.get("pending_op")
+    repair_settles = not expired and isinstance(op, dict) \
+        and op.get("kind") in ("move_limit", "replace_entry")
+    if status in ("watching", "trigger_retry") and not repair_settles \
+            and placement.resolve_placement_intent(
+                ctx, setup) == "in_trade":
+        return "in_trade"
     # max_wait expiry (§4 step 2): watching or trigger_retry only. An in_trade
     # position past max_wait does not auto-close; max_wait ends the watch.
     # Expiry runs before pending_op repair: an expired watch cancels its
     # resting order, so a pending entry move is moot and is cleared.
-    if status in ("watching", "trigger_retry") and store.max_wait_expired(
-            setup, ctx.now):
+    if expired:
         new_status = position_mgr.expire(ctx, setup)
         if new_status in store.TERMINAL_STATUSES:
             setup.pop("pending_op", None)
         # A partial on expiry already flagged NEEDS AGENT and had
         # its remainder cancelled; exit management runs next run
         # through the watching path, not as a second flag here.
+        # With no order left there is no such path (expiry flags it
+        # every run), so its exit is evaluated here.
+        if new_status == "watching" and not blind \
+                and not setup.get("order_id") and setup.get("exit") \
+                and _partial_filled(setup):
+            return position_mgr.manage_partial(ctx, setup)
         return new_status
     # Write-ahead intent repair (Dec 11, edit CLI): a pending_op left
     # by an interrupted multi-step venue operation (TP/SL move, limit
