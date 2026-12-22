@@ -1119,8 +1119,7 @@ class BracketGuardTests(unittest.TestCase):
             "e-1": {"status": "Submitted", "filled": "0"}})
         ctx = ctx_with(fb, setup=s)
         with self.assertRaises(store.SetupError) as cm:
-            placement.move_limit(ctx, s, 7190.0, label="limit",
-                                 stored_price_field=None)
+            placement.move_limit(ctx, s, 7190.0)
         self.assertIn("orphan", str(cm.exception))
         self.assertNotIn("cancel_order", fb.names())
         self.assertNotIn("place_limit", fb.names())
@@ -1137,8 +1136,7 @@ class BracketGuardTests(unittest.TestCase):
             "e-1": {"status": "Submitted", "filled": "1"}})
         ctx = ctx_with(fb, setup=s)
         with self.assertRaises(store.SetupError) as cm:
-            placement.move_limit(ctx, s, 7190.0, label="limit",
-                                 stored_price_field=None)
+            placement.move_limit(ctx, s, 7190.0)
         self.assertIn("partial", str(cm.exception))
         self.assertNotIn("cancel_order", fb.names())
 

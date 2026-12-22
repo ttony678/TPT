@@ -99,18 +99,18 @@ def _place(maker, price, status="no_trigger"):
     return build
 
 
-def _move(maker, **kw):
+def _move(maker):
     def build(venue, held):
         old = venue.add_order(client_id="older", price=46900.0)
         over = {"order_id": old["orderId"]}
-        if "stored_price_field" not in kw:
+        if maker is ter.ll_setup:
             over["line_limit_price"] = 46900.0
         if held:
             old.update(status="PART_FILLED", tradeQty="0.008")
             over.update(filled_qty=0.008, position_id="pos-1",
                         entry_price=46900.0)
         return maker(**over), lambda ctx, s: \
-            placement.move_limit(ctx, s, 47000.0, **kw)
+            placement.move_limit(ctx, s, 47000.0)
     return build
 
 
@@ -119,8 +119,7 @@ CALLERS = {
     "limit": _place(ter.limit_setup, 47000.0),
     "line limit": _place(ter.ll_setup, 47000.0),
     "line move": _move(ter.ll_setup),
-    "plain move": _move(ter.limit_setup, label="limit",
-                        stored_price_field=None),
+    "plain move": _move(ter.limit_setup),
     "replace": lambda venue, held: (
         ter.limit_setup(**(HELD if held else {})),
         lambda ctx, s: placement.replace_limit(ctx, s, None)),

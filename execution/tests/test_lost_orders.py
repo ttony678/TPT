@@ -197,11 +197,11 @@ CALLERS = {
     "move, plain": (
         ter.limit_setup, "move_limit", True, {},
         lambda c, s: placement.move_limit(
-            c, s, PRICE, label="limit", stored_price_field=None)),
+            c, s, PRICE)),
     "move, the entry was lost": (
         ter.limit_setup, "limit", False, {},
         lambda c, s: placement.move_limit(
-            c, s, 47100.0, label="limit", stored_price_field=None)),
+            c, s, 47100.0)),
     "replace": (ter.limit_setup, "replace_limit", False, {},
                 lambda c, s: placement.replace_limit(c, s, None)),
     "fill check": (
@@ -430,7 +430,7 @@ class OneSettlementTests(unittest.TestCase):
 
     def test_the_callers_are_the_ones_the_matrix_covers(self):
         self.assertEqual(self.callers_of("reconcile_placement_intent"), {
-            "resolve_placement_intent", "ensure_order", "move_limit",
+            "resolve_placement_intent", "ensure_order",
             "check_order_fill", "submit_order",
             "_repair_entry_move"})
         self.assertEqual(self.callers_of("resolve_placement_intent"), {

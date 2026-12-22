@@ -7521,10 +7521,10 @@
    ],
    "cap": 11,
    "log": [
-    "btc-long-limit: line-limit re-place submitted and recorded, venue order id e-1 @ 7190.0"
+    "btc-long-limit: limit re-place submitted and recorded, venue order id e-1 @ 7190.0"
    ],
    "notes": [
-    "btc-long-limit line-limit moved to 7190.0"
+    "btc-long-limit limit moved to 7190.0"
    ],
    "result": {
     "current": null,
@@ -7537,7 +7537,6 @@
    },
    "setup": {
     "entry_attempts": 0,
-    "line_limit_price": 7190.0,
     "order_id": "e-1",
     "stop_order_id": "sl-1",
     "tp_order_id": "tp-1"
@@ -7573,10 +7572,10 @@
    "log": [
     "WOULD cancel order e-0 (line moved; re-place at 7190.0) [btc-long-limit]",
     "WOULD place place_limit (fake broker) [btc-long-limit]",
-    "btc-long-limit: line-limit re-place submitted and recorded, venue order id dry-run-entry @ 7190.0"
+    "btc-long-limit: limit re-place submitted and recorded, venue order id dry-run-entry @ 7190.0"
    ],
    "notes": [
-    "btc-long-limit line-limit moved to 7190.0"
+    "btc-long-limit limit moved to 7190.0"
    ],
    "result": {
     "current": null,
@@ -7589,7 +7588,6 @@
    },
    "setup": {
     "entry_attempts": 0,
-    "line_limit_price": 7190.0,
     "order_id": "dry-run-entry",
     "stop_order_id": "dry-run-stop",
     "tp_order_id": "dry-run-tp"
@@ -7627,10 +7625,10 @@
    ],
    "cap": 1,
    "log": [
-    "btc-long-limit: line-limit re-place submitted and recorded, venue order id e-1 @ 7190.0"
+    "btc-long-limit: limit re-place submitted and recorded, venue order id e-1 @ 7190.0"
    ],
    "notes": [
-    "btc-long-limit line-limit moved to 7190.0"
+    "btc-long-limit limit moved to 7190.0"
    ],
    "result": {
     "current": null,
@@ -7643,7 +7641,6 @@
    },
    "setup": {
     "entry_attempts": 0,
-    "line_limit_price": 7190.0,
     "order_id": "e-1",
     "stop_order_id": "sl-1",
     "tp_order_id": "tp-1"
@@ -7681,10 +7678,10 @@
    ],
    "cap": 1,
    "log": [
-    "btc-long-limit: line-limit re-place submitted and recorded, venue order id e-1 @ 7190.0"
+    "btc-long-limit: limit re-place submitted and recorded, venue order id e-1 @ 7190.0"
    ],
    "notes": [
-    "btc-long-limit line-limit moved to 7190.0"
+    "btc-long-limit limit moved to 7190.0"
    ],
    "result": {
     "current": null,
@@ -7697,7 +7694,6 @@
    },
    "setup": {
     "entry_attempts": 0,
-    "line_limit_price": 7190.0,
     "order_id": "e-1"
    }
   },
@@ -7733,10 +7729,10 @@
    ],
    "cap": 1,
    "log": [
-    "btc-long-limit: line-limit re-place submitted and recorded, venue order id e-1 @ 7190.0"
+    "btc-long-limit: limit re-place submitted and recorded, venue order id e-1 @ 7190.0"
    ],
    "notes": [
-    "btc-long-limit line-limit moved to 7190.0"
+    "btc-long-limit limit moved to 7190.0"
    ],
    "result": {
     "current": null,
@@ -7749,7 +7745,6 @@
    },
    "setup": {
     "entry_attempts": 0,
-    "line_limit_price": 7190.0,
     "order_id": "e-1",
     "stop_order_id": "sl-1",
     "tp_order_id": "tp-1"
@@ -7778,10 +7773,10 @@
    ],
    "cap": 1,
    "log": [
-    "btc-long-limit: line-limit re-place submitted and recorded, venue order id e-1 @ 7190.0"
+    "btc-long-limit: limit re-place submitted and recorded, venue order id e-1 @ 7190.0"
    ],
    "notes": [
-    "btc-long-limit line-limit moved to 7190.0"
+    "btc-long-limit limit moved to 7190.0"
    ],
    "result": {
     "current": null,
@@ -7794,7 +7789,6 @@
    },
    "setup": {
     "entry_attempts": 0,
-    "line_limit_price": 7190.0,
     "order_id": "e-1",
     "stop_order_id": "sl-1",
     "tp_order_id": "tp-1"
@@ -7819,7 +7813,7 @@
     "NEEDS AGENT [btc-long-limit] exit watermark unseeded: filled position adopted with no exit watermark seed; exit walk is unbounded (NEEDS AGENT)"
    ],
    "notes": [
-    "btc-long-limit line-limit filled @ 7181.0"
+    "btc-long-limit limit filled @ 7181.0"
    ],
    "result": {
     "current": null,
@@ -7889,14 +7883,14 @@
     ]
    ],
    "log": [
-    "btc-long-limit: line-limit re-place submission failed (attempt 1 of 3): IBKR is paused; retrying next run"
+    "btc-long-limit: limit re-place submission failed (attempt 1 of 3): IBKR is paused; retrying next run"
    ],
    "notes": [
-    "btc-long-limit line-limit re-place failed (attempt 1 of 3)"
+    "btc-long-limit limit re-place failed (attempt 1 of 3)"
    ],
    "report errors": [
     [
-     "Line-limit re-place failed (attempt 1 of 3): IBKR is paused, retrying next run",
+     "Limit re-place failed (attempt 1 of 3): IBKR is paused, retrying next run",
      null
     ]
    ],
@@ -7947,14 +7941,14 @@
     ]
    ],
    "log": [
-    "btc-long-limit: line-limit re-place submission failed (attempt 1 of 3): gateway timeout; retrying next run"
+    "btc-long-limit: limit re-place submission failed (attempt 1 of 3): gateway timeout; retrying next run"
    ],
    "notes": [
-    "btc-long-limit line-limit re-place failed (attempt 1 of 3)"
+    "btc-long-limit limit re-place failed (attempt 1 of 3)"
    ],
    "report errors": [
     [
-     "Line-limit re-place failed (attempt 1 of 3): gateway timeout, retrying next run",
+     "Limit re-place failed (attempt 1 of 3): gateway timeout, retrying next run",
      null
     ]
    ],
@@ -8005,10 +7999,10 @@
     ]
    ],
    "log": [
-    "btc-long-limit: line-limit re-place submission failed (attempt 3 of 3): gateway timeout; giving up; re-arm to retry"
+    "btc-long-limit: limit re-place submission failed (attempt 3 of 3): gateway timeout; giving up; re-arm to retry"
    ],
    "notes": [
-    "btc-long-limit line-limit re-place failed (attempt 3 of 3)"
+    "btc-long-limit limit re-place failed (attempt 3 of 3)"
    ],
    "result": {
     "current": null,

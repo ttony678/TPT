@@ -1110,9 +1110,7 @@ def _repair_entry_move(ctx, setup, op):
                 ctx.log("%s: pending entry move cleared; order %s"
                         % (sid, fill_status))
             return fill_status
-        result = placement.move_limit(
-            ctx, setup, price, label=label,
-            stored_price_field=stored_field)
+        result = placement.move_limit(ctx, setup, price)
     elif setup.get("limit_price") is not None:
         # The old order is already gone (a previous move cancelled it
         # and the re-place failed): the plain-limit replacement path
@@ -1124,9 +1122,7 @@ def _repair_entry_move(ctx, setup, op):
         # the replacement guards. (replace_limit reads
         # setup["limit_price"] and KeyErrored here, Batch F
         # item 18.)
-        result = placement.move_limit(
-            ctx, setup, price, label=label,
-            stored_price_field=stored_field)
+        result = placement.move_limit(ctx, setup, price)
     if result.status == "watching" and setup.get("order_id"):
         setup.pop("pending_op", None)
         ctx.log("%s: pending entry move done; order %s resting at %s"
