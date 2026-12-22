@@ -672,7 +672,7 @@ def render(symbol,tf,rows,datasets=None,catalog_entries=None,precision=None,tpt_
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>{symbol} {tf} analysis chart</title><script>{lib}</script>
 <style>body{{margin:0;background:{THEME['background']['hex']};color:{THEME['text']['hex']};font-family:system-ui}}
-#bar{{padding:10px 14px;font-size:14px;background:#0b0e14;border-bottom:1px solid #1e222d}}#chart{{height:calc(100vh - 96px);position:relative;z-index:2;cursor:crosshair;margin-left:48px;touch-action:none;-webkit-touch-callout:none;user-select:none;-webkit-user-select:none}}#tools{{position:absolute;left:0;top:124px;width:48px;display:flex;flex-direction:column;gap:6px;padding:8px 6px;z-index:10}}#tools button{{margin:0;padding:8px 0;display:flex;justify-content:center}}#tools button.active,.tfBtn.active{{background:rgba(0,230,118,.15);color:#00e676;box-shadow:inset 0 0 0 1px rgba(0,230,118,.5)}}#ctxMenu{{position:fixed;z-index:99;background:#131722;border:1px solid #2a2e39;border-radius:12px;padding:4px;display:none;box-shadow:0 12px 32px rgba(0,0,0,.55)}}#ctxMenu button{{margin:0;display:block;width:100%;text-align:left}}#ctxMakeSetup,#ctxDelete{{width:auto;padding:8px;justify-content:center}}#ctxResetView{{padding:8px 10px;white-space:nowrap}}#toCurrentBtn{{display:none;position:absolute;right:86px;bottom:34px;z-index:8;margin:0;width:44px;height:32px;padding:0;border:1px solid #363a45;border-radius:999px;background:rgba(30,34,45,.95);color:#d1d4dc;line-height:0;box-shadow:0 4px 14px rgba(0,0,0,.5);align-items:center;justify-content:center}}#toCurrentBtn:hover{{background:#2a2e39}}body.m #toCurrentBtn{{height:40px}}
+#bar{{padding:10px 14px;font-size:14px;background:#0b0e14;border-bottom:1px solid #1e222d}}@media (prefers-reduced-motion: reduce){{#chart{{transition:none!important}}}}#chart{{height:calc(100vh - 96px);position:relative;z-index:2;cursor:crosshair;margin-left:48px;touch-action:none;-webkit-touch-callout:none;user-select:none;-webkit-user-select:none}}#tools{{position:absolute;left:0;top:124px;width:48px;display:flex;flex-direction:column;gap:6px;padding:8px 6px;z-index:10}}#tools button{{margin:0;padding:8px 0;display:flex;justify-content:center}}#tools button.active,.tfBtn.active{{background:rgba(0,230,118,.15);color:#00e676;box-shadow:inset 0 0 0 1px rgba(0,230,118,.5)}}#ctxMenu{{position:fixed;z-index:99;background:#131722;border:1px solid #2a2e39;border-radius:12px;padding:4px;display:none;box-shadow:0 12px 32px rgba(0,0,0,.55)}}#ctxMenu button{{margin:0;display:block;width:100%;text-align:left}}#ctxMakeSetup,#ctxDelete{{width:auto;padding:8px;justify-content:center}}#ctxResetView{{padding:8px 10px;white-space:nowrap}}#toCurrentBtn{{display:none;position:absolute;right:86px;bottom:34px;z-index:8;margin:0;width:44px;height:32px;padding:0;border:1px solid #363a45;border-radius:999px;background:rgba(30,34,45,.95);color:#d1d4dc;line-height:0;box-shadow:0 4px 14px rgba(0,0,0,.5);align-items:center;justify-content:center}}#toCurrentBtn:hover{{background:#2a2e39}}body.m #toCurrentBtn{{height:40px}}
 body.m{{height:100dvh;overflow:hidden;overscroll-behavior:none}}
 body.m #ohlc{{box-sizing:border-box;position:fixed;top:0;left:0;right:0;height:22px;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;z-index:20;padding:4px 8px}}
 body.m #ohlc{{background:#0b0e14;border-bottom:1px solid #1e222d}}body.m #chart{{position:fixed;top:22px;left:0;right:0;margin-left:0;height:auto;bottom:calc(57px + env(safe-area-inset-bottom))}}
@@ -2446,8 +2446,18 @@ document.getElementById('pnlToggle').onchange=e=>{{pnlOn=e.target.checked;drawMi
 // previous chart, error panel instead of the overlay;
 // history prepend silent), so cold start never shows two
 // loading screens and cache-hit switches never flash.
+// Switch fade (Tony Dec 21 2026): the instant swap felt
+// jarring, so a TF switch dims the chart subtly and eases
+// back to full opacity; data is never delayed (static
+// render preloads every TF, the swap stays synchronous)
+// and prefers-reduced-motion skips the dim entirely. The
+// Space port (perf.ts switchFade*) uses the same dim and
+// fade-in, plus a 90ms fade-out while a slow load is in
+// flight over the previous chart.
 const TRANSITION_LOADING_DELAY_MS=100;
-function loadTf(t){{endDrawAim();rayDrag=null;dragAnchor=null;dragBefore=null;
+const SWITCH_FADE_DIM_OPACITY=0.55,SWITCH_FADE_IN_MS=160;
+function switchFadeIn(){{if(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches)return;chartEl2.style.transition='none';chartEl2.style.opacity=String(SWITCH_FADE_DIM_OPACITY);requestAnimationFrame(()=>{{chartEl2.style.transition='opacity '+SWITCH_FADE_IN_MS+'ms ease-out';chartEl2.style.opacity='1';}});}}
+function loadTf(t){{if(t!==curTf)switchFadeIn();endDrawAim();rayDrag=null;dragAnchor=null;dragBefore=null;
 const prevRange=chart.timeScale().getVisibleLogicalRange(),prevN=data.length;
 curTf=t;const d=DATASETS[t];data=d.data;precomputeDataset();remapDrawings();fvgBoxes=d.fvg;
 trendLines=d.lines;openLevels=d.opens;LINE_COLOR=d.color;candles.setData(data);

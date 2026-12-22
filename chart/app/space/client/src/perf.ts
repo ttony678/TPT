@@ -236,6 +236,62 @@ export function chartLoadingSurface(args: {
   return "none";
 }
 
+// Switch fade (Tony Dec 21 2026): instant cache-hit
+// ticker/TF switches swapped the whole chart in one frame
+// and felt jarring. The chart layers dim subtly on pick
+// and fade back when the matching payload paints; no data
+// is delayed and the 100ms loading delay above still gates
+// the banner, so a cache hit is fade-in only (dim + new
+// data land in the same paint, then opacity eases to 1)
+// and a slow load fades the old chart out under the
+// banner instead of holding it at full strength. Cold
+// start (nothing painted), re-picking the shown view, and
+// prefers-reduced-motion never dim. Core render() carries
+// the same dim/fade-in constants for its synchronous TF
+// switch (no fade-out phase: every TF is preloaded).
+export const SWITCH_FADE_DIM_OPACITY = 0.55;
+export const SWITCH_FADE_OUT_MS = 90;
+export const SWITCH_FADE_IN_MS = 160;
+
+export function switchFadeDimOnPick(args: {
+  paintedKey: string | null;
+  nextKey: string;
+  reducedMotion: boolean;
+}): boolean {
+  return (
+    !args.reducedMotion &&
+    args.paintedKey !== null &&
+    args.paintedKey !== args.nextKey
+  );
+}
+
+// The dim clears exactly when the switch resolves: the
+// matching payload paints (fade in over the new chart) or
+// the load fails (old chart back to full strength under
+// the error banner). A mismatched payload still fetching
+// stays dimmed; history prepend and same-view refresh
+// never set the dim in the first place.
+export function switchFadeClear(args: {
+  shown: "none" | "matching" | "mismatched";
+  error: boolean;
+}): boolean {
+  return args.shown === "matching" || args.error;
+}
+
+export function switchFadeStyle(dimmed: boolean): {
+  opacity: number;
+  transitionProperty: string;
+  transitionDuration: string;
+  transitionTimingFunction: string;
+} {
+  return {
+    opacity: dimmed ? SWITCH_FADE_DIM_OPACITY : 1,
+    transitionProperty: "opacity",
+    transitionDuration: `${dimmed ? SWITCH_FADE_OUT_MS : SWITCH_FADE_IN_MS}ms`,
+    transitionTimingFunction: "ease-out",
+  };
+}
+
 // Last-view save (Dec 21 2026 bug: closed on BTC 1d,
 // reopened on LTC 1d). The 700ms latest-wins debounce meant
 // a quick close could kill the app before the save request

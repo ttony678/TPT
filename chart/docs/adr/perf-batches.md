@@ -64,3 +64,23 @@ cold overlay (nothing painted, generic text), switch
 banner (previous chart painted), or error panel
 (replaces the overlay). History prepend loads silently
 over the painted chart, never a surface.
+
+## Switch fade (Dec 21 2026)
+Instant cache-hit ticker/TF switches swapped the whole
+chart in one frame and felt jarring (Tony). Picking a
+different symbol/TF over a painted chart dims the chart
+layers to 0.55 opacity (90ms ease-out in the Space, so a
+slow load fades the old chart out under the switch
+banner) and eases back to full opacity over 160ms when
+the matching payload paints; a failed load restores full
+opacity under the error banner. Cache hits stay instant:
+dim and new data land in the same paint, so the visible
+effect is fade-in only, and the 100ms loading delay above
+is untouched, so no banner ever flashes. Cold start,
+re-picking the shown view, same-view refresh, history
+prepend, and prefers-reduced-motion never dim. Only the
+chart layers fade; price-axis label, banner, and the >>
+button stay at full strength. Core render() carries the
+same dim/fade-in for its synchronous TF switch (no
+fade-out phase: every TF is preloaded); Space port is
+perf.ts `switchFade*`, unit-tested.

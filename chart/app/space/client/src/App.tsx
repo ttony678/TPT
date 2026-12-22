@@ -6,7 +6,7 @@
 // Do not fork logic here: land changes in core first, then re-sync
 // rendering. See SYNC.md. Wrapper-only: symbol/timeframe selection,
 // server-persisted drawings, touch placement.
-// PORTED_FROM: render() sha256 c31239a2e09e06da429a87c52efb2dfd197ebb300216819ef256c1eda04954c1
+// PORTED_FROM: render() sha256 2b26d90d2d2e57a4baf3b1f2b297bcf9cf820b04221846b38e596fed11a0f769
 // (sha256 of the render() source segment in core analysis_chart.py,
 // checked by scripts/sync-core.sh; update only after porting/reviewing
 // the render diff. Dec 18 2026: midpoint dots plain chosen color,
@@ -752,6 +752,9 @@ import {
   MidDotsCache,
   nearestIdx,
   showTransitionLoading,
+  switchFadeClear,
+  switchFadeDimOnPick,
+  switchFadeStyle,
   tfPrefetchOrder,
   TRANSITION_LOADING_DELAY_MS,
   type MidDot,
@@ -1153,6 +1156,30 @@ export function App() {
   }, [favFilter]);
   const tickerInputRef = useRef<HTMLInputElement | null>(null);
   const [tf, setTf] = useState<Timeframe>("1d");
+  // Switch fade (Tony Dec 21 2026): instant cache-hit
+  // switches felt jarring. Picking a different symbol/TF
+  // over a painted chart dims the chart layers (perf.ts
+  // switchFade*); the dim clears when the matching payload
+  // paints or the load fails, easing back to full opacity.
+  // No data is delayed and the loading banner keeps its
+  // 100ms delay, so cache hits stay instant with no flash.
+  const [switchDimmed, setSwitchDimmed] = useState(false);
+  const paintedKeyRef = useRef<string | null>(null);
+  function beginSwitchFade(nextSymbol: string, nextTf: string) {
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (
+      switchFadeDimOnPick({
+        paintedKey: paintedKeyRef.current,
+        nextKey: `${nextSymbol}:${nextTf}`,
+        reducedMotion,
+      })
+    ) {
+      setSwitchDimmed(true);
+    }
+  }
   // Last ticker/timeframe (Tony Dec 19 2026): restored from the
   // server on open instead of resetting to ETH 1d; chart queries
   // wait for it so the saved view loads first, no ETH flash.
@@ -7685,6 +7712,7 @@ export function App() {
     }
     viewTouchedRef.current = true;
     if (next !== symbol) showOhlc(null);
+    beginSwitchFade(next, tf);
     setSymbol(next);
     queueSaveLastView({ symbol: next, tf });
     setPaneOpen(false);
@@ -7698,6 +7726,7 @@ export function App() {
     debugLog("choose-tf", `from=${tf} to=${next}`);
     if (next !== tf) endDrawAim();
     viewTouchedRef.current = true;
+    beginSwitchFade(symbol, next);
     setTf(next);
     queueSaveLastView({ symbol, tf: next });
   }
@@ -7803,6 +7832,26 @@ export function App() {
     error: chartQuery.isError,
     delayElapsed: loadingDelayElapsed,
   });
+  // Switch fade bookkeeping: remember what is actually
+  // painted (placeholder payload counts: it is the old
+  // chart on screen), and clear the dim the moment the
+  // switch resolves, matching payload or error, so the
+  // fade-in runs over the new chart (cache hit: dim and
+  // data landed in the same paint, this effect is the
+  // first frame back toward full opacity) or restores the
+  // old chart under its error banner.
+  paintedKeyRef.current = shownPayload
+    ? `${shownPayload.symbol}:${shownPayload.tf}`
+    : null;
+  useEffect(() => {
+    if (
+      switchDimmed &&
+      switchFadeClear({ shown: shownState, error: chartQuery.isError })
+    ) {
+      setSwitchDimmed(false);
+    }
+  }, [switchDimmed, shownState, chartQuery.isError]);
+  const chartLayerFadeStyle = switchFadeStyle(switchDimmed);
   const chartError = chartQuery.isError
     ? chartQuery.error instanceof Error
       ? chartQuery.error.message
@@ -8283,20 +8332,26 @@ export function App() {
             ref={chartWrapRef}
             className="relative min-w-0 flex-1 touch-none select-none [-webkit-touch-callout:none]"
           >
+            {/* Switch fade dims only the chart layers; the
+                price-axis label, banner, and >> button stay
+                at full strength (perf.ts switchFade*). */}
             <canvas
               ref={fvgCanvasRef}
               className="pointer-events-none absolute inset-0 z-[1] h-full w-full"
+              style={chartLayerFadeStyle}
               aria-hidden="true"
             />
             <div
               ref={chartElRef}
               className="absolute inset-0 z-[2] cursor-crosshair"
+              style={chartLayerFadeStyle}
               role="img"
               aria-label={`${symbol} ${tf} candlestick chart, log scale, with FVGs, midpoint dots, defended opens, and computed trend candidates`}
             />
             <canvas
               ref={overlayRef}
               className="pointer-events-none absolute inset-0 z-[5] h-full w-full"
+              style={chartLayerFadeStyle}
               aria-hidden="true"
             />
             {isMobile && !picking && hint && (

@@ -675,6 +675,14 @@ def test_transition_loading_delay_pinned():
     # port implements in perf.ts chartLoadingSurface.
     assert "one loading surface" in src
     assert "cold overlay" in src and "history prepend silent" in src
+    # Switch fade (Tony Dec 21 2026, instant switch felt
+    # jarring): subtle dim + ease back, data never delayed,
+    # reduced motion skips it. Space port: perf.ts
+    # switchFade* with the same dim/fade-in constants.
+    assert "SWITCH_FADE_DIM_OPACITY=0.55,SWITCH_FADE_IN_MS=160" in src
+    assert "function switchFadeIn()" in src
+    assert "if(t!==curTf)switchFadeIn();" in src
+    assert "prefers-reduced-motion: reduce" in src
 
 def test_to_current_and_reset_view():
     # Tony Dec 21 2026: >> bottom-right when scrolled back

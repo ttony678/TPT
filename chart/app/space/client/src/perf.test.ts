@@ -8,6 +8,12 @@ import {
   MidDotsCache,
   nearestIdx,
   showTransitionLoading,
+  switchFadeClear,
+  switchFadeDimOnPick,
+  switchFadeStyle,
+  SWITCH_FADE_DIM_OPACITY,
+  SWITCH_FADE_IN_MS,
+  SWITCH_FADE_OUT_MS,
   tfPrefetchOrder,
   TRANSITION_LOADING_DELAY_MS,
 } from "./perf";
@@ -240,6 +246,57 @@ describe("chartLoadingSurface", () => {
     expect(
       chartLoadingSurface({ ...base, shown: "mismatched", fetching: false }),
     ).toBe("none");
+  });
+});
+
+describe("switch fade (instant switch felt jarring)", () => {
+  test("dims only a real switch over a painted chart", () => {
+    const base = { paintedKey: "LTCUSDT:1d", reducedMotion: false };
+    expect(switchFadeDimOnPick({ ...base, nextKey: "BTCUSDT:1d" })).toBe(
+      true,
+    );
+    expect(switchFadeDimOnPick({ ...base, nextKey: "LTCUSDT:4h" })).toBe(
+      true,
+    );
+    // Re-picking the shown view, cold start (nothing
+    // painted), and reduced motion never dim.
+    expect(switchFadeDimOnPick({ ...base, nextKey: "LTCUSDT:1d" })).toBe(
+      false,
+    );
+    expect(
+      switchFadeDimOnPick({
+        paintedKey: null,
+        nextKey: "BTCUSDT:1d",
+        reducedMotion: false,
+      }),
+    ).toBe(false);
+    expect(
+      switchFadeDimOnPick({
+        ...base,
+        nextKey: "BTCUSDT:1d",
+        reducedMotion: true,
+      }),
+    ).toBe(false);
+  });
+  test("clears on matching payload or error, not mid-fetch", () => {
+    expect(switchFadeClear({ shown: "matching", error: false })).toBe(true);
+    expect(switchFadeClear({ shown: "mismatched", error: true })).toBe(true);
+    expect(switchFadeClear({ shown: "mismatched", error: false })).toBe(
+      false,
+    );
+    expect(switchFadeClear({ shown: "none", error: false })).toBe(false);
+  });
+  test("subtle dim, fast out, gentle in; cache stays instant", () => {
+    expect(SWITCH_FADE_DIM_OPACITY).toBe(0.55);
+    expect(SWITCH_FADE_OUT_MS).toBe(90);
+    expect(SWITCH_FADE_IN_MS).toBe(160);
+    expect(switchFadeStyle(true).opacity).toBe(0.55);
+    expect(switchFadeStyle(true).transitionDuration).toBe("90ms");
+    expect(switchFadeStyle(false).opacity).toBe(1);
+    expect(switchFadeStyle(false).transitionDuration).toBe("160ms");
+    // The fade never delays data or the loading banner:
+    // the 100ms transition delay is untouched.
+    expect(TRANSITION_LOADING_DELAY_MS).toBe(100);
   });
 });
 
