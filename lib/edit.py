@@ -1063,48 +1063,29 @@ def _repair_entry_move(ctx, setup, op):
                     "with no fresh line value from the checker; "
                     "not re-placing at the stale stored price "
                     "(NEEDS AGENT)")
-    # Batch D: reconcile a leftover placement intent before the
-    # fill check on the recorded order id. The crash window this
-    # closes: replacement placed, order_id never persisted, file
-    # holds the old cancelled id; concluding cancelled here would
-    # archive the setup under a live replacement. An adopted
-    # replacement satisfies the pending move; an adopted entry
-    # order becomes the recorded order and repair proceeds.
-    intent = placement.placement_intent(setup)
-    if intent is not None:
-        intent_kind = intent.get("kind")
-        adopted = placement.reconcile_placement_intent(ctx, setup)
-        if adopted is not None \
-                and intent_kind in ("move_limit", "replace_limit"):
-            if getattr(adopted, "position", False):
-                fill_status = "in_trade"
-            else:
-                fill_status = placement.check_order_fill(
-                    ctx, setup, adopted, label,
-                    lambda: checker_runner.run_checker_cached(
-                        ctx, sid))
-            if fill_status == "watching":
-                if stored_field and intent.get("price") is not None:
-                    setup[stored_field] = intent["price"]
-                setup.pop("pending_op", None)
-                ctx.log("%s: pending entry move done; replacement "
-                        "order %s adopted by clientId" % (sid, adopted))
-                return "watching"
-            if fill_status == "in_trade" \
-                    and setup.get("venue") == "bitunix":
-                desired = tpsl_levels(setup)
-                try:
-                    reconcile_tpsl(ctx, setup, desired[0], desired[1])
-                except (SetupError, RuntimeError, OSError):
-                    setup["status"] = "in_trade"
-                    raise
-            setup.pop("pending_op", None)
-            return fill_status
+    # A lost order settles before the fill check on the recorded order
+    # id (Batch D). The crash window this closes: replacement placed,
+    # order_id never persisted, file holds the old cancelled id;
+    # concluding cancelled here would archive the setup under a live
+    # replacement. An adopted replacement is the pending move, done; an
+    # adopted entry order becomes the recorded order and repair
+    # proceeds.
+    found = placement.reconcile_placement_intent(ctx, setup)
+    moved = found is not None \
+        and found.kind in ("move_limit", "replace_limit")
     oid = setup.get("order_id")
-    if oid:
-        fill_status = placement.check_order_fill(
-            ctx, setup, oid, label,
-            lambda: checker_runner.run_checker_cached(ctx, sid))
+    if oid or moved:
+        fill_status = "in_trade" if moved and found.position \
+            else placement.check_order_fill(
+                ctx, setup, oid, label,
+                lambda: checker_runner.run_checker_cached(ctx, sid))
+        if moved and fill_status == "watching":
+            if stored_field and found.price is not None:
+                setup[stored_field] = found.price
+            setup.pop("pending_op", None)
+            ctx.log("%s: pending entry move done; replacement "
+                    "order %s adopted by clientId" % (sid, found))
+            return "watching"
         if fill_status != "watching":
             # Filled or cancelled on the exchange: the move is moot.
             # A fill still needs its TP/SL converged (handled by the
@@ -1125,8 +1106,9 @@ def _repair_entry_move(ctx, setup, op):
                     setup["status"] = "in_trade"
                     raise
             setup.pop("pending_op", None)
-            ctx.log("%s: pending entry move cleared; order %s"
-                    % (sid, fill_status))
+            if not moved:
+                ctx.log("%s: pending entry move cleared; order %s"
+                        % (sid, fill_status))
             return fill_status
         result = placement.move_limit(
             ctx, setup, price, label=label,
