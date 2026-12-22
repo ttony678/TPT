@@ -2446,9 +2446,7 @@ def move_limit(ctx, setup, price, label="line-limit",
     #    persists BEFORE the cancel, so a crash anywhere in
     #    cancel+place leaves a rediscoverable record; repair
     #    reconciles it before concluding cancelled/terminal.
-    intent = begin_placement_intent(ctx, setup, "move_limit",
-                                    price=price, qty=qty)
-    client_id = intent["client_id"] if intent else None
+    begin_placement_intent(ctx, setup, "move_limit", price=price, qty=qty)
     if state == "live":
         try:
             brk.cancel_order(ctx, setup, oid,
@@ -2461,57 +2459,24 @@ def move_limit(ctx, setup, price, label="line-limit",
                 ctx, setup, e, label + " re-place", "watching",
                 resting_order=True)
             return PlacementResult(False, status)
-    if partial:
-        # The old order is gone now (cancelled, or already gone):
-        # its fills become the base the replacement order's fills
-        # add to, so the next move accumulates instead of
-        # overwriting (Batch A item 4). Advanced before placing, so
-        # a failed re-place still leaves consistent accounting for
-        # the from-scratch retry.
-        setup["filled_qty_base"] = total_filled
-    try:
-        entry_id, tp_id, stop_id = split_entry_result(
-            brk.place_limit(ctx, setup, price=price, qty=qty,
-                            client_id=client_id))
-    except broker_mod.DuplicateClientOrderError:
-        adopted = reconcile_placement_intent(ctx, setup)
-        if adopted is None:
-            raise SetupError(
-                "duplicate clientId %s but no order found by "
-                "clientId; not placing (NEEDS AGENT)" % client_id)
-        if getattr(adopted, "filled", False):
-            setup["entry_attempts"] = 0
-            count_cap_transition(ctx, setup)
-            return PlacementResult(
-                True, "in_trade",
-                None if getattr(adopted, "position", False)
-                else adopted)
-        entry_id, tp_id, stop_id = adopted, None, None
-    except (RuntimeError, SetupError) as e:
-        # The old order is gone; order_id clears so the next run
-        # places from scratch. Batch D: a definitive rejection
-        # clears the intent too; an ambiguous failure keeps it,
-        # so the next run reconciles by clientId before placing
-        # and exhaustion never archives under a possible live
-        # replacement.
-        setup.pop("order_id", None)
-        if stored_price_field:
-            setup.pop(stored_price_field, None)
-        if intent is not None \
-                and _placement_failure_definitive(e):
-            _clear_placement_intent(setup)
-            intent = None
-        status = record_placement_failure(
-            ctx, setup, e, label + " re-place", "watching",
-            resting_order=intent is not None)
-        return PlacementResult(False, status)
-    _clear_placement_intent(setup)
-    setup["order_id"] = entry_id
+    # The old order is off the exchange and its fill is counted in
+    # filled_qty, which submit_order makes the base. Its id goes in the
+    # same save: read again beside the new base, that fill would count
+    # twice if the run died before the replacement was recorded.
+    setup.pop("order_id", None)
+    sent = submit_order(
+        ctx, setup, "move_limit", price=price, label=label + " re-place",
+        clear_on_failure=(stored_price_field,) if stored_price_field
+        else ())
+    if sent.status != SUBMITTED:
+        return sent
+    entry_id = sent.order_id
     ctx.log("%s: %s re-place submitted and recorded, venue order "
             "id %s @ %s" % (sid, label, entry_id, price))
     # Bracket leg ids (IBKR) are recorded, never discarded
     # (Batch F item 18); Bitunix returns None for both.
-    _record_bracket_legs(ctx, setup, tp_id, stop_id)
+    _record_bracket_legs(ctx, setup, sent.tp_order_id,
+                         sent.stop_order_id)
     if stored_price_field:
         setup[stored_price_field] = price
     setup["entry_attempts"] = 0

@@ -288,6 +288,58 @@ class SubmitPathRuleTests(unittest.TestCase):
                 self.assertNotIn("placement_seq", s)
 
 
+class Died(BaseException):
+    """The run was killed: nothing after this point executed."""
+
+
+class MoveCrashTests(unittest.TestCase):
+    """A run that dies around a move's send leaves only the file.
+    The next run must end with one order for the unfilled part."""
+
+    def crash_then_run(self, held, accepted):
+        venue = SubmitVenue()
+        if held:
+            venue.positions.append(position(0.008))
+        s, move = CALLERS["line move"](venue, held)
+        s["created"] = tbd.NOW.isoformat()
+        ctx = tbd.ctx_with(venue, s)
+        send = venue.__call__
+
+        class Dying:
+            def __call__(self, method, path, **kw):
+                if path.endswith("/trade/place_order"):
+                    if accepted:
+                        send(method, path, **kw)
+                    raise Died()
+                return send(method, path, **kw)
+
+        ctx.broker_for(s).signer = Dying()
+        with self.assertRaises(Died):
+            move(ctx, s)
+        left = tbd.read_file(ctx)
+        ctx = tbd.ctx_with(venue, left)
+        ctx.checker_mock[left["id"]] = ter.checker_out(
+            "no_trigger", 47500.0, line_limit_price=47000.0)
+        status = monitor.process_setup(ctx, left, ctx._setup_path)
+        live = [o for o in venue.orders.values()
+                if o["status"] in ("NEW_", "PART_FILLED")]
+        return status, left, live
+
+    def test_next_run_ends_with_one_order_for_the_rest(self):
+        for held in (False, True):
+            for accepted in (False, True):
+                with self.subTest(partial=held, venue_accepted=accepted):
+                    status, s, live = self.crash_then_run(held, accepted)
+                    self.assertEqual(status, "watching")
+                    self.assertEqual([o["orderId"] for o in live],
+                                     [s["order_id"]])
+                    self.assertAlmostEqual(float(live[0]["qty"]),
+                                           0.012 if held else 0.02)
+                    self.assertEqual(s.get("filled_qty_base", 0),
+                                     0.008 if held else 0)
+                    self.assertNotIn("placement_intent", s)
+
+
 if __name__ == "__main__":
     if os.environ.get("TPT_RECORD_SUBMIT_PATH"):
         record()

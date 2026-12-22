@@ -1034,6 +1034,7 @@
    "cap": 1,
    "errors": [],
    "file at send": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-ll-1",
      "kind": "move_limit",
@@ -1083,6 +1084,8 @@
    "cap": 1,
    "errors": [],
    "file at send": {
+    "filled_qty_base": 0.008,
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-ll-1",
      "kind": "move_limit",
@@ -1164,7 +1167,6 @@
     "POST trade/cancel_orders {\"orderList\": [{\"orderId\": \"1001\"}], \"symbol\": \"BTCUSDT\"}",
     "GET trade/get_order_detail {\"orderId\": \"1001\"}",
     "POST trade/place_order {\"clientId\": \"btc-long-ll-1\", \"effect\": \"GTC\", \"orderType\": \"LIMIT\", \"price\": \"47000.0\", \"qty\": \"0.02\", \"side\": \"BUY\", \"symbol\": \"BTCUSDT\", \"tpOrderType\": \"MARKET\", \"tpPrice\": \"50000\", \"tpStopType\": \"LAST_PRICE\", \"tradeSide\": \"OPEN\"}",
-    "GET trade/get_order_detail {\"orderId\": \"1001\"}",
     "GET trade/get_pending_orders {\"clientId\": \"btc-long-ll-1\", \"symbol\": \"BTCUSDT\"}",
     "GET trade/get_order_detail {\"clientId\": \"btc-long-ll-1\"}",
     "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}"
@@ -1172,6 +1174,7 @@
    "cap": 1,
    "errors": [],
    "file at send": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-ll-1",
      "kind": "move_limit",
@@ -1189,7 +1192,7 @@
    "notes": [],
    "report errors": [],
    "result": {
-    "adopted": false,
+    "adopted": true,
     "current": null,
     "order_id": "1002",
     "placed": true,
@@ -1221,7 +1224,6 @@
     "POST trade/cancel_orders {\"orderList\": [{\"orderId\": \"1001\"}], \"symbol\": \"BTCUSDT\"}",
     "GET trade/get_order_detail {\"orderId\": \"1001\"}",
     "POST trade/place_order {\"clientId\": \"btc-long-ll-1\", \"effect\": \"GTC\", \"orderType\": \"LIMIT\", \"price\": \"47000.0\", \"qty\": \"0.02\", \"side\": \"BUY\", \"symbol\": \"BTCUSDT\", \"tpOrderType\": \"MARKET\", \"tpPrice\": \"50000\", \"tpStopType\": \"LAST_PRICE\", \"tradeSide\": \"OPEN\"}",
-    "GET trade/get_order_detail {\"orderId\": \"1001\"}",
     "GET trade/get_pending_orders {\"clientId\": \"btc-long-ll-1\", \"symbol\": \"BTCUSDT\"}",
     "GET trade/get_order_detail {\"clientId\": \"btc-long-ll-1\"}",
     "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}"
@@ -1229,6 +1231,7 @@
    "cap": 0,
    "errors": [],
    "file at send": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-ll-1",
      "kind": "move_limit",
@@ -1248,6 +1251,7 @@
     "raised": "SetupError: duplicate clientId btc-long-ll-1 but no order found by clientId; not placing (NEEDS AGENT)"
    },
    "setup": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-ll-1",
      "kind": "move_limit",
@@ -1267,12 +1271,12 @@
     "POST trade/cancel_orders {\"orderList\": [{\"orderId\": \"1001\"}], \"symbol\": \"BTCUSDT\"}",
     "GET trade/get_order_detail {\"orderId\": \"1001\"}",
     "POST trade/place_order {\"clientId\": \"btc-long-ll-1\", \"effect\": \"GTC\", \"orderType\": \"LIMIT\", \"price\": \"47000.0\", \"qty\": \"0.02\", \"side\": \"BUY\", \"symbol\": \"BTCUSDT\", \"tpOrderType\": \"MARKET\", \"tpPrice\": \"50000\", \"tpStopType\": \"LAST_PRICE\", \"tradeSide\": \"OPEN\"}",
-    "GET trade/get_order_detail {\"orderId\": \"1001\"}",
     "GET trade/get_pending_orders {\"clientId\": \"btc-long-ll-1\", \"symbol\": \"BTCUSDT\"}"
    ],
    "cap": 1,
    "errors": [],
    "file at send": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-ll-1",
      "kind": "move_limit",
@@ -1322,6 +1326,7 @@
    "cap": 0,
    "errors": [],
    "file at send": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-ll-1",
      "kind": "move_limit",
@@ -1383,6 +1388,7 @@
     "Line-limit re-place failed (attempt 3 of 3): ssh to signer failed: timeout, NEEDS AGENT: an order is still live on the exchange; not archiving"
    ],
    "file at send": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-ll-1",
      "kind": "move_limit",
@@ -1443,6 +1449,7 @@
    "cap": 0,
    "errors": [],
    "file at send": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-ll-1",
      "kind": "move_limit",
@@ -1495,6 +1502,7 @@
    "cap": 0,
    "errors": [],
    "file at send": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-ll-1",
      "kind": "move_limit",
@@ -1550,6 +1558,8 @@
     "Line-limit re-place failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}, NEEDS AGENT: a partial position exists; not archiving"
    ],
    "file at send": {
+    "filled_qty_base": 0.008,
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-ll-1",
      "kind": "move_limit",
@@ -2033,6 +2043,7 @@
    "cap": 1,
    "errors": [],
    "file at send": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-limit-1",
      "kind": "move_limit",
@@ -2081,6 +2092,8 @@
    "cap": 1,
    "errors": [],
    "file at send": {
+    "filled_qty_base": 0.008,
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-limit-1",
      "kind": "move_limit",
@@ -2160,7 +2173,6 @@
     "POST trade/cancel_orders {\"orderList\": [{\"orderId\": \"1001\"}], \"symbol\": \"BTCUSDT\"}",
     "GET trade/get_order_detail {\"orderId\": \"1001\"}",
     "POST trade/place_order {\"clientId\": \"btc-long-limit-1\", \"effect\": \"GTC\", \"orderType\": \"LIMIT\", \"price\": \"47000.0\", \"qty\": \"0.02\", \"side\": \"BUY\", \"symbol\": \"BTCUSDT\", \"tpOrderType\": \"MARKET\", \"tpPrice\": \"50000\", \"tpStopType\": \"LAST_PRICE\", \"tradeSide\": \"OPEN\"}",
-    "GET trade/get_order_detail {\"orderId\": \"1001\"}",
     "GET trade/get_pending_orders {\"clientId\": \"btc-long-limit-1\", \"symbol\": \"BTCUSDT\"}",
     "GET trade/get_order_detail {\"clientId\": \"btc-long-limit-1\"}",
     "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}"
@@ -2168,6 +2180,7 @@
    "cap": 1,
    "errors": [],
    "file at send": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-limit-1",
      "kind": "move_limit",
@@ -2185,7 +2198,7 @@
    "notes": [],
    "report errors": [],
    "result": {
-    "adopted": false,
+    "adopted": true,
     "current": null,
     "order_id": "1002",
     "placed": true,
@@ -2217,7 +2230,6 @@
     "POST trade/cancel_orders {\"orderList\": [{\"orderId\": \"1001\"}], \"symbol\": \"BTCUSDT\"}",
     "GET trade/get_order_detail {\"orderId\": \"1001\"}",
     "POST trade/place_order {\"clientId\": \"btc-long-limit-1\", \"effect\": \"GTC\", \"orderType\": \"LIMIT\", \"price\": \"47000.0\", \"qty\": \"0.02\", \"side\": \"BUY\", \"symbol\": \"BTCUSDT\", \"tpOrderType\": \"MARKET\", \"tpPrice\": \"50000\", \"tpStopType\": \"LAST_PRICE\", \"tradeSide\": \"OPEN\"}",
-    "GET trade/get_order_detail {\"orderId\": \"1001\"}",
     "GET trade/get_pending_orders {\"clientId\": \"btc-long-limit-1\", \"symbol\": \"BTCUSDT\"}",
     "GET trade/get_order_detail {\"clientId\": \"btc-long-limit-1\"}",
     "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}"
@@ -2225,6 +2237,7 @@
    "cap": 0,
    "errors": [],
    "file at send": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-limit-1",
      "kind": "move_limit",
@@ -2244,6 +2257,7 @@
     "raised": "SetupError: duplicate clientId btc-long-limit-1 but no order found by clientId; not placing (NEEDS AGENT)"
    },
    "setup": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-limit-1",
      "kind": "move_limit",
@@ -2263,12 +2277,12 @@
     "POST trade/cancel_orders {\"orderList\": [{\"orderId\": \"1001\"}], \"symbol\": \"BTCUSDT\"}",
     "GET trade/get_order_detail {\"orderId\": \"1001\"}",
     "POST trade/place_order {\"clientId\": \"btc-long-limit-1\", \"effect\": \"GTC\", \"orderType\": \"LIMIT\", \"price\": \"47000.0\", \"qty\": \"0.02\", \"side\": \"BUY\", \"symbol\": \"BTCUSDT\", \"tpOrderType\": \"MARKET\", \"tpPrice\": \"50000\", \"tpStopType\": \"LAST_PRICE\", \"tradeSide\": \"OPEN\"}",
-    "GET trade/get_order_detail {\"orderId\": \"1001\"}",
     "GET trade/get_pending_orders {\"clientId\": \"btc-long-limit-1\", \"symbol\": \"BTCUSDT\"}"
    ],
    "cap": 1,
    "errors": [],
    "file at send": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-limit-1",
      "kind": "move_limit",
@@ -2317,6 +2331,7 @@
    "cap": 0,
    "errors": [],
    "file at send": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-limit-1",
      "kind": "move_limit",
@@ -2377,6 +2392,7 @@
     "Limit re-place failed (attempt 3 of 3): ssh to signer failed: timeout, NEEDS AGENT: an order is still live on the exchange; not archiving"
    ],
    "file at send": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-limit-1",
      "kind": "move_limit",
@@ -2436,6 +2452,7 @@
    "cap": 0,
    "errors": [],
    "file at send": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-limit-1",
      "kind": "move_limit",
@@ -2487,6 +2504,7 @@
    "cap": 0,
    "errors": [],
    "file at send": {
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-limit-1",
      "kind": "move_limit",
@@ -2541,6 +2559,8 @@
     "Limit re-place failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}, NEEDS AGENT: a partial position exists; not archiving"
    ],
    "file at send": {
+    "filled_qty_base": 0.008,
+    "order_id": null,
     "placement_intent": {
      "client_id": "btc-long-limit-1",
      "kind": "move_limit",
