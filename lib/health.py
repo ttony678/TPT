@@ -318,7 +318,7 @@ def _newest_in_session(now, timeframe, path, newest):
         inst = instrument_api.instrument_for(
             store.load_setup(path, validate=False))
         expected = inst.newest_closed_bar_open(now, timeframe)
-        for _ in range(7):
+        for _ in range(120):  # a weekend of 30m bars is 98
             if inst.is_in_session(expected):
                 break
             expected = inst.newest_closed_bar_open(

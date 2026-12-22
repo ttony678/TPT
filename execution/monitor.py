@@ -359,6 +359,7 @@ def _process_setup(ctx, setup, path, blind=False, exit_blind=False):
     if status not in store.KNOWN_STATUSES:
         raise SetupError("unrecognized status: %r" % (status,))
     setup_was_waiting = status in ("watching", "trigger_retry")
+    exit_feed_probed = store.partial_held(setup)
     expired = setup_was_waiting \
         and store.max_wait_expired(setup, ctx.now)
     # Unresolved placement intent first (ADR-0032), blind or not: its
@@ -429,10 +430,11 @@ def _process_setup(ctx, setup, path, blind=False, exit_blind=False):
             setup.pop("pending_op", None)
         return status
     if status == "in_trade":
-        # A partial whose fill repair just found is judged on its exit
-        # feed, not the trigger feed it was watching.
+        # Repair just found this fill. Its exit feed was probed only
+        # if a partial was already held; otherwise its exit waits for
+        # the next run, like any other new fill.
         if setup_was_waiting:
-            blind = exit_blind
+            blind = exit_blind or not exit_feed_probed
         # Blind: no bar evaluation, only the order API's answer to
         # "did the TP/SL close it"; still open lists LIVE
         # (unverified) in the run loop.

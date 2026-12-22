@@ -1040,7 +1040,7 @@ INCIDENTS = [
         "description": 'Found by review. When edit repair recorded a fill and then failed its TP/SL step, the exit was evaluated although its bars were stale.',
         "revert": [(
             'execution/monitor.py',
-            '            blind = exit_blind\n',
+            '            blind = exit_blind or not exit_feed_probed\n',
             '            pass\n',
         )],
         "tests": ["execution/tests/test_order_exit_interactions.py"],

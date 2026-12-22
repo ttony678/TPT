@@ -125,6 +125,28 @@ class AdoptedFillSeedTests(unittest.TestCase):
             ctx.now)
 
 
+class CmeWeekendTests(unittest.TestCase):
+    def test_every_exit_timeframe_steps_back_over_the_weekend(self):
+        # Sunday 18:20 ET: Friday's last bar is still the newest.
+        now = dt.datetime(2026, 12, 13, 23, 20, tzinfo=UTC)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "mes.json")
+            with open(p, "w") as f:
+                json.dump({"id": "mes", "venue": "ibkr",
+                           "symbol": "MES"}, f)
+            friday = dt.datetime(2026, 12, 11, 22, tzinfo=UTC)
+            for tf, hours in (("30m", 0.5), ("1h", 1), ("4h", 4)):
+                with self.subTest(timeframe=tf):
+                    last = friday - dt.timedelta(minutes=1)
+                    inst = health.instrument_api.instrument_for(
+                        {"venue": "ibkr", "symbol": "MES"})
+                    newest = inst.current_bar_open(last, tf)
+                    self.assertTrue(health._newest_in_session(
+                        now, tf, p, newest))
+                    self.assertFalse(health._newest_in_session(
+                        now, tf, p, newest - dt.timedelta(hours=hours)))
+
+
 class CmeDailyExitTests(unittest.TestCase):
     MONDAY = dt.datetime(2026, 12, 14, 15, 5, tzinfo=UTC)
 
@@ -192,6 +214,32 @@ class RepairFillExitFeedTests(unittest.TestCase):
                     exit_blind=exit_blind), want)
                 self.assertEqual("close_market" in fb.names(),
                                  want == "closed_exit")
+
+    def test_unprobed_exit_feed_waits_one_run(self):
+        # No partial held: nobody probed the exit feed, so
+        # exit_blind=False does not mean fresh.
+        for blind in (True, False):
+            with self.subTest(blind=blind):
+                s = ter.limit_setup(
+                    order_id="old",
+                    pending_op={"kind": "move_limit", "from": 47000.0,
+                                "to": 47000.0,
+                                "recorded_at":
+                                    "2026-12-09T04:00:00-08:00"})
+                fb = FakeBroker(
+                    positions=[tos.pos(avg=47000.0)],
+                    order_details={"old": tos.row("FILLED", "0.02")})
+
+                def fail(*a, **k):
+                    raise RuntimeError("tpsl read failed")
+                fb.pending_tpsl = fail
+                out = ter.checker_out("no_trigger", 47100.0)
+                out.update(exit_hit=True, exit_close=45000.0)
+                ctx = tp.ctx_with(fb, setup=s, checker_mock={s["id"]: out})
+                self.assertEqual(monitor.process_setup(
+                    ctx, s, ctx.setup_paths[s["id"]], blind=blind,
+                    exit_blind=False), "in_trade")
+                self.assertNotIn("close_market", fb.names())
 
 
 if __name__ == "__main__":
