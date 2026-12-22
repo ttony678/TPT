@@ -553,27 +553,31 @@ class BitunixBroker(Broker):
         return lst
 
     # --- position matching ---
-    def closed_position_for_fill(self, setup, qty, filled_at):
+    def closed_position_for_fill(self, setup, qty, filled_at, since=None):
         """The history row of the position an entry order opened, when
         it closed before any run saw it open (ADR-0035). There is no
         positionId to go by, so all of these must hold: symbol, side,
         largest quantity equal to the fill, and opened within
-        FILL_TO_OPEN_SECONDS of it. A missing or unreadable field never
+        FILL_TO_OPEN_SECONDS of it. `since` starts the window earlier,
+        for a cancelled limit that filled at an unknown time up to
+        `filled_at` (ADR-0038). A missing or unreadable field never
         matches. None on zero or several matches: never guess."""
         want = (("BUY", "LONG") if self.ops.direction_of(setup) == "long"
                 else ("SELL", "SHORT"))
+        first = (since or filled_at).timestamp()
         found = {}
         for row in self.history_positions(setup["symbol"]):
             try:
                 held = float(row["maxQty"])
-                apart = float(row["ctime"]) / 1000.0 - filled_at.timestamp()
+                opened = float(row["ctime"]) / 1000.0
             except (KeyError, TypeError, ValueError):
                 continue
             if row.get("positionId") \
                     and row.get("symbol") == setup["symbol"] \
                     and str(row.get("side") or "").upper() in want \
                     and abs(held - qty) <= 1e-9 \
-                    and abs(apart) <= FILL_TO_OPEN_SECONDS:
+                    and first - FILL_TO_OPEN_SECONDS <= opened \
+                    <= filled_at.timestamp() + FILL_TO_OPEN_SECONDS:
                 found[str(row["positionId"])] = row
         return next(iter(found.values())) if len(found) == 1 else None
 
@@ -703,8 +707,8 @@ class BitunixBroker(Broker):
 
     def place_limit(self, ctx, setup, price, qty=None, client_id=None):
         """Limit entry (§5) at `price` (REQUIRED; no default), effect GTC,
-        TP/SL attached via tpPrice/slPrice. `qty` overrides the setup size
-        (a line-limit move re-places the unfilled remainder only; Item 3);
+        TP/SL attached via tpPrice/slPrice. `qty` overrides the setup
+        size (no caller does since ADR-0038 ended remainder orders);
         None means the full setup size. A client_id (Batch D
         write-ahead intent) rides as clientId."""
         self.ops.require_positive_limit_price(price)

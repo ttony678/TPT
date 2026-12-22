@@ -4,7 +4,10 @@ the filled quantity right (simplification backlog items 1 and 2,
 ADR-0037).
 
 Whole runs through the real code; see _tradeworld.py. Each scenario
-failed on main at d42fa3b except where a test says it is a pin.
+failed on main at d42fa3b except where a test says it is a pin. They
+start from a partial already on file and still `watching`, which only
+the code before ADR-0038 left behind (_partials.py); those files must
+keep settling safely.
 
 Run from the repo root: python3 execution/tests/test_e2e_partials.py
 """
@@ -13,37 +16,10 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _tradeworld import LOST, TradeWorld, WorldCase, flat_line  # noqa: E402
-
-EXIT = {"price": 46900.0, "timeframe": "30m"}
-PLAIN = "OPEN BUY LIMIT 0.02 46950.0"
-LINE = "OPEN BUY LIMIT 0.02 46906.1"     # the line at its first bar
-CANCEL = "trade/cancel_orders"
-CANCEL_TPSL = "tpsl/cancel_order"
-MARKET = "OPEN BUY MARKET 0.02"
-
-
-def plain(w, **fields):
-    w.write_setup(limit_price=46950.0, **fields)
-
-
-def line(w, **fields):
-    w.write_setup(line_limit=flat_line(slope=-0.001, buffer_pct=0.0),
-                  chart_feed="BITUNIX:BTCUSDT", anchor_check="ok",
-                  **fields)
-
-
-def partial_seen(w, build, **fields):
-    """0.008 of a 0.02 limit fills and a run in the same bar records
-    it (a line limit has not moved yet)."""
-    build(w, **fields)
-    w.place_cli()
-    w.venue.fill(w.venue.orders[0], 0.008)
-    w.advance(5)
-    w.run_monitor()
-    assert w.file()["filled_qty"] == 0.008, w.file()
-    assert w.file()["status"] == "watching"
-
+from _tradeworld import LOST, TradeWorld, WorldCase  # noqa: E402
+from _partials import (  # noqa: E402
+    CANCEL, CANCEL_TPSL, EXIT, LINE, MARKET, PLAIN, line, old_moved_partial,
+    old_partial, plain)
 
 def target_hit(w):
     """The TP closes the filled 0.008; the remainder is not reached."""
@@ -60,7 +36,7 @@ class RemainderAfterTargetTests(WorldCase):
 
     def closes_and_archives(self, build, opened, **fields):
         with TradeWorld() as w:
-            partial_seen(w, build, **fields)
+            old_partial(w, build, **fields)
             target_hit(w)
             w.run_monitor()
             self.stands(w, 0, "closed_tp", [opened, CANCEL],
@@ -86,14 +62,10 @@ class RemainderAfterTargetTests(WorldCase):
         # The remainder is a second order by now; what filled is the
         # recorded base plus that order's fill.
         with TradeWorld() as w:
-            partial_seen(w, line)
-            w.close_bar(47000.0)
-            w.run_monitor()
-            moved = w.sent()
-            self.assertEqual(moved[2].split()[3], "0.012")
+            old_moved_partial(w)
             target_hit(w)
             w.run_monitor()
-            self.stands(w, 0, "closed_tp", moved + [CANCEL])
+            self.stands(w, 0, "closed_tp", [LINE, CANCEL])
             self.assertEqual(w.venue.resting(), [])
 
     def remainder_fills_unseen(self, build, opened, **fields):
@@ -101,7 +73,7 @@ class RemainderAfterTargetTests(WorldCase):
         all between two runs. The monitor must never archive it as
         if the trade were over, nor send anything more."""
         with TradeWorld() as w:
-            partial_seen(w, build, **fields)
+            old_partial(w, build, **fields)
             target_hit(w)
             w.close_bar(46850.0, low=46800.0)
             self.assertEqual(w.venue.held(), 0.012)
@@ -129,7 +101,7 @@ class RemainderAfterTargetTests(WorldCase):
         # remainder comes off, nothing is archived, and no run places
         # another entry until history shows the close.
         with TradeWorld() as w:
-            partial_seen(w, line, exit=EXIT)
+            old_partial(w, line, exit=EXIT)
             w.venue.history_lag = 70
             target_hit(w)
             for _ in range(2):
@@ -147,7 +119,7 @@ class RemainderAfterTargetTests(WorldCase):
         # More of the remainder filled into the same position before
         # the TP closed it: what filled equals what closed.
         with TradeWorld() as w:
-            partial_seen(w, plain)
+            old_partial(w, plain)
             w.venue.fill(w.venue.orders[0], 0.004)
             target_hit(w)
             w.run_monitor()
@@ -156,7 +128,7 @@ class RemainderAfterTargetTests(WorldCase):
 
     def test_unreadable_order_is_no_archive_and_no_entry(self):
         with TradeWorld() as w:
-            partial_seen(w, plain, exit=EXIT)
+            old_partial(w, plain, exit=EXIT)
             target_hit(w)
             w.venue.fault("trade/get_order_detail", LOST, times=3)
             w.run_monitor()
@@ -166,7 +138,7 @@ class RemainderAfterTargetTests(WorldCase):
 
     def test_cancel_that_does_not_take_is_no_archive(self):
         with TradeWorld() as w:
-            partial_seen(w, plain)
+            old_partial(w, plain)
             target_hit(w)
             order = w.venue.orders[0]
             w.venue.fault(CANCEL, when="after",
@@ -179,7 +151,7 @@ class RemainderAfterTargetTests(WorldCase):
         # Reached when a run records a partial position as in trade
         # while its order still rests: the remainder comes off first.
         with TradeWorld() as w:
-            partial_seen(w, plain)
+            old_partial(w, plain)
             s = w.file()
             s["status"] = "in_trade"
             w.write_setup(**s)
@@ -207,7 +179,7 @@ class KnownPositionTests(WorldCase):
 
     def test_partial_exit_still_runs_beside_a_resting_remainder(self):
         with TradeWorld() as w:
-            partial_seen(w, plain, exit=EXIT)
+            old_partial(w, plain, exit=EXIT)
             w.venue.orders[0]["price"] = "1"
             w.close_bar(46850.0)
             w.run_monitor()
@@ -256,7 +228,7 @@ class FilledQuantityTests(WorldCase):
 
     def test_completed_partial_records_full_size_and_closes_by_cli(self):
         with TradeWorld() as w:
-            partial_seen(w, plain)
+            old_partial(w, plain)
             w.venue.fill(w.venue.orders[0])
             w.close_bar(47000.0)
             w.run_monitor()
@@ -270,7 +242,7 @@ class FilledQuantityTests(WorldCase):
 
     def test_completed_line_partial_records_full_size(self):
         with TradeWorld() as w:
-            partial_seen(w, line)
+            old_partial(w, line)
             w.venue.fill(w.venue.orders[0])
             w.advance(5)
             w.run_monitor()

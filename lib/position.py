@@ -140,8 +140,7 @@ def _clear_close_intent(ctx, setup, why):
 
 
 def _cancel_then_close(ctx, setup, brk, position_id, qty,
-                       remainder_cancelled=False, kind="exit",
-                       reason=None):
+                       kind="exit", reason=None):
     """Close sequence (exit or manual): cancel TP/SL, then close at market.
 
     The order is intentional and must not flip (IBKR TP/stop are
@@ -167,8 +166,6 @@ def _cancel_then_close(ctx, setup, brk, position_id, qty,
     # close ignores qty and closes full size. Refuse before
     # cancelling TP/SL so protection stays in place.
     placement.require_close_qty_safe(setup, qty)
-    prefix = ("remainder already cancelled; "
-              if remainder_cancelled else "")
     intent = _begin_close_intent(ctx, setup, position_id, qty,
                                  kind=kind, reason=reason)
     try:
@@ -178,10 +175,10 @@ def _cancel_then_close(ctx, setup, brk, position_id, qty,
             _clear_close_intent(
                 ctx, setup, "TP/SL cancel failed, close not attempted")
         raise SetupError(
-            "%s close; %sTP/SL cancel failed partway, some legs "
+            "%s close; TP/SL cancel failed partway, some legs "
             "may already be stripped and the close was NOT "
             "attempted; position protection unknown (NEEDS "
-            "AGENT): %s" % (kind, prefix, e))
+            "AGENT): %s" % (kind, e))
     ctx.log("%s: TP/SL cancelled for %s close; submitting market "
             "close (position %s, qty %s)"
             % (setup.get("id"), kind, position_id, qty))
@@ -198,11 +195,11 @@ def _cancel_then_close(ctx, setup, brk, position_id, qty,
                         "ambiguous; close intent kept for history "
                         "reconcile" % (setup.get("id"), kind))
         raise SetupError(
-            "%s close FAILED after TP/SL cancelled (%starget "
+            "%s close FAILED after TP/SL cancelled (target "
             "%s, stop %s stripped); position may be UNPROTECTED "
             "and the close is unconfirmed (it may still have "
             "filled); re-arm or close manually (NEEDS AGENT): %s"
-            % (kind, prefix, fmt_num(setup.get("target")),
+            % (kind, fmt_num(setup.get("target")),
                fmt_num(store.stop_of(setup)), e))
     if intent is not None:
         intent["order_id"] = str(close_oid)
@@ -696,34 +693,22 @@ def _cancel_rest_of_entry(ctx, setup, brk):
     oid = setup.get("order_id")
     if not oid or not (store.partial_held(setup)
                        or placement.filled_qty_base(setup) > 0):
+        if placement.placement_intent(setup) is not None:
+            raise SetupError(
+                "position %s gone but an entry order was sent whose fate "
+                "is unknown; not archiving, no new entry (NEEDS AGENT)"
+                % setup.get("position_id"))
         return _recorded_qty(setup)
-    sid = setup["id"]
     try:
         detail = brk.order_detail(oid)
-        state = placement.require_order_state(setup, oid, detail)
-        if state not in ("filled", "gone"):
-            ctx.log("%s: position %s gone with entry order %s still %s; "
-                    "cancelling the rest before anything is archived"
-                    % (sid, setup.get("position_id"), oid, state))
-            try:
-                brk.cancel_order(ctx, setup, oid,
-                                 "position gone; rest of the entry")
-            except (RuntimeError, SetupError) as e:
-                ctx.log("%s: cancel of %s failed: %s" % (sid, oid, e))
-            if ctx.dry_run:
-                return _recorded_qty(setup)
-            detail = brk.order_detail(oid)
-            state = placement.require_order_state(setup, oid, detail)
     except RuntimeError as e:
         raise SetupError(
             "position %s gone but entry order %s could not be read: "
             "%s; not archiving, no new entry (NEEDS AGENT)"
             % (setup.get("position_id"), oid, str(e)[:200]))
-    if state not in ("filled", "gone"):
-        raise SetupError(
-            "position %s gone but entry order %s still rests (%s); "
-            "not archiving, no new entry (NEEDS AGENT)"
-            % (setup.get("position_id"), oid, state))
+    detail = placement.entry_order_off(ctx, setup, oid, detail)
+    if ctx.dry_run:
+        return _recorded_qty(setup)
     filled = placement.total_filled_qty(setup, detail)
     if filled is None:
         raise SetupError(
@@ -756,11 +741,68 @@ def _require_filled_is_closed(setup, filled, rec):
            fmt_num(filled)))
 
 
+def take_recorded_partial(ctx, setup, exit_blind=False):
+    """A waiting Bitunix setup with a fill already on file: written
+    before a partial became the whole trade (ADR-0038), or by a run
+    that stopped between recording one and confirming it. Settled
+    before expiry, repair, fill detection or any entry. Returns the
+    closed status when its position is gone, "in_trade" once the rest
+    of the entry is off, None when there is no such fill.
+
+    What filled cannot be confirmed: NEEDS AGENT and it stays
+    "watching" (no entry, no archive), but the exit of a position
+    known to be open is still checked (unless its bars are stale), and
+    a hit closes it. Raises when no open position is known."""
+    if setup["venue"] != "bitunix" or not store.partial_held(setup):
+        return None
+    try:
+        if placement.resolve_placement_intent(ctx, setup) == "in_trade":
+            return "in_trade"
+        settled = settle_gone_partial(ctx, setup)
+        if settled is not None:
+            return settled
+        return placement.open_with_fill(
+            ctx, setup, _recorded_entry_off(ctx, setup), "line-limit"
+            if store.entry_type(setup) == "line_limit" else "limit")
+    except SetupError as e:
+        if exit_blind or not _recorded_position_open(ctx, setup):
+            raise
+        ctx.error(setup["id"], "partial entry not settled",
+                  "%s; its exit is still checked" % str(e)[:300])
+    status = manage(ctx, setup)
+    return "watching" if status == "in_trade" else status
+
+
+def _recorded_position_open(ctx, setup):
+    if not setup.get("position_id"):
+        return False
+    try:
+        positions = ctx.broker_for(setup).positions(setup["symbol"])
+    except RuntimeError:
+        return False
+    return store.find_by_position_id(
+        positions, setup["position_id"]) is not None
+
+
+def _recorded_entry_off(ctx, setup):
+    """The setup's entry order once it can fill no further, or None
+    when it has none left. Raises NEEDS AGENT when that is unclear."""
+    oid = setup.get("order_id")
+    if not oid:
+        return None
+    try:
+        detail = ctx.broker_for(setup).order_detail(oid)
+    except RuntimeError as e:
+        raise SetupError(
+            "part of the entry filled but order %s could not be read: "
+            "%s; no entry, no archive (NEEDS AGENT)" % (oid, str(e)[:200]))
+    return placement.entry_order_off(ctx, setup, oid, detail)
+
+
 def settle_gone_partial(ctx, setup):
-    """A waiting Bitunix setup holding a partial whose recorded
-    position is gone (its TP/SL or a hand closed it). Settled before
-    expiry, fill detection or any entry (ADR-0037): the close is
-    reconciled and archived only when nothing of ours rests and
+    """A Bitunix setup holding a partial whose recorded position is
+    gone (its TP/SL or a hand closed it). Settled before anything
+    else (ADR-0037): the close is reconciled and archived only when nothing of ours rests and
     filled equals closed, else NEEDS AGENT. None while the position
     is open, or when there is no recorded partial position."""
     if setup["venue"] != "bitunix" or not store.partial_held(setup) \
@@ -876,7 +918,17 @@ def evaluate_exit_bitunix(ctx, setup, checker_out, position):
         # (Batch A item 1) when adoption has not already.
         if not setup.get("position_id") and position.get("positionId"):
             setup["position_id"] = str(position["positionId"])
-        qty = position.get("qty") or setup.get("size")
+        qty = (position.get("qty") or setup.get("filled_qty")
+               or setup.get("size"))
+        try:
+            usable = math.isfinite(float(qty)) and float(qty) > 0
+        except (TypeError, ValueError):
+            usable = False
+        if not usable:
+            raise SetupError(
+                "exit hit but position %s reads quantity %r; not "
+                "closing, TP/SL left in place (NEEDS AGENT)"
+                % (position.get("positionId"), position.get("qty")))
         close_oid = _cancel_then_close(
             ctx, setup, brk, position.get("positionId"), qty)
         if ctx.dry_run:
@@ -888,6 +940,9 @@ def evaluate_exit_bitunix(ctx, setup, checker_out, position):
             return close(ctx, setup, "closed_exit", close_price, checker_out)
         _require_closed(ctx, setup, brk, position.get("positionId"),
                         close_oid)
+        # Closed; nothing of a partial's entry may still rest, or be
+        # unreadable, when it is archived (ADR-0037, ADR-0038).
+        _cancel_rest_of_entry(ctx, setup, brk)
         # The fill comes from the close order / history, not the checker close.
         close_price, realized = brk.read_close_fill(ctx, setup, close_oid)
         return close(ctx, setup, "closed_exit", close_price, checker_out,
@@ -946,7 +1001,7 @@ def close(ctx, setup, new_status, close_price, checker_out,
                 else:
                     realized = (float(entry) - float(close_price)) * mult * qty
             else:
-                qty = setup.get("size", 0)
+                qty = setup.get("filled_qty") or setup.get("size", 0)
                 if direction == "long":
                     realized = (float(close_price) - float(entry)) * float(qty)
                 else:
@@ -1003,140 +1058,6 @@ def close(ctx, setup, new_status, close_price, checker_out,
     return new_status
 
 
-def manage_partial(ctx, setup):
-    """Exit-manage a partial position while the remainder rests
-    (Batch E item 16). The setup is still watching; filled_qty
-    of it is a live position with TP/SL attached. On an exit
-    hit: cancel the resting remainder first (so it cannot fill
-    during the close), re-read the position (the remainder may
-    have filled up to the cancel; ADR-0032), then cancel the
-    TP/SL and close the quantity just read. No hit: advance the
-    exit watermark and stay watching. Attribution failure or a
-    checker error flags NEEDS AGENT and leaves the remainder
-    resting; the TP/SL still protects the partial. IBKR partial
-    bracket semantics are unproven live (paused/paper), so an
-    IBKR partial with an exit flags NEEDS AGENT instead of
-    guessing at leg handling."""
-    sid = setup["id"]
-    if setup["venue"] != "bitunix":
-        reason = ("Partial position exists (filled %s of %s) with "
-                  "an exit configured; IBKR partial exit handling "
-                  "is unproven, not exit-managing (NEEDS AGENT)"
-                  % (setup.get("filled_qty"), setup.get("size")))
-        report.collect_error(ctx, setup, reason)
-        ctx.error(sid, "partial position exit", reason)
-        return "watching"
-    try:
-        checker_out = checker_runner.run_checker_cached(ctx, sid)
-    except Exception as e:
-        reason = ("Partial position exists (filled %s of %s); "
-                  "feed down, exit not checked; retrying every "
-                  "5m until the next poll")
-        report.collect_feed_error(
-            ctx, setup, setup["venue"],
-            reason % (setup.get("filled_qty"), setup.get("size")))
-        ctx.error(sid, "partial position exit",
-                  "checker error, exit not evaluated: %s "
-                  "(NEEDS AGENT)" % e)
-        return "watching"
-    if checker_out.get("exit_evaluation_incomplete"):
-        raise SetupError(str(checker_out["exit_evaluation_incomplete"]))
-    brk = ctx.broker_for(setup)
-    positions = brk.positions(setup["symbol"])
-    mine = store.find_by_position_id(positions,
-                                     setup.get("position_id"))
-    if mine is None:
-        matches = [p for p in positions
-                   if brk.position_matches(
-                       setup, p, qty=setup.get("filled_qty"))]
-        if len(matches) == 1:
-            mine = matches[0]
-            if mine.get("positionId") is not None:
-                setup["position_id"] = str(mine["positionId"])
-    if mine is None:
-        reason = ("Partial position (filled %s of %s) cannot be "
-                  "attributed; exit not evaluated (NEEDS AGENT)"
-                  % (setup.get("filled_qty"), setup.get("size")))
-        report.collect_error(ctx, setup, reason)
-        ctx.error(sid, "partial position exit", reason)
-        return "watching"
-    if not exit_rules.evaluate_exit(ctx, setup, checker_out,
-                                    mine).hit:
-        if close_intent(setup) is not None:
-            _clear_close_intent(
-                ctx, setup,
-                "partial position still open on a later run")
-        store.set_exit_watermark(setup, checker_out)
-        return "watching"
-    # Exit fired on the partial: remainder off first, then the
-    # TP/SL, then close the quantity the position holds now.
-    oid = setup.get("order_id")
-    if oid:
-        _cancel_remainder(ctx, setup, brk, oid)
-        if not ctx.dry_run:
-            mine = _reread_partial(ctx, setup, brk, mine)
-    qty = mine.get("qty") or setup.get("filled_qty")
-    close_oid = _cancel_then_close(
-        ctx, setup, brk, mine.get("positionId"), qty,
-        remainder_cancelled=bool(oid))
-    if ctx.dry_run:
-        close_price = checker_out.get("exit_close") \
-            or checker_out.get("close")
-        return close(ctx, setup, "closed_exit", close_price,
-                     checker_out)
-    _require_closed(ctx, setup, brk, mine.get("positionId"), close_oid)
-    close_price, realized = brk.read_close_fill(ctx, setup, close_oid)
-    return close(ctx, setup, "closed_exit", close_price, checker_out,
-                 realized=realized)
-
-
-def _cancel_remainder(ctx, setup, brk, oid):
-    """Take a partial's resting remainder off the exchange. Returns
-    only when the order is filled or gone; one that filled under the
-    cancel counts. Still live or unreadable raises before TP/SL is
-    touched. Reads the order itself, not old_order_state, whose
-    quantity reconciliation would wedge the exit close."""
-    state = placement.require_order_state(
-        setup, oid, brk.order_detail(oid))
-    if state in ("filled", "gone"):
-        return
-    try:
-        brk.cancel_order(ctx, setup, oid,
-                         "exit hit on partial position; "
-                         "cancelling remainder")
-    except (RuntimeError, SetupError) as e:
-        state = placement.require_order_state(
-            setup, oid, brk.order_detail(oid))
-        if state not in ("filled", "gone"):
-            raise SetupError(
-                "exit hit on a partial position but its remainder "
-                "%s is still live (%s); not closing, TP/SL left in "
-                "place (NEEDS AGENT)" % (oid, e))
-        ctx.log("%s: remainder %s was already %s when cancelled"
-                % (setup["id"], oid, state))
-
-
-def _reread_partial(ctx, setup, brk, mine):
-    """The partial's position after its remainder is off, with a
-    usable quantity, or raise before TP/SL is touched."""
-    try:
-        row = store.find_by_position_id(
-            brk.positions(setup["symbol"]), mine.get("positionId"))
-        qty = float(row.get("qty")) if row is not None else 0.0
-    except (RuntimeError, TypeError, ValueError) as e:
-        raise SetupError(
-            "exit hit on a partial position but its quantity could "
-            "not be re-read after the remainder was cancelled: %s; "
-            "not closing (NEEDS AGENT)" % e)
-    if not (math.isfinite(qty) and qty > 0):
-        raise SetupError(
-            "exit hit on a partial position but position %s is gone "
-            "after the remainder was cancelled; not closing (NEEDS "
-            "AGENT)" % mine.get("positionId"))
-    setup["filled_qty"] = qty
-    return row
-
-
 def expire(ctx, setup):
     """max_wait expiry (§4 step 2, W7) for a watching / trigger_retry
     setup: cancel a resting limit or line-limit order through the
@@ -1153,13 +1074,8 @@ def expire(ctx, setup):
     cancelled order with a partial fill does the same for the
     filled part (item 5).
 
-    A PARTIAL position (Item 4) is never silently archived: when the
-    resting order is partially filled, the remainder is cancelled so it cannot fill
-    further, the partial fill is recorded on the setup, the setup is
-    flagged NEEDS AGENT (report ERROR + handoff), and it stays
-    watching. The partial position is NOT auto-closed (an automatic
-    market close of a live position is a consequential action the user
-    has not approved)."""
+    A partial fill is never archived either: it is the whole trade
+    (ADR-0038), so it goes in trade like any other fill."""
     sid = setup["id"]
     etype = store.entry_type(setup)
     # Batch D: a leftover placement intent with no recorded order
@@ -1213,30 +1129,14 @@ def expire(ctx, setup):
                     lambda: checker_runner.run_checker_cached(ctx, sid))
         if placement.is_partial_fill(detail, setup) \
                 or placement.filled_qty_base(setup) > 0:
-            # A live partial position exists: cancel the remainder so
-            # it cannot fill further, then flag it and keep the setup
-            # visible. Do not archive, do not auto-close. A prior
-            # partial (filled_qty_base) counts even when this order's
-            # own fill is unreadable: known exposure never expires
-            # silently.
-            # Bracket-leg guard (Dec 16 audit): expiring a partial
-            # bracket setup cancels the remainder and leaves
-            # full-size legs overshooting the partial. Refuse
-            # before cancelling anything; NEEDS AGENT decides.
+            # Part of it filled: that is the trade (ADR-0038). A
+            # bracket setup refuses here (Dec 16 audit): its
+            # full-size legs would overshoot the partial.
             placement.require_bracket_safe_cancel(
                 setup, "expire the resting limit", partial=True)
-            placement.record_partial_fill(ctx, setup, detail)
-            if placement.old_order_state(
-                    ctx, setup, setup["order_id"]) == "live":
-                brk.cancel_order(ctx, setup, setup["order_id"],
-                                 "max_wait expiry (partial fill; "
-                                 "remainder)")
-            reason = ("Partial position exists (filled %s of %s); "
-                      "not expiring (NEEDS AGENT)"
-                      % (setup.get("filled_qty"), setup.get("size")))
-            report.collect_error(ctx, setup, reason)
-            ctx.error(sid, "partial position on expiry", reason)
-            return "watching"
+            return placement.check_order_fill(
+                ctx, setup, setup["order_id"], label,
+                lambda: checker_runner.run_checker_cached(ctx, sid))
         # Bracket-leg guard (Dec 16 audit): cancelling only the
         # entry orphans declared/recorded TP/stop legs. Refuse
         # before the cancel; the order stays resting.
@@ -1253,9 +1153,9 @@ def expire(ctx, setup):
                     ctx, setup, setup["order_id"], label,
                     lambda: checker_runner.run_checker_cached(ctx, sid))
     elif placement.holds_fill(setup):
-        # No order rests (a move's cancel worked, its re-place was
-        # rejected) but the partial is still open: flagged every run
-        # past max_wait, never archived (ADR-0032).
+        # No order rests but a fill is on file that nothing could
+        # take as the trade (IBKR, or an unreadable quantity): flagged
+        # every run past max_wait, never archived (ADR-0032).
         reason = ("Partial position exists (filled %s of %s); "
                   "not expiring (NEEDS AGENT)"
                   % (setup.get("filled_qty"), setup.get("size")))

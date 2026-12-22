@@ -10,6 +10,8 @@ Four paths could lose or mishandle a live order or position:
      (line limit), never re-placed (plain limit), or expired;
   4. a partial exit closed the quantity read before its remainder
      was cancelled.
+Since ADR-0038 a partial is the whole trade, so 3 and 4 are now about
+files written before it.
 
 Run from the repo root: python3 execution/tests/test_order_safety.py
 """
@@ -344,7 +346,8 @@ class OrderStateTests(unittest.TestCase):
 
 class PartialWithoutOrderTests(unittest.TestCase):
     """The cancel worked and the re-place was rejected: a partial is
-    held, no order rests, and the setup has its position_id."""
+    held, no order rests, and the setup has its position_id. That is
+    the whole trade (ADR-0038): nothing more is ever placed."""
 
     def setups(self, **over):
         held = dict(filled_qty=0.008, filled_qty_base=0.008,
@@ -352,20 +355,21 @@ class PartialWithoutOrderTests(unittest.TestCase):
         held.update(over)
         return [ter.limit_setup(**held), ter.ll_setup(**held)]
 
-    def test_remainder_is_placed(self):
-        for s in self.setups():
-            with self.subTest(id=s["id"]):
-                fb = FakeBroker(positions=[pos("0.008")],
-                                place_result="o-2")
-                new, _ctx = process(s, fb)
-                self.assertEqual(new, "watching")
-                placed = [c for c in fb.calls if c[0] == "place_limit"]
-                self.assertEqual(len(placed), 1)
-                self.assertAlmostEqual(placed[0][3], 0.012)
-                self.assertEqual(s["order_id"], "o-2")
+    def test_goes_in_trade_and_places_nothing(self):
+        for over in ({}, {"position_id": None}, {"created": EXPIRED},
+                     {"target": 46500.0}):
+            for s in self.setups(**over):
+                with self.subTest(id=s["id"], **over):
+                    fb = FakeBroker(positions=[pos("0.008")])
+                    new, ctx = process(s, fb)
+                    self.assertEqual(new, "in_trade")
+                    self.assertEqual(s["position_id"], "pos-1")
+                    self.assertEqual(s["filled_qty"], 0.008)
+                    self.assertEqual(ctx.skipped, [])
+                    self.assertNotIn("place_limit", fb.names())
 
-    def test_position_must_reconcile_before_placing(self):
-        for positions in ([], [pos("0.02")], [pos("0.008", pid="other")]):
+    def test_unconfirmed_position_places_nothing(self):
+        for positions in ([], [pos("0.008", pid="other")]):
             for s in self.setups():
                 with self.subTest(id=s["id"], positions=positions):
                     fb = FakeBroker(positions=positions)
@@ -374,22 +378,12 @@ class PartialWithoutOrderTests(unittest.TestCase):
                         process(s, fb)
                     self.assertNotIn("place_limit", fb.names())
 
-    def test_unrecorded_position_is_attributed_first(self):
-        for s in self.setups(position_id=None):
+    def test_quantity_mismatch_is_flagged_and_still_guarded(self):
+        for s in self.setups():
             with self.subTest(id=s["id"]):
-                fb = FakeBroker(positions=[pos("0.008")],
-                                place_result="o-2")
-                process(s, fb)
-                self.assertEqual(s["position_id"], "pos-1")
-                self.assertIn("place_limit", fb.names())
-
-    def test_max_wait_never_archives_a_partial(self):
-        for s in self.setups(created=EXPIRED):
-            with self.subTest(id=s["id"]):
-                fb = FakeBroker(positions=[pos("0.008")])
+                fb = FakeBroker(positions=[pos("0.02")])
                 new, ctx = process(s, fb)
-                self.assertEqual(new, "watching")
-                self.assertEqual(ctx.skipped, [])
+                self.assertEqual(new, "in_trade")
                 self.assertIn("NEEDS AGENT", ctx.errors[0]["detail"])
                 self.assertNotIn("place_limit", fb.names())
 
@@ -421,7 +415,7 @@ class PartialWithoutOrderTests(unittest.TestCase):
         # ADR-0032 with ADR-0033: only stale EXIT bars stop the exit;
         # a stale trigger feed does not.
         for trigger_stale, exit_stale, want in (
-                (True, False, "closed_exit"), (False, True, "watching")):
+                (True, False, "closed_exit"), (False, True, "in_trade")):
             with self.subTest(trigger=trigger_stale, exit=exit_stale):
                 s = self.setups(created=EXPIRED,
                                 exit={"price": 46000,
@@ -438,15 +432,6 @@ class PartialWithoutOrderTests(unittest.TestCase):
                 self.assertEqual(new, want)
                 self.assertEqual("close_market" in fb.names(),
                                  want == "closed_exit")
-
-    def test_target_guard_never_archives_a_partial(self):
-        limit, line = self.setups(target=46500.0)
-        for s in (limit, line):
-            with self.subTest(id=s["id"]):
-                fb = FakeBroker(positions=[pos("0.008")])
-                with self.assertRaisesRegex(SetupError, "NEEDS AGENT"):
-                    process(s, fb)
-                self.assertNotIn("place_limit", fb.names())
 
     def test_fill_during_the_expiry_cancel_is_in_trade(self):
         s = ter.limit_setup(order_id="o-1", created=EXPIRED)
@@ -480,7 +465,8 @@ class PartialWithoutOrderTests(unittest.TestCase):
 
 
 class PartialExitTests(unittest.TestCase):
-    """Cancel the remainder, re-read the position, close that."""
+    """An exit bar on a recorded partial whose remainder rests: cancel
+    it, read the position after that, close that quantity."""
 
     def scenario(self, after_cancel, detail=None, cancel_error=None,
                  first="PART_FILLED"):
@@ -505,13 +491,15 @@ class PartialExitTests(unittest.TestCase):
         ctx = tp.ctx_with(fb, setup=s, checker_mock={s["id"]: out})
         return s, fb, ctx
 
+    def run_it(self, ctx, s):
+        return monitor.process_setup(ctx, s, ctx.setup_paths[s["id"]])
+
     def closed(self, fb):
         return [c for c in fb.calls if c[0] == "close_market"]
 
     def test_closes_the_quantity_read_after_the_cancel(self):
         s, fb, ctx = self.scenario([pos("0.012")])
-        self.assertEqual(position_mgr.manage_partial(ctx, s),
-                         "closed_exit")
+        self.assertEqual(self.run_it(ctx, s), "closed_exit")
         self.assertEqual(self.closed(fb),
                          [("close_market", "pos-1", "0.012")])
 
@@ -519,34 +507,32 @@ class PartialExitTests(unittest.TestCase):
         s, fb, ctx = self.scenario(
             [pos("0.02")], detail={"status": "FILLED", "tradeQty": "0.02"},
             cancel_error="cancel did not take")
-        self.assertEqual(position_mgr.manage_partial(ctx, s),
-                         "closed_exit")
+        self.assertEqual(self.run_it(ctx, s), "closed_exit")
         self.assertEqual(self.closed(fb),
                          [("close_market", "pos-1", "0.02")])
 
-    def test_remainder_still_live_stops_before_tpsl(self):
-        for status in ("PART_FILLED", "MYSTERY"):
-            with self.subTest(status=status):
+    def test_unsettled_remainder_still_exits_but_never_archives(self):
+        # ADR-0038: trouble on the entry side never stops the exit
+        # check on a known position; it stops the archive.
+        for first, after in (("PART_FILLED", "PART_FILLED"),
+                             ("PART_FILLED", "MYSTERY"),
+                             ("MYSTERY", "MYSTERY")):
+            with self.subTest(first=first, after=after):
                 s, fb, ctx = self.scenario(
-                    [pos("0.008")], detail={"status": status},
-                    cancel_error="cancel did not take")
+                    [pos("0.008")], detail={"status": after},
+                    cancel_error="cancel did not take", first=first)
                 with self.assertRaisesRegex(SetupError, "NEEDS AGENT"):
-                    position_mgr.manage_partial(ctx, s)
-                self.assertNotIn("cancel_tpsl", fb.names())
-                self.assertEqual(self.closed(fb), [])
-
-    def test_unknown_remainder_status_stops_before_tpsl(self):
-        s, fb, ctx = self.scenario([pos("0.008")], first="MYSTERY")
-        with self.assertRaisesRegex(SetupError, "NEEDS AGENT"):
-            position_mgr.manage_partial(ctx, s)
-        self.assertNotIn("cancel_tpsl", fb.names())
+                    self.run_it(ctx, s)
+                self.assertEqual(self.closed(fb),
+                                 [("close_market", "pos-1", "0.008")])
+                self.assertEqual(ctx.exits, [])
 
     def test_position_gone_or_unreadable_after_cancel_stops(self):
         for after in ([], [pos("abc")], [pos("0")]):
             with self.subTest(after=after):
                 s, fb, ctx = self.scenario(after)
                 with self.assertRaisesRegex(SetupError, "NEEDS AGENT"):
-                    position_mgr.manage_partial(ctx, s)
+                    self.run_it(ctx, s)
                 self.assertNotIn("cancel_tpsl", fb.names())
                 self.assertEqual(self.closed(fb), [])
 

@@ -19,48 +19,29 @@ def line_limit(w, **fields):
 
 
 class MoveTests(WorldCase):
-    def test_partial_then_bar_roll_places_the_remainder_only(self):
+    def test_partial_then_bar_roll_places_nothing_more(self):
         with TradeWorld() as w:
             line_limit(w)
             first = w.place_cli()[1]["price"]
             w.venue.fill(w.venue.orders[0], 0.008)
             w.advance(5)
-            w.run_monitor()
-            self.assertEqual(w.file()["filled_qty"], 0.008)
-            w.close_bar(47000.0)
-            w.run_monitor()
-            second = w.file()["line_limit_price"]
-            sent = ["OPEN BUY LIMIT 0.02 %s" % first, CANCEL,
-                    "OPEN BUY LIMIT 0.012 %s" % second]
-            self.stands(w, 0.008, "watching", sent)
-
-            w.close_bar(46850.0, low=46800.0)
-            w.run_monitor()
-            self.stands(w, 0.02, "in_trade", sent, "**LIVE:** BTC long")
-
-    def test_two_partials_across_two_moves(self):
-        with TradeWorld() as w:
-            line_limit(w)
-            w.place_cli()
-            for part in (0.005, 0.006):
-                w.venue.fill(w.venue.resting()[0], part)
-                w.close_bar(47000.0)
+            sent = ["OPEN BUY LIMIT 0.02 %s" % first, CANCEL]
+            for _ in range(2):
                 w.run_monitor()
-            opens = [x.split()[3] for x in w.sent() if x.startswith("OPEN")]
-            self.assertEqual(opens, ["0.02", "0.015", "0.009"])
-            self.stands(w, 0.011, "watching", w.sent())
-            self.assertEqual(w.venue.exposure(), 0.02)
+                self.stands(w, 0.008, "in_trade", sent, "**LIVE:** BTC long")
+                self.assertEqual(w.file()["filled_qty"], 0.008)
+                w.close_bar(47000.0)
 
-    def test_fill_during_the_cancel_is_not_placed_again(self):
+    def test_fill_during_the_cancel_is_the_trade(self):
         with TradeWorld() as w:
             line_limit(w)
-            w.place_cli()
+            first = w.place_cli()[1]["price"]
             w.venue.fault(CANCEL, do=lambda: w.venue.fill(
                 w.venue.resting()[0], 0.004))
             w.close_bar(47000.0)
             w.run_monitor()
-            self.assertEqual(w.sent()[-1].split()[3], "0.016")
-            self.stands(w, 0.004, "watching", w.sent())
+            self.stands(w, 0.004, "in_trade", [
+                "OPEN BUY LIMIT 0.02 %s" % first, CANCEL])
 
     def test_cancel_that_shows_late_is_retried(self):
         with TradeWorld() as w:
@@ -91,8 +72,8 @@ class MoveTests(WorldCase):
             w.run_monitor()
             self.assertEqual(w.venue.exposure(), 0.008)
             self.assertEqual(w.venue.resting(), [])
-            self.stands(w, 0.008, "watching", [
-                "OPEN BUY LIMIT 0.02 46500.0", CANCEL], "**ERROR:**")
+            self.stands(w, 0.008, "in_trade", [
+                "OPEN BUY LIMIT 0.02 46500.0", CANCEL], "**LIVE:** BTC long")
 
 
 class CrashTests(WorldCase):

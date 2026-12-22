@@ -1,5 +1,5 @@
 # ADR-0033: Bars are needed, probed, and blocked by role; TP/SL closes are checked while blind
-Date: 2026-12-22 · Status: accepted
+Date: 2026-12-22 · Status: accepted, partial rows superseded by ADR-0038 (2026-12-22: a partial goes in trade; its exit feed is still judged on its own)
 
 Extends ADR-0002 (blind windows) and ADR-0031 (bars named by role).
 ADR-0003's accepted risk is unchanged: a close-based exit still cannot

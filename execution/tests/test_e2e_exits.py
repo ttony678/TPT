@@ -117,10 +117,8 @@ class ExitTests(WorldCase):
             w.close_bar(47000.0)
             w.run_monitor()
             limit = "OPEN BUY LIMIT 0.02 46950.0"
-            self.stands(w, 0.008, "watching", [limit])
-            # The bar closes under the exit, but its last trade does
-            # not reach the resting remainder on this fake's book.
-            w.venue.orders[0]["price"] = "1"
+            self.stands(w, 0.008, "in_trade",
+                        [limit, "trade/cancel_orders"])
             self.exit_bar(w)
             self.stands(w, 0, "closed_exit", [
                 limit, "trade/cancel_orders", CANCEL_TPSL, CANCEL_TPSL,

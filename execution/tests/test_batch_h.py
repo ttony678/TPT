@@ -287,11 +287,8 @@ class TestExitCloseWording(unittest.TestCase):
         brk = self._broker(cancel_error="cancel boom")
         with self.assertRaises(store.SetupError) as cm:
             position_mgr._cancel_then_close(
-                ctx, bx_setup(), brk, "p1", 0.02,
-                remainder_cancelled=True)
+                ctx, bx_setup(), brk, "p1", 0.02)
         self.assertIn("partway", str(cm.exception))
-        self.assertIn("remainder already cancelled",
-                      str(cm.exception))
         self.assertEqual(brk.calls, ["cancel_tpsl"])
 
     def test_success_order_unchanged(self):

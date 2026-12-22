@@ -69,7 +69,7 @@ class StaleMoveIntentTests(unittest.TestCase):
         fb = self.broker("PART_FILLED", "0.008",
                          [tos.pos("0.008", avg=47000.0)])
         new, _ctx = tos.process(s, fb, blind=True)
-        self.assertEqual(new, "watching")
+        self.assertEqual(new, "in_trade")
         self.assertEqual(s["order_id"], "old")
         self.assertNotIn("placement_intent", s)
 

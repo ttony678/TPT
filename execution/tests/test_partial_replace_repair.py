@@ -1,4 +1,6 @@
 """Partial-fill replace_entry repair (Dec 13, 2026 audit follow-up).
+Since ADR-0038 what filled is the whole trade: repair cancels the
+remainder, places nothing, and moves the trade's TP/SL.
 
 The bug: replace_entry repair on a partially filled setup whose
 partial position is VISIBLE returned in_trade and cleared
@@ -62,43 +64,34 @@ class PartialReplaceRepairTests(RepairCase):
     def place_limit_calls(self):
         return [c for c in self.broker.calls if c[0] == "place_limit"]
 
-    def test_visible_partial_replaces_remainder_and_moves_tpsl(self):
+    def test_visible_partial_cancels_remainder_and_moves_tpsl(self):
         s = self.partial_setup({"status": "PART_FILLED", "qty": "0.02",
                                 "tradeQty": "0.01"})
         self.assertEqual(edit_ops.repair_pending_op(self.ctx(s), s),
-                         "watching")
+                         "in_trade")
         self.assertNotIn("pending_op", s)
-        self.assertEqual(s["order_id"], "ord-2")
-        # Remainder cancelled, then re-placed at the remainder qty
-        # only, carrying the edited levels.
-        names = [c[0] for c in self.broker.calls]
-        self.assertLess(names.index("cancel_order"),
-                        names.index("place_limit"))
-        self.assertEqual(self.place_limit_calls(),
-                         [("place_limit", s["id"], 99.0, 0.01)])
-        self.assertEqual(self.broker.placed_with, [(99.0, 120.0, 90.0)])
-        # Filled part's resting TP/SL converged to the edited
+        self.assertIn("cancel_order", [c[0] for c in self.broker.calls])
+        self.assertEqual(self.place_limit_calls(), [])
+        # The trade's resting TP/SL converged to the edited
         # levels at the filled quantity.
         self.assertEqual(self.place_tpsl_calls(),
                          [("place_tpsl", 120.0, 90.0, "0.01")])
         self.assertEqual(self.resting_levels(),
                          [("120.0", None), (None, "90.0")])
         self.assertEqual(s["filled_qty"], 0.01)
-        self.assertEqual(s["filled_qty_base"], 0.01)
 
-    def test_visible_partial_remainder_order_unfilled_moves(self):
+    def test_visible_partial_remainder_order_unfilled_is_off(self):
         # Prior partial (base 0.01), remainder order resting
-        # unfilled (NEW_, tradeQty 0), position visible: still a
-        # partial, the remainder moves at 0.01, never in_trade.
+        # unfilled (NEW_, tradeQty 0), position visible: the 0.01 is
+        # the trade.
         s = self.partial_setup({"status": "NEW_", "qty": "0.01",
                                 "tradeQty": "0"},
                                filled_qty_base=0.01)
         self.assertEqual(edit_ops.repair_pending_op(self.ctx(s), s),
-                         "watching")
+                         "in_trade")
         self.assertNotIn("pending_op", s)
-        self.assertEqual(s["order_id"], "ord-2")
-        self.assertEqual(self.place_limit_calls(),
-                         [("place_limit", s["id"], 99.0, 0.01)])
+        self.assertIn("cancel_order", [c[0] for c in self.broker.calls])
+        self.assertEqual(self.place_limit_calls(), [])
         self.assertEqual(self.place_tpsl_calls(),
                          [("place_tpsl", 120.0, 90.0, "0.01")])
         self.assertEqual(self.resting_levels(),
@@ -136,15 +129,16 @@ class PartialReplaceRepairTests(RepairCase):
         self.assertNotIn("place_limit", names)
 
     def test_pending_cleared_only_after_tpsl_verifies(self):
-        # Remainder re-places, but the filled part's TP/SL move
-        # fails verification: pending_op stays for the next run.
+        # The trade's TP/SL move fails verification: pending_op stays
+        # for the next run, and it is in trade so its exit is checked.
         s = self.partial_setup({"status": "PART_FILLED", "qty": "0.02",
                                 "tradeQty": "0.01"})
         self.broker.verify_fail = True
         with self.assertRaises(store.SetupError):
             edit_ops.repair_pending_op(self.ctx(s), s)
         self.assertIn("pending_op", s)
-        self.assertEqual(s["order_id"], "ord-2")
+        self.assertEqual(s["status"], "in_trade")
+        self.assertEqual(self.place_limit_calls(), [])
 
     def test_fully_filled_unchanged_reconciles_and_clears(self):
         # Order FILLED, full position visible: in_trade, no cancel
@@ -225,25 +219,23 @@ class PartialReplaceRepairTests(RepairCase):
         self.assertNotIn("place_limit", names)
 
     def test_expiry_visible_partial_cancels_remainder(self):
-        # The other old_order_state caller: expiry of a resting
-        # partial must cancel the remainder even when the partial
-        # position is visible, flag NEEDS AGENT, stay watching.
+        # Expiry of a resting partial cancels the remainder and goes
+        # in trade; it never archives.
         s = self.partial_setup({"status": "PART_FILLED", "qty": "0.02",
                                 "tradeQty": "0.01"})
         s.pop("pending_op")
         ctx = self.ctx(s)
-        self.assertEqual(position_mgr.expire(ctx, s), "watching")
+        self.assertEqual(position_mgr.expire(ctx, s), "in_trade")
         cancels = [c for c in self.broker.calls
                    if c[0] == "cancel_order"]
         self.assertEqual(len(cancels), 1)
         self.assertEqual(cancels[0][1], "ord-1")
-        self.assertTrue(any("NEEDS AGENT" in e["detail"]
-                            for e in ctx.errors))
+        self.assertEqual(ctx.skipped, [])
 
     def test_edit_cli_combined_edit_on_visible_partial(self):
         # Combined target+note edit on a partially filled setup
         # with a resting remainder records replace_entry; repair
-        # then converges remainder + filled TP/SL and the note
+        # then converges the trade's TP/SL and the note
         # survives.
         s = ter.limit_setup(order_id="ord-1", limit_price=99.0,
                             target=110.0, stop=95.0,
@@ -269,13 +261,10 @@ class PartialReplaceRepairTests(RepairCase):
                       "tradeQty": "0.01"}}
         self.broker.tpsl_rows = tpsl_rows(110.0, 95.0, qty="0.01")
         self.assertEqual(
-            edit_ops.repair_pending_op(self.ctx(got), got), "watching")
+            edit_ops.repair_pending_op(self.ctx(got), got), "in_trade")
         self.assertNotIn("pending_op", got)
         self.assertEqual(got["note"], "moved up")
-        self.assertEqual(got["order_id"], "ord-2")
-        self.assertEqual(self.place_limit_calls(),
-                         [("place_limit", got["id"], 99.0, 0.01)])
-        self.assertEqual(self.broker.placed_with, [(99.0, 120.0, 95.0)])
+        self.assertEqual(self.place_limit_calls(), [])
         self.assertEqual(self.place_tpsl_calls(),
                          [("place_tpsl", 120.0, 95.0, "0.01")])
         self.assertEqual(self.resting_levels(),

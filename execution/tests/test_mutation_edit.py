@@ -396,23 +396,10 @@ class TestRepairEntryMove(RepairCase):
         self.assertEqual(self.place_tpsl_calls(), [])
 
     def _partial_repair(self, op):
-        # Partial fill recorded, remainder resting. The partial
-        # position read lags the re-place (not visible to the
-        # move's old-order check, visible right after), which is
-        # the convergence window the post-move reconcile covers.
+        # Partial fill recorded, remainder resting.
         broker = self.broker
-        real_place = broker.place_limit
-
-        def place_then_position_visible(ctx, setup, price=None,
-                                        qty=None, client_id=None):
-            result = real_place(ctx, setup, price=price, qty=qty,
-                                client_id=client_id)
-            broker.positions_list = [position(qty="0.01", avg="99")]
-            return result
-
-        broker.place_limit = place_then_position_visible
         broker.place_result = "ord-2"
-        broker.positions_list = []
+        broker.positions_list = [position(qty="0.01", avg="99")]
         broker.order_details = {
             "ord-1": {"status": "PART_FILLED", "tradeQty": "0.01"}}
         broker.tpsl_rows = tpsl_rows(110.0, 95.0, qty="0.01")
@@ -420,36 +407,33 @@ class TestRepairEntryMove(RepairCase):
             order_id="ord-1", limit_price=99.0, target=120.0, stop=90.0,
             filled_qty=0.01, position_id="pos-1", pending_op=op)
 
-    def test_replace_entry_partial_reconciles_filled_part_tpsl(self):
+    def test_replace_entry_partial_moves_the_trades_tpsl(self):
         s = self._partial_repair(
             {"kind": "replace_entry",
              "from": {"target": 110.0, "stop": 95.0},
              "to": {"target": 120.0, "stop": 90.0}})
         self.assertEqual(edit_ops.repair_pending_op(self.ctx(s), s),
-                         "watching")
-        self.assertEqual(s["order_id"], "ord-2")
+                         "in_trade")
         self.assertNotIn("pending_op", s)
-        # Remainder re-placed carrying the new levels, and the
-        # filled part's resting TP/SL converged to them too.
-        self.assertEqual(self.broker.placed_with, [(99.0, 120.0, 90.0)])
+        # What filled is the trade (ADR-0038): no remainder is
+        # placed, and its resting TP/SL converge to the new levels.
+        self.assertEqual(self.broker.placed_with, [])
         self.assertEqual(self.place_tpsl_calls(),
                          [("place_tpsl", 120.0, 90.0, "0.01")])
         self.assertEqual(self.resting_levels(),
                          [("120.0", None), (None, "90.0")])
 
-    def test_move_limit_partial_does_not_touch_filled_part_tpsl(self):
-        # A price move changes no TP/SL: the filled part's
-        # resting levels are already the file's and stay put.
+    def test_move_limit_partial_moves_no_order(self):
+        # What filled is the trade (ADR-0038): the price move is moot,
+        # and its TP/SL follow the file's levels.
         s = self._partial_repair(
             {"kind": "move_limit", "from": 101.0, "to": 99.0})
         self.assertEqual(edit_ops.repair_pending_op(self.ctx(s), s),
-                         "watching")
-        self.assertEqual(s["order_id"], "ord-2")
+                         "in_trade")
         self.assertNotIn("pending_op", s)
-        self.assertEqual(self.broker.placed_with, [(99.0, 120.0, 90.0)])
-        self.assertEqual(self.place_tpsl_calls(), [])
+        self.assertEqual(self.broker.placed_with, [])
         self.assertEqual(self.resting_levels(),
-                         [("110.0", None), (None, "95.0")])
+                         [("120.0", None), (None, "90.0")])
 
     def test_result_terminal_clears_pending_returns_status(self):
         # Line-limit re-place priced past the target closes the

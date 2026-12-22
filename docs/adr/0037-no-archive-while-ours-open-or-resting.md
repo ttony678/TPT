@@ -1,5 +1,5 @@
 # ADR-0037: No archive while any of ours is open or resting; a completed partial records its full size
-Date: 2026-12-22 · Status: accepted
+Date: 2026-12-22 · Status: accepted, extended by ADR-0038 (2026-12-22: an open recorded partial goes in trade instead of keeping the "unchanged path", and a pending_op no longer delays settling a gone one)
 
 ## Context
 The Dec 22 simplification audit found two bugs on the fake venue
