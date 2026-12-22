@@ -2003,6 +2003,81 @@ def _record_bracket_legs(ctx, setup, tp_id, stop_id):
         setup.pop("bracket_legs_missing", None)
 
 
+# submit_order's status when the venue has the order and the caller
+# still has to record what it owns (stored price, fill, cap slot).
+SUBMITTED = "submitted"
+
+
+def submit_order(ctx, setup, kind, price=None, label="entry",
+                 retry_status="watching", fail_current=None,
+                 clear_on_failure=()):
+    """Send one entry order and settle the venue's reply (ADR-0034).
+    The only code that sends an entry order: place, move_limit and
+    replace_limit each run their own guards, then call this.
+
+    `price` None sends a MARKET order for the setup size; a price
+    sends a LIMIT for what is not filled yet, and the recorded fill
+    becomes the base the new order's fills add to. The caller must
+    have reconciled any leftover intent and verified that nothing
+    else rests: the venue does not deduplicate (ADR-0016).
+
+      intent saved -> venue call
+        accepted         -> order_id recorded, intent cleared
+        duplicate        -> the existing order is adopted; not
+                            findable: NEEDS AGENT, intent kept
+        clear rejection  -> intent cleared, attempt counted
+        anything unclear -> intent kept, attempt counted, never
+                            archived
+
+    `label`, `retry_status` and `fail_current` word a failure
+    (record_placement_failure); `clear_on_failure` names fields that
+    described an order no longer resting. Returns a PlacementResult:
+    status SUBMITTED for the caller to finish, or a final one."""
+    qty = None
+    if price is not None:
+        qty = remaining_qty(setup)
+        if qty is not None:
+            setup["filled_qty_base"] = float(setup["filled_qty"])
+    # None in dry-run and on IBKR, which get no intent.
+    intent = begin_placement_intent(ctx, setup, kind, price=price, qty=qty)
+    client_id = intent["client_id"] if intent else None
+    brk = broker_for_setup(ctx, setup)
+    try:
+        if price is None:
+            sent = brk.place_market(ctx, setup, client_id=client_id)
+        else:
+            sent = brk.place_limit(ctx, setup, price=price, qty=qty,
+                                   client_id=client_id)
+        entry_id, tp_id, stop_id = split_entry_result(sent)
+    except broker_mod.DuplicateClientOrderError:
+        adopted = reconcile_placement_intent(ctx, setup)
+        if adopted is None:
+            raise SetupError(
+                "duplicate clientId %s but no order found by "
+                "clientId; not placing (NEEDS AGENT)" % client_id)
+        if getattr(adopted, "filled", False):
+            setup["entry_attempts"] = 0
+            count_cap_transition(ctx, setup)
+            return PlacementResult(
+                True, "in_trade",
+                None if getattr(adopted, "position", False)
+                else adopted, adopted=True)
+        entry_id, tp_id, stop_id = adopted, None, None
+    except (RuntimeError, SetupError) as e:
+        for field in clear_on_failure:
+            setup.pop(field, None)
+        if intent is not None and _placement_failure_definitive(e):
+            _clear_placement_intent(setup)
+            intent = None
+        return PlacementResult(False, record_placement_failure(
+            ctx, setup, e, label, retry_status, fail_current,
+            resting_order=intent is not None))
+    _clear_placement_intent(setup)
+    setup["order_id"] = entry_id
+    return PlacementResult(True, SUBMITTED, entry_id, tp_id, price=price,
+                           stop_order_id=stop_id)
+
+
 def place(ctx, setup, checker_out, price=None):
     """Place one entry order for the setup, guarded (§4 entry flow).
 
@@ -2016,15 +2091,15 @@ def place(ctx, setup, checker_out, price=None):
        guard stop returns a result with placed=False and the status
        the guard decided; nothing is placed.
     2. The Broker comes from ctx (ctx.broker_for).
-    3. place_market / place_limit. A limit entry reaching the market
-       path raises SetupError loudly (the Dec 9 item-8 guard): a snipe
-       never becomes a market order.
+    3. submit_order. A limit entry reaching the market path raises
+       SetupError loudly (the Dec 9 item-8 guard): a snipe never
+       becomes a market order.
     4. On success: records order_id (and the IBKR bracket tp_order_id
        for market and plain-limit entries; line_limit_price for a line
        limit), records the fill for a market entry (record_fill), and
        resets entry_attempts.
-    5. On a Broker failure: record_placement_failure (retry counting;
-       the third failure is trigger_failed).
+    5. On a Broker failure: submit_order counts the attempt (the third
+       failure is trigger_failed).
 
     A market entry's post-fill steps (watermarks, cap count, main-chat
     note) stay with the caller (TriggerEntry); a limit placement's
@@ -2092,7 +2167,6 @@ def place(ctx, setup, checker_out, price=None):
             adopt_filled_position(ctx, setup, checker_out, label)
         return PlacementResult(False, guard_status, current=current)
     etype = store.entry_type(setup)
-    brk = broker_for_setup(ctx, setup)
     if market:
         # A limit entry must never reach the market path: stop loudly.
         # (The message keeps its pre-split wording, "do_entry", so the
@@ -2107,64 +2181,16 @@ def place(ctx, setup, checker_out, price=None):
     else:
         label, retry_status, fail_current = ("limit placement", "watching",
                                              None)
-    # Batch D: write-ahead placement intent, persisted before the
-    # venue call (Bitunix only; dry-run and IBKR get None). A
-    # leftover intent reconciled not-found above is reused, so a
-    # retry carries the same clientId; the venue does not
-    # deduplicate it (live Dec 13), so the reconcile above is
-    # the only guard and it required definitive not-found.
-    intent = None
-    qty = None
-    if not market:
-        # Batch A item 4: a partial position already exists (a
-        # move's re-place failed after its cancel, so this run
-        # places from scratch): size to the unfilled remainder,
-        # never the full setup size. The accumulated fill becomes
-        # the base the new order's fills add to; recorded before
-        # the intent persist so a crash adopts with the base set.
-        qty = remaining_qty(setup)
-        if qty is not None:
-            setup["filled_qty_base"] = float(setup["filled_qty"])
-    intent = begin_placement_intent(
-        ctx, setup, "market" if market else etype,
-        price=None if market else price, qty=qty)
-    client_id = intent["client_id"] if intent else None
-    try:
-        if market:
-            entry_id, tp_id, stop_id = split_entry_result(
-                brk.place_market(ctx, setup, client_id=client_id))
-        else:
-            entry_id, tp_id, stop_id = split_entry_result(
-                brk.place_limit(ctx, setup, price=price, qty=qty,
-                                client_id=client_id))
-    except broker_mod.DuplicateClientOrderError:
-        # The venue already holds this clientId: adopt that order,
-        # never place a second. Unfindable despite the duplicate
-        # signal is divergence: NEEDS AGENT, intent stays.
-        adopted = reconcile_placement_intent(ctx, setup)
-        if adopted is None:
-            raise SetupError(
-                "duplicate clientId %s but no order found by "
-                "clientId; not placing (NEEDS AGENT)" % client_id)
-        if getattr(adopted, "filled", False):
-            setup["entry_attempts"] = 0
-            count_cap_transition(ctx, setup)
-            return PlacementResult(
-                True, "in_trade",
-                None if getattr(adopted, "position", False)
-                else adopted, adopted=True)
-        entry_id, tp_id, stop_id = adopted, None, None
-    except (RuntimeError, SetupError) as e:
-        if intent is not None \
-                and _placement_failure_definitive(e):
-            _clear_placement_intent(setup)
-            intent = None
-        status = record_placement_failure(
-            ctx, setup, e, label, retry_status, fail_current,
-            resting_order=intent is not None)
-        return PlacementResult(False, status, current=current)
-    _clear_placement_intent(setup)
-    setup["order_id"] = entry_id
+    sent = submit_order(ctx, setup, "market" if market else etype,
+                        price=price, label=label,
+                        retry_status=retry_status,
+                        fail_current=fail_current)
+    if sent.status != SUBMITTED:
+        if not sent.placed:
+            sent.current = current
+        return sent
+    entry_id, tp_id, stop_id = (sent.order_id, sent.tp_order_id,
+                                sent.stop_order_id)
     ctx.log("%s: entry order submitted and recorded, venue order "
             "id %s (%s)" % (sid, entry_id, label))
     # This run's placement claims the (venue, symbol, direction)
