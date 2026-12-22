@@ -84,3 +84,14 @@ button stay at full strength. Core render() carries the
 same dim/fade-in for its synchronous TF switch (no
 fade-out phase: every TF is preloaded); Space port is
 perf.ts `switchFade*`, unit-tested.
+
+Tuning (Dec 21 2026, later): Tony reported BTC->LTC
+cached still felt instant; the 0.55 dim cleared in the
+same paint that set it, so no dimmed frame ever showed.
+Superseded values: dim 0.40, fade-out 110ms, minimum
+dimmed hold 150ms from the pick (~9 frames at 60fps,
+`switchFadeClearDelayMs`; core uses transition delay),
+fade-in 260ms. New data still paints immediately
+(dimmed) on a cache hit; only the opacity clear waits
+out the hold, and a slow load past the hold clears at
+once. Reduced motion still skips the dim entirely.

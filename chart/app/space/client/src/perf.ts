@@ -238,20 +238,28 @@ export function chartLoadingSurface(args: {
 
 // Switch fade (Tony Dec 21 2026): instant cache-hit
 // ticker/TF switches swapped the whole chart in one frame
-// and felt jarring. The chart layers dim subtly on pick
-// and fade back when the matching payload paints; no data
-// is delayed and the 100ms loading delay above still gates
-// the banner, so a cache hit is fade-in only (dim + new
-// data land in the same paint, then opacity eases to 1)
-// and a slow load fades the old chart out under the
-// banner instead of holding it at full strength. Cold
-// start (nothing painted), re-picking the shown view, and
-// prefers-reduced-motion never dim. Core render() carries
-// the same dim/fade-in constants for its synchronous TF
-// switch (no fade-out phase: every TF is preloaded).
-export const SWITCH_FADE_DIM_OPACITY = 0.55;
-export const SWITCH_FADE_OUT_MS = 90;
-export const SWITCH_FADE_IN_MS = 160;
+// and felt jarring. The chart layers dim on pick and fade
+// back when the matching payload paints; no data is
+// delayed and the 100ms loading delay above still gates
+// the banner. Tuned same day after BTC->LTC cached felt
+// instant: 0.55 dim cleared in the same paint it was set
+// (cache hit resolves before a dimmed frame can show), so
+// the fade was imperceptible. Now the new chart paints
+// immediately dimmed to 0.40, the dim holds at least
+// 150ms from the pick (~9 frames at 60fps, switchFade-
+// ClearDelayMs), then opacity eases back over 260ms.
+// Data paint is never held, only the opacity clear. A
+// slow load fades the old chart out over 110ms under the
+// banner and clears immediately once resolved past the
+// hold. Cold start (nothing painted), re-picking the
+// shown view, and prefers-reduced-motion never dim. Core
+// render() carries the same dim/hold/fade-in constants
+// for its synchronous TF switch (transition delay holds
+// the dim; no fade-out phase: every TF is preloaded).
+export const SWITCH_FADE_DIM_OPACITY = 0.4;
+export const SWITCH_FADE_OUT_MS = 110;
+export const SWITCH_FADE_HOLD_MS = 150;
+export const SWITCH_FADE_IN_MS = 260;
 
 export function switchFadeDimOnPick(args: {
   paintedKey: string | null;
@@ -276,6 +284,23 @@ export function switchFadeClear(args: {
   error: boolean;
 }): boolean {
   return args.shown === "matching" || args.error;
+}
+
+// Minimum dimmed duration: how long to wait before
+// clearing the dim once the switch resolves. Null means
+// not resolved yet (stay dimmed); 0 means clear now (the
+// hold already elapsed during a slow load); a positive
+// value is the remaining hold for a cache hit that
+// resolved before a dimmed frame could be perceived.
+export function switchFadeClearDelayMs(args: {
+  dimStartedAt: number;
+  now: number;
+  shown: "none" | "matching" | "mismatched";
+  error: boolean;
+}): number | null {
+  if (!switchFadeClear({ shown: args.shown, error: args.error }))
+    return null;
+  return Math.max(0, SWITCH_FADE_HOLD_MS - (args.now - args.dimStartedAt));
 }
 
 export function switchFadeStyle(dimmed: boolean): {

@@ -9,9 +9,11 @@ import {
   nearestIdx,
   showTransitionLoading,
   switchFadeClear,
+  switchFadeClearDelayMs,
   switchFadeDimOnPick,
   switchFadeStyle,
   SWITCH_FADE_DIM_OPACITY,
+  SWITCH_FADE_HOLD_MS,
   SWITCH_FADE_IN_MS,
   SWITCH_FADE_OUT_MS,
   tfPrefetchOrder,
@@ -286,17 +288,65 @@ describe("switch fade (instant switch felt jarring)", () => {
     );
     expect(switchFadeClear({ shown: "none", error: false })).toBe(false);
   });
-  test("subtle dim, fast out, gentle in; cache stays instant", () => {
-    expect(SWITCH_FADE_DIM_OPACITY).toBe(0.55);
-    expect(SWITCH_FADE_OUT_MS).toBe(90);
-    expect(SWITCH_FADE_IN_MS).toBe(160);
-    expect(switchFadeStyle(true).opacity).toBe(0.55);
-    expect(switchFadeStyle(true).transitionDuration).toBe("90ms");
+  test("perceptible cached fade: hold dim, then gentle in", () => {
+    // Tony Dec 21 2026: BTC->LTC cached felt instant at
+    // 0.55/160ms with no hold (dim cleared in the paint
+    // that set it). Stronger dim, minimum hold, longer in.
+    expect(SWITCH_FADE_DIM_OPACITY).toBe(0.4);
+    expect(SWITCH_FADE_OUT_MS).toBe(110);
+    expect(SWITCH_FADE_HOLD_MS).toBe(150);
+    expect(SWITCH_FADE_IN_MS).toBe(260);
+    expect(switchFadeStyle(true).opacity).toBe(0.4);
+    expect(switchFadeStyle(true).transitionDuration).toBe("110ms");
     expect(switchFadeStyle(false).opacity).toBe(1);
-    expect(switchFadeStyle(false).transitionDuration).toBe("160ms");
+    expect(switchFadeStyle(false).transitionDuration).toBe("260ms");
     // The fade never delays data or the loading banner:
     // the 100ms transition delay is untouched.
     expect(TRANSITION_LOADING_DELAY_MS).toBe(100);
+  });
+  test("frame timing: cache hit holds, slow load clears at once", () => {
+    const t0 = 10_000;
+    // Cache hit resolves in the pick frame: full hold
+    // remains, so dimmed new data shows ~9 frames at
+    // 60fps before the 260ms fade-in starts.
+    expect(
+      switchFadeClearDelayMs({
+        dimStartedAt: t0, now: t0, shown: "matching", error: false,
+      }),
+    ).toBe(150);
+    // Resolved 16ms later (one frame): 134ms hold left.
+    expect(
+      switchFadeClearDelayMs({
+        dimStartedAt: t0, now: t0 + 16, shown: "matching", error: false,
+      }),
+    ).toBe(134);
+    // Exactly at / past the hold: clear immediately.
+    expect(
+      switchFadeClearDelayMs({
+        dimStartedAt: t0, now: t0 + 150, shown: "matching", error: false,
+      }),
+    ).toBe(0);
+    expect(
+      switchFadeClearDelayMs({
+        dimStartedAt: t0, now: t0 + 900, shown: "matching", error: false,
+      }),
+    ).toBe(0);
+    // Error resolves too, same hold; unresolved stays dim.
+    expect(
+      switchFadeClearDelayMs({
+        dimStartedAt: t0, now: t0 + 50, shown: "mismatched", error: true,
+      }),
+    ).toBe(100);
+    expect(
+      switchFadeClearDelayMs({
+        dimStartedAt: t0, now: t0 + 900, shown: "mismatched", error: false,
+      }),
+    ).toBeNull();
+    expect(
+      switchFadeClearDelayMs({
+        dimStartedAt: t0, now: t0, shown: "none", error: false,
+      }),
+    ).toBeNull();
   });
 });
 

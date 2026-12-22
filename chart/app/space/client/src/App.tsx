@@ -6,7 +6,7 @@
 // Do not fork logic here: land changes in core first, then re-sync
 // rendering. See SYNC.md. Wrapper-only: symbol/timeframe selection,
 // server-persisted drawings, touch placement.
-// PORTED_FROM: render() sha256 2b26d90d2d2e57a4baf3b1f2b297bcf9cf820b04221846b38e596fed11a0f769
+// PORTED_FROM: render() sha256 9af5c7cc8575271cba56f5aa237ed17aa7fb8edeb36f62e1494cddb43da2229d
 // (sha256 of the render() source segment in core analysis_chart.py,
 // checked by scripts/sync-core.sh; update only after porting/reviewing
 // the render diff. Dec 18 2026: midpoint dots plain chosen color,
@@ -752,7 +752,7 @@ import {
   MidDotsCache,
   nearestIdx,
   showTransitionLoading,
-  switchFadeClear,
+  switchFadeClearDelayMs,
   switchFadeDimOnPick,
   switchFadeStyle,
   tfPrefetchOrder,
@@ -1157,13 +1157,17 @@ export function App() {
   const tickerInputRef = useRef<HTMLInputElement | null>(null);
   const [tf, setTf] = useState<Timeframe>("1d");
   // Switch fade (Tony Dec 21 2026): instant cache-hit
-  // switches felt jarring. Picking a different symbol/TF
-  // over a painted chart dims the chart layers (perf.ts
-  // switchFade*); the dim clears when the matching payload
-  // paints or the load fails, easing back to full opacity.
-  // No data is delayed and the loading banner keeps its
-  // 100ms delay, so cache hits stay instant with no flash.
+  // switches felt jarring, and the first fade cleared in
+  // the same paint it dimmed so BTC->LTC cached felt
+  // instant. Picking a different symbol/TF over a painted
+  // chart dims the chart layers (perf.ts switchFade*);
+  // the new data paints immediately dimmed, the dim holds
+  // at least SWITCH_FADE_HOLD_MS from the pick, then
+  // eases back to full opacity. No data is delayed and
+  // the loading banner keeps its 100ms delay, so cache
+  // hits stay instant with no flash.
   const [switchDimmed, setSwitchDimmed] = useState(false);
+  const switchDimStartedAtRef = useRef(0);
   const paintedKeyRef = useRef<string | null>(null);
   function beginSwitchFade(nextSymbol: string, nextTf: string) {
     const reducedMotion =
@@ -1177,6 +1181,9 @@ export function App() {
         reducedMotion,
       })
     ) {
+      // Restart the hold on every real pick, even while
+      // already dimmed (rapid flipping keeps the dim).
+      switchDimStartedAtRef.current = Date.now();
       setSwitchDimmed(true);
     }
   }
@@ -7834,22 +7841,31 @@ export function App() {
   });
   // Switch fade bookkeeping: remember what is actually
   // painted (placeholder payload counts: it is the old
-  // chart on screen), and clear the dim the moment the
-  // switch resolves, matching payload or error, so the
-  // fade-in runs over the new chart (cache hit: dim and
-  // data landed in the same paint, this effect is the
-  // first frame back toward full opacity) or restores the
-  // old chart under its error banner.
+  // chart on screen), and clear the dim when the switch
+  // resolves, matching payload or error, but never before
+  // the minimum hold from the pick: a cache hit paints
+  // the new chart dimmed immediately and holds it there
+  // for the remaining hold so the transition is actually
+  // seen, then fades in; a slow load already past the
+  // hold clears at once. Data paint is never delayed.
   paintedKeyRef.current = shownPayload
     ? `${shownPayload.symbol}:${shownPayload.tf}`
     : null;
   useEffect(() => {
-    if (
-      switchDimmed &&
-      switchFadeClear({ shown: shownState, error: chartQuery.isError })
-    ) {
+    if (!switchDimmed) return;
+    const delay = switchFadeClearDelayMs({
+      dimStartedAt: switchDimStartedAtRef.current,
+      now: Date.now(),
+      shown: shownState,
+      error: chartQuery.isError,
+    });
+    if (delay === null) return;
+    if (delay === 0) {
       setSwitchDimmed(false);
+      return;
     }
+    const timer = window.setTimeout(() => setSwitchDimmed(false), delay);
+    return () => window.clearTimeout(timer);
   }, [switchDimmed, shownState, chartQuery.isError]);
   const chartLayerFadeStyle = switchFadeStyle(switchDimmed);
   const chartError = chartQuery.isError

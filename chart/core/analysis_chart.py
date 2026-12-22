@@ -2447,16 +2447,22 @@ document.getElementById('pnlToggle').onchange=e=>{{pnlOn=e.target.checked;drawMi
 // history prepend silent), so cold start never shows two
 // loading screens and cache-hit switches never flash.
 // Switch fade (Tony Dec 21 2026): the instant swap felt
-// jarring, so a TF switch dims the chart subtly and eases
-// back to full opacity; data is never delayed (static
-// render preloads every TF, the swap stays synchronous)
-// and prefers-reduced-motion skips the dim entirely. The
-// Space port (perf.ts switchFade*) uses the same dim and
-// fade-in, plus a 90ms fade-out while a slow load is in
-// flight over the previous chart.
+// jarring, so a TF switch dims the chart and eases back
+// to full opacity; data is never delayed (static render
+// preloads every TF, the swap stays synchronous) and
+// prefers-reduced-motion skips the dim entirely. Tuned
+// same day after BTC->LTC cached felt instant: the first
+// 0.55/160ms fade cleared in the same paint it dimmed,
+// so no frame ever showed the dim. Now the new chart
+// paints immediately at 0.40, holds dimmed 150ms
+// (transition delay, ~9 frames at 60fps), then fades in
+// over 260ms; data paint is never held, only opacity.
+// The Space port (perf.ts switchFade*) uses the same
+// dim/hold/fade-in, plus a 110ms fade-out while a slow
+// load is in flight over the previous chart.
 const TRANSITION_LOADING_DELAY_MS=100;
-const SWITCH_FADE_DIM_OPACITY=0.55,SWITCH_FADE_IN_MS=160;
-function switchFadeIn(){{if(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches)return;chartEl2.style.transition='none';chartEl2.style.opacity=String(SWITCH_FADE_DIM_OPACITY);requestAnimationFrame(()=>{{chartEl2.style.transition='opacity '+SWITCH_FADE_IN_MS+'ms ease-out';chartEl2.style.opacity='1';}});}}
+const SWITCH_FADE_DIM_OPACITY=0.4,SWITCH_FADE_HOLD_MS=150,SWITCH_FADE_IN_MS=260;
+function switchFadeIn(){{if(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches)return;chartEl2.style.transition='none';chartEl2.style.opacity=String(SWITCH_FADE_DIM_OPACITY);void chartEl2.offsetWidth;requestAnimationFrame(()=>{{chartEl2.style.transition='opacity '+SWITCH_FADE_IN_MS+'ms ease-out '+SWITCH_FADE_HOLD_MS+'ms';chartEl2.style.opacity='1';}});}}
 function loadTf(t){{if(t!==curTf)switchFadeIn();endDrawAim();rayDrag=null;dragAnchor=null;dragBefore=null;
 const prevRange=chart.timeScale().getVisibleLogicalRange(),prevN=data.length;
 curTf=t;const d=DATASETS[t];data=d.data;precomputeDataset();remapDrawings();fvgBoxes=d.fvg;

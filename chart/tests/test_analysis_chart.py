@@ -679,7 +679,11 @@ def test_transition_loading_delay_pinned():
     # jarring): subtle dim + ease back, data never delayed,
     # reduced motion skips it. Space port: perf.ts
     # switchFade* with the same dim/fade-in constants.
-    assert "SWITCH_FADE_DIM_OPACITY=0.55,SWITCH_FADE_IN_MS=160" in src
+    # Tuned Dec 21 2026 (BTC->LTC cached felt instant):
+    # stronger dim held 150ms via transition delay, then
+    # 260ms fade-in; data paint never held.
+    assert "SWITCH_FADE_DIM_OPACITY=0.4,SWITCH_FADE_HOLD_MS=150,SWITCH_FADE_IN_MS=260" in src
+    assert "SWITCH_FADE_HOLD_MS+'ms'" in src
     assert "function switchFadeIn()" in src
     assert "if(t!==curTf)switchFadeIn();" in src
     assert "prefers-reduced-motion: reduce" in src

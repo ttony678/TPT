@@ -1,7 +1,7 @@
 {
   "template": "chart-app",
   "version": 1,
-  "ported_from_render_sha256": "2b26d90d2d2e57a4baf3b1f2b297bcf9cf820b04221846b38e596fed11a0f769",
+  "ported_from_render_sha256": "9af5c7cc8575271cba56f5aa237ed17aa7fb8edeb36f62e1494cddb43da2229d",
   "placeholders": {
     "{{TPT_DIR}}": "absolute path of the TPT clone on the agent VM",
     "{{TPT_HOME}}": "absolute path of the deployment TPT_HOME on the agent VM",
@@ -20,7 +20,7 @@
     "bunfig.toml": "77c99038fe2cbbdb274e3b324fc20cd0a02a3d3c1db2674d8703e0d2c8b7145e",
     "client/build.mjs": "e828666e5d505cbc481c7ddddd0d16000832fc26faf4177f3e312db2fdf1c4cc",
     "client/index.html": "ca9cfb113a4dd103d8022b9b6c8c16b56d9f3cad2496710dd495b6c38a350fe2",
-    "client/src/App.tsx": "84c5ea1589bd38d0128b7d18ec26e5a7e8127dc1fcd55dd8a14ff3cd792ddd35",
+    "client/src/App.tsx": "0e4dbe39e8c88ae38967500503d295397066e77994dc79646a33d271add58369",
     "client/src/api.ts": "b37eff4d0ae161ae983d7fe49eab48f352dd64b832deb93d6298d7e689885f69",
     "client/src/axislabels.test.ts": "147430da537dfd24d7053841c89c8e8d53c162312294ea0233f3ad692e9bee63",
     "client/src/axislabels.ts": "6349621ab1e02812be08aba8de0cf02857579253b8fbfd7f859ec4f8c64c9e42",
@@ -41,8 +41,8 @@
     "client/src/main.tsx": "300d8cb852036ce595743f0941fe91a34f16714730d40718ff6712e6d9253b2a",
     "client/src/manage.test.ts": "6ce477a8bfba4f0e35cb9188801ad6848acc94446792b7c3d4e1e538bcea8e78",
     "client/src/manage.ts": "fea57e3730845b4ed3f264db6b7d4442815c1c86a0b469efcc786dddaf688d64",
-    "client/src/perf.test.ts": "0073941befe299bdd84c0c266221ddd927e47b8fe1104775cb78e1c0d13384b7",
-    "client/src/perf.ts": "c39a6712dc79ef7df1467d11b3efb887d7698430023ddcfd6d44ec5b49a96ce8",
+    "client/src/perf.test.ts": "7e45c53f7c82e1f77790dee84226eb541870ac6ba084ad8a17e93219a733021e",
+    "client/src/perf.ts": "0d67c424d3c84d55d82451a17ee443749305dd8d04209147639b4f520a1467dd",
     "client/src/pick.test.ts": "a901045e0b57b14d5f802330b6c6de6e44f29b25ef0184a55f23ecad0877a3e7",
     "client/src/pick.ts": "dec7cb3287980c5d7f1dd6f22af9f81058c2d614e62a279b8213cf012496d126",
     "client/src/prefs.test.ts": "d4c433b3af2bf9f58357e2dd759145dadd4f117f09efffa9b79d59f07e972d34",
