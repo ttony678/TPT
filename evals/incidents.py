@@ -1426,10 +1426,10 @@ INCIDENTS = [
                        "seen live.",
         "revert": [(
             "lib/placement.py",
-            "    # reused below.\n"
+            "    # their only look. Absent: the same clientId is reused below.\n"
             "    found = reconcile_placement_intent(ctx, setup)\n",
-            "    # reused below.\n"
-            "    found = None\n",
+            "    found = None if kind == \"replace_limit\" \\\n"
+            "        else reconcile_placement_intent(ctx, setup)\n",
         )],
         "tests": ["execution/tests/test_lost_orders.py"],
     },

@@ -1861,12 +1861,14 @@ class Wanted:
     """The entry order a caller wants on the exchange.
 
     kind    market, limit, line_limit: the setup's first order.
+            replace_limit: a plain limit that has none resting.
             Saved in the placement intent.
     price   the limit price, None for a market order.
     current is the price the guards judged, for the report."""
 
     def __init__(self, setup, kind, price=None):
         self.kind, self.price = kind, price
+        self.again = kind == "replace_limit"  # not the first
         self.name = ("line-limit" if store.entry_type(setup) == "line_limit"
                      else "limit")
         self.label = ("entry" if kind == "market"
@@ -1913,12 +1915,25 @@ def _guard_not_placed(ctx, setup, checker_out, want):
     return adopt_filled_position(ctx, setup, checker_out, want.name)
 
 
+def _guard_none_rests(ctx, setup, checker_out, want):
+    """Idempotency of a re-place: the setup already owns a live order,
+    which its fill check watches, so it stays as it is."""
+    if not check_idempotency(ctx, setup):
+        return None
+    ctx.log("%s: live order still resting; not re-placing" % setup["id"])
+    return "watching"
+
+
 def _guard_pairing(ctx, setup, checker_out, want):
     """The line still matches its anchors (Batch E item 14); a no-op
-    when no line is involved, entry or exit."""
+    when no line is involved, entry or exit. An edit has no checker
+    output, so an order placed again reports its own price."""
     if pairing_check(ctx, setup, checker_out):
         return None
-    _pairing_refused(ctx, setup, checker_out.get("now_price"))
+    if want.again:
+        want.current = want.price
+    _pairing_refused(ctx, setup, want.price if want.again
+                     else checker_out.get("now_price"))
     return "watching"
 
 
@@ -1960,8 +1975,10 @@ def _guard_target(ctx, setup, checker_out, want):
     sid = setup["id"]
     report.collect_skip(ctx, setup, "TP exceeded", want.current)
     ctx.main_notes.append("%s past target; closed" % sid)
-    ctx.log("%s past target at placement guard (now %s, target %s)"
-            % (sid, want.current, setup.get("target")))
+    ctx.log("%s past target at %s %s, target %s)"
+            % (sid, "replacement guard (price" if want.again
+               else "placement guard (now", want.current,
+               setup.get("target")))
     return "closed_past_target"
 
 
@@ -2022,6 +2039,7 @@ GUARDS = {
                _guard_cap, _guard_account, _guard_trigger_entry),
     "limit": _FIRST_LIMIT,
     "line_limit": _FIRST_LIMIT,
+    "replace_limit": (_guard_none_rests,) + _FIRST_LIMIT[1:],
 }
 
 
@@ -2322,7 +2340,7 @@ def ensure_order(ctx, setup, kind, price=None, checker_out=None):
         fail_current=want.current if market else None)
     if sent.status == SUBMITTED:
         return _record_sent(ctx, setup, checker_out, want, sent)
-    if not sent.placed:
+    if not sent.placed and not want.again:
         sent.current = want.current
     return sent
 
@@ -2330,6 +2348,12 @@ def ensure_order(ctx, setup, kind, price=None, checker_out=None):
 def _take_found(ctx, setup, found, want):
     """The lost order turned out to be the wanted one."""
     _record_placed_claim(ctx, setup)
+    if want.again:
+        result = take_settled_order(
+            ctx, setup, found, "limit order %s adopted by clientId "
+            "(placement intent reconciled)" % found)
+        result.price, result.current = found.price, want.price
+        return result
     result = take_settled_order(ctx, setup, found)
     result.adopted = found.filled
     return result
@@ -2338,8 +2362,12 @@ def _take_found(ctx, setup, found, want):
 def _record_sent(ctx, setup, checker_out, want, sent):
     """The venue has the order: record what the setup now owns."""
     sid, oid = setup["id"], sent.order_id
-    ctx.log("%s: entry order submitted and recorded, venue order "
-            "id %s (%s)" % (sid, oid, want.label))
+    if want.again:
+        ctx.log("%s: %s re-place submitted and recorded, venue order "
+                "id %s @ %s" % (sid, want.name, oid, want.price))
+    else:
+        ctx.log("%s: entry order submitted and recorded, venue order "
+                "id %s (%s)" % (sid, oid, want.label))
     # A same-direction setup processed later in this run sees the claim
     # even before this setup's file is saved (Item 6).
     _record_placed_claim(ctx, setup)
@@ -2585,25 +2613,9 @@ def move_limit(ctx, setup, price, label="line-limit",
 
 
 def replace_limit(ctx, setup, checker_out):
-    """Re-place a plain limit after the order is gone (the plain-limit
-    REPLACEMENT, Dec 10, polymorphic replacement). The retry /
-    re-place path for a `limit_price` setup with no live order
-    (creation placement failed, or the order was cancelled/rejected
-    and the setup is being re-armed from scratch). Its guard set is
-    its own, not run_entry_guards': the TP guard measures the FIXED
-    limit price (a fill happens at that price, not the current
-    price); idempotency is adapted (refuse only when a live order is
-    actually still resting); the same-direction lockout applies (but
-    never against the setup itself); the position cap applies (a
-    re-place is a new placement and needs a slot); account state
-    runs before placing, as before. Place the limit, record the
-    order id.
-    `checker_out` is accepted for the Entry's uniform replace
-    signature; the replacement does not read the current price.
-    Returns a PlacementResult (status "watching" on success,
-    "closed_past_target" when the fixed price is past the target)."""
-    sid = setup["id"]
-    venue = setup["venue"]
+    """A plain limit with no order resting: its creation placement
+    failed, or an edit's move stopped after the cancel. The current
+    price is not read, so an edit passes no checker output."""
     if setup.get("limit_price") is None:
         # A line-limit setup reaching the plain-limit replacement
         # is a routing error, never a KeyError (Batch F item 18).
@@ -2611,89 +2623,8 @@ def replace_limit(ctx, setup, checker_out):
             "replace_limit on a setup with no limit_price; "
             "line-limit replacements route through move_limit "
             "(NEEDS AGENT)")
-    price = setup["limit_price"]
-    # Audit item 8: a stored non-positive limit_price never places.
-    store.require_positive_limit_price(price)
-    # A lost earlier order settles before the adapted idempotency
-    # check or any re-place (Batch D). Absent: the same clientId is
-    # reused below.
-    found = reconcile_placement_intent(ctx, setup)
-    if found is not None:
-        _record_placed_claim(ctx, setup)
-        result = take_settled_order(
-            ctx, setup, found, "limit order %s adopted by clientId "
-            "(placement intent reconciled)" % found)
-        result.price, result.current = found.price, price
-        return result
-    brk = broker_for_setup(ctx, setup)
-    # 1. Adapted idempotency: refuse only when a live order is
-    #    actually still resting. (No order_id at all is the common
-    #    case: creation placement failed, nothing to refuse on.)
-    if check_idempotency(ctx, setup):
-        ctx.log("%s: live order still resting; not re-placing" % sid)
-        return PlacementResult(False, "watching")
-    # 1b. Pairing (Batch E item 14): a creation-time pairing
-    # refusal must not be placed by the next monitor run's
-    # re-place. A plain limit with a line exit pairs the exit
-    # line; no line anywhere is a no-op.
-    if not pairing_check(ctx, setup, checker_out):
-        _pairing_refused(ctx, setup, price)
-        return PlacementResult(False, "watching", current=price)
-    # 2. TP guard on the FIXED limit price, not the current price.
-    if price_past_target(setup, price):
-        refuse_archive_with_partial(setup, "past-target")
-        return PlacementResult(False, _close_past_target(ctx, setup, price),
-                               current=price)
-    # 2b. Same-direction lockout (Item 6, widened): another live
-    #     setup already claims this (venue, symbol, direction) slot,
-    #     regardless of size. Adds are not supported yet. The setup
-    #     stays watching, so it can place once the claimant resolves.
-    #     The setup never claims against itself, so re-placing its
-    #     own order is unaffected.
-    dup = find_duplicate_setup(ctx, setup)
-    if dup is not None:
-        _refuse_same_direction(ctx, setup, dup, price)
-        return PlacementResult(False, "watching", current=price)
-    # 3. Position cap: a re-place is a new placement, needs a slot.
-    #    A setup already holding its slot (counted resting order or
-    #    partial exposure, Batch C item 9) does not count against
-    #    itself.
-    held = ctx.in_trade_count[venue]
-    if _cap_key(setup) in _cap_counted_ids(ctx):
-        held -= 1
-    if held >= MAX_POSITIONS_PER_VENUE:
-        report.collect_skip(ctx, setup,
-                     "At cap (%d/%d)" % (held,
-                                         MAX_POSITIONS_PER_VENUE),
-                     price)
-        ctx.main_notes.append("%s entry skipped: %s at cap" % (sid, venue))
-        ctx.log("%s entry skipped: %s at cap (%d/%d)"
-                % (sid, venue, held,
-                   MAX_POSITIONS_PER_VENUE))
-        return PlacementResult(False, "watching", current=price)
-    # 4. Account state, then place.
-    brk.ensure_account(ctx, setup)
-    sent = submit_order(ctx, setup, "replace_limit", price=price,
-                        label="limit placement")
-    if sent.status != SUBMITTED:
-        return sent
-    entry_id, tp_id, stop_id = (sent.order_id, sent.tp_order_id,
-                                sent.stop_order_id)
-    ctx.log("%s: limit re-place submitted and recorded, venue "
-            "order id %s @ %s" % (sid, entry_id, price))
-    _record_bracket_legs(ctx, setup, tp_id, stop_id)
-    tp_id = setup.get("tp_order_id")
-    stop_id = setup.get("stop_order_id")
-    # This run's placement claims the (venue, symbol, direction,
-    # size) slot (Item 6).
-    _record_placed_claim(ctx, setup)
-    setup["entry_attempts"] = 0
-    # The re-placed resting order holds its cap slot (Batch C
-    # item 9), exactly once.
-    count_cap_transition(ctx, setup)
-    ctx.main_notes.append("%s limit order placed @ %s" % (sid, price))
-    return PlacementResult(True, "watching", entry_id, tp_id, price=price,
-                           current=price, stop_order_id=stop_id)
+    return ensure_order(ctx, setup, "replace_limit", setup["limit_price"],
+                        checker_out)
 
 
 # --- Watching a resting order ----------------------------------------------

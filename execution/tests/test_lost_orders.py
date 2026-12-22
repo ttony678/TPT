@@ -431,7 +431,7 @@ class OneSettlementTests(unittest.TestCase):
     def test_the_callers_are_the_ones_the_matrix_covers(self):
         self.assertEqual(self.callers_of("reconcile_placement_intent"), {
             "resolve_placement_intent", "ensure_order", "move_limit",
-            "replace_limit", "check_order_fill", "submit_order",
+            "check_order_fill", "submit_order",
             "_repair_entry_move"})
         self.assertEqual(self.callers_of("resolve_placement_intent"), {
             "_process_setup", "take_recorded_partial", "expire"})
