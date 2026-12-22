@@ -58,3 +58,4 @@ Keep records short and concrete. Engineering reasoning only: no hostnames, accou
 | [0031](0031-candle-contract.md) | Candle contract: checker bars named by role, fresh now_price, monotonic watermarks | 2026-12-22 | accepted |
 | [0032](0032-order-and-partial-fill-safety.md) | Unresolved orders settle first; a partial is never a full entry or an archive | 2026-12-22 | accepted |
 | [0033](0033-exit-coverage-by-role.md) | Bars needed, probed, and blocked by role; TP/SL closes checked while blind | 2026-12-22 | accepted |
+| [0034](0034-one-order-submit-path.md) | One order-submit path; a move sizes its replacement after the cancel | 2026-12-22 | accepted |
