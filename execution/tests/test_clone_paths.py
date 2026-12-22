@@ -1,4 +1,4 @@
-"""TPT_HOME path derivation (Dec 20, 2026, ADR-0025).
+"""TPT_REPO + TPT_HOME path derivation (ADR-0025, ADR-0031).
 
 User files live outside the repo under one home, resolved by
 lib/paths.py: env TPT_HOME wins, else ~/tpt_user_files. Code paths
@@ -116,6 +116,41 @@ class TestClonePaths(unittest.TestCase):
         self.assertIn(os.path.join(home, "setups", "bitunix",
                                    "completed"), dirs)
         self.assertIn(os.path.join(home, "state", "handoffs"), dirs)
+
+    def test_tpt_repo_unset_derives_from_clone(self):
+        # Existing in-clone callers unchanged: no new env required.
+        self.assertEqual(paths.tpt_repo({}), ROOT)
+        self.assertEqual(paths.repo_root({}), ROOT)
+        self.assertIn("derived", paths.repo_source({}))
+        self.assertEqual(paths.tpt_repo({"TPT_REPO": "  "}), ROOT)
+
+    def test_tpt_repo_explicit_valid_clone_wins(self):
+        self.assertEqual(paths.tpt_repo({"TPT_REPO": ROOT}), ROOT)
+        self.assertEqual(paths.repo_source({"TPT_REPO": ROOT}),
+                         "env TPT_REPO")
+
+    def test_tpt_repo_required_missing_fails_loud(self):
+        # Hosted/external processes must not guess the clone.
+        with self.assertRaises(paths.TptRepoError) as ctx:
+            paths.tpt_repo({}, require=True)
+        self.assertIn("TPT_REPO is unset", str(ctx.exception))
+        with self.assertRaises(paths.TptRepoError):
+            paths.repo_root({"TPT_REPO": ""}, require=True)
+
+    def test_tpt_repo_invalid_fails_loud_never_guesses(self):
+        with self.assertRaises(paths.TptRepoError) as ctx:
+            paths.tpt_repo({"TPT_REPO": "/tmp/does-not-exist-tpt"})
+        self.assertIn("not a directory", str(ctx.exception))
+        # A real directory that is not a clone root: markers named.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(paths.TptRepoError) as ctx:
+                paths.tpt_repo({"TPT_REPO": tmp})
+            self.assertIn("not a TPT clone", str(ctx.exception))
+            self.assertIn("lib", str(ctx.exception))
+        # A subdirectory of the clone is not the clone root.
+        with self.assertRaises(paths.TptRepoError):
+            paths.tpt_repo({"TPT_REPO": os.path.join(ROOT, "lib")})
 
 
 if __name__ == "__main__":

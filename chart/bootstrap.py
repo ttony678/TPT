@@ -10,7 +10,8 @@ creates them on demand, and an empty file would block the Space
 seed migration, which applies per file only while absent. It never
 overwrites or deletes anything, so re-running is a no-op.
 
-doctor is read-only. It verifies the packaged core (files present,
+TPT_REPO, when set, must validate as this clone (ADR-0031);
+unset derives from this file. doctor is read-only. It verifies the packaged core (files present,
 theme parses, vendored library non-empty) and the chart/app
 wrapper template (manifest present, PORTED_FROM matches core
 render()), reports the resolved
@@ -24,6 +25,7 @@ and its PORTED_FROM stamp match this core. Exit 0 healthy,
 """
 
 import ast
+import importlib.util
 import hashlib
 import json
 import os
@@ -82,8 +84,30 @@ def init(home=None):
     return {"ok": True, "chart_dir": chart, "created": created}
 
 
+def _tpt_repo_problems(repo_root):
+    """Explicit TPT_REPO must be a clone and be this clone;
+    unset derives (in-clone callers unchanged, ADR-0031)."""
+    raw = (os.environ.get("TPT_REPO") or "").strip()
+    if not raw:
+        return []
+    spec = importlib.util.spec_from_file_location(
+        "tpt_paths", os.path.join(REPO_ROOT, "lib", "paths.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    try:
+        resolved = module.validate_repo(raw)
+    except module.TptRepoError as e:
+        return [str(e)]
+    if resolved != os.path.abspath(repo_root):
+        return ["TPT_REPO %s does not match the clone running "
+                "chart bootstrap %s: run it from $TPT_REPO or fix "
+                "TPT_REPO (ADR-0031)"
+                % (resolved, os.path.abspath(repo_root))]
+    return []
+
+
 def doctor(home=None, repo_root=REPO_ROOT):
-    problems = []
+    problems = _tpt_repo_problems(repo_root)
     app_template_files = 0
     core_dir = os.path.join(repo_root, "chart", "core")
     fingerprints = {}
@@ -149,6 +173,11 @@ def doctor(home=None, repo_root=REPO_ROOT):
                     problems.append("%s does not parse: %s" % (name, e))
     return {
         "ok": not problems,
+        "tpt_repo": os.path.abspath(repo_root),
+        "repo_source": ("env TPT_REPO" if (os.environ.get(
+            "TPT_REPO") or "").strip() else
+            "derived from chart/bootstrap.py location "
+            "(TPT_REPO unset)"),
         "tpt_home": resolved,
         "chart_dir": chart,
         "user_files": user_files,
@@ -185,6 +214,8 @@ def main(argv=None):
         if not result["created"]:
             print("already initialized, nothing created")
     else:
+        print("TPT_REPO: %s (source: %s)"
+              % (result["tpt_repo"], result["repo_source"]))
         print("TPT_HOME: " + result["tpt_home"])
         print("chart dir: " + result["chart_dir"])
         for name, present in sorted(result["user_files"].items()):

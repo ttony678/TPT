@@ -7,6 +7,7 @@ detailed, deployment-specific version:
 
 ```bash
 git clone <this repo> tpt && cd tpt
+export TPT_REPO=$PWD               # this clone (code, ADR-0031)
 export TPT_HOME=~/tpt_user_files   # or the deployment's home
 python3 execution/bootstrap.py init
 python3 execution/bootstrap.py doctor
@@ -32,10 +33,15 @@ chat/account IDs, or hostnames: env var names only.
    A `TPT_HOME` inside the clone is refused (`git clean -fdx`
    must never remove user files, ADR-0025).
 3. **Doctor.** `execution/bootstrap.py doctor` is read-only and
+   reports both resolved paths with sources (`TPT_REPO` code,
+   `TPT_HOME` user files, ADR-0031): an explicit `TPT_REPO` that
+   is not this clone is a PROBLEM, unset derives from the running
+   code with a warning (hosted/external processes must set it
+   explicitly and fail loud without it, never guess). It
    aggregates `execution/tpt_home.py doctor` (layout, unmigrated
    legacy `data/`) and `chart/bootstrap.py doctor` (packaged
    core, `render()` fingerprint). Fix every PROBLEM. Warnings
-   name unconfigured optional pieces: unset `TPT_HOME` env,
+   name unconfigured optional pieces: unset `TPT_REPO`/`TPT_HOME` env,
    absent publisher credential names, missing SSH signer-host
    alias. Dependencies: Python >= 3.10, stdlib only, nothing to
    install; the chart library is vendored, no CDN.

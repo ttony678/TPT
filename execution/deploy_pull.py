@@ -19,13 +19,15 @@ forever), and the clone must be on main with a clean tree before
 the pull and verified again after; anything else refuses loudly
 instead of deploying onto a branch or over local edits.
 
-Generic enough for a mirror deployment: paths derive from this
-file's location; no host, chat, or account specifics.
+Generic enough for a mirror deployment: the clone is TPT_REPO
+when set (validated, ADR-0031), else derived from this file's
+location; no host, chat, or account specifics.
 
 Usage:
   deploy_pull.py [--lock-dir DIR] [--lock-timeout SECONDS]
                  [--repo-root DIR]
-  The flags are testing seams; defaults are the repo root (code),
+  The flags are testing seams; defaults are TPT_REPO / the repo
+  root (code),
   $TPT_HOME/state for the lock, and LOCK_TIMEOUT_SECONDS. The lock
   lives with the user files, not the repo (ADR-0025), so a deploy
   pull and a monitor run still serialize on the same lock.
@@ -62,7 +64,13 @@ def deploy_pull(repo_root=None, lock_dir=None, lock_timeout=None,
     unusable / wrong branch / dirty tree / git timeout (nothing
     pulled, or pulled-but-unverified reported loudly), otherwise
     git's exit code."""
-    repo_root = repo_root or ROOT
+    if not repo_root:
+        try:
+            repo_root = paths.tpt_repo()
+        except paths.TptRepoError as e:
+            print("deploy pull: %s; not pulling" % e,
+                  file=sys.stderr)
+            return 2
     lock_dir = lock_dir or paths.state_dir()
     timeout = LOCK_TIMEOUT_SECONDS if lock_timeout is None else lock_timeout
     try:

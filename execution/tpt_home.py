@@ -398,10 +398,18 @@ def main(argv=None):
                          "else ~/tpt_user_files)")
     ap.add_argument("--repo", default=None,
                     help="repo root holding legacy data/ (default: "
-                         "this clone)")
+                         "env TPT_REPO, else this clone)")
     ap.add_argument("--json", action="store_true",
                     help="print the report as JSON")
     args = ap.parse_args(argv)
+    try:
+        return _main(args, ap)
+    except paths.TptRepoError as e:
+        print("PROBLEM: %s" % e, file=sys.stderr)
+        return 1
+
+
+def _main(args, ap):
     if args.command == "doctor":
         if args.dry_run:
             ap.error("doctor is read-only; --dry-run is migrate-only")
