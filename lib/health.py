@@ -277,13 +277,30 @@ def _synthesis_fresh(now, timeframe, path, interval):
     return age <= interval
 
 
-def _probe_staleness(now, timeframe, probe):
+def _exit_newest_bar(probe, same_series):
+    """The newest closed bar of the EXIT series in a checker output, or
+    None when the output does not say. When the exit shares the
+    trigger timeframe both roles read one series, so the trigger-side
+    identity answers. The hit bar (legacy exit_bar_utc) never does."""
+    ref = probe.get("exit_newest_bar") if isinstance(probe, dict) else None
+    if isinstance(ref, dict) and ref.get("open_utc"):
+        try:
+            return parse_iso(ref["open_utc"])
+        except ValueError:
+            return None
+    return checker_runner.newest_closed_bar(probe) if same_series else None
+
+
+def _probe_staleness(now, timeframe, probe, role="trigger",
+                     same_series=True):
     """(newest_closed_open, age_seconds, interval_seconds) for a
-    checker probe, or None when the probe carries no closed bar.
+    checker probe, or None when the probe carries no closed bar for
+    `role` ("trigger" or "exit", ADR-0033).
     Age is measured from the bar's CLOSE (open + one interval), not
     its open: a bar that opened 44 min ago closed 14 min ago on a
     30m grid, and is fresh."""
-    newest = checker_runner.newest_closed_bar(probe)
+    newest = (_exit_newest_bar(probe, same_series) if role == "exit"
+              else checker_runner.newest_closed_bar(probe))
     if newest is None:
         return None
     interval = checker_runner.TIMEFRAME_SECONDS.get(
@@ -300,7 +317,9 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
     (1) Bitunix signer responds. (2) IBKR GET /iserver/accounts returns the
     account. (3) Bar feed fresh per timeframe: the newest closed bar is no
     more than one interval old, probed by running the checker on one setup
-    per distinct timeframe present on each venue (the checker is read-only;
+    per distinct (role, timeframe) the venue's setups need (ADR-0033,
+    store.needed_timeframes: the trigger series for an entry still
+    waiting, the exit series for a held position; the checker is read-only;
     each probe result is cached and reused in the setup loop). A stale
     timeframe marks the venue blind for that timeframe only
     (`stale_timeframes`), so fresh timeframes still trade. A venue with no
@@ -363,17 +382,22 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
                 vs.status = classify_down_error(e)
                 vs.detail = str(e)[:200]
         # Bar feed freshness (only if the API is reachable and setups
-        # exist). Probe one setup per distinct timeframe present
-        # (audit item 12): probing only the first setup let a fresh
-        # 1h feed mask a stale 30m feed. Bad files (not a JSON
+        # exist). Probe one setup per distinct (role, timeframe) the
+        # setups need (audit item 12; by role since ADR-0033):
+        # probing only the first setup let a fresh 1h feed mask a
+        # stale 30m feed, and probing only trigger timeframes let a
+        # stale exit feed pass as fresh. Bad files (not a JSON
         # object, Item 1) are skipped, not probed, so one cannot fail
         # the freshness check for the whole venue. Cost is bounded at
-        # one checker probe per distinct timeframe per venue (plus
-        # the bounded stale-probe retries on Bitunix), and every
+        # one checker probe per distinct (role, timeframe) per venue
+        # (one run serves every role of its setup), plus the bounded
+        # stale-probe retries on Bitunix, once per timeframe. Every
         # probe result is cached for the setup loop.
         if vs.status == "ok":
             files = setup_files.get(venue) or []
-            probes = {}  # timeframe -> first loadable setup path
+            # (role, timeframe) -> (first loadable setup path,
+            # whether its two roles share one bar series)
+            probes = {}
             for path in files:
                 try:
                     # State scan only (which timeframes to probe):
@@ -383,18 +407,39 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
                     continue
                 if setup.get("status") in store.TERMINAL_STATUSES:
                     continue
-                timeframe = str(setup.get("timeframe") or "").strip().lower()
-                probes.setdefault(timeframe, path)
+                trigger_tf = str(
+                    setup.get("timeframe") or "").strip().lower()
+                for role, timeframe in store.needed_timeframes(setup):
+                    probes.setdefault((role, timeframe),
+                                      (path, timeframe == trigger_tf))
             if checker_cache is None:
                 checker_cache = {}
             stale_details = []
-            for timeframe, path in probes.items():
+            for (role, timeframe), (path, same_series) in probes.items():
+                if timeframe in vs.stale_timeframes:
+                    # Already blind through the other role; a second
+                    # backoff would learn nothing.
+                    continue
                 try:
-                    probe = checker_runner.run_checker(
-                        path, checker_mock=checker_mock)
-                    checker_cache[path] = probe
-                    staleness = _probe_staleness(now, timeframe, probe)
+                    probe = checker_cache.get(path)
+                    if probe is None:
+                        probe = checker_runner.run_checker(
+                            path, checker_mock=checker_mock)
+                        checker_cache[path] = probe
+                    staleness = _probe_staleness(
+                        now, timeframe, probe, role, same_series)
                     if staleness is None:
+                        if role == "exit" and "evaluated_bar" in probe:
+                            # A contract output (ADR-0031; both
+                            # checkers always emit one) that names
+                            # no exit bar: never call that feed
+                            # fresh.
+                            vs.stale_timeframes.add(timeframe)
+                            stale_details.append(
+                                "%s exit bar freshness cannot be "
+                                "determined on %s"
+                                % (timeframe or "unknown timeframe",
+                                   os.path.basename(path)))
                         continue
                     newest, age, interval = staleness
                     # Dec 22, 2026: a stale Bitunix probe at a close
@@ -426,7 +471,7 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
                                 break
                             checker_cache[path] = probe
                             staleness = _probe_staleness(
-                                now, timeframe, probe)
+                                now, timeframe, probe, role, same_series)
                             if staleness is None:
                                 break
                             newest, age, interval = staleness
@@ -454,7 +499,7 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
                         if probe is not None:
                             checker_cache[path] = probe
                             staleness = _probe_staleness(
-                                now, timeframe, probe)
+                                now, timeframe, probe, role, same_series)
                             if staleness is not None:
                                 newest, age, interval = staleness
                                 if age <= interval:

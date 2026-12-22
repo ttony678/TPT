@@ -134,8 +134,17 @@ class TriggerEntry(Entry):
             if result.status == "watching":
                 store.advance_watermark(setup, checker_out)
             return result.status
-        seeded = store.set_exit_watermark(setup, checker_out)
-        store.advance_watermark(setup, checker_out)
+        if result.adopted:
+            # A late fill (ADR-0033): the adoption seeded the exit
+            # watermark from the fill time. Neither setter runs: the
+            # exit one would skip every exit bar that closed between
+            # the fill and now, and the trigger one writes the same
+            # key when both share a timeframe. In trade, nothing
+            # reads the trigger watermark again.
+            seeded = None
+        else:
+            seeded = store.set_exit_watermark(setup, checker_out)
+            store.advance_watermark(setup, checker_out)
         if ctx.dry_run and seeded:
             ctx.would(sid, "seed the exit watermark to %s" % seeded)
         placement.count_in_trade_transition(ctx, setup)

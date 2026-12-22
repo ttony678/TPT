@@ -881,4 +881,120 @@ INCIDENTS = [
         )],
         "tests": ["execution/tests/test_order_safety.py"],
     },
+    {
+        "id": "exit-judged-on-trigger-feed",
+        "date": "2026-12-22",
+        "fix": "ADR-0033 needed timeframes by role "
+               "(lib/setup.py needed_timeframes)",
+        "description": "Found by code review, not a live loss. Health "
+                       "and the run loop judged staleness on the "
+                       "trigger timeframe only. A trade with a 4h "
+                       "trigger and a 30m exit lost its exit check "
+                       "while 4h was stale, and ran it on stale bars "
+                       "while 30m was. The revert makes an in-trade "
+                       "setup need its trigger feed again.",
+        "revert": [(
+            "lib/setup.py",
+            "        return (exit_role,)\n",
+            "        return (trigger,)\n",
+        )],
+        "tests": ["execution/tests/test_exit_coverage.py"],
+    },
+    {
+        "id": "partial-exit-lost-on-stale-trigger",
+        "date": "2026-12-22",
+        "fix": "ADR-0033 partial exit managed when only the "
+               "trigger feed is stale (execution/monitor.py)",
+        "description": "Found by code review. A watching setup holding"
+                       " a partial ran order lifecycle only while its "
+                       "trigger feed was stale, so the partial's "
+                       "close-based exit went unevaluated on fresh "
+                       "exit bars. The revert returns after lifecycle.",
+        "revert": [(
+            "execution/monitor.py",
+            "        return _manage_partial_exit(ctx, setup, new_status, exit_blind)\n"
+            "    # Route",
+            "        return new_status\n"
+            "    # Route",
+        )],
+        "tests": ["execution/tests/test_exit_coverage.py"],
+    },
+    {
+        "id": "blind-in-trade-close-unseen",
+        "date": "2026-12-22",
+        "fix": "ADR-0033 TP/SL close check while bars are "
+               "stale (lib/position.py check_close_blind)",
+        "description": "Found by code review. A position whose TP or "
+                       "SL filled while its bars were stale stayed "
+                       "LIVE (unverified) until the feed recovered, "
+                       "holding its cap slot, though the order API "
+                       "could answer. The revert returns in_trade "
+                       "without reading it.",
+        "revert": [(
+            "lib/position.py",
+            "    if setup[\"venue\"] != \"bitunix\":\n"
+            "        return \"in_trade\"\n"
+            "    before",
+            "    if setup[\"venue\"]:\n"
+            "        return \"in_trade\"\n"
+            "    before",
+        )],
+        "tests": ["execution/tests/test_exit_coverage.py"],
+    },
+    {
+        "id": "adopted-fill-skips-exit-bars",
+        "date": "2026-12-22",
+        "fix": "ADR-0033 adopted fill keeps its fill-time exit"
+               " watermark (lib/entry.py)",
+        "description": "Found by code review. Adopting a lost-response"
+                       " market fill seeded the exit watermark from "
+                       "the fill time, then the entry flow pushed it "
+                       "to the newest bar, so exit bars that closed "
+                       "between the fill and the adoption were never "
+                       "walked. The revert re-seeds every entry.",
+        "revert": [(
+            "lib/entry.py",
+            "        if result.adopted:\n",
+            "        if False:\n",
+        )],
+        "tests": ["execution/tests/test_exit_coverage.py"],
+    },
+    {
+        "id": "trigger-watermark-read-as-fill-seed",
+        "date": "2026-12-22",
+        "fix": "ADR-0033 a shared-timeframe trigger watermark "
+               "is not a fill seed (lib/placement.py)",
+        "description": "Found while building the adopted-fill fix. "
+                       "With the exit on the trigger timeframe both "
+                       "roles share one watermark key, and seeding "
+                       "kept the last bar the trigger evaluated as if "
+                       "it were an earlier fill seed. Once the push to"
+                       " the newest bar was gone, the exit walk would "
+                       "have covered pre-entry bars. The revert keeps "
+                       "any stored value.",
+        "revert": [(
+            "lib/placement.py",
+            "    if existing and not _trigger_owns_exit_watermark(setup):\n",
+            "    if existing:\n",
+        )],
+        "tests": ["execution/tests/test_exit_coverage.py"],
+    },
+    {
+        "id": "older-bar-reads-as-new",
+        "date": "2026-12-22",
+        "fix": "ADR-0033 newest <= stored is already evaluated"
+               " (lib/checker_common.py)",
+        "description": "Found by code review. The already-evaluated "
+                       "check tested equality only, so a feed serving "
+                       "a bar older than the stored watermark re-fired"
+                       " the trigger on it. The stale-feed check "
+                       "usually hides this. The revert restores "
+                       "equality.",
+        "revert": [(
+            "lib/checker_common.py",
+            "        newest.replace(\"Z\", \"+00:00\")) <= stored_dt",
+            "        newest.replace(\"Z\", \"+00:00\")) == stored_dt",
+        )],
+        "tests": ["execution/tests/test_exit_coverage.py"],
+    },
 ]

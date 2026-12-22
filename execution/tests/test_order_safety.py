@@ -417,6 +417,28 @@ class PartialWithoutOrderTests(unittest.TestCase):
         self.assertEqual(new, "closed_exit")
         self.assertIn(("close_market", "pos-1", "0.008"), fb.calls)
 
+    def test_partial_past_max_wait_follows_the_exit_feed(self):
+        # ADR-0032 with ADR-0033: only stale EXIT bars stop the exit;
+        # a stale trigger feed does not.
+        for trigger_stale, exit_stale, want in (
+                (True, False, "closed_exit"), (False, True, "watching")):
+            with self.subTest(trigger=trigger_stale, exit=exit_stale):
+                s = self.setups(created=EXPIRED,
+                                exit={"price": 46000,
+                                      "timeframe": "30m"})[1]
+                fb = FakeBroker(positions=[pos("0.008")],
+                                close_fill=(45900.0, -1.0))
+                out = ter.checker_out("no_trigger", 45900.0)
+                out.update(exit_hit=True, exit_close=45900.0)
+                ctx = tp.ctx_with(fb, setup=s,
+                                  checker_mock={s["id"]: out})
+                new = monitor.process_setup(
+                    ctx, s, ctx.setup_paths[s["id"]],
+                    blind=trigger_stale, exit_blind=exit_stale)
+                self.assertEqual(new, want)
+                self.assertEqual("close_market" in fb.names(),
+                                 want == "closed_exit")
+
     def test_target_guard_never_archives_a_partial(self):
         limit, line = self.setups(target=46500.0)
         for s in (limit, line):

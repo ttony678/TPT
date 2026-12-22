@@ -1447,6 +1447,15 @@ def order_fill_time(detail):
     return None
 
 
+def _trigger_owns_exit_watermark(setup):
+    """True when the stored exit watermark was written by the trigger
+    side: a close-trigger/market entry sharing the exit's timeframe
+    key. Limit entries never advance a trigger watermark."""
+    return (store.entry_type(setup) in ("line", "price", "market")
+            and store.exit_timeframe(setup)
+            == (setup.get("timeframe") or "1h").lower())
+
+
 def seed_exit_watermark_for_fill(ctx, setup, checker_out=None,
                                  fill_time=None):
     """Seed the exit watermark for a fill (Batch E item 16).
@@ -1467,10 +1476,13 @@ def seed_exit_watermark_for_fill(ctx, setup, checker_out=None,
     from the bound instead of seeding nothing. An existing seed
     (a partial fill seeded earlier) is kept: moving it forward
     at full-fill detection would skip exit bars crossed while
-    the partial rested, and it never moves backward. Returns
-    the stamp or None."""
+    the partial rested, and it never moves backward. One stored
+    value is not a seed (ADR-0033): on a trigger entry whose exit
+    shares the trigger timeframe it is the last bar the TRIGGER
+    evaluated, before the fill, so the fill bound still moves it
+    forward. Returns the stamp or None."""
     existing = store.exit_watermark(setup)
-    if existing:
+    if existing and not _trigger_owns_exit_watermark(setup):
         return existing
     checked = _parse_venue_time(setup.get("order_checked_at"))
     bound = fill_time
@@ -1501,6 +1513,8 @@ def seed_exit_watermark_for_fill(ctx, setup, checker_out=None,
             stamp = newest.astimezone(dt.timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ")
             return store.set_exit_watermark_stamp(setup, stamp)
+    if existing:
+        return existing
     if isinstance(checker_out, dict) and checker_out:
         return store.set_exit_watermark(setup, checker_out)
     return None
@@ -1859,10 +1873,15 @@ class PlacementResult:
     current:     the placement-guard price (None until that guard ran).
     stop_order_id: the IBKR bracket stop id (market and plain limit
                  only; audit item 7).
+    adopted:     True when nothing was placed now: an earlier order's
+                 fill was found and recorded, exit watermark included
+                 (ADR-0033), so the caller must not re-seed it.
     """
 
     def __init__(self, placed, status, order_id=None, tp_order_id=None,
-                 price=None, current=None, stop_order_id=None):
+                 price=None, current=None, stop_order_id=None,
+                 adopted=False):
+        self.adopted = adopted
         self.placed = placed
         self.status = status
         self.order_id = order_id
@@ -1986,6 +2005,11 @@ def place(ctx, setup, checker_out, price=None):
                 # Already filled (reconcile recorded the fill) or
                 # a market order, which fills on placement: the
                 # setup is in trade, never resting.
+                # A partly filled market order recorded its fill
+                # and seed too; only one with nothing filled yet
+                # is seeded by the caller, like a fresh entry.
+                fill_recorded = (getattr(adopted, "filled", False)
+                                 or store.partial_held(setup))
                 if not getattr(adopted, "filled", False):
                     guard_price = checker_out.get("close") \
                         or checker_out.get("now_price")
@@ -1995,7 +2019,7 @@ def place(ctx, setup, checker_out, price=None):
                 return PlacementResult(
                     True, "in_trade",
                     None if getattr(adopted, "position", False)
-                    else adopted)
+                    else adopted, adopted=fill_recorded)
             if store.entry_type(setup) == "line_limit" \
                     and intent_price is not None:
                 setup["line_limit_price"] = intent_price
@@ -2079,7 +2103,7 @@ def place(ctx, setup, checker_out, price=None):
             return PlacementResult(
                 True, "in_trade",
                 None if getattr(adopted, "position", False)
-                else adopted)
+                else adopted, adopted=True)
         entry_id, tp_id, stop_id = adopted, None, None
     except (RuntimeError, SetupError) as e:
         if intent is not None \

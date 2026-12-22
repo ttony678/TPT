@@ -135,7 +135,10 @@ def watermark_status(setup, timeframe, newest_open_utc):
 
     Returns {"timeframe", "newest_open_utc", "stored", "status"} where
     status is "new" (evaluate, write back) or "same" (already
-    evaluated, silent). No stored watermark means "new".
+    evaluated, silent). A newest bar OLDER than the watermark is
+    "same" too (ADR-0033): a lagging feed serves bars this setup has
+    already passed. No stored watermark means "new"; an unparseable
+    one is compared literally, and the watermark setters refuse it.
     """
     stored = (setup.get("watermarks") or {}).get(timeframe)
     newest = newest_open_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -143,13 +146,30 @@ def watermark_status(setup, timeframe, newest_open_utc):
         "timeframe": timeframe,
         "newest_open_utc": newest,
         "stored": stored,
-        "status": "same" if stored == newest else "new",
+        "status": ("same" if _at_or_before(newest, stored)
+                   else "new"),
     }
 
 
+def _at_or_before(newest, stored):
+    """newest <= stored as instants; equality only when `stored` does
+    not parse."""
+    if not stored:
+        return False
+    try:
+        stored_dt = dt.datetime.fromisoformat(
+            str(stored).replace("Z", "+00:00"))
+    except ValueError:
+        return stored == newest
+    if stored_dt.tzinfo is None:
+        stored_dt = stored_dt.replace(tzinfo=dt.timezone.utc)
+    return dt.datetime.fromisoformat(
+        newest.replace("Z", "+00:00")) <= stored_dt
+
+
 def trigger_already_evaluated(setup, timeframe, newest_open_utc):
-    """True when the stored trigger watermark already sits on the
-    newest closed bar (entry placed, or an edit seeded it past
+    """True when the stored trigger watermark already sits on or past
+    the newest closed bar (entry placed, or an edit seeded it past
     that bar, Batch C item 8): the trigger must not fire or
     past-target on it again."""
     return watermark_status(
