@@ -7,7 +7,9 @@
 // durable store, so a save writes it FIRST and the file store
 // second; a read trusts the DB row and repairs a stale or
 // reseeded file copy from it. File store stays the core-owned
-// working copy + mirror export source.
+// working copy + mirror export source. Generic rules for all
+// chart state live in ./durable.ts (Tony Dec 21 2026).
+import { getDurable, saveDurable } from "./durable";
 
 export interface LastView {
   symbol: string;
@@ -21,55 +23,27 @@ export function sameLastView(
   return !!a && !!b && a.symbol === b.symbol && a.tf === b.tf;
 }
 
-export async function saveDurableLastView<V extends LastView>(
+export function saveDurableLastView<V extends LastView>(
   view: V,
   deps: {
     writeDb: (view: V) => Promise<unknown>;
     writeFile: (view: V) => Promise<unknown>;
   },
 ): Promise<V> {
-  // DB first: if it fails, nothing claims success and the
-  // client notice fires. If the shadow file write fails after
-  // the DB landed, the view is still durable; the next read
-  // repairs the file from the DB row.
-  await deps.writeDb(view);
-  try {
-    await deps.writeFile(view);
-  } catch {
-    // Durable already; getDurableLastView repairs the file.
-  }
-  return view;
+  return saveDurable(view, deps);
 }
 
-export async function getDurableLastView<V extends LastView>(
-  deps: {
-    readDb: () => Promise<V | null>;
-    readFile: () => Promise<V>;
-    repairFile: (view: V) => Promise<unknown>;
-    fallback: V;
-  },
-): Promise<V> {
-  let dbView: V | null = null;
-  try {
-    dbView = await deps.readDb();
-  } catch {
-    dbView = null;
-  }
-  if (dbView) {
-    try {
-      const fileView = await deps.readFile();
-      if (!sameLastView(fileView, dbView)) {
-        await deps.repairFile(dbView);
-      }
-    } catch {
-      // DB row is the answer either way; a shadow file that
-      // cannot be read or repaired must not resurrect LTC.
-    }
-    return dbView;
-  }
-  try {
-    return await deps.readFile();
-  } catch {
-    return deps.fallback;
-  }
+export function getDurableLastView<V extends LastView>(deps: {
+  readDb: () => Promise<V | null>;
+  readFile: () => Promise<V>;
+  repairFile: (view: V) => Promise<unknown>;
+  fallback: V;
+}): Promise<V> {
+  return getDurable<V>({
+    readDb: deps.readDb,
+    readFile: deps.readFile,
+    repairFile: deps.repairFile,
+    equals: sameLastView,
+    fallback: deps.fallback,
+  });
 }

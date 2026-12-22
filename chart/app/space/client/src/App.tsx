@@ -1167,7 +1167,7 @@ export function App() {
   const [prefsReady, setPrefsReady] = useState(false);
   const togglesTouchedRef = useRef(false);
   const touchedTogglesRef = useRef<Partial<Toggles>>({});
-  const prefsSaveChainRef = useRef<Promise<unknown>>(Promise.resolve());
+  const prefsSaverRef = useRef<LastViewSaver<Toggles> | null>(null);
   const prefsAppliedRef = useRef(false);
   const [mode, setModeState] = useState<"h" | "t" | null>(null);
   const [pending, setPending] = useState(false);
@@ -1929,15 +1929,22 @@ export function App() {
     queryFn: () => api.getIndicatorPrefs({}),
     staleTime: Infinity,
   });
-  // Global toggle saves serialize in flip order: parallel
-  // full-set saves could land out of order and resurrect an
-  // older Opens choice on the next open/device.
+  // Global toggle saves start immediately, serialized
+  // latest-wins (same saver as last view): parallel full-set
+  // saves could land out of order and resurrect an older
+  // Opens choice on the next open/device; rapid flips queue
+  // only the newest set behind the in-flight save.
+  if (prefsSaverRef.current === null) {
+    prefsSaverRef.current = new LastViewSaver<Toggles>(
+      (next) =>
+        api
+          .saveIndicatorPrefs(next)
+          .then((v) => queryClient.setQueryData(["indicatorPrefs"], v)),
+      () => setNotice("Couldn't save indicator choices."),
+    );
+  }
   function queueSaveIndicatorPrefs(next: Toggles) {
-    prefsSaveChainRef.current = prefsSaveChainRef.current
-      .catch(() => {})
-      .then(() => api.saveIndicatorPrefs(next))
-      .then((v) => queryClient.setQueryData(["indicatorPrefs"], v))
-      .catch(() => setNotice("Couldn't save indicator choices."));
+    prefsSaverRef.current?.queue(next);
   }
   useEffect(() => {
     if (prefsAppliedRef.current) return;
