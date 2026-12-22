@@ -18,6 +18,7 @@ import datetime as dt
 import json
 import os
 import re
+import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import checker as checker_runner  # lib/checker.py
@@ -227,6 +228,40 @@ def read_previous_venue_status(hidden_dir):
     return prev
 
 
+# Bitunix bar-publish lag at a close boundary (Dec 22, 2026): the
+# 00:01 PT run probed ETH 4h and the spot kline endpoint had not yet
+# published the bar that closed at 08:00 UTC, so the newest closed
+# bar read 00:00 UTC (241 min old) and every 4h setup skipped the
+# run blind, though the bar appeared moments later. A stale Bitunix
+# probe therefore re-runs the checker fetch with exponential backoff
+# before the timeframe is marked blind: delays double from 2s, five
+# retries, 62s of sleep total per stale timeframe, bounded. A fresh
+# retry replaces the cached probe and the venue stays ok; still
+# stale after the last retry marks blind exactly as before.
+STALE_PROBE_RETRY_DELAYS = (2, 4, 8, 16, 32)
+
+
+def _retry_sleep(seconds):
+    """Sleep between stale-probe retries. A named function so tests
+    patch it instead of waiting out the real backoff."""
+    time.sleep(seconds)
+
+
+def _probe_staleness(now, timeframe, probe):
+    """(newest_closed_open, age_seconds, interval_seconds) for a
+    checker probe, or None when the probe carries no closed bar.
+    Age is measured from the bar's CLOSE (open + one interval), not
+    its open: a bar that opened 44 min ago closed 14 min ago on a
+    30m grid, and is fresh."""
+    newest = checker_runner.newest_closed_bar(probe)
+    if newest is None:
+        return None
+    interval = checker_runner.TIMEFRAME_SECONDS.get(
+        timeframe, checker_runner.interval_seconds_for(probe))
+    closed_at = newest + dt.timedelta(seconds=interval)
+    return newest, (now - closed_at).total_seconds(), interval
+
+
 def check_connectivity(now, setup_files, force_down=None, force_expired=None,
                        checker_cache=None, ibkr_paused=False,
                        venue_client=None, checker_mock=None,
@@ -303,8 +338,9 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
         # 1h feed mask a stale 30m feed. Bad files (not a JSON
         # object, Item 1) are skipped, not probed, so one cannot fail
         # the freshness check for the whole venue. Cost is bounded at
-        # one checker probe per distinct timeframe per venue, and
-        # every probe result is cached for the setup loop.
+        # one checker probe per distinct timeframe per venue (plus
+        # the bounded stale-probe retries on Bitunix), and every
+        # probe result is cached for the setup loop.
         if vs.status == "ok":
             files = setup_files.get(venue) or []
             probes = {}  # timeframe -> first loadable setup path
@@ -327,24 +363,57 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
                     probe = checker_runner.run_checker(
                         path, checker_mock=checker_mock)
                     checker_cache[path] = probe
-                    newest = checker_runner.newest_closed_bar(probe)
-                    if newest is None:
+                    staleness = _probe_staleness(now, timeframe, probe)
+                    if staleness is None:
                         continue
-                    interval = checker_runner.TIMEFRAME_SECONDS.get(
-                        timeframe,
-                        checker_runner.interval_seconds_for(probe))
-                    # Age is measured from the bar's CLOSE (open + one
-                    # interval), not its open: a bar that opened 44 min
-                    # ago closed 14 min ago on a 30m grid, and is fresh.
-                    closed_at = newest + dt.timedelta(seconds=interval)
-                    age = (now - closed_at).total_seconds()
+                    newest, age, interval = staleness
+                    # Dec 22, 2026: a stale Bitunix probe at a close
+                    # boundary is usually bar-publish lag, not a dead
+                    # feed. Re-run the checker fetch with exponential
+                    # backoff (bounded, STALE_PROBE_RETRY_DELAYS)
+                    # before marking the timeframe blind. A fresh
+                    # retry replaces the cached probe so the setup
+                    # loop evaluates the bar that just published. A
+                    # retry that errors keeps the stale verdict: an
+                    # error never un-blinds a timeframe.
+                    retries = 0
+                    if venue == "bitunix":
+                        for delay in STALE_PROBE_RETRY_DELAYS:
+                            if age <= interval:
+                                break
+                            _retry_sleep(delay)
+                            retries += 1
+                            try:
+                                probe = checker_runner.run_checker(
+                                    path, checker_mock=checker_mock)
+                            except (SetupError, InstrumentError) as e:
+                                vs.detail += (
+                                    " (stale-probe retry checker error "
+                                    "on %s: %s)"
+                                    % (os.path.basename(path),
+                                       str(e)[:120]))
+                                break
+                            checker_cache[path] = probe
+                            staleness = _probe_staleness(
+                                now, timeframe, probe)
+                            if staleness is None:
+                                break
+                            newest, age, interval = staleness
                     if age > interval:
                         vs.stale_timeframes.add(timeframe)
                         stale_details.append(
-                            "%s newest closed bar %s is %d min old"
+                            "%s newest closed bar %s is %d min old%s"
                             % (timeframe or "unknown timeframe",
                                newest.strftime("%H:%M UTC"),
-                               int(age // 60)))
+                               int(age // 60),
+                               (" after %d retries" % retries)
+                               if retries else ""))
+                    elif retries:
+                        vs.detail += (
+                            " (%s bar feed recovered after %d "
+                            "stale-probe %s)"
+                            % (timeframe or "unknown timeframe", retries,
+                               "retry" if retries == 1 else "retries"))
                 except (SetupError, InstrumentError) as e:
                     # A checker error on a probe is a per-setup error,
                     # not a venue-down signal. It does not mark that
@@ -355,9 +424,8 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
             if vs.stale_timeframes:
                 vs.status = "blind"
                 detail = "bar feed stale: " + "; ".join(stale_details)
-                if "probe checker error" in vs.detail:
-                    detail += vs.detail[vs.detail.index(
-                        " (probe checker error"):]
+                if " (" in vs.detail:
+                    detail += vs.detail[vs.detail.index(" ("):]
                 vs.detail = detail
         # Carry the "since" time forward from the previous run; if newly
         # offline/expired/blind, the "since" time is this run's start time.

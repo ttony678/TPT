@@ -69,6 +69,11 @@ def load_monitor():
         return sys.modules["monitor"]
     sys.path.insert(0, EXECUTION_DIR)
     import monitor
+    # Stale-probe retries (Dec 22, 2026) sleep 2/4/8/16/32s in
+    # production; tests never wait out the real backoff. Health
+    # tests patch _retry_sleep explicitly to record the delays.
+    import health
+    health._retry_sleep = lambda seconds: None
     return monitor
 
 
