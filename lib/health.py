@@ -309,6 +309,25 @@ def _probe_staleness(now, timeframe, probe, role="trigger",
     return newest, (now - closed_at).total_seconds(), interval
 
 
+def _newest_in_session(now, timeframe, path, newest):
+    """True when `newest` is the last bar the instrument's session has
+    closed: a CME daily bar from Friday is still the newest on Monday,
+    though more than one interval old (ADR-0033). Holidays are not on
+    the session grid, so they still read as stale."""
+    try:
+        inst = instrument_api.instrument_for(
+            store.load_setup(path, validate=False))
+        expected = inst.newest_closed_bar_open(now, timeframe)
+        for _ in range(7):
+            if inst.is_in_session(expected):
+                break
+            expected = inst.newest_closed_bar_open(
+                expected, timeframe)
+        return newest >= expected
+    except (OSError, ValueError, KeyError, SetupError, InstrumentError):
+        return False
+
+
 def check_connectivity(now, setup_files, force_down=None, force_expired=None,
                        checker_cache=None, ibkr_paused=False,
                        venue_client=None, checker_mock=None,
@@ -509,7 +528,10 @@ def check_connectivity(now, setup_files, force_down=None, force_expired=None,
                                         "synthesized closed bar)"
                                         % (timeframe
                                            or "unknown timeframe"))
-                    if age > interval:
+                    if age > interval and not (
+                            venue == "ibkr" and role == "exit"
+                            and _newest_in_session(
+                                now, timeframe, path, newest)):
                         vs.stale_timeframes.add(timeframe)
                         stale_details.append(
                             "%s newest closed bar %s is %d min old%s"

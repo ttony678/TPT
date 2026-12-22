@@ -75,6 +75,12 @@ trigger side is not a fill seed, so the fill time moves it forward.
   distinct stale one, exit timeframes now included. The ceiling is
   unchanged at five timeframes (310s), since each backs off once.
 - Freshness is still one probe per (role, timeframe), not per symbol.
-- An adopted fill whose fill time the venue does not report keeps its
-  existing NEEDS AGENT "exit watermark unseeded" flag (or, on a shared
-  timeframe, walks from the last trigger bar).
+- An adopted fill whose fill time the venue does not report walks from
+  when its order was submitted (`placement_intent.submitted_at`), or
+  the last unfilled check when later. An intent written before that
+  field existed walks from now and is flagged NEEDS AGENT "exit
+  watermark unseeded". It is never left unseeded: that would let a bar
+  from before the entry close the trade.
+- IBKR exit freshness follows the CME session, so Friday's daily bar is
+  fresh on Monday. Exchange holidays are not modeled and still read as
+  stale.

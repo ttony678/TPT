@@ -66,6 +66,14 @@ so a later entry takes a fresh `clientId`.
 - Auto-close a partial at `max_wait`: a market close of a live position
   the user has not approved.
 
+## Recorded order before intent
+When a setup has both an `order_id` and an intent, the recorded order is
+read first. A replacement is placed only after the recorded order's
+cancel is verified, so a recorded order that filled or still rests
+proves the replacement was never placed. Filled: its fill is recorded
+and the intent clears. Without this the fill looked like an ambiguous
+replacement and wedged the setup in watching (found in review).
+
 ## Tradeoffs accepted
 - Bitunix's reply for a `clientId` it does not know, on order detail,
   is still unverified. Only an explicit not-found error reads as

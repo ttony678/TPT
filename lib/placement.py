@@ -512,6 +512,7 @@ def begin_placement_intent(ctx, setup, kind, price=None, qty=None):
         existing["kind"] = kind
         existing["price"] = price
         existing["qty"] = qty if qty is not None else setup.get("size")
+        existing["submitted_at"] = _utc_iso(ctx.now)
         _persist_setup(ctx, setup)
         return existing
     try:
@@ -522,10 +523,23 @@ def begin_placement_intent(ctx, setup, kind, price=None, qty=None):
     intent = {"kind": kind,
               "client_id": make_client_id(setup.get("id"), seq),
               "price": price,
-              "qty": qty if qty is not None else setup.get("size")}
+              "qty": qty if qty is not None else setup.get("size"),
+              "submitted_at": _utc_iso(ctx.now)}
     setup["placement_intent"] = intent
     _persist_setup(ctx, setup)
     return intent
+
+
+def _utc_iso(when):
+    return when.astimezone(dt.timezone.utc).isoformat()
+
+
+def _intent_submitted_at(intent):
+    """When the intent's order was sent, or None on an intent written
+    before the field existed. Its fill is never earlier, so this
+    bounds the exit walk when the venue gives no fill time
+    (ADR-0033)."""
+    return _parse_venue_time(intent.get("submitted_at"))
 
 
 def _clear_placement_intent(setup):
@@ -592,6 +606,26 @@ def reconcile_placement_intent(ctx, setup):
             "placement intent %s cannot be reconciled: broker has "
             "no order_by_client_id (NEEDS AGENT)"
             % intent["client_id"])
+    # The recorded order first. A replacement is placed only after the
+    # recorded order's cancel is verified, so one that filled or still
+    # rests proves the intent's order was never placed; its own fill
+    # must not be mistaken for the replacement's (ADR-0032).
+    recorded, detail = setup.get("order_id"), None
+    recorded_state = "gone"
+    if recorded:
+        detail = brk.order_detail(recorded)
+        recorded_state = require_order_state(setup, recorded, detail)
+    if recorded_state == "filled":
+        _clear_placement_intent(setup)
+        _record_adopted_fill(
+            ctx, setup,
+            {"price": setup.get("limit_price")
+             or setup.get("line_limit_price"),
+             "submitted_at": intent.get("submitted_at")}, detail)
+        ctx.log("%s: recorded order %s filled; placement intent %s was "
+                "never placed, cleared"
+                % (setup["id"], recorded, intent["client_id"]))
+        return AdoptedIntent(str(recorded), filled=True)
     try:
         row = finder(setup["symbol"], intent["client_id"])
     except SetupError:
@@ -601,6 +635,8 @@ def reconcile_placement_intent(ctx, setup):
             "could not reconcile placement intent %s: %s; not "
             "placing (NEEDS AGENT)"
             % (intent["client_id"], str(e)[:200]))
+    if row is None and recorded_state in ("resting", "partial"):
+        return None
     if row is None:
         return _adopt_intent_position(ctx, setup, intent, brk)
     oid = row.get("orderId") or row.get("id")
@@ -651,7 +687,8 @@ def _reconcile_unfilled_market(ctx, setup, intent, row, oid, state):
     setup["order_id"] = oid
     _clear_placement_intent(setup)
     detect_fill(ctx, setup, oid, {}, "market", filled_qty=filled,
-                fill_time=order_fill_time(row))
+                fill_time=order_fill_time(row),
+                sent_at=_intent_submitted_at(intent))
     return AdoptedIntent(oid, filled=True)
 
 
@@ -681,6 +718,12 @@ def resolve_placement_intent(ctx, setup):
     setup["entry_attempts"] = 0
     count_cap_transition(ctx, setup)
     if getattr(adopted, "filled", False):
+        if store.exit_configured(setup) \
+                and store.exit_watermark(setup) is None:
+            # No bound at all (already flagged NEEDS AGENT): start the
+            # exit walk now, since an unseeded one reads the newest
+            # closed bar, which may predate the entry.
+            seed_exit_watermark_for_fill(ctx, setup, sent_at=ctx.now)
         ctx.main_notes.append(
             "%s entry fill found by clientId @ %s"
             % (sid, setup.get("entry_price")))
@@ -740,14 +783,17 @@ def _record_adopted_fill(ctx, setup, intent, row):
                     read_in_dry_run=True,
                     filled_qty=total if total else want)
         seeded = seed_exit_watermark_for_fill(
-            ctx, setup, None, fill_time=order_fill_time(row))
+            ctx, setup, None, fill_time=order_fill_time(row),
+            sent_at=_intent_submitted_at(intent))
         if seeded is None and (setup.get("exit") or {}):
             ctx.error(setup["id"], "exit watermark unseeded",
                       "adopted filled order with no exit watermark "
                       "seed; exit walk is unbounded (NEEDS AGENT)")
         return True
     if total is not None and total > filled_qty_base(setup):
-        _record_partial_position(ctx, setup, row)
+        _record_partial_position(
+            ctx, setup, row,
+            sent_at=_intent_submitted_at(intent))
     return False
 
 
@@ -843,7 +889,8 @@ def _adopt_intent_position(ctx, setup, intent, brk):
     if p.get("marginMode") is not None:
         setup["position_margin_mode"] = p.get("marginMode")
     setup["filled_qty"] = base + float(want_qty)
-    seeded = seed_exit_watermark_for_fill(ctx, setup, None)
+    seeded = seed_exit_watermark_for_fill(
+        ctx, setup, None, sent_at=_intent_submitted_at(intent))
     if seeded is None and (setup.get("exit") or {}):
         ctx.error(setup["id"], "exit watermark unseeded",
                   "adopted position with no exit watermark seed; "
@@ -1457,7 +1504,7 @@ def _trigger_owns_exit_watermark(setup):
 
 
 def seed_exit_watermark_for_fill(ctx, setup, checker_out=None,
-                                 fill_time=None):
+                                 fill_time=None, sent_at=None):
     """Seed the exit watermark for a fill (Batch E item 16).
 
     The seed sits on the newest exit bar that had closed by the
@@ -1465,8 +1512,9 @@ def seed_exit_watermark_for_fill(ctx, setup, checker_out=None,
     the fill and no pre-entry bar. The bound is the venue fill
     time when reported (`mtime`, live-verified Dec 13, 2026;
     see order_fill_time), else `order_checked_at` (the last run
-    the order was seen unfilled, so the fill is after it), else
-    the detection-time checker output. A reported fill time is
+    the order was seen unfilled, so the fill is after it) or
+    `sent_at` (when an adopted order was submitted), whichever is
+    later, else the detection-time checker output. A reported fill time is
     adopted only when consistent: not after detection (`ctx.now`)
     and not before the last unfilled check. An inconsistent one
     is discarded loudly in the log and the bound falls back, so
@@ -1501,7 +1549,8 @@ def seed_exit_watermark_for_fill(ctx, setup, checker_out=None,
                 % (setup.get("id"), bound, checked))
         bound = None
     if bound is None:
-        bound = checked
+        bound = max((t for t in (checked, sent_at) if t is not None),
+                    default=None)
     if bound is not None:
         try:
             inst = instrument.instrument_for(setup)
@@ -1552,7 +1601,7 @@ def adopt_filled_position(ctx, setup, checker_out=None, label="limit",
 
 
 def detect_fill(ctx, setup, oid, checker_out, label, filled_qty=None,
-                fill_time=None):
+                fill_time=None, sent_at=None):
     """Shared fill detection for limit and line-limit entries (Dec 9
     refactor, item 2). The caller has already confirmed the order
     status is FILLED (Bitunix) / filled (IBKR). Records the actual
@@ -1585,7 +1634,7 @@ def detect_fill(ctx, setup, oid, checker_out, label, filled_qty=None,
     # time, so exit bars crossed while the fill was undetected
     # are walked; a checker-error fallback still seeds.
     seeded = seed_exit_watermark_for_fill(
-        ctx, setup, checker_out, fill_time=fill_time)
+        ctx, setup, checker_out, fill_time=fill_time, sent_at=sent_at)
     if seeded is None and (setup.get("exit") or {}):
         ctx.error(sid, "exit watermark unseeded",
                   "fill recorded with no exit watermark seed; exit "
@@ -2660,7 +2709,7 @@ def _note_order_checked(ctx, setup):
             dt.timezone.utc).isoformat()
 
 
-def _record_partial_position(ctx, setup, detail):
+def _record_partial_position(ctx, setup, detail, sent_at=None):
     """Record a partial fill as a live position (Batch E item
     16): accumulated quantity, fill price/positionId, and the
     exit watermark seeded from the fill bound, so the partial
@@ -2677,7 +2726,8 @@ def _record_partial_position(ctx, setup, detail):
                     setup.get("order_id"), guard_price,
                     read_in_dry_run=True, filled_qty=total)
         seed_exit_watermark_for_fill(
-            ctx, setup, None, fill_time=order_fill_time(detail))
+            ctx, setup, None, fill_time=order_fill_time(detail),
+            sent_at=sent_at)
     return total
 
 

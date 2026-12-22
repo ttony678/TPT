@@ -997,4 +997,52 @@ INCIDENTS = [
         )],
         "tests": ["execution/tests/test_exit_coverage.py"],
     },
+    {
+        "id": 'stale-move-intent-hides-old-fill',
+        "date": "2026-12-22",
+        "fix": "ADR-0032 recorded order read before its replacement's intent",
+        "description": "Found by review before merge. A move's old order filled under the cancel; settling the leftover intent first saw the fill as an ambiguous replacement and wedged the setup in watching with its exit unmanaged.",
+        "revert": [(
+            'lib/placement.py',
+            '    if recorded_state == "filled":\n',
+            '    if False:\n',
+        )],
+        "tests": ["execution/tests/test_order_exit_interactions.py"],
+    },
+    {
+        "id": 'adopted-fill-walks-pre-entry-bars',
+        "date": "2026-12-22",
+        "fix": "ADR-0033 submission time bounds an adopted fill's exit walk",
+        "description": 'Found by review before merge. An adopted fill with no venue fill time left the exit watermark unseeded, so the next run could close the trade on an exit bar from before the entry.',
+        "revert": [(
+            'lib/placement.py',
+            '(t for t in (checked, sent_at) if t is not None)',
+            '(t for t in (checked,) if t is not None)',
+        )],
+        "tests": ["execution/tests/test_order_exit_interactions.py"],
+    },
+    {
+        "id": 'cme-daily-exit-stale-on-monday',
+        "date": "2026-12-22",
+        "fix": 'ADR-0033 IBKR exit freshness follows the session',
+        "description": "Found by review before merge. Probing the exit timeframe with a flat 24h rule called Friday's CME daily bar stale all Monday, blinding a healthy trade.",
+        "revert": [(
+            'lib/health.py',
+            '        return newest >= expected\n',
+            '        return False\n',
+        )],
+        "tests": ["execution/tests/test_order_exit_interactions.py"],
+    },
+    {
+        "id": 'repair-fill-exits-on-stale-bars',
+        "date": "2026-12-22",
+        "fix": 'ADR-0033 a fill found by edit repair is judged on its exit feed',
+        "description": 'Found by review. When edit repair recorded a fill and then failed its TP/SL step, the exit was evaluated although its bars were stale.',
+        "revert": [(
+            'execution/monitor.py',
+            '            blind = exit_blind\n',
+            '            pass\n',
+        )],
+        "tests": ["execution/tests/test_order_exit_interactions.py"],
+    },
 ]
