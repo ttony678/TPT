@@ -139,23 +139,9 @@ import os
 import sys
 import urllib.request
 
-
-def _instrument_lib_dir():
-    """The shared lib/ dir holding instrument.py, derived from this
-    file's own location (never a hard-coded absolute path). Live
-    layout (clone): <root>/bitunix -> <root>/lib."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    workspace = os.path.dirname(os.path.dirname(os.path.dirname(here)))
-    for cand in (os.path.join(workspace, "goals",
-                              "monitor",
-                              "lib"),
-                 os.path.join(os.path.dirname(here), "lib")):
-        if os.path.exists(os.path.join(cand, "instrument.py")):
-            return cand
-    raise ImportError("instrument.py not found relative to %s" % here)
-
-
-sys.path.insert(0, _instrument_lib_dir())
+# The repo's own lib/, always (never a copy outside the repo).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), "lib"))
 import instrument  # noqa: E402  (shared Instrument abstraction, Dec 10)
 import level as level_lib  # noqa: E402  (shared Level abstraction)
 from checker_common import (  # noqa: E402,F401  (shared checker helpers)

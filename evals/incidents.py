@@ -757,4 +757,26 @@ INCIDENTS = [
         )],
         "tests": ["execution/tests/test_candle_contract.py"],
     },
+    {
+        "id": "checker-outside-lib",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 checkers import only the repo's own lib/ "
+               "(bitunix/check_setup.py, ibkr/check_setup.py)",
+        "description": "Both checkers preferred a goals/monitor/lib "
+                       "folder outside the repo over the repo's own "
+                       "lib/, so a leftover copy there would silently "
+                       "replace deployed code. Found by code audit; no "
+                       "such folder existed on the machine at fix "
+                       "time. Reverting puts the outside folder first "
+                       "on the import path again.",
+        "revert": [(
+            "bitunix/check_setup.py",
+            "import instrument  # noqa: E402  (shared Instrument "
+            "abstraction, Dec 10)",
+            "sys.path.insert(0, os.path.join(os.path.abspath(__file__)"
+            ".rsplit(os.sep, 4)[0], \"goals\", \"monitor\", \"lib\"))\n"
+            "import instrument  # noqa: E402",
+        )],
+        "tests": ["execution/tests/test_checker_import_path.py"],
+    },
 ]
