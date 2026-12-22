@@ -280,7 +280,9 @@ def ib(sid, **kw):
 
 
 def co(status, now_price, **kw):
-    o = {"status": status, "now_price": now_price, "close": now_price,
+    o = {"status": status, "now_price": now_price,
+         "now_price_asof": dt.datetime.now(dt.timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"), "close": now_price,
          "timeframe": "30m",
          "watermark": {"trigger": {"newest_open_utc": "2026-12-11T01:30:00Z"},
                        "exit": {"newest_open_utc": "2026-12-11T01:30:00Z"}},

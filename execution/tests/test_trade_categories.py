@@ -47,7 +47,11 @@ def bitunix_bars(newest_close=60000.0, timeframe="30m"):
     # the checker refuses non-contiguous bars, so a fake that
     # returns 30m bars for a 4h exit fetch is not a venue double).
     step = {"30m": 30, "1h": 60, "4h": 240, "1d": 1440}[timeframe]
-    base = dt.datetime(2026, 12, 3, 9, 0, tzinfo=dt.timezone.utc)
+    # Grid-aligned base (ADR-0031: off-grid opens are refused, so a
+    # venue double must sit on the UTC grid for its timeframe).
+    base = dt.datetime(2026, 12, 3, 8, 0, tzinfo=dt.timezone.utc)
+    if timeframe == "1d":
+        base = dt.datetime(2026, 12, 3, 0, 0, tzinfo=dt.timezone.utc)
     bars = []
     for i, close in enumerate((newest_close, 60000.0, 60000.0)):
         open_utc = base - dt.timedelta(minutes=step * i)

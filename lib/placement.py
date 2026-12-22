@@ -29,6 +29,7 @@ Dry-run places nothing: the Broker records what it would have done.
 """
 
 import datetime as dt
+import math
 import os
 import re
 
@@ -796,15 +797,71 @@ def _placement_failure_definitive(err):
 
 # --- Guards ----------------------------------------------------------------
 
-def placement_guard_passes(setup, checker_out):
-    """Placement guard (§4 step 4, §2): re-read current price immediately
-    before placing; if it has reached the target, treat as past_target.
-    Returns (passes, current_price)."""
+# Placement-guard freshness bound (ADR-0031): now_price must have
+# been read within this many seconds of the guard. The checker is
+# re-run fresh immediately before placing (never the probe cache),
+# so a compliant read is seconds old; 300s absorbs a slow checker
+# subprocess (120s timeout) plus pairing, and nothing older is a
+# current price. A timestamp further than this in the future is
+# equally untrustworthy (clock skew / fabricated output).
+NOW_PRICE_MAX_AGE_SECS = 300
+
+
+def _fresh_now_price(checker_out, now=None):
+    """The placement guard's current price: checker_out's now_price,
+    required fresh (ADR-0031). Missing, non-finite/non-positive,
+    missing/unparseable now_price_asof, stale, or future-dated all
+    refuse loudly (SetupError, NEEDS AGENT). The evaluated bar's
+    close is NEVER a fallback: it is a past candle's close, and
+    judging past-target on it is the Dec 22, 2026 wrong-candle bug
+    class. `now` defaults to the wall clock (the guard instant)."""
     current = checker_out.get("now_price")
     if current is None:
-        current = checker_out.get("close")
-    if current is None:
-        raise SetupError("checker gave no current price for the placement guard")
+        raise SetupError(
+            "checker gave no now_price for the placement guard; "
+            "refusing to place on the evaluated bar's close "
+            "(NEEDS AGENT)")
+    if (not isinstance(current, (int, float))
+            or isinstance(current, bool)
+            or not math.isfinite(current) or current <= 0):
+        raise SetupError(
+            "checker now_price %r is not a positive finite price; "
+            "refusing to place (NEEDS AGENT)" % (current,))
+    asof_raw = checker_out.get("now_price_asof")
+    if not asof_raw:
+        raise SetupError(
+            "checker gave now_price without now_price_asof; its "
+            "freshness cannot be proven, refusing to place "
+            "(NEEDS AGENT)")
+    try:
+        asof = store.parse_iso(asof_raw)
+    except (ValueError, TypeError):
+        raise SetupError(
+            "checker now_price_asof %r is unparseable; refusing "
+            "to place (NEEDS AGENT)" % (asof_raw,))
+    reference = now or dt.datetime.now(dt.timezone.utc)
+    age = (reference - asof).total_seconds()
+    if age > NOW_PRICE_MAX_AGE_SECS:
+        raise SetupError(
+            "checker now_price is stale (%ds old, asof %s, bound "
+            "%ds); refusing to place on a stale current price "
+            "(NEEDS AGENT)"
+            % (int(age), asof_raw, NOW_PRICE_MAX_AGE_SECS))
+    if age < -NOW_PRICE_MAX_AGE_SECS:
+        raise SetupError(
+            "checker now_price_asof %s is %ds in the future; "
+            "refusing to place on an untrustworthy timestamp "
+            "(NEEDS AGENT)" % (asof_raw, int(-age)))
+    return float(current)
+
+
+def placement_guard_passes(setup, checker_out, now=None):
+    """Placement guard (§4 step 4, §2): re-read current price immediately
+    before placing; if it has reached the target, treat as past_target.
+    The price is the fresh now_price only (ADR-0031, _fresh_now_price);
+    the evaluated close never substitutes. Returns (passes,
+    current_price)."""
+    current = _fresh_now_price(checker_out, now=now)
     target = setup.get("target")
     if target is None:
         return True, current
@@ -1404,7 +1461,9 @@ def _fresh_current_price(ctx, setup, checker_out):
     E item 13): the checker output the guards were handed may be
     the health probe's cached run from minutes earlier. A fresh
     checker run (never the cache) is the price source; its
-    now_price wins. Only a cached output is stale: an output
+    now_price (with now_price_asof) wins, and a fresh output with
+    no usable now_price refuses at the guard rather than falling
+    back to the cache. Only a cached output is stale: an output
     that did not come from this run's checker cache (creation
     placement just ran the checker; unit fakes hand canned
     output) is already fresh. A fresh-run failure raises:
@@ -1417,11 +1476,12 @@ def _fresh_current_price(ctx, setup, checker_out):
         return checker_out
     fresh = checker_runner.run_checker(
         path, checker_mock=getattr(ctx, "checker_mock", None))
-    if isinstance(fresh, dict) and (
-            fresh.get("now_price") is not None
-            or fresh.get("close") is not None):
-        return fresh
-    return checker_out
+    # The fresh output wins unconditionally (ADR-0031): if its
+    # now_price is missing/stale the guard refuses loudly on it.
+    # Falling back to the cached output (or its evaluated close)
+    # would place on exactly the stale price this re-read exists
+    # to avoid.
+    return fresh
 
 
 def run_entry_guards(ctx, setup, checker_out, check_market_close=False,

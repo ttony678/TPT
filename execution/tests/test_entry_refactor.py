@@ -126,7 +126,12 @@ def ll_setup(**overrides):
 
 
 def checker_out(status, now_price, line_limit_price=None):
-    out = {"status": status, "now_price": now_price, "close": now_price,
+    # Candle contract (ADR-0031): now_price carries a fresh asof;
+    # the placement guard refuses a missing/stale one.
+    out = {"status": status, "now_price": now_price,
+           "now_price_asof": dt.datetime.now(dt.timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"),
+           "close": now_price,
            "watermark": {
                "trigger": {"stored": None,
                            "newest_open_utc": "2026-12-09T08:00:00Z"},

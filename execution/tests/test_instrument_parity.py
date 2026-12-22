@@ -230,12 +230,28 @@ def ibkr_scenarios():
 
 # ------------------------------------------------------------------ golden
 
+# Candle-contract fields (ADR-0031) are additive: the golden pins the
+# LEGACY output byte-identical, so contract keys are stripped before
+# comparison and asserted separately in test_candle_contract.py.
+CONTRACT_KEYS = ("evaluated_bar", "newest_closed_bar",
+                 "recent_closed_bars", "exit_newest_bar",
+                 "exit_hit_bar", "now_price_asof")
+
+
+def _strip_contract(res):
+    if isinstance(res, dict):
+        return {k: v for k, v in res.items()
+                if k not in CONTRACT_KEYS}
+    return res
+
+
 def compute_all():
     out = {}
     sc, bars, now = bitunix_scenarios()
     for name, setup in sorted(sc.items()):
         code, res = run_bitunix(setup, bars, now)
-        out["bitunix:" + name] = {"code": code, "out": res}
+        out["bitunix:" + name] = {"code": code,
+                                  "out": _strip_contract(res)}
     for name in ("line_1h_exit_line", "line_limit_4h", "limit_price_perp"):
         code, res = run_bitunix(dict(sc[name], chart_feed=(
             "BITUNIX:XAGUSDT.P" if name == "limit_price_perp"
@@ -243,7 +259,8 @@ def compute_all():
         out["bitunix-anchor:" + name] = {"code": code, "out": res}
     for name, setup in sorted(ibkr_scenarios().items()):
         code, res = run_ibkr(setup)
-        out["ibkr:" + name] = {"code": code, "out": res}
+        out["ibkr:" + name] = {"code": code,
+                               "out": _strip_contract(res)}
     return out
 
 
