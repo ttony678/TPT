@@ -4,6 +4,10 @@
 import { describe, expect, test } from "bun:test";
 import {
   alignLibraryLabels,
+  axisLabelBoxWidth,
+  axisBoundaryX,
+  AXIS_LABEL_LEFT,
+  AXIS_LABEL_TEXT_LEFT,
   planLibraryLabels,
   stackAxisLabels,
   type AxisLabelSpot,
@@ -213,6 +217,44 @@ describe("stackAxisLabels", () => {
     expect(centers[0]).toBe(17);
     const bottom = stackAxisLabels([label(50, 720, 34)], 600, []);
     expect(bottom[0]).toBe(600 - 17);
+  });
+});
+
+// Current-price box geometry (Tony Dec 21 2026 screenshots:
+// 41.61 / 04:05:22 text sat left of the TP 43.90 / entry
+// 42.66 labels and the red box filled the axis with empty
+// space right of the countdown; then the hugging box sat
+// right of TP/entry, "a pixel or so to the right"): box
+// left edge is the axis boundary exactly like the library
+// labels, text at axis+10, box hugs the widest line.
+describe("axisLabelBoxWidth", () => {
+  test("box starts on the axis boundary, text at axis+10", () => {
+    expect(AXIS_LABEL_LEFT).toBe(0);
+    expect(AXIS_LABEL_TEXT_LEFT).toBe(10);
+    // DOM padding-left is text-left minus box-left.
+    expect(AXIS_LABEL_TEXT_LEFT - AXIS_LABEL_LEFT).toBe(10);
+  });
+
+  test("left edge matches the library axis on odd widths", () => {
+    // Library floors chart width to even: a 393px phone
+    // gets a 392px chart, so the axis boundary (and the
+    // TP/entry label left edges) sit at 392 - 78, not
+    // 393 - 78. Even widths are unaffected.
+    expect(axisBoundaryX(393, 78)).toBe(314);
+    expect(axisBoundaryX(392, 78)).toBe(314);
+    expect(axisBoundaryX(394, 78)).toBe(316);
+  });
+
+  test("daily countdown box hugs its text, not the axis", () => {
+    // "04:05:22" measures ~50px at the 12px axis font in a
+    // 78px axis: box is text+16, trimming the empty right.
+    expect(axisLabelBoxWidth(50, 78)).toBe(66);
+    expect(axisLabelBoxWidth(50.2, 78)).toBe(67);
+  });
+
+  test("long line caps inside the axis", () => {
+    expect(axisLabelBoxWidth(90, 78)).toBe(78);
+    expect(axisLabelBoxWidth(50, 0)).toBe(0);
   });
 });
 

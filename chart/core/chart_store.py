@@ -270,6 +270,17 @@ class Store:
         data = self._read_json("drawings.json")
         if data is None:
             return {"version": VERSION, "nextId": 1, "drawings": []}
+        # Id allocation repair (Dec 21 2026, createDrawing kept
+        # returning id 29): nextId must stay ahead of every row
+        # on disk. A stale/corrupt nextId at or below max(id)
+        # would hand out a duplicate id, and duplicate ids break
+        # selection/undo/delete identity downstream. Repair in
+        # memory; the next save persists it.
+        rows = data.get("drawings") or []
+        floor = max([r["id"] for r in rows], default=0) + 1
+        if not isinstance(data.get("nextId"), int) \
+                or data["nextId"] < floor:
+            data["nextId"] = floor
         return data
 
     def _save_drawings(self, data):
@@ -321,13 +332,20 @@ class Store:
 
     def delete_drawing(self, args):
         data = self._drawings()
-        row = next((r for r in data["drawings"] if r["id"] == args["id"]),
-                   None)
-        if row is None:
+        idx = next((i for i, r in enumerate(data["drawings"])
+                    if r["id"] == args["id"]), None)
+        if idx is None:
             return {"ok": False, "remaining": 0, "symbol": None}
-        data["drawings"] = [r for r in data["drawings"]
-                            if r["id"] != args["id"]]
+        # Exactly one row: ids are unique by construction, but
+        # one undo/delete must never take a duplicate-id row
+        # with it (Tony Dec 21 2026, undo removed all).
+        row = data["drawings"].pop(idx)
         self._save_drawings(data)
+        if any(r["id"] == row["id"] for r in data["drawings"]):
+            remaining = sum(1 for r in data["drawings"]
+                            if r["symbol"] == row["symbol"])
+            return {"ok": True, "remaining": remaining,
+                    "symbol": row["symbol"]}
         # Deleting a setup line deletes its setup; deleting an exit
         # line clears that exit (core render() same rule).
         setups = self._setups()

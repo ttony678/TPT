@@ -34,6 +34,12 @@ export const privileged = definePrivilegedContracts({
       indicators: z
         .array(z.enum(["fvg", "trends", "opens"]))
         .optional(),
+      // Chunked history prepend (Tony Dec 21 2026): before =
+      // oldest loaded bar epoch; core fetches the older
+      // chunk (Bitunix endTime), merges with rows, and
+      // computes only the selected groups over the merged
+      // set. Absent with rows = toggle-on/recompute only.
+      before: z.number().int().positive().optional(),
       rows: z
         .array(
           z.object({
@@ -98,7 +104,18 @@ export const privileged = definePrivilegedContracts({
 ), favorites: z.array(z.string()),
     // Catalog quotePrecision for this symbol (spot wins), so
     // tiny prices never render as 0.00. Core-owned.
-    precision: z.number().int().min(0).max(12) }),
+    precision: z.number().int().min(0).max(12),
+    history: z
+      .object({
+        added: z.number().int().nonnegative(),
+        before: z.number().int().positive(),
+        oldestEpoch: z.number().int().positive(),
+        loaded: z.number().int().nonnegative(),
+        exhausted: z.boolean(),
+        capped: z.boolean(),
+      })
+      .nullable()
+      .optional() }),
     timeoutMs: 35000,
   },
   // 1s live tick (Tony Dec 20 2026): core live_tick() is last
@@ -308,18 +325,21 @@ export const privileged = definePrivilegedContracts({
   },
 });
 
-// Core resolution: prefer the live core engine in the workspace, so
-// core changes reach the Space on next fetch with no sync step. Where
-// the workspace is not mounted (sandbox, shared copy), fall back to
-// the verbatim synced copy in server/src/core/ (scripts/sync-core.sh,
-// byte-identical, never edited by hand).
+// Core resolution: the verbatim synced copy in server/src/core/
+// wins (scripts/sync-core.sh, byte-identical to the core this
+// build was ported against, PORTED_FROM in App.tsx). The
+// workspace core is only a fallback: it can lag the synced
+// copy while a core change is uncommitted (chunked history
+// prepend, Dec 21 2026: history_payload exists in the synced
+// copy before it lands in {{TPT_DIR}}), and shadowing it
+// broke getChartHistory wherever the workspace is mounted.
 function coreDir(): string {
   const bundleDir = dirname(fileURLToPath(import.meta.url));
   const candidates = [
-    join("{{TPT_DIR}}", "chart", "core"),
     join(bundleDir, "..", "src", "core"),
     join(process.cwd(), "server", "src", "core"),
     join(bundleDir, "core"),
+    join("{{TPT_DIR}}", "chart", "core"),
   ];
   for (const dir of candidates) {
     if (existsSync(join(dir, "analysis_chart.py"))) return dir;
@@ -346,6 +366,14 @@ if req.get('mode') == 'tick':
     json.dump(ac.live_tick(req['symbol'], req['reconcile']), sys.stdout)
 elif req.get('mode') == 'search':
     json.dump(ac.search_catalog(req['query']), sys.stdout)
+elif req.get('rows') and req.get('before'):
+    # History prepend: older chunk + merge + selected groups
+    # over the merged rows, all core-owned.
+    json.dump(ac.history_payload(req['symbol'], req['tf'],
+                                 req['before'], req['rows'],
+                                 req.get('indicators'),
+                                 req['limit']),
+              sys.stdout)
 elif req.get('rows'):
     # Toggle-on: compute only the missing selected group(s)
     # from the cached bars; candles/theme/favorites/precision

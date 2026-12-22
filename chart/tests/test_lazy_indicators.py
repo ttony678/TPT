@@ -49,7 +49,7 @@ def test_only_selected_groups_compute():
 
 
 def test_toggle_dict_maps_subtoggles_to_groups():
-    assert ac.normalize_indicators(None) == ac.INDICATOR_GROUPS
+    assert ac.normalize_indicators(None) == ac.DEFAULT_INDICATOR_GROUPS == ("fvg", "opens")
     assert ac.normalize_indicators(
         {"fvg": False, "fvgInvalidated": True}) == ("fvg",)
     assert ac.normalize_indicators(
@@ -127,10 +127,10 @@ def test_render_selected_only_and_disabled_toggles():
     assert "Not computed in this render" in html
     assert '"computedIndicators": ["fvg"]' in html
     assert "ensureMidDots" in html
-    # Default render keeps core defaults (all groups).
+    # Default render: trends off by default (Dec 21 2026).
     html = ac.render("ETHUSDT", "1d", rows())
-    assert 'id="lineToggle" checked' in html
-    assert '"computedIndicators": ["fvg", "trends", "opens"]' in html
+    assert 'id="lineToggle" disabled' in html
+    assert '"computedIndicators": ["fvg", "opens"]' in html
 
 
 if __name__ == "__main__":

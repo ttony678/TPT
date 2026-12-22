@@ -1,9 +1,12 @@
-// Synthetic center-seeded drawing sequences (Tony Dec 20
-// 2026, second attempt, isolated ownership): cursor seeds
-// center, tap+drag moves relative and release leaves it, a
-// still tap confirms the anchor at the cursor, trend reseeds
-// for anchor 2, pinch tail / cancel never confirm, mouse
-// same. Device gesture bugs should land here as a failing
+// Synthetic drawing sequences (isolated ownership). Mobile
+// (Tony Dec 20 2026, second attempt): cursor seeds center,
+// tap+drag moves relative and release leaves it, a still tap
+// confirms the anchor at the cursor, trend reseeds for
+// anchor 2, pinch tail / cancel never confirm. Desktop
+// (Tony Dec 21 2026): hover is the anchor, click places,
+// hold+move drags absolute, release confirms, second anchor
+// same, no center seed. Device gesture bugs land here as a
+// failing
 // sequence. The TP/SL pick machine (pick.test.ts) is the
 // opposite tap rule (still tap = no-op) and must stay so.
 import { describe, expect, test } from "bun:test";
@@ -29,6 +32,7 @@ const down = (
     x: 100,
     y: 200,
     pointers: 1,
+    desktop: false,
     ...over,
   });
 const move = (
@@ -42,6 +46,7 @@ const move = (
     y: 200,
     startPrice: 3000,
     startLogical: 42.5,
+    desktop: false,
     ...over,
   });
 const up = (
@@ -205,7 +210,7 @@ describe("pinch zooms, tail never confirms", () => {
   });
 });
 
-describe("mouse same paradigm", () => {
+describe("mobile mouse keeps center-seeded paradigm", () => {
   test("hover ignored; click confirms; click+drag relative", () => {
     expect(move(idle, { touch: false }).effect).toBe("ignore");
     const d = down(idle, { touch: false });
@@ -216,6 +221,42 @@ describe("mouse same paradigm", () => {
     expect(m.effect).toBe("relative");
     expect(up(m.g).effect).toBe("keep");
     expect(down(idle, { touch: false, button: 2 }).effect).toBe("ignore");
+  });
+});
+
+describe("desktop cursor is the anchor", () => {
+  const desk = { touch: false, desktop: true };
+  test("hover absolute; click places; release confirms", () => {
+    expect(move(idle, desk).effect).toBe("absolute");
+    const d = down(idle, desk);
+    expect(d.effect).toBe("place");
+    expect(d.g).toEqual({ k: "desktop", id: 1 });
+    expect(up(d.g).effect).toBe("confirm");
+    expect(up(d.g).g).toEqual(idle);
+  });
+
+  test("click+hold+move drags absolute, no threshold, release confirms", () => {
+    const d = down(idle, desk);
+    // Even 1px held movement follows the pointer absolute.
+    expect(move(d.g, { ...desk, x: 101, y: 201 }).effect).toBe("absolute");
+    expect(move(d.g, { ...desk, x: 400, y: 600 }).effect).toBe("absolute");
+    expect(up(d.g).effect).toBe("confirm");
+  });
+
+  test("second anchor repeats hover/place/hold-move/confirm", () => {
+    expect(up(down(idle, desk).g).effect).toBe("confirm");
+    expect(move(idle, desk).effect).toBe("absolute");
+    const d2 = down(idle, desk);
+    expect(move(d2.g, { ...desk, y: 260 }).effect).toBe("absolute");
+    expect(up(d2.g).effect).toBe("confirm");
+  });
+
+  test("cancel never confirms; non-owner and right button ignored", () => {
+    const d = down(idle, desk);
+    expect(up(d.g, { type: "pointercancel" }).effect).toBe("noop");
+    expect(move(d.g, { ...desk, id: 2 }).effect).toBe("ignore");
+    expect(up(d.g, { id: 2 }).effect).toBe("ignore");
+    expect(down(idle, { ...desk, button: 2 }).effect).toBe("ignore");
   });
 });
 

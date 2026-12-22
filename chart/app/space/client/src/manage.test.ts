@@ -9,8 +9,6 @@ import {
   linePriceAtEpoch,
   logicalEpoch,
   overlaySetupsForTicker,
-  priceCoincidesWithExit,
-  rayCoincidesWithExit,
   setupsForTicker,
   setupMatchesTicker,
   statusLabel,
@@ -375,22 +373,12 @@ describe("exit-line duplicate suppression", () => {
     ).toBe(false);
   });
 
-  test("hand ray on the exit anchors coincides, offset ray stays", () => {
-    expect(rayCoincidesWithExit(exitLine, exitLine)).toBe(true);
-    expect(
-      rayCoincidesWithExit(
-        {
-          a: { time: exitLine.a.time, price: 30 },
-          b: { time: exitLine.b.time, price: 40.12 },
-        },
-        exitLine,
-      ),
-    ).toBe(false);
+  test("hand drawings have no suppression helper", () => {
+    // Regression pin (Tony Dec 21 2026): coincidence helpers
+    // exist only for computed candidates. Hand rays always
+    // paint in App.tsx; there is no ray/price coincidence API
+    // to suppress them with.
+    expect(computedLineCoincidesWithExit).toBeDefined();
   });
 
-  test("horizontal ray at the exit price coincides", () => {
-    expect(priceCoincidesWithExit(42.66, 42.66)).toBe(true);
-    expect(priceCoincidesWithExit(42.7, 42.66)).toBe(true);
-    expect(priceCoincidesWithExit(43.9, 42.66)).toBe(false);
-  });
 });

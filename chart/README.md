@@ -139,7 +139,7 @@ source. A Chart Space is a lightweight wrapper, never a fork:
   no size/P&L); core `render(tpt_overlay=...)` paints it and
   the static CLI builds the payload from `$TPT_HOME/setups`
   (missing home labeled STALE). Watching glow+badge, live
-  solid direction ray + blue axis entry price, exit amber
+  solid direction ray + blue axis entry price, exit gunmetal
   C-/C+. The Space port consumes the same geometry from the
   mirror rows below.
 - Lazy indicators (Tony Dec 20 2026; `docs/adr/lazy-indicators.md`):
@@ -154,7 +154,19 @@ source. A Chart Space is a lightweight wrapper, never a fork:
   and client-side for midpoints (`MidDotsCache`). A static
   `render(indicators=...)` computes only the selection and
   disables unselected server toggles. Trends off took a
-  181-bar dataset from ~35ms to ~0.7ms.
+  181-bar dataset from ~35ms to ~0.7ms, and trends are off
+  by default since Dec 21 2026 (one-time prefs migration).
+- Chunked history (Tony Dec 21 2026; `docs/adr/history-prepend.md`):
+  initial load stays 180 bars; panning within 30 bars of the
+  left edge prepends older 180-bar chunks via core
+  `history_payload` (Bitunix `endTime` pagination,
+  merge/dedupe by epoch, selected groups over merged rows)
+  up to 1980 loaded bars. Range shifts by the added count,
+  drawings remap by anchor time, chunks cache per
+  symbol/tf/before/selection/bar, loaded history survives
+  toggle/bar-close refetches, symbol/TF switch resets it.
+  Trend compute bounds to the latest 540 bars and left-edge
+  loads debounce 250ms while trends are selected.
 - Setup mirror (Manage pane + overlay, ADR-0028): the Space host cannot
   see VM `$TPT_HOME/setups`, so active setup rows cross via the
   explicit bridge `scripts/tpt_setups_rows.py` (VM) ->
@@ -177,6 +189,7 @@ python3 chart/tests/test_chart_sync.py       # mirror bridge
 python3 chart/tests/test_bootstrap.py        # init/doctor
 python3 chart/tests/test_app_template.py     # wrapper template
 python3 chart/tests/test_lazy_indicators.py  # lazy indicators
+python3 chart/tests/test_history_prepend.py  # chunked history
 ```
 
 The analysis tests fetch live Bitunix candles for a few symbols

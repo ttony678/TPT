@@ -120,6 +120,28 @@ export function exactIdx(epochs: number[], epoch: number): number {
   return epochs[i] === epoch ? i : -1;
 }
 
+// Switch-speed warming (Tony Dec 21 2026): after a chart
+// settles, the Space prefetches the other timeframes for the
+// same symbol (global indicator selection, so one warmed
+// payload per TF serves every later switch) nearest-first,
+// sequentially at idle, so a TF switch is a client-cache hit
+// instead of a server round trip. Pure order helper; the
+// scheduling/cancellation lives in App.tsx.
+export function tfPrefetchOrder<T extends string>(
+  current: T,
+  all: readonly T[],
+): T[] {
+  const idx = all.indexOf(current);
+  if (idx < 0) return [...all];
+  return all
+    .filter((t) => t !== current)
+    .sort(
+      (a, b) =>
+        Math.abs(all.indexOf(a) - idx) - Math.abs(all.indexOf(b) - idx) ||
+        all.indexOf(a) - all.indexOf(b),
+    );
+}
+
 // Lazy indicators (Tony Dec 20 2026): midpoint dots compute
 // only while selected, cached per symbol/timeframe/closed-bar
 // key (core dataset barKey). Toggle off/on or a symbol/TF
@@ -163,4 +185,53 @@ export class MidDotsCache {
   get size(): number {
     return this.entries.size;
   }
+}
+
+// Transition delay (Tony Dec 21 2026): keep the previous
+// chart painted with no Loading banner/spinner for the
+// first 100ms of a ticker/TF switch; most switches are
+// cache hits and settle inside the window, so the indicator
+// never flashes. Only a genuinely slow load shows it.
+export const TRANSITION_LOADING_DELAY_MS = 100;
+export function showTransitionLoading(
+  startedAtMs: number | null,
+  nowMs: number,
+  delayMs = TRANSITION_LOADING_DELAY_MS,
+): boolean {
+  return startedAtMs !== null && nowMs - startedAtMs >= delayMs;
+}
+
+// One loading surface (Tony Dec 21 2026, two loading screens
+// on LTC cold start): cold start used to paint a blank pane
+// while last-view/prefs restored (chart query disabled, so
+// no indicator), then start a fresh 100ms timer when the
+// fetch finally began and show the Loading overlay as a
+// second screen; an error retry could also stack the
+// overlay under the error panel. The delay now runs from
+// the first pending state (restore counts), and exactly
+// one surface wins: cold overlay while nothing is painted,
+// switch banner over the previous chart, error panel
+// instead of the overlay on a failed first load. History
+// prepend is deliberately not an input: a chunk load over
+// a painted chart never shows a loading surface.
+export type ChartLoadingSurface =
+  | "none"
+  | "cold-overlay"
+  | "switch-banner"
+  | "error-panel";
+
+export function chartLoadingSurface(args: {
+  shown: "none" | "matching" | "mismatched";
+  fetching: boolean;
+  restoring: boolean;
+  error: boolean;
+  delayElapsed: boolean;
+}): ChartLoadingSurface {
+  if (args.shown === "none" && args.error) return "error-panel";
+  if (!args.delayElapsed) return "none";
+  if (args.shown === "none" && (args.restoring || args.fetching))
+    return "cold-overlay";
+  if (args.shown === "mismatched" && args.fetching && !args.error)
+    return "switch-banner";
+  return "none";
 }

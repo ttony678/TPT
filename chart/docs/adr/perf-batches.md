@@ -26,3 +26,41 @@ asks for more; these fixes make a larger limit cheaper later.
    the 1s tick. Server serves the period-current cached
    payload (contiguity-checked, manual refresh forces core),
    client keeps TF/symbol round trips fresh until period end.
+5. Switch warming (Dec 21 2026): profile showed a cold
+   switch pays cacheGet + core + two Bitunix fetches +
+   cachePut (three Python spawns, ~190ms before network);
+   trends dominate compute (~22ms of ~23ms all-groups at
+   181 bars). Indicators are global (one prefs singleton),
+   so one warmed payload per symbol+TF+selection serves
+   every switch until bar close. Space prefetches on
+   TF/ticker intent (pointerdown/hover/focus) and idly
+   warms the other TFs nearest-first, sequentially, after
+   the painted chart settles; warming stops on switch,
+   hide, stale serve, or upstream error, and never forces.
+   Last-view saves debounce latest-wins (hide flushes);
+   drawings/setups keep 30s staleTime for round trips.
+   Core live-candle aggregation fetches only elapsed 30m
+   sub-bars (cap 100, weekly unchanged).
+
+## 100ms transition delay (Dec 21 2026)
+Ticker/TF switch keeps the previous chart painted
+(placeholderData) with no Loading banner/overlay for the
+first 100ms; the indicator appears only if still fetching
+after that, so cache-hit switches never flash. Core static
+render preloads all TFs (synchronous switch, same constant
+pinned); Space port gates banner + first-load overlay on
+`showTransitionLoading` (perf.ts).
+
+## One loading surface cold start (Dec 21 2026)
+Two loading screens on LTC first start: blank pane while
+last-view/prefs restored (chart query disabled), then a
+fresh 100ms timer at fetch start showed the Loading
+overlay as a second screen; an error retry could stack
+overlay under the error panel. The delay now runs from
+the first pending state (restore counts, symbol/TF
+landing mid-wait never restarts it) and
+`chartLoadingSurface` (perf.ts) picks exactly one of
+cold overlay (nothing painted, generic text), switch
+banner (previous chart painted), or error panel
+(replaces the overlay). History prepend loads silently
+over the painted chart, never a surface.

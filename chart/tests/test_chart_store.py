@@ -82,6 +82,57 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(on_disk["nextId"], 3)
         self.assertEqual(len(on_disk["drawings"]), 1)
 
+    def test_delete_drawing_removes_exactly_one_row(self):
+        # Dec 21 2026 undo-removed-all hardening: even if a
+        # duplicate id somehow exists on disk, one delete (one
+        # undo of a create) removes one row, never both.
+        for price in (10.0, 20.0):
+            self.call("createDrawing", {
+                "symbol": "ETHUSDT", "type": "h",
+                "a": {"time": 1000, "price": price}, "b": None})
+        path = os.path.join(self.home, "chart", "drawings.json")
+        data = self.chart_file("drawings.json")
+        data["drawings"][1]["id"] = data["drawings"][0]["id"]
+        with open(path, "w") as f:
+            json.dump(data, f)
+        deleted = self.call("deleteDrawing", {"id": 1})
+        self.assertTrue(deleted["ok"])
+        self.assertEqual(deleted["remaining"], 1)
+        listed = self.call("listDrawings", {"symbol": "ETHUSDT"})
+        self.assertEqual(len(listed["drawings"]), 1)
+        self.assertEqual(listed["drawings"][0]["aPrice"], 20.0)
+
+    def test_create_never_reuses_existing_id_stale_next_id(self):
+        # Dec 21 2026: createDrawing kept returning id 29 while
+        # listDrawings showed only id 28. Two guards: a stale
+        # nextId at/below max(id) repairs ahead of every row,
+        # so allocation never hands out a duplicate id.
+        seed = {"drawings": [{
+            "id": 28, "symbol": "BTCUSDT", "type": "h",
+            "aTime": 1000, "aPrice": 40000.0,
+            "bTime": None, "bPrice": None,
+            "createdAtMs": 0, "updatedAtMs": 0}],
+            "setups": [], "lastView": None, "indicators": None}
+        created = self.call("createDrawing", {
+            "symbol": "BTCUSDT", "type": "h",
+            "a": {"time": 2000, "price": 41000.0}, "b": None},
+            seed=seed)["drawing"]
+        self.assertEqual(created["id"], 29)
+        # Corrupt nextId back to 29 (shadow-file reseed shape):
+        # next create must skip past the existing 29, not reuse.
+        path = os.path.join(self.home, "chart", "drawings.json")
+        data = self.chart_file("drawings.json")
+        data["nextId"] = 29
+        with open(path, "w") as f:
+            json.dump(data, f)
+        again = self.call("createDrawing", {
+            "symbol": "BTCUSDT", "type": "h",
+            "a": {"time": 3000, "price": 42000.0}, "b": None})["drawing"]
+        self.assertEqual(again["id"], 30)
+        listed = self.call("listDrawings", {"symbol": "BTCUSDT"})
+        self.assertEqual([d["id"] for d in listed["drawings"]],
+                         [28, 29, 30])
+
     def test_setup_rules_and_cascades(self):
         self.call("createDrawing", {
             "symbol": "BTCUSDT", "type": "h",

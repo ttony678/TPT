@@ -83,3 +83,15 @@ inside the Space host and never reach VM user files. Bridges must
 export/import explicitly with hashes and conflict handling until a
 shared mount or hosted server exists. Setting the same `TPT_HOME`
 string in a Space does not share files.
+
+Drawing durability write-through (Dec 21 2026 bug:
+createDrawing kept returning id 29, listDrawings BTC showed
+only id 28, horizontals never persisted): the host shadow
+drawings.json is not durable across invokes; absent file
+reseeds from the Space DB snapshot, nextId recomputes
+max(db id)+1, created row vanishes with the shadow file.
+Fix: every drawing mutation (create/update/delete/clear)
+writes through to the durable Space DB, listDrawings merges
+DB rows the file lost, and core _drawings() repairs a stale
+nextId ahead of max(id) so allocation never reuses an id.
+File store remains core working copy + mirror export source.

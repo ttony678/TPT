@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
+  chartLoadingSurface,
   computeMidDots,
   exactIdx,
   fractionalIdx,
   MidDotsCache,
   nearestIdx,
+  showTransitionLoading,
+  tfPrefetchOrder,
+  TRANSITION_LOADING_DELAY_MS,
 } from "./perf";
 
 // Old per-paint O(n^2) defended scan, verbatim semantics:
@@ -132,6 +136,20 @@ describe("fractionalIdx (live entry anchoring)", () => {
   });
 });
 
+describe("tfPrefetchOrder (switch warming)", () => {
+  const all = ["30m", "1h", "4h", "1d", "1w"] as const;
+  test("nearest timeframes warm first, current excluded", () => {
+    expect(tfPrefetchOrder("1d", all)).toEqual(["4h", "1w", "1h", "30m"]);
+    expect(tfPrefetchOrder("30m", all)).toEqual(["1h", "4h", "1d", "1w"]);
+    expect(tfPrefetchOrder("4h", all)).toEqual(["1h", "1d", "30m", "1w"]);
+  });
+  test("unknown current warms everything, input untouched", () => {
+    const input = [...all];
+    expect(tfPrefetchOrder("2h" as never, input)).toEqual([...all]);
+    expect(input).toEqual([...all]);
+  });
+});
+
 describe("MidDotsCache (lazy midpoints)", () => {
   test("unselected never computes; toggle on computes once per bar", () => {
     const cache = new MidDotsCache();
@@ -168,5 +186,58 @@ describe("MidDotsCache (lazy midpoints)", () => {
     expect(cache.size).toBe(2);
     cache.ensure(true, "A", "1d", "1", data);
     expect(cache.computations).toBe(4);
+  });
+});
+
+describe("showTransitionLoading", () => {
+  test("hidden before 100ms, shown at/after, hidden when idle", () => {
+    expect(TRANSITION_LOADING_DELAY_MS).toBe(100);
+    expect(showTransitionLoading(1000, 1000)).toBe(false);
+    expect(showTransitionLoading(1000, 1099)).toBe(false);
+    expect(showTransitionLoading(1000, 1100)).toBe(true);
+    expect(showTransitionLoading(null, 5000)).toBe(false);
+  });
+});
+
+describe("chartLoadingSurface", () => {
+  const cold = {
+    shown: "none" as const,
+    fetching: false,
+    restoring: true,
+    error: false,
+    delayElapsed: true,
+  };
+  test("cold start is one overlay from restore through fetch", () => {
+    // Restore wait (query disabled) and the fetch that
+    // follows are the same surface, never blank-then-loading.
+    expect(chartLoadingSurface(cold)).toBe("cold-overlay");
+    expect(
+      chartLoadingSurface({ ...cold, restoring: false, fetching: true }),
+    ).toBe("cold-overlay");
+    expect(chartLoadingSurface({ ...cold, delayElapsed: false })).toBe(
+      "none",
+    );
+  });
+  test("error panel replaces the overlay, even while retrying", () => {
+    expect(
+      chartLoadingSurface({
+        ...cold,
+        restoring: false,
+        fetching: true,
+        error: true,
+      }),
+    ).toBe("error-panel");
+  });
+  test("switch shows the banner only; painted chart shows none", () => {
+    const base = { restoring: false, error: false, delayElapsed: true };
+    expect(
+      chartLoadingSurface({ ...base, shown: "mismatched", fetching: true }),
+    ).toBe("switch-banner");
+    expect(
+      chartLoadingSurface({ ...base, shown: "matching", fetching: true }),
+    ).toBe("none");
+    expect(
+      chartLoadingSurface({ ...base, shown: "mismatched", fetching: false }),
+    ).toBe("none");
   });
 });

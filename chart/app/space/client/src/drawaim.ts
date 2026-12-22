@@ -1,13 +1,17 @@
-// Center-seeded ray drawing gesture state machine (Tony
-// Dec 20 2026, second attempt): arm Horizontal/Trend Ray and
-// the aim cursor seeds in the pane center, no anchor yet.
-// Tap+drag past the threshold moves it relative from where it
-// stands, release leaves it there; a still tap (release under
-// the threshold, hold time irrelevant) CONFIRMS the anchor at
-// the cursor. Trend repeats: confirm anchor 1, cursor reseeds
-// center, drag, tap confirms anchor 2. X / tool toggle /
-// Escape cancels; pinch zooms with the cursor kept and its
-// tail never confirms.
+// Ray drawing gesture state machine. Mobile (Tony Dec 20
+// 2026, second attempt): arm Horizontal/Trend Ray and the aim
+// cursor seeds in the pane center, no anchor yet. Tap+drag
+// past the threshold moves it relative from where it stands,
+// release leaves it there; a still tap (release under the
+// threshold, hold time irrelevant) CONFIRMS the anchor at the
+// cursor. Trend repeats: confirm anchor 1, cursor reseeds
+// center, drag, tap confirms anchor 2. Pinch zooms with the
+// cursor kept and its tail never confirms.
+// Desktop (Tony Dec 21 2026): no center seed. The mouse
+// cursor IS the anchor: hover moves it absolute, click places
+// it, click+hold+move drags the placed anchor absolute, and
+// release confirms it; trend anchor 2 repeats the same way.
+// X / tool toggle / Escape cancels on both.
 //
 // Isolation is the point (ADR setup-visuals: the first attempt
 // reused cursor/pick ownership and broke cursor/scroll/pinch,
@@ -80,7 +84,11 @@ export type DrawG =
     }
   // Two fingers: pinch zoom, cursor kept, runs until the
   // last finger lifts (pinch tail never confirms).
-  | { k: "pinch" };
+  | { k: "pinch" }
+  // Desktop press held: the anchor sits at the pointer and
+  // follows it absolute until release confirms it. Hover
+  // (idle + desktop move) positions it the same way.
+  | { k: "desktop"; id: number };
 
 export const DRAW_THRESHOLD_PX = 10;
 
@@ -94,7 +102,8 @@ export function validDrawPoint(x: number, y: number): boolean {
 
 export type DrawDownEffect =
   | "pinch" // second finger: begin pinch, cursor kept
-  | "pending" // pointer down: wait for tap (confirm) vs drag
+  | "pending" // mobile down: wait for tap (confirm) vs drag
+  | "place" // desktop down: anchor at the pointer, held
   | "ignore";
 
 export function drawDownTransition(
@@ -106,13 +115,15 @@ export function drawDownTransition(
     x: number;
     y: number;
     pointers: number; // tracked touches incl. this one
+    desktop: boolean; // wide viewport: cursor-is-anchor flow
   },
 ): { g: DrawG; effect: DrawDownEffect } {
   if (ev.touch && ev.pointers >= 2) return { g: { k: "pinch" }, effect: "pinch" };
   if (g.k !== "idle") return { g, effect: "ignore" };
   if (!ev.touch && ev.button !== 0) return { g, effect: "ignore" };
-  // Touch and mouse alike: down alone never moves the cursor
-  // and never confirms; only the release decides.
+  if (ev.desktop) return { g: { k: "desktop", id: ev.id }, effect: "place" };
+  // Mobile: down alone never moves the centered cursor and
+  // never confirms; only the release decides.
   return {
     g: { k: "pending", id: ev.id, x0: ev.x, y0: ev.y },
     effect: "pending",
@@ -121,8 +132,9 @@ export function drawDownTransition(
 
 export type DrawMoveEffect =
   | "pinch"
-  | "relative" // threshold crossed: data-space origin + delta
-  | "ignore"; // jitter, hover, non-owner: cursor untouched
+  | "relative" // mobile threshold crossed: origin + delta
+  | "absolute" // desktop hover / held drag: cursor = pointer
+  | "ignore"; // jitter, mobile hover, non-owner
 
 export function drawMoveTransition(
   g: DrawG,
@@ -134,6 +146,7 @@ export function drawMoveTransition(
     // Current cursor origin, read only at threshold crossing.
     startPrice: number;
     startLogical: number;
+    desktop: boolean;
   },
 ): { g: DrawG; effect: DrawMoveEffect } {
   if (!validDrawPoint(ev.x, ev.y)) return { g, effect: "ignore" };
@@ -161,9 +174,13 @@ export function drawMoveTransition(
     case "drag":
       if (ev.id !== g.id) return { g, effect: "ignore" };
       return { g, effect: "relative" };
+    case "desktop":
+      if (!ev.desktop || ev.id !== g.id) return { g, effect: "ignore" };
+      return { g, effect: "absolute" };
     case "idle":
-      // Hover never previews or moves the centered cursor.
-      return { g, effect: "ignore" };
+      // Desktop hover IS the anchor preview; mobile hover
+      // never moves the centered cursor.
+      return ev.desktop ? { g, effect: "absolute" } : { g, effect: "ignore" };
   }
 }
 
@@ -198,6 +215,13 @@ export function drawUpTransition(
     case "drag":
       if (ev.id !== g.id) return { g, effect: "ignore" };
       return { g: { k: "idle" }, effect: "keep" };
+    case "desktop":
+      if (ev.id !== g.id) return { g, effect: "ignore" };
+      // Release confirms the placed anchor where the pointer
+      // left it; a cancel confirms nothing.
+      return ev.type === "pointercancel"
+        ? { g: { k: "idle" }, effect: "noop" }
+        : { g: { k: "idle" }, effect: "confirm" };
     case "idle":
       return { g, effect: "ignore" };
   }
