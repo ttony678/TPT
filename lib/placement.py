@@ -2621,45 +2621,14 @@ def replace_limit(ctx, setup, checker_out):
                 % (sid, venue, held,
                    MAX_POSITIONS_PER_VENUE))
         return PlacementResult(False, "watching", current=price)
-    # 4. Account state, then place. Batch A item 4: with a partial
-    # position already filled, place only the unfilled remainder.
+    # 4. Account state, then place (the unfilled remainder only).
     brk.ensure_account(ctx, setup)
-    qty = remaining_qty(setup)
-    if qty is not None:
-        setup["filled_qty_base"] = float(setup["filled_qty"])
-    # Batch D: write-ahead intent persisted before the venue call.
-    intent = begin_placement_intent(ctx, setup, "replace_limit",
-                                    price=price, qty=qty)
-    client_id = intent["client_id"] if intent else None
-    try:
-        entry_id, tp_id, stop_id = split_entry_result(
-            brk.place_limit(ctx, setup, price=price, qty=qty,
-                            client_id=client_id))
-    except broker_mod.DuplicateClientOrderError:
-        adopted = reconcile_placement_intent(ctx, setup)
-        if adopted is None:
-            raise SetupError(
-                "duplicate clientId %s but no order found by "
-                "clientId; not placing (NEEDS AGENT)" % client_id)
-        if getattr(adopted, "filled", False):
-            setup["entry_attempts"] = 0
-            count_cap_transition(ctx, setup)
-            return PlacementResult(
-                True, "in_trade",
-                None if getattr(adopted, "position", False)
-                else adopted)
-        entry_id, tp_id, stop_id = adopted, None, None
-    except (RuntimeError, SetupError) as e:
-        if intent is not None \
-                and _placement_failure_definitive(e):
-            _clear_placement_intent(setup)
-            intent = None
-        status = record_placement_failure(
-            ctx, setup, e, "limit placement", "watching", None,
-            resting_order=intent is not None)
-        return PlacementResult(False, status)
-    _clear_placement_intent(setup)
-    setup["order_id"] = entry_id
+    sent = submit_order(ctx, setup, "replace_limit", price=price,
+                        label="limit placement")
+    if sent.status != SUBMITTED:
+        return sent
+    entry_id, tp_id, stop_id = (sent.order_id, sent.tp_order_id,
+                                sent.stop_order_id)
     ctx.log("%s: limit re-place submitted and recorded, venue "
             "order id %s @ %s" % (sid, entry_id, price))
     _record_bracket_legs(ctx, setup, tp_id, stop_id)

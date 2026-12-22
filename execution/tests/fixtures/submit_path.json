@@ -2731,7 +2731,7 @@
    "notes": [],
    "report errors": [],
    "result": {
-    "adopted": false,
+    "adopted": true,
     "current": null,
     "order_id": "1001",
     "placed": true,
