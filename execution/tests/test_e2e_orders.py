@@ -12,7 +12,8 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _tradeworld import LOST, TradeWorld, WorldCase  # noqa: E402
+from _tradeworld import (LOST, TradeWorld, WorldCase,  # noqa: E402
+                         flat_line)
 
 EXIT = {"price": 46900.0, "timeframe": "30m"}
 MARKET = "OPEN BUY MARKET 0.02"
@@ -94,6 +95,122 @@ class LostReplyTests(WorldCase):
             w.close_bar(47160.0)
             w.run_monitor()
             self.stands(w, 0.02, "in_trade", [MARKET], "**LIVE:** BTC long")
+
+
+class LooksBeforeItSendsAgainTests(WorldCase):
+    """Every way in that could send the lost order a second time
+    (ADR-0039): place.py, an edit's repair, a line move, a re-place.
+    Each is asked again while the venue still answers 20007, and once
+    more when it can see the order. One order goes out in all."""
+
+    CANCEL = "trade/cancel_orders"
+
+    def lose_next(self, w):
+        w.venue.fault("trade/place_order", LOST, "after")
+        w.venue.order_lag = 20
+
+    def adopted(self, w, sent):
+        self.assertEqual(w.sent(), sent)
+        self.assertEqual([o["orderId"] for o in w.venue.resting()],
+                         [w.file()["order_id"]])
+        self.assertNotIn("placement_intent", w.file())
+        self.assertEqual(w.file()["status"], "watching")
+
+    def test_place_cli_run_again(self):
+        with TradeWorld() as w:
+            w.write_setup(limit_price=46500.0)
+            self.lose_next(w)
+            w.place_cli()
+            code, out = w.place_cli()
+            self.assertEqual(code, 2)
+            self.assertIn("NEEDS AGENT", out["reason"])
+            self.assertIn("20007", out["reason"])
+            self.assertEqual(w.sent(), [LIMIT])
+            self.assertIn("placement_intent", w.file())
+
+            w.advance(25)
+            code, out = w.place_cli()
+            self.assertEqual((code, out["status"]), (0, "watching"))
+            self.adopted(w, [LIMIT])
+
+    def test_edit_cli_repairs_a_lost_move(self):
+        with TradeWorld() as w:
+            w.write_setup(limit_price=46500.0)
+            w.place_cli()
+            w.close_bar(47000.0)
+            w.edit_cli("--set", "limit_price=46600")
+            self.lose_next(w)
+            w.run_monitor()
+            sent = [LIMIT, self.CANCEL, "OPEN BUY LIMIT 0.02 46600"]
+            self.assertEqual(w.sent(), sent)
+
+            code, out = w.edit_cli("--set", "note=again")
+            self.assertEqual(code, 2)
+            self.assertIn("NEEDS AGENT", out["reason"])
+            self.assertEqual(w.sent(), sent)
+            self.assertIn("placement_intent", w.file())
+            self.assertIn("pending_op", w.file())
+
+            w.advance(25)
+            code, out = w.edit_cli("--set", "note=again")
+            self.assertEqual(code, 0, out)
+            self.adopted(w, sent)
+            self.assertNotIn("pending_op", w.file())
+
+    def test_monitor_repairs_a_lost_move(self):
+        with TradeWorld() as w:
+            w.write_setup(limit_price=46500.0)
+            w.place_cli()
+            w.close_bar(47000.0)
+            w.edit_cli("--set", "limit_price=46600")
+            self.lose_next(w)
+            w.run_monitor()
+            sent = [LIMIT, self.CANCEL, "OPEN BUY LIMIT 0.02 46600"]
+            w.advance(4)
+            w.run_monitor()
+            self.stands(w, 0, "watching", sent)
+            self.assertIn("20007", w.errors())
+            w.close_bar(47000.0)
+            w.run_monitor()
+            self.stands(w, 0, "watching", sent)
+            self.adopted(w, sent)
+
+    def test_line_move(self):
+        with TradeWorld() as w:
+            w.write_setup(line_limit=flat_line(slope=-0.001, buffer_pct=0.0),
+                          chart_feed="BITUNIX:BTCUSDT", anchor_check="ok")
+            w.place_cli()
+            w.close_bar(47000.0)
+            self.lose_next(w)
+            w.run_monitor()
+            sent = w.sent()
+            self.assertEqual(sent[1], self.CANCEL)
+            self.assertEqual(len(sent), 3)
+            w.advance(4)
+            w.run_monitor()
+            self.stands(w, 0, "watching", sent)
+            self.assertIn("20007", w.errors())
+            w.venue.order_lag = 0
+            w.run_monitor()
+            self.adopted(w, sent)
+
+    def test_re_place_after_a_refused_creation(self):
+        with TradeWorld() as w:
+            w.write_setup(limit_price=46500.0)
+            w.venue.fault("trade/place_order", 20003, "before")
+            w.place_cli()
+            self.assertNotIn("placement_intent", w.file())
+            w.close_bar(47000.0)
+            self.lose_next(w)
+            w.run_monitor()
+            w.advance(4)
+            w.run_monitor()
+            self.stands(w, 0, "watching", [LIMIT, LIMIT])
+            self.assertEqual(len(w.venue.orders), 1)
+            self.assertIn("20007", w.errors())
+            w.close_bar(47000.0)
+            w.run_monitor()
+            self.adopted(w, [LIMIT, LIMIT])
 
 
 class ShortFillTests(WorldCase):
