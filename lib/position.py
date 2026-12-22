@@ -598,7 +598,12 @@ def reconcile_bitunix_close(ctx, setup, brk, checker_out):
     price and realized P&L come from the exchange history (Nov 26 fix:
     never the spot close, which misreported four closes in a row), and
     the leg is classified from the fill (classify_bitunix_close).
-    Returns the new status via close()."""
+    Returns the new status via close().
+
+    Before any of that, the rest of our entry comes off and is read
+    again (ADR-0037): nothing of ours may rest, and what our orders
+    filled must equal what closed, or nothing is archived."""
+    filled = _cancel_rest_of_entry(ctx, setup, brk)
     pending = brk.pending_tpsl(setup["symbol"])
     target = setup.get("target")
     # Scoped to this position (Batch F item 19): another leg's TP
@@ -661,12 +666,140 @@ def reconcile_bitunix_close(ctx, setup, brk, checker_out):
         rec.get("closePrice"), "history close")
     realized = round(store.require_finite_realized(
         rec.get("realizedPNL"), "history close"), 2)
+    _require_filled_is_closed(setup, filled, rec)
     new_status, reason = classify_bitunix_close(
         setup, fill, checker_out=checker_out)
     ctx.log("%s: close reconcile classified %s: %s"
             % (setup.get("id"), new_status, reason))
     return close(ctx, setup, new_status, fill, checker_out,
                  realized=realized, reason=reason)
+
+
+def _recorded_qty(setup):
+    """What the recorded position held as far as the file knows."""
+    try:
+        return float(setup.get("filled_qty") or setup.get("size"))
+    except (TypeError, ValueError):
+        raise SetupError("recorded quantity %r is unreadable; not "
+                         "archiving (NEEDS AGENT)"
+                         % (setup.get("filled_qty") or setup.get("size"),))
+
+
+def _cancel_rest_of_entry(ctx, setup, brk):
+    """The recorded position is gone. Cancel any of our entry still
+    resting, read the order again, and return what it filled in
+    total (ADR-0037). Only an entry recorded as partial can leave a
+    rest; one that filled in one go returns its recorded quantity
+    without a read, as before. Unreadable, unrecognized, or still
+    live after the cancel raises NEEDS AGENT: no archive, and since
+    the setup stops, no new entry either."""
+    oid = setup.get("order_id")
+    if not oid or not (store.partial_held(setup)
+                       or placement.filled_qty_base(setup) > 0):
+        return _recorded_qty(setup)
+    sid = setup["id"]
+    try:
+        detail = brk.order_detail(oid)
+        state = placement.require_order_state(setup, oid, detail)
+        if state not in ("filled", "gone"):
+            ctx.log("%s: position %s gone with entry order %s still %s; "
+                    "cancelling the rest before anything is archived"
+                    % (sid, setup.get("position_id"), oid, state))
+            try:
+                brk.cancel_order(ctx, setup, oid,
+                                 "position gone; rest of the entry")
+            except (RuntimeError, SetupError) as e:
+                ctx.log("%s: cancel of %s failed: %s" % (sid, oid, e))
+            if ctx.dry_run:
+                return _recorded_qty(setup)
+            detail = brk.order_detail(oid)
+            state = placement.require_order_state(setup, oid, detail)
+    except RuntimeError as e:
+        raise SetupError(
+            "position %s gone but entry order %s could not be read: "
+            "%s; not archiving, no new entry (NEEDS AGENT)"
+            % (setup.get("position_id"), oid, str(e)[:200]))
+    if state not in ("filled", "gone"):
+        raise SetupError(
+            "position %s gone but entry order %s still rests (%s); "
+            "not archiving, no new entry (NEEDS AGENT)"
+            % (setup.get("position_id"), oid, state))
+    filled = placement.total_filled_qty(setup, detail)
+    if filled is None:
+        raise SetupError(
+            "position %s gone but what entry order %s filled is "
+            "unreadable; not archiving (NEEDS AGENT)"
+            % (setup.get("position_id"), oid))
+    return round(filled, 9)
+
+
+def _require_filled_is_closed(setup, filled, rec):
+    """Filled must equal closed (ADR-0037). What the file recorded
+    closes it; so does the history row's largest quantity when more
+    of the entry filled into the same position before it closed.
+    Anything else means some of ours may still be open: raise."""
+    recorded = _recorded_qty(setup)
+    if abs(filled - recorded) <= 1e-9:
+        return
+    try:
+        closed = float(rec.get("maxQty"))
+    except (TypeError, ValueError):
+        closed = None
+    if closed is not None and abs(filled - closed) <= 1e-9:
+        setup["filled_qty"] = filled
+        return
+    raise SetupError(
+        "position %s closed %s but our entry filled %s; some of it "
+        "may still be open; not archiving, no new entry (NEEDS AGENT)"
+        % (setup.get("position_id"),
+           fmt_num(closed if closed is not None else recorded),
+           fmt_num(filled)))
+
+
+def settle_gone_partial(ctx, setup):
+    """A waiting Bitunix setup holding a partial whose recorded
+    position is gone (its TP/SL or a hand closed it). Settled before
+    expiry, fill detection or any entry (ADR-0037): the close is
+    reconciled and archived only when nothing of ours rests and
+    filled equals closed, else NEEDS AGENT. None while the position
+    is open, or when there is no recorded partial position."""
+    if setup["venue"] != "bitunix" or not store.partial_held(setup) \
+            or not setup.get("position_id"):
+        return None
+    brk = ctx.broker_for(setup)
+    try:
+        positions = brk.positions(setup["symbol"])
+    except RuntimeError as e:
+        raise SetupError("could not read %s positions for the partial: "
+                         "%s; no entry, no archive (NEEDS AGENT)"
+                         % (setup["symbol"], str(e)[:200]))
+    if store.find_by_position_id(positions,
+                                 setup["position_id"]) is not None:
+        return None
+    ctx.log("%s: partial position %s is gone; settling before any "
+            "entry" % (setup["id"], setup["position_id"]))
+    return reconcile_bitunix_close(ctx, setup, brk, {})
+
+
+def _require_closed(ctx, setup, brk, position_id, close_oid):
+    """After our market close, the position must be gone before the
+    close is recorded (ADR-0037). A close that filled short leaves
+    it open without its TP/SL: raise, so the exit retries next run."""
+    if ctx.dry_run:
+        return
+    try:
+        left = store.find_by_position_id(
+            brk.positions(setup["symbol"]), position_id)
+    except RuntimeError as e:
+        raise SetupError(
+            "close order %s sent but position %s could not be read "
+            "again: %s; not archiving (NEEDS AGENT)"
+            % (close_oid, position_id, str(e)[:200]))
+    if left is not None:
+        raise SetupError(
+            "close order %s left position %s with %s open, TP/SL "
+            "already cancelled; not archiving, the exit retries next "
+            "run (NEEDS AGENT)" % (close_oid, position_id, left.get("qty")))
 
 
 def evaluate_exit_ibkr(ctx, setup, checker_out, pnl,
@@ -753,6 +886,8 @@ def evaluate_exit_bitunix(ctx, setup, checker_out, position):
             ctx.log("%s: dry-run exit close; close price is the checker "
                     "close (placeholder, not a fill)" % sid)
             return close(ctx, setup, "closed_exit", close_price, checker_out)
+        _require_closed(ctx, setup, brk, position.get("positionId"),
+                        close_oid)
         # The fill comes from the close order / history, not the checker close.
         close_price, realized = brk.read_close_fill(ctx, setup, close_oid)
         return close(ctx, setup, "closed_exit", close_price, checker_out,
@@ -949,6 +1084,7 @@ def manage_partial(ctx, setup):
             or checker_out.get("close")
         return close(ctx, setup, "closed_exit", close_price,
                      checker_out)
+    _require_closed(ctx, setup, brk, mine.get("positionId"), close_oid)
     close_price, realized = brk.read_close_fill(ctx, setup, close_oid)
     return close(ctx, setup, "closed_exit", close_price, checker_out,
                  realized=realized)

@@ -1214,8 +1214,10 @@ class PositionPartialExpireIntent(unittest.TestCase):
             ctx, s, out, row), "closed_exit")
         self.assertEqual(s["close_price"], 45900.0)
         self.assertEqual(s["realized_pnl"], -2.0)
+        # "positions": the close is recorded only once the position
+        # reads gone (ADR-0037).
         self.assertEqual(fb.names(),
-                         ["cancel_tpsl", "close_market",
+                         ["cancel_tpsl", "close_market", "positions",
                           "read_close_fill"] if "read_close_fill"
                          in fb.names() else fb.names()[:2])
 
