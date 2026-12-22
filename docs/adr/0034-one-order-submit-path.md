@@ -1,5 +1,5 @@
 # ADR-0034: One order-submit path; a move sizes its replacement after the cancel
-Date: 2026-12-22 · Status: accepted, remainder sizing superseded by ADR-0038 (2026-12-22: a fill found after the cancel becomes the trade, no replacement is sent; the one submit path stands)
+Date: 2026-12-22 · Status: accepted, remainder sizing superseded by ADR-0038 (2026-12-22: a fill found after the cancel becomes the trade, no replacement is sent; the one submit path stands), extended by ADR-0040 (the guards and the cancel share one path too)
 
 ## Context
 `place`, `move_limit` and `replace_limit` each saved a placement intent,

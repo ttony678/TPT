@@ -1043,18 +1043,15 @@ def _repair_entry_move(ctx, setup, op):
             "unproven live, refusing (NEEDS AGENT)" % op.get("kind"))
     if op.get("kind") == "move_limit":
         price = op.get("to")
-        label, stored_field = "limit", None
     else:  # replace_entry: same price, new TP/SL attached
         if setup.get("limit_price") is not None:
             price = setup.get("limit_price")
-            label, stored_field = "limit", None
         else:
             # Line-limit: re-price from the line NOW, never the
             # stale stored price (Batch F item 18). The checker
             # output carries the current bar's line value; without
             # it the repair waits flagged instead of re-placing
             # at a price the line has moved away from.
-            label, stored_field = "line-limit", "line_limit_price"
             checker_out = checker_runner.run_checker_cached(ctx, sid)
             price = (checker_out or {}).get("line_limit_price")
             if price is None:
@@ -1063,6 +1060,8 @@ def _repair_entry_move(ctx, setup, op):
                     "with no fresh line value from the checker; "
                     "not re-placing at the stale stored price "
                     "(NEEDS AGENT)")
+    line = setup.get("limit_price") is None
+    label = "line-limit" if line else "limit"
     # A lost order settles before the fill check on the recorded order
     # id (Batch D). The crash window this closes: replacement placed,
     # order_id never persisted, file holds the old cancelled id;
@@ -1080,8 +1079,8 @@ def _repair_entry_move(ctx, setup, op):
                 ctx, setup, oid, label,
                 lambda: checker_runner.run_checker_cached(ctx, sid))
         if moved and fill_status == "watching":
-            if stored_field and found.price is not None:
-                setup[stored_field] = found.price
+            if line and found.price is not None:
+                setup["line_limit_price"] = found.price
             setup.pop("pending_op", None)
             ctx.log("%s: pending entry move done; replacement "
                     "order %s adopted by clientId" % (sid, found))
@@ -1110,23 +1109,16 @@ def _repair_entry_move(ctx, setup, op):
                 ctx.log("%s: pending entry move cleared; order %s"
                         % (sid, fill_status))
             return fill_status
-        result = placement.move_limit(
-            ctx, setup, price, label=label,
-            stored_price_field=stored_field)
-    elif setup.get("limit_price") is not None:
+    if not oid and not line:
         # The old order is already gone (a previous move cancelled it
-        # and the re-place failed): the plain-limit replacement path
-        # places at the file's limit_price under its guards.
+        # and the re-place failed): a new order, at the file's
+        # limit_price.
         result = placement.replace_limit(ctx, setup, None)
     else:
-        # Line-limit with no resting order: move_limit's
-        # from-scratch path places at the fresh line price under
-        # the replacement guards. (replace_limit reads
-        # setup["limit_price"] and KeyErrored here, Batch F
-        # item 18.)
-        result = placement.move_limit(
-            ctx, setup, price, label=label,
-            stored_price_field=stored_field)
+        # With no order resting, a line limit is placed from scratch
+        # here, without the cap and lockout checks (ADR-0040, known
+        # gap).
+        result = placement.move_limit(ctx, setup, price)
     if result.status == "watching" and setup.get("order_id"):
         setup.pop("pending_op", None)
         ctx.log("%s: pending entry move done; order %s resting at %s"

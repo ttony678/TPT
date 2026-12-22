@@ -58,9 +58,10 @@ Keep records short and concrete. Engineering reasoning only: no hostnames, accou
 | [0031](0031-candle-contract.md) | Candle contract: checker bars named by role, fresh now_price, monotonic watermarks | 2026-12-22 | accepted |
 | [0032](0032-order-and-partial-fill-safety.md) | Unresolved orders settle first; a partial is never a full entry or an archive | 2026-12-22 | accepted (partial handling superseded by ADR-0038) |
 | [0033](0033-exit-coverage-by-role.md) | Bars needed, probed, and blocked by role; TP/SL closes checked while blind | 2026-12-22 | accepted (partial rows superseded by ADR-0038) |
-| [0034](0034-one-order-submit-path.md) | One order-submit path; a move sizes its replacement after the cancel | 2026-12-22 | accepted (remainder sizing superseded by ADR-0038) |
+| [0034](0034-one-order-submit-path.md) | One order-submit path; a move sizes its replacement after the cancel | 2026-12-22 | accepted (remainder sizing superseded by ADR-0038; extended by ADR-0040) |
 | [0035](0035-end-to-end-fake-venue.md) | Whole-trade tests on a fake venue; unknown orders, short fills, unseen closes, refusals | 2026-12-22 | accepted |
 | [0036](0036-feed-down-error-and-retry.md) | Feed-down positions render in ERROR; retries every five minutes until the next poll | 2026-12-22 | accepted |
 | [0037](0037-no-archive-while-ours-open-or-resting.md) | No archive while any of ours is open or resting; a completed partial records its full size | 2026-12-22 | accepted (extended by ADR-0038) |
 | [0038](0038-first-partial-fill-is-the-whole-trade.md) | The first partial fill is the whole trade | 2026-12-22 | accepted |
 | [0039](0039-one-lost-order-settlement.md) | One function settles a lost order | 2026-12-22 | accepted |
+| [0040](0040-one-path-for-every-entry-order.md) | One path for every entry order; the guards that differ are a table | 2026-12-22 | accepted |

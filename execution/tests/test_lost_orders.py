@@ -197,11 +197,11 @@ CALLERS = {
     "move, plain": (
         ter.limit_setup, "move_limit", True, {},
         lambda c, s: placement.move_limit(
-            c, s, PRICE, label="limit", stored_price_field=None)),
+            c, s, PRICE)),
     "move, the entry was lost": (
         ter.limit_setup, "limit", False, {},
         lambda c, s: placement.move_limit(
-            c, s, 47100.0, label="limit", stored_price_field=None)),
+            c, s, 47100.0)),
     "replace": (ter.limit_setup, "replace_limit", False, {},
                 lambda c, s: placement.replace_limit(c, s, None)),
     "fill check": (
@@ -430,8 +430,8 @@ class OneSettlementTests(unittest.TestCase):
 
     def test_the_callers_are_the_ones_the_matrix_covers(self):
         self.assertEqual(self.callers_of("reconcile_placement_intent"), {
-            "resolve_placement_intent", "place", "move_limit",
-            "replace_limit", "check_order_fill", "submit_order",
+            "resolve_placement_intent", "ensure_order",
+            "check_order_fill", "submit_order",
             "_repair_entry_move"})
         self.assertEqual(self.callers_of("resolve_placement_intent"), {
             "_process_setup", "take_recorded_partial", "expire"})
@@ -439,6 +439,14 @@ class OneSettlementTests(unittest.TestCase):
     def test_one_function_sends_entry_orders(self):
         self.assertEqual(self.callers_of("place_market", "place_limit"),
                          {"submit_order"})
+
+    def test_one_path_leads_to_it(self):
+        # ADR-0040: a new kind of entry order is a row in GUARDS.
+        self.assertEqual(self.callers_of("submit_order"), {"ensure_order"})
+        self.assertEqual(self.callers_of("run_entry_guards"),
+                         {"ensure_order"})
+        self.assertEqual(self.callers_of("ensure_order"),
+                         {"place", "move_limit", "replace_limit"})
 
 
 if __name__ == "__main__":

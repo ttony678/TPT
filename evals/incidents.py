@@ -1031,10 +1031,8 @@ INCIDENTS = [
                        "setup size. The revert skips the second read.",
         "revert": [(
             "lib/placement.py",
-            "        if not ctx.dry_run:\n"
-            "            # The fill read in step 3 may be stale",
-            "        if False:\n"
-            "            # The fill read in step 3 may be stale",
+            "    if want.live and not ctx.dry_run:\n",
+            "    if False:\n",
         )],
         "tests": ["execution/tests/test_submit_path.py"],
     },
@@ -1051,8 +1049,8 @@ INCIDENTS = [
         "revert": [(
             "lib/placement.py",
             "    setup.pop(\"order_id\", None)\n"
-            "    sent = submit_order(",
-            "    sent = submit_order(",
+            "    return None\n",
+            "    return None\n",
         )],
         "tests": ["execution/tests/test_submit_path.py"],
     },
@@ -1390,9 +1388,9 @@ INCIDENTS = [
                        "so a second one is sent. Not seen live.",
         "revert": [(
             "lib/placement.py",
-            "    # monitor's. Absent: the same clientId is reused below.\n"
+            "    # their only look. Absent: the same clientId is reused below.\n"
             "    found = reconcile_placement_intent(ctx, setup)\n",
-            "    # monitor's. Absent: the same clientId is reused below.\n"
+            "    # their only look. Absent: the same clientId is reused below.\n"
             "    found = None\n",
         )],
         "tests": ["execution/tests/test_e2e_orders.py"],
@@ -1408,10 +1406,10 @@ INCIDENTS = [
                        "seen live.",
         "revert": [(
             "lib/placement.py",
-            "    # clientId is reused for the re-place below.\n"
+            "    # their only look. Absent: the same clientId is reused below.\n"
             "    found = reconcile_placement_intent(ctx, setup)\n",
-            "    # clientId is reused for the re-place below.\n"
-            "    found = None\n",
+            "    found = None if kind == \"move_limit\" \\\n"
+            "        else reconcile_placement_intent(ctx, setup)\n",
         )],
         "tests": ["execution/tests/test_lost_orders.py"],
     },
@@ -1426,10 +1424,10 @@ INCIDENTS = [
                        "seen live.",
         "revert": [(
             "lib/placement.py",
-            "    # reused below.\n"
+            "    # their only look. Absent: the same clientId is reused below.\n"
             "    found = reconcile_placement_intent(ctx, setup)\n",
-            "    # reused below.\n"
-            "    found = None\n",
+            "    found = None if kind == \"replace_limit\" \\\n"
+            "        else reconcile_placement_intent(ctx, setup)\n",
         )],
         "tests": ["execution/tests/test_lost_orders.py"],
     },
