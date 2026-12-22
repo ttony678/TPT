@@ -1275,7 +1275,21 @@ def main():
                            if target is not None and _c_close > _c_level and _c_close >= target
                            else "trigger" if _c_close > _c_level
                            else "no_trigger")
-                if _st != "no_trigger":
+                # Past-target is judged only on the newest (trigger)
+                # close, never the creation/prior bar (Dec 22, 2026
+                # ETH incident): a creation bar beyond the target
+                # falls through to the newest bar below, and the
+                # placement guard closes only a genuinely
+                # past-target current price.
+                _n_level = price_level.value_at(
+                    {"open_utc": last_closed_start, "close": close},
+                    trigger_bars)
+                _newest_past = target is not None and (
+                    (direction == "short" and close < _n_level
+                     and close <= target)
+                    or (direction != "short" and close > _n_level
+                        and close >= target))
+                if _st == "trigger" and not _newest_past:
                     eval_open, eval_close = _c_open, _c_close
                     trigger_close_dt = _c_open + dt.timedelta(hours=1)
         close = eval_close

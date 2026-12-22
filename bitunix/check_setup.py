@@ -763,17 +763,32 @@ def classify_close(direction, close, level, target):
 def first_triggering_candidate(candidates, direction, target, level,
                                bars=()):
     """Walk the candidate bars in order (creation-time bar first, then
-    the newest); the first that triggers (or is past-target) wins.
+    the newest); the first that triggers wins. Past-target is judged
+    only on the newest (trigger) close: a creation/prior bar already
+    beyond the target does not close the setup when price has come
+    back inside it (Dec 22, 2026 ETH: prior 4h close 1508.42 past the
+    1480.45 target archived a setup whose trigger close was 1453.01
+    and current 1453.35). A creation bar past the target falls
+    through to the newest bar; the placement guard still closes the
+    setup when the current price is genuinely past the target.
     `level` is the level source; `bars` is the fetched series, oldest
     first, for a source that needs bar history. Returns (status,
     eval_open, eval_close, level_value). When nothing triggers, the
     newest bar wins (the previous behavior: the output refers to the
     newest bar)."""
+    # The newest close past the target is a mental winner even when
+    # the creation bar triggered inside it; check it first.
+    newest_open, newest_close = candidates[-1]
+    newest_level = level.value_at(
+        {"open_utc": newest_open, "close": newest_close}, bars)
+    if classify_close(direction, newest_close, newest_level,
+                      target) == "past_target":
+        return "past_target", newest_open, newest_close, newest_level
     for cand_open, cand_close in candidates:
         level_value = level.value_at(
             {"open_utc": cand_open, "close": cand_close}, bars)
         status = classify_close(direction, cand_close, level_value, target)
-        if status != "no_trigger":
+        if status == "trigger":
             return status, cand_open, cand_close, level_value
     eval_open, eval_close = candidates[-1]
     return ("no_trigger", eval_open, eval_close,

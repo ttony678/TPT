@@ -697,4 +697,32 @@ INCIDENTS = [
         )],
         "tests": ["execution/tests/test_health.py"],
     },
+    {
+        "id": "past-target-prior-bar-eth",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 past-target judged on newest trigger "
+               "close/current, never creation/prior bar "
+               "(bitunix/check_setup.py, ibkr/check_setup.py)",
+        "description": "ETH long 4h close over 1448.02, target "
+                       "1480.45, created Dec 21 23:54 PT. The "
+                       "00:21 PT Dec 22 monitor archived it "
+                       "closed_past_target on the prior/creation "
+                       "4h close 1508.42, though the trigger "
+                       "close was 1453.01 and current 1453.35, "
+                       "both inside the target. The candidate "
+                       "walk returned past_target on the first "
+                       "(creation) candidate. The fix checks "
+                       "past-target only on the newest close "
+                       "(mental winner) and lets a prior bar "
+                       "beyond the target fall through; the "
+                       "placement guard still closes a genuinely "
+                       "past-target current price. Reverting the "
+                       "newest-only check reproduces the archive.",
+        "revert": [(
+            "bitunix/check_setup.py",
+            "        if status == \"trigger\":",
+            "        if status != \"no_trigger\":  # prior past-target wins again",
+        )],
+        "tests": ["execution/tests/test_checker_units.py"],
+    },
 ]

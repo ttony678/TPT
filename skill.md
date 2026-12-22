@@ -179,7 +179,7 @@ Summary. The full spec lives in the README (How the monitor works); the implemen
 - **Closes only.** Triggers and exits evaluate on candle closes, never on wicks or intrabar price. A wick below an exit level that closes back above does not exit.
 - **Levels come from a level source.** A trigger, exit, or line-limit level is read from `lib/level.py`: a fixed price or a trend line today, with indicator levels as a future source. The comparison is the same either way, the bar's close against the level for that bar.
 - **Coincident closes are one event.** A close that ends several timeframes at once (e.g. Friday 2pm PT closing 1H, 4H, 1D and 1W) evaluates every applicable condition on that one close, higher timeframe first, no double-counting.
-- **Past-target rule.** If a close satisfies the trigger but is already at or beyond the target, there is no trade. Report once, set `closed_past_target`.
+- **Past-target rule.** If the trigger (newest) close satisfies the trigger but is already at or beyond the target, there is no trade. Report once, set `closed_past_target`. A creation/prior bar beyond the target never closes the setup by itself (Dec 22, 2026 ETH); it falls through to the newest close, and the placement guard judges the current price.
 - **Placement guard.** Re-read the current price immediately before placing. If it has reached the target, treat as `past_target`, notify, close the setup. This guard, not the order type, is what prevents buying above the take-profit.
 
 ---
