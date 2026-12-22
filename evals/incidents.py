@@ -1098,4 +1098,129 @@ INCIDENTS = [
         )],
         "tests": ["execution/tests/test_submit_path.py"],
     },
+    {
+        "id": "order-not-found-yet-read-as-absent",
+        "date": "2026-12-22",
+        "fix": "ADR-0035 code 20007 is unknown (lib/broker.py)",
+        "description": "Found by the Dec 22 test audit (F1). After a "
+                       "lost reply, code 20007 'not found, try later' "
+                       "read as no order, and a second one was sent. "
+                       "The revert lets it fall through to the not-"
+                       "found text.",
+        "revert": [(
+            "lib/broker.py",
+            "            if venue_error_code(e) == OrderUnknownError.code:\n",
+            "            if False:\n",
+        )],
+        "tests": ["execution/tests/test_e2e_orders.py"],
+    },
+    {
+        "id": "short-filled-entry-never-exits",
+        "date": "2026-12-22",
+        "fix": "ADR-0035 match what the entry order filled "
+               "(lib/placement.py)",
+        "description": "Found by the Dec 22 test audit (F2). A market "
+                       "entry that filled in part got no position_id, "
+                       "so its exit closed nothing. The revert matches"
+                       " the full setup size only.",
+        "revert": [(
+            "lib/placement.py",
+            "    matches = [p for p in positions\n"
+            "               if brk.position_matches(setup, p, qty=filled)]",
+            "    matches = [p for p in positions\n"
+            "               if brk.position_matches(setup, p)]",
+        ), (
+            "lib/placement.py",
+            "            if filled and filled < float(setup[\"size\"]) - 1e-9:\n"
+            "                pos",
+            "            if False:\n"
+            "                pos",
+        )],
+        "tests": ["execution/tests/test_e2e_orders.py"],
+    },
+    {
+        "id": "close-before-first-look-stuck-in-trade",
+        "date": "2026-12-22",
+        "fix": "ADR-0035 attribute the close from history "
+               "(lib/placement.py)",
+        "description": "Found by the Dec 22 test audit (F3). A "
+                       "position not visible at entry that hit its "
+                       "target before the next run left the setup "
+                       "in_trade for good. The revert skips the "
+                       "history lookup.",
+        "revert": [(
+            "lib/placement.py",
+            "        if filled_at is not None:\n"
+            "            row = brk",
+            "        if False:\n"
+            "            row = brk",
+        )],
+        "tests": ["execution/tests/test_e2e_orders.py"],
+    },
+    {
+        "id": "anchor-refusal-read-as-crash",
+        "date": "2026-12-22",
+        "fix": "ADR-0035 a refusal is an answer (lib/checker.py)",
+        "description": "Found by the Dec 22 test audit (F4). The "
+                       "checker exits 1 on a refusal, so run_checker "
+                       "raised and the pairing refusal was never "
+                       "reported. The revert drops the refusal case.",
+        "revert": [(
+            "lib/checker.py",
+            "            if anchor_check and d.get(\"status\") == \"anchor_refused\":\n",
+            "            if False:\n",
+        )],
+        "tests": ["execution/tests/test_e2e_checker.py"],
+    },
+    {
+        "id": "anchor-feed-outage-read-as-refusal",
+        "date": "2026-12-22",
+        "fix": "ADR-0035 unreadable anchor bars are an error "
+               "(bitunix/check_setup.py)",
+        "description": "Found while fixing F4. An unreachable anchor "
+                       "feed was called a refusal, which uses the "
+                       "trigger up. The revert restores the refusal.",
+        "revert": [(
+            "bitunix/check_setup.py",
+            "                err(\"bitunix %s unreachable: %s\" % (bar_source, e),\n"
+            "                    setup=setup_id)",
+            "                return [], True, (\"bitunix %s unreachable: %s\"\n"
+            "                                  % (bar_source, e))",
+        )],
+        "tests": ["execution/tests/test_e2e_checker.py"],
+    },
+    {
+        "id": "http-error-loses-venue-code",
+        "date": "2026-12-22",
+        "fix": "ADR-0035 the signer's error body is kept "
+               "(lib/venue.py)",
+        "description": "Found by the Dec 22 transport tests. The "
+                       "signer prints the venue's error body and exits"
+                       " 1 on an HTTP error, and the transport dropped"
+                       " it, so a clear rejection looked like an "
+                       "unknown outcome. The revert drops the body.",
+        "revert": [(
+            "lib/venue.py",
+            "            raise _signer_failure(e) from e",
+            "            raise",
+        )],
+        "tests": ["execution/tests/test_e2e_transport.py"],
+    },
+    {
+        "id": "transport-not-found-read-as-no-order",
+        "date": "2026-12-22",
+        "fix": "ADR-0035 only the venue's own words can say an order "
+               "is absent (lib/broker.py)",
+        "description": "Found in review of the transport fix. An SSH "
+                       "'command not found' or a gateway's 404 page "
+                       "during an order lookup read as no such order, so "
+                       "a second one was sent. The revert drops the "
+                       "check on who said it.",
+        "revert": [(
+            "lib/broker.py",
+            "            if getattr(e, \"not_from_venue\", False):\n",
+            "            if False:\n",
+        )],
+        "tests": ["execution/tests/test_e2e_transport.py"],
+    },
 ]

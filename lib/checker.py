@@ -34,8 +34,8 @@ def run_checker(setup_path, anchor_check=False, checker_mock=None):
     dict. Raises InstrumentError (fail closed, before any subprocess)
     for a setup no instrument resolves for (unknown venue, unsupported
     bar_source, non-CME IBKR symbol), and SetupError on a non-zero
-    exit, empty output, or unparseable output. The checker is the
-    source of truth for trigger/exit evaluation; this script does not
+    exit (except an anchor refusal, returned as is), empty output, or
+    unparseable output. The checker is the source of truth for trigger/exit evaluation; this script does not
     re-implement its math. When the run carries a checker mock
     (testing only; callers pass ctx.checker_mock), returns the canned
     output for this setup id instead; the instrument still resolves
@@ -77,9 +77,13 @@ def run_checker(setup_path, anchor_check=False, checker_mock=None):
     out = (p.stdout or "").strip()
     if p.returncode != 0:
         # The checker prints {"status": "error", "reason": ...} on failure.
+        # An anchor refusal exits 1 too, but it is an answer, not a
+        # failure (ADR-0035).
         reason = out[:300] if out else ("exit %d, no output" % p.returncode)
         try:
             d = json.loads(out)
+            if anchor_check and d.get("status") == "anchor_refused":
+                return d
             reason = d.get("reason") or d.get("message") or reason
         except (ValueError, AttributeError):
             pass

@@ -65,6 +65,17 @@ def ensure_ssh_config():
             pass
 
 
+class RemoteError(RuntimeError):
+    """A remote command that failed; `stdout` is what it printed.
+    `not_from_venue`: the words are ssh's or a gateway's, so "not
+    found" in them says nothing about an order (ADR-0035)."""
+    not_from_venue = True
+
+    def __init__(self, message, stdout=""):
+        super().__init__(message)
+        self.stdout = stdout
+
+
 def run_ssh_remote(command, timeout=30):
     """Run a shell command on hobby-vm over SSH. Returns stdout text.
     Raises RuntimeError on SSH failure or a non-zero exit."""
@@ -75,8 +86,9 @@ def run_ssh_remote(command, timeout=30):
     except subprocess.TimeoutExpired:
         raise RuntimeError("ssh to hobby-vm timed out")
     if p.returncode != 0:
-        raise RuntimeError("ssh to hobby-vm failed: %s"
-                           % (p.stderr or "").strip()[:200])
+        raise RemoteError("ssh to hobby-vm failed: %s"
+                          % (p.stderr or "").strip()[:200],
+                          (p.stdout or "").strip())
     return (p.stdout or "").strip()
 
 
@@ -106,6 +118,24 @@ def _reply_challenge_id(d):
                 return el["messageId"]
         return None
     return None
+
+
+def _signer_failure(error):
+    """The error to raise for a failed signer call (ADR-0035). On an
+    HTTP error the signer prints the response body and exits 1. A venue
+    code in that body is a definitive answer and must survive. 400-599
+    is a gateway repeating its HTTP status, which proves nothing about
+    the order: worded so venue_error_code does not read it as a code."""
+    body = getattr(error, "stdout", "")
+    try:
+        code = int(json.loads(body)["code"])
+    except (ValueError, TypeError, KeyError):
+        return RemoteError("%s %s" % (error, body[:200])) if body \
+            else error
+    if code == 0 or 400 <= code <= 599:
+        return RemoteError("bitunix HTTP error, code %d: %s" % (
+            code, str(json.loads(body).get("msg"))[:200]))
+    return RuntimeError("bitunix error: %s" % body[:300])
 
 
 # --- Per-run venue client --------------------------------------------------
@@ -218,7 +248,10 @@ class VenueClient:
                 parts.append("%s=%s" % (k, shlex.quote(str(v))))
         if data is not None:
             parts.append("--data %s" % shlex.quote(json.dumps(data)))
-        out = self.remote(" ".join(parts), timeout=timeout)
+        try:
+            out = self.remote(" ".join(parts), timeout=timeout)
+        except RemoteError as e:
+            raise _signer_failure(e) from e
         if not out:
             raise RuntimeError("bitunix signer returned empty output")
         try:

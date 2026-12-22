@@ -630,6 +630,14 @@ def reconcile_placement_intent(ctx, setup):
         row = finder(setup["symbol"], intent["client_id"])
     except SetupError:
         raise
+    except broker_mod.OrderUnknownError as e:
+        if recorded_state not in ("resting", "partial"):
+            raise SetupError(
+                "could not reconcile placement intent %s: %s; not "
+                "placing (NEEDS AGENT)"
+                % (intent["client_id"], str(e)[:200]))
+        # The recorded order still rests, so no replacement was sent.
+        row = None
     except RuntimeError as e:
         raise SetupError(
             "could not reconcile placement intent %s: %s; not "
@@ -1343,6 +1351,8 @@ def pairing_check(ctx, setup, checker_out=None):
     out = checker_runner.run_checker(path, anchor_check=True,
                       checker_mock=getattr(ctx, "checker_mock", None))
     status = out.get("status")
+    if status == "anchor_refused" and out.get("reason"):
+        ctx.log("%s: pairing refused: %s" % (setup["id"], out["reason"]))
     if status == "anchor_ok":
         return True
     if status == "anchor_refused":
@@ -1398,6 +1408,20 @@ def record_fill(ctx, setup, venue, entry_id, guard_price,
     brk = broker_for_setup(ctx, setup)
     if venue == "bitunix":
         pos = brk.find_position_for_entry(setup, qty=filled_qty)
+        if pos is None and filled_qty is None and entry_id:
+            # No position of the full size: the order may have filled
+            # short, so match what it did fill (ADR-0035).
+            try:
+                filled = total_filled_qty(setup, brk.order_detail(entry_id))
+            except RuntimeError as e:
+                filled = None
+                ctx.log("%s: could not read the entry order: %s" % (sid, e))
+            if filled and filled < float(setup["size"]) - 1e-9:
+                pos = brk.find_position_for_entry(setup, qty=filled)
+                if pos is not None:
+                    setup["filled_qty"] = filled
+                    ctx.log("%s: entry filled %s of %s"
+                            % (sid, filled, setup["size"]))
         if pos is not None:
             avg = pos.get("avgOpenPrice")
             if avg is not None:
@@ -1439,6 +1463,59 @@ def record_fill(ctx, setup, venue, entry_id, guard_price,
             setup["entry_price_unverified"] = True
             ctx.log("%s: entry order not yet Filled; entry_price is the "
                     "guard price (unverified)" % sid)
+
+
+def find_own_position(ctx, setup, brk, positions):
+    """The open position of an in-trade Bitunix setup that has no
+    position_id, found through what its own entry order filled
+    (ADR-0035). Records the attribution. None when the position has
+    already closed: position_id is then set from its history row, for
+    the caller to reconcile. Raises before any mutation otherwise."""
+    sid, oid = setup["id"], setup.get("order_id")
+    if not oid:
+        raise SetupError("no position found for %s and no position_id "
+                         "recorded (NEEDS AGENT)" % sid)
+    detail = brk.order_detail(oid)
+    filled = total_filled_qty(setup, detail)
+    if not filled:
+        raise SetupError(
+            "no position found for %s and no position_id recorded: its "
+            "entry order %s reads %r and %s (NEEDS AGENT)"
+            % (sid, oid, detail.get("status"),
+               "its fill is unreadable" if filled is None
+               else "filled nothing"))
+    matches = [p for p in positions
+               if brk.position_matches(setup, p, qty=filled)]
+    if len(matches) > 1:
+        raise SetupError(
+            "%s has no position_id and %d open positions match its fill "
+            "of %s; not guessing (NEEDS AGENT)"
+            % (sid, len(matches), filled))
+    row = matches[0] if matches else None
+    if row is None:
+        # A cancelled remainder's mtime is the cancel, not the fill; a
+        # market order fills as it is created.
+        filled_at = order_fill_time(detail)
+        if filled_at is None and store.entry_type(setup) in (
+                "line", "price", "market"):
+            filled_at = _parse_venue_time(detail.get("ctime"))
+        if filled_at is not None:
+            row = brk.closed_position_for_fill(setup, filled, filled_at)
+    if row is None:
+        raise SetupError(
+            "entry order %s filled %s but no open or closed position "
+            "can be matched to it; will retry next run (NEEDS AGENT if "
+            "it persists)" % (oid, filled))
+    setup["position_id"] = str(row["positionId"])
+    if filled < float(setup["size"]) - 1e-9:
+        setup["filled_qty"] = filled
+    if not matches and row.get("entryPrice") is not None:
+        setup["entry_price"] = float(row["entryPrice"])
+        setup.pop("entry_price_unverified", None)
+    ctx.log("%s: attributed %s position %s from entry order %s, filled "
+            "%s of %s" % (sid, "open" if matches else "closed",
+                          setup["position_id"], oid, filled, setup["size"]))
+    return row if matches else None
 
 
 def _parse_venue_time(value):

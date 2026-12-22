@@ -82,6 +82,13 @@ def venue_error_code(err):
     return int(m.group(1)) if m else None
 
 
+class OrderUnknownError(RuntimeError):
+    """The venue cannot say yet whether an order exists (ADR-0035).
+    Code 20007 is documented as "Order not found, please try it
+    later": the order may exist and only be slow to appear."""
+    code = 20007
+
+
 # The one reading of a venue order status (ADR-0032). Anything not
 # listed is "unknown" and the caller stops: it is never read as
 # resting (the order may be gone) or gone (it may still fill).
@@ -284,6 +291,11 @@ class Broker:
 
 # --- Bitunix -----------------------------------------------------------------
 
+# A position's ctime was within 260ms of its order's fill live
+# (Dec 13, 2026); this leaves room for a fill in several pieces.
+FILL_TO_OPEN_SECONDS = 10
+
+
 class BitunixBroker(Broker):
     """Bitunix futures: signer-based (SSH to hobby-vm), HEDGE mode, closes
     bind to positionId, TP/SL via tpPrice/slPrice fields on the entry
@@ -391,7 +403,9 @@ class BitunixBroker(Broker):
         a row without the queried clientId, more than one
         distinct order for the clientId, or a query error that
         does not read as not-found raises RuntimeError, and the
-        caller flags NEEDS AGENT and places nothing."""
+        caller flags NEEDS AGENT and places nothing. Code 20007
+        ("not found, try later") is one of those: it raises
+        OrderUnknownError, never None (ADR-0035)."""
         d = self.signer("GET", "/api/v1/futures/trade/get_pending_orders",
                         params={"symbol": symbol, "clientId": client_id})
         data = d.get("data") if isinstance(d, dict) else None
@@ -430,7 +444,13 @@ class BitunixBroker(Broker):
                 "GET", "/api/v1/futures/trade/get_order_detail",
                 params={"clientId": client_id})
         except RuntimeError as e:
+            if getattr(e, "not_from_venue", False):
+                raise
             text = str(e).lower()
+            if venue_error_code(e) == OrderUnknownError.code:
+                raise OrderUnknownError(
+                    "the venue cannot say yet whether the order with "
+                    "clientId %s exists: %s" % (client_id, str(e)[:200]))
             if venue_error_code(e) == 404 or any(
                     marker in text for marker in (
                         "not found", "no order", "does not exist",
@@ -533,6 +553,30 @@ class BitunixBroker(Broker):
         return lst
 
     # --- position matching ---
+    def closed_position_for_fill(self, setup, qty, filled_at):
+        """The history row of the position an entry order opened, when
+        it closed before any run saw it open (ADR-0035). There is no
+        positionId to go by, so all of these must hold: symbol, side,
+        largest quantity equal to the fill, and opened within
+        FILL_TO_OPEN_SECONDS of it. A missing or unreadable field never
+        matches. None on zero or several matches: never guess."""
+        want = (("BUY", "LONG") if self.ops.direction_of(setup) == "long"
+                else ("SELL", "SHORT"))
+        found = {}
+        for row in self.history_positions(setup["symbol"]):
+            try:
+                held = float(row["maxQty"])
+                apart = float(row["ctime"]) / 1000.0 - filled_at.timestamp()
+            except (KeyError, TypeError, ValueError):
+                continue
+            if row.get("positionId") \
+                    and row.get("symbol") == setup["symbol"] \
+                    and str(row.get("side") or "").upper() in want \
+                    and abs(held - qty) <= 1e-9 \
+                    and abs(apart) <= FILL_TO_OPEN_SECONDS:
+                found[str(row["positionId"])] = row
+        return next(iter(found.values())) if len(found) == 1 else None
+
     def position_matches(self, setup, p, qty=None):
         """True if position p matches this setup: symbol + side +
         qty + positionId, all present (Batch F item 19). Side-only

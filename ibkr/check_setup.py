@@ -598,7 +598,8 @@ def anchor_check(setup):
     is a line, the exit line (`setup["exit"]["line"]`) on the EXIT
     timeframe, which may differ from the trigger timeframe. Each
     anchor result carries a `line` label ("entry" or "exit"). Prints
-    the result JSON; exit 0 on ok, 1 on refusal."""
+    the result JSON; exit 0 on ok, 1 on refusal, and 1 with status
+    "error" when the anchor bars could not be read (ADR-0035)."""
     symbol = setup.get("symbol")
     setup_id = setup.get("id")
     if not isinstance(symbol, str) or not symbol:
@@ -691,19 +692,19 @@ def anchor_check(setup):
     try:
         conid, _mult = resolve_front_month(symbol)
     except Exception as e:
-        out = {"status": "anchor_refused", "setup": setup_id,
+        out = {"status": "error", "setup": setup_id,
                "reason": "cannot resolve front-month conid for %s: %s" % (symbol, e)}
         print(json.dumps(out))
         return 1
     try:
         bars_1h, _now = fetch_1h_bars(conid, period="10d")
     except Exception as e:
-        out = {"status": "anchor_refused", "setup": setup_id,
+        out = {"status": "error", "setup": setup_id,
                "reason": "ibkr gateway history unreachable: %s" % e}
         print(json.dumps(out))
         return 1
     if not bars_1h:
-        out = {"status": "anchor_refused", "setup": setup_id,
+        out = {"status": "error", "setup": setup_id,
                "reason": "no closed 1h bars in gateway history"}
         print(json.dumps(out))
         return 1
@@ -713,12 +714,12 @@ def anchor_check(setup):
         try:
             bars_30m, _np30 = fetch_30m_bars(conid, period="5d")
         except Exception as e:
-            out = {"status": "anchor_refused", "setup": setup_id,
+            out = {"status": "error", "setup": setup_id,
                    "reason": "ibkr gateway 30m history unreachable: %s" % e}
             print(json.dumps(out))
             return 1
         if not bars_30m:
-            out = {"status": "anchor_refused", "setup": setup_id,
+            out = {"status": "error", "setup": setup_id,
                    "reason": "no closed 30m bars in gateway history"}
             print(json.dumps(out))
             return 1
@@ -727,12 +728,12 @@ def anchor_check(setup):
         try:
             bars_1d, _np1d, _fb1d = fetch_1d_bars(conid, period="2y")
         except Exception as e:
-            out = {"status": "anchor_refused", "setup": setup_id,
+            out = {"status": "error", "setup": setup_id,
                    "reason": "ibkr gateway 1d history unreachable: %s" % e}
             print(json.dumps(out))
             return 1
         if not bars_1d:
-            out = {"status": "anchor_refused", "setup": setup_id,
+            out = {"status": "error", "setup": setup_id,
                    "reason": "no closed 1d bars in gateway history"}
             print(json.dumps(out))
             return 1
