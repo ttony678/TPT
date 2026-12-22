@@ -757,13 +757,21 @@ def seed_edit_watermarks(setup, new_setup, roots, now):
                 "it fire on a pre-edit bar" % (label, timeframe, e))
         stamp = newest.astimezone(dt.timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ")
+        # Monotonic (ADR-0031): max(existing, stamp). An existing
+        # stamp that cannot be ordered refuses the edit loudly
+        # instead of being silently overwritten.
+        timeframe = str(timeframe).lower()
         stored = watermarks.get(timeframe)
         if stored:
             try:
-                if store.parse_iso(stored) >= newest:
-                    continue  # never move a watermark backward
+                stored_dt = store.parse_iso(stored)
             except (ValueError, TypeError):
-                pass
+                raise EditRefused(
+                    "cannot seed the %s watermark: stored watermark "
+                    "%r is unparseable; refusing the level edit "
+                    "rather than overwriting it" % (label, stored))
+            if stored_dt >= newest:
+                continue  # never move a watermark backward
         watermarks[timeframe] = stamp
         notes.append(
             "%s watermark seeded to %s (%s): the edited %s applies "

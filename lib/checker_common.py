@@ -5,7 +5,8 @@ Both checkers run as standalone subprocesses and insert lib/ into
 sys.path (derived from their own __file__) before importing this
 module, exactly as they already do for instrument.py and level.py.
 Only venue-neutral logic lives here: PT window formatting, watermark
-comparison, category/review/image validation, setup-file loading,
+comparison, the candle contract (explicit bar roles, ADR-0031),
+category/review/image validation, setup-file loading,
 direction checking, entry-type dispatch, and anchor extraction.
 Venue-specific bar fetching, grids, anchor checking, and main() stay
 in each checker.
@@ -73,6 +74,60 @@ def format_report_window(open_utc, close_utc, timeframe):
         return "%s-%s, %s" % (open_s, close_s, _short_time(c))
     return "%s - %s" % (o.strftime("%-I:%M %p"),
                         c.strftime("%-I:%M %p"))
+
+
+# --- Candle contract (ADR-0031) ---------------------------------------------
+# Checker output names every bar by ROLE, never by position in a list:
+#   evaluated_bar      the bar the trigger verdict is about (the
+#                      creation bar when it triggered first, else the
+#                      newest closed bar)
+#   newest_closed_bar  the newest CLOSED bar fetched on the trigger
+#                      timeframe (health/watermark identity)
+#   recent_closed_bars newest 3 closed bars, OLDEST first, closed only
+#   exit_newest_bar    newest closed bar on the exit timeframe
+#   exit_hit_bar       first missed exit bar that hit, or None
+#   now_price          current price; now_price_asof when it was read
+# Legacy fields (closed_bar_utc/close = evaluated bar, bar = newest
+# identity, bars, exit_bar_utc/exit_close) are derived from these and
+# keep their historical shapes for compatibility; new consumers read
+# the role fields. Conflating the roles caused the Dec 22, 2026 ETH
+# wrong-candle bugs (health read the evaluated bar as newest;
+# past-target judged a prior close).
+
+def iso_z(instant):
+    """Aware datetime -> ISO-8601 UTC stamp with Z (second precision,
+    microseconds kept when present so now_price_asof stays exact)."""
+    u = instant.astimezone(dt.timezone.utc)
+    if u.microsecond:
+        return u.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return u.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def bar_ref(timeframe, open_utc, close):
+    """One contract bar reference: {timeframe, open_utc, close}."""
+    return {"timeframe": timeframe, "open_utc": iso_z(open_utc),
+            "close": close}
+
+
+def candle_fields(timeframe, evaluated, newest, recent, now_price,
+                  now_price_asof):
+    """The trigger-side contract fields. `evaluated`/`newest` are
+    (open_utc, close) pairs (evaluated may be None when nothing was
+    evaluated); `recent` is (open_utc, close) pairs oldest-first,
+    closed only. now_price_asof is a datetime or None (None exactly
+    when now_price is None: an unread price has no read time)."""
+    return {
+        "evaluated_bar": (bar_ref(timeframe, evaluated[0], evaluated[1])
+                          if evaluated is not None else None),
+        "newest_closed_bar": (bar_ref(timeframe, newest[0], newest[1])
+                              if newest is not None else None),
+        "recent_closed_bars": [bar_ref(timeframe, o, c)
+                               for o, c in recent],
+        "now_price": now_price,
+        "now_price_asof": (iso_z(now_price_asof)
+                           if now_price is not None
+                           and now_price_asof is not None else None),
+    }
 
 
 def watermark_status(setup, timeframe, newest_open_utc):

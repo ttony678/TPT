@@ -81,6 +81,8 @@ def ib_setup(**kw):
 
 def checker_out(status="no_trigger", now_price=48000.0, **kw):
     out = {"status": status, "now_price": now_price,
+           "now_price_asof": dt.datetime.now(dt.timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"),
            "close": now_price,
            "watermark": {
                "trigger": {"stored": None,

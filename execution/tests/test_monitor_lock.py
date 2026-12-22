@@ -39,7 +39,9 @@ def utc(y, m, d, hh, mm):
 
 def co(status, now_price, **kw):
     """A checker-mock output (the shape run_scenario's co() builds)."""
-    o = {"status": status, "now_price": now_price, "close": now_price,
+    o = {"status": status, "now_price": now_price,
+         "now_price_asof": dt.datetime.now(dt.timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"), "close": now_price,
          "timeframe": "30m",
          "watermark": {"trigger": {"newest_open_utc": "2026-12-11T01:30:00Z"},
                        "exit": {"newest_open_utc": "2026-12-11T01:30:00Z"}},

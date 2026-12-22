@@ -372,7 +372,7 @@ class SetupHelpers(unittest.TestCase):
         s3 = {"timeframe": "1h"}
         self.assertEqual(store.set_exit_watermark(
             s3, {"exit_bar_utc": "2026-12-13 07:00"}),
-            "2026-12-13T07:00Z")
+            "2026-12-13T07:00:00Z")
         s4 = {"timeframe": "1h"}
         self.assertIsNone(store.set_exit_watermark(s4, {}))
         self.assertNotIn("watermarks", s4)

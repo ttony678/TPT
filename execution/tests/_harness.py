@@ -175,6 +175,8 @@ def health_checker_out(timeframe, closed_bar_utc, now_price=100.0, **kw):
     out = {
         "status": "no_trigger",
         "now_price": now_price,
+        "now_price_asof": dt.datetime.now(dt.timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"),
         "close": now_price,
         "timeframe": timeframe,
         "closed_bar_utc": closed_bar_utc,

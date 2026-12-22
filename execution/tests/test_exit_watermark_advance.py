@@ -78,8 +78,8 @@ class SetExitWatermarkTests(unittest.TestCase):
         setup = in_trade_setup(watermarks={"30m": "2026-11-27T09:00:00Z"})
         got = store.set_exit_watermark(
             setup, {"exit_hit": False, "exit_bar_utc": "2026-11-27 09:30"})
-        self.assertEqual(got, "2026-11-27T09:30Z")
-        self.assertEqual(setup["watermarks"]["30m"], "2026-11-27T09:30Z")
+        self.assertEqual(got, "2026-11-27T09:30:00Z")
+        self.assertEqual(setup["watermarks"]["30m"], "2026-11-27T09:30:00Z")
 
     def test_same_key_advances_trigger_too(self):
         # Exit and trigger on the same timeframe (30m): advancing the

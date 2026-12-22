@@ -689,13 +689,13 @@ INCIDENTS = [
                        "probe on a fresh feed.",
         "revert": [(
             "lib/checker.py",
-            "    candidates = [bar.get(\"open_utc\")]\n"
-            "    bars = checker_out.get(\"bars\") or []\n"
-            "    if bars and isinstance(bars[0], dict):\n"
-            "        candidates.append(bars[0].get(\"open_utc\"))",
-            "    candidates = []  # identity precedence reverted",
+            "    newest = checker_out.get(\"newest_closed_bar\")\n"
+            "    if isinstance(newest, dict) and newest.get(\"open_utc\"):",
+            "    newest = None  # identity precedence reverted\n"
+            "    if False:",
         )],
-        "tests": ["execution/tests/test_health.py"],
+        "tests": ["execution/tests/test_health.py",
+                  "execution/tests/test_candle_contract.py"],
     },
     {
         "id": "past-target-prior-bar-eth",
@@ -724,5 +724,37 @@ INCIDENTS = [
             "        if status != \"no_trigger\":  # prior past-target wins again",
         )],
         "tests": ["execution/tests/test_checker_units.py"],
+    },
+    {
+        "id": "candle-role-conflation",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 candle contract (ADR-0031): role fields, "
+               "fresh now_price guard, monotonic watermarks, crypto "
+               "bar normalization",
+        "description": "Checker output conflated candle roles: "
+                       "closed_bar_utc was the EVALUATED bar, "
+                       "exit_bar_utc was the hit bar for a price "
+                       "exit but the newest bar for a line exit, "
+                       "and the placement guard fell back to the "
+                       "evaluated close when now_price was unread, "
+                       "judging a current-price rule on a past "
+                       "candle. Watermark setters overwrote "
+                       "unconditionally, so a stale output could "
+                       "move a watermark backward. The contract "
+                       "names evaluated/newest/recent/exit-newest/"
+                       "exit-hit bars explicitly, requires a fresh "
+                       "now_price (+asof) at the guard, makes "
+                       "watermarks max(existing, stamp), and "
+                       "normalizes Bitunix bars (forming dropped, "
+                       "sorted, deduped, grid-checked). Reverting "
+                       "the guard to the evaluated-close fallback "
+                       "reproduces the wrong-candle placement.",
+        "revert": [(
+            "lib/placement.py",
+            "    current = _fresh_now_price(checker_out, now=now)",
+            "    current = checker_out.get(\"now_price\") or "
+            "checker_out.get(\"close\")  # evaluated-close fallback",
+        )],
+        "tests": ["execution/tests/test_candle_contract.py"],
     },
 ]

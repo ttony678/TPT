@@ -306,24 +306,31 @@ class TestPropertiesAndData(unittest.TestCase):
     def test_crypto_fetch_routes_by_bar_source(self):
         calls = []
 
+        # Real bars: fetch_bars normalizes whatever the feed returns
+        # (ADR-0031), so sentinel strings are refused, not routed.
+        bar = {"open_utc": dt.datetime(2026, 12, 9, 12,
+                                       tzinfo=dt.timezone.utc),
+               "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0}
+
         class Feed:
             @staticmethod
             def spot_bars(sym, tf, limit=10, end_time_s=None):
                 calls.append(("spot", sym, tf, limit, end_time_s))
-                return ["s"]
+                return [dict(bar)]
 
             @staticmethod
             def perp_bars(sym, tf, limit=10, end_time_s=None):
                 calls.append(("perp", sym, tf, limit, end_time_s))
-                return ["p"]
+                return [dict(bar)]
 
             spot_last_price = staticmethod(lambda sym: 1.0)
             perp_last_price = staticmethod(lambda sym: 2.0)
 
         spot = instrument.CryptoInstrument("BTCUSDT", "spot", feed=Feed)
         perp = instrument.CryptoInstrument("XAGUSDT", "perp", feed=Feed)
-        self.assertEqual(spot.fetch_bars("1h", limit=3, end_time_s=9), ["s"])
-        self.assertEqual(perp.fetch_bars("4h"), ["p"])
+        self.assertEqual(spot.fetch_bars("1h", limit=3, end_time_s=9),
+                         [bar])
+        self.assertEqual(perp.fetch_bars("4h"), [bar])
         self.assertEqual((spot.last_price(), perp.last_price()), (1.0, 2.0))
         self.assertEqual(calls, [("spot", "BTCUSDT", "1h", 3, 9),
                                  ("perp", "XAGUSDT", "4h", 10, None)])

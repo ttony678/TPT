@@ -830,29 +830,71 @@ def ibkr_account_from_response(resp):
 
 # --- Watermarks ------------------------------------------------------------
 
+def _normalize_watermark_stamp(raw):
+    """A watermark stamp normalized to ISO-8601 UTC with Z. Accepts
+    the checker's ISO-Z form and the legacy "YYYY-MM-DD HH:MM" UTC
+    form (exit_bar_utc). Anything unparseable raises SetupError:
+    a watermark that cannot be ordered cannot be advanced safely."""
+    text = str(raw).strip()
+    candidate = text if "T" in text else text.replace(" ", "T") + "Z"
+    try:
+        parsed = parse_iso(candidate)
+    except (ValueError, TypeError):
+        raise SetupError(
+            "watermark stamp %r is unparseable; refusing to advance "
+            "it (NEEDS AGENT)" % (raw,))
+    if parsed is None:
+        raise SetupError(
+            "watermark stamp %r is unparseable; refusing to advance "
+            "it (NEEDS AGENT)" % (raw,))
+    return parsed.astimezone(dt.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+
+
+def _advance_watermark(setup, timeframe, stamp):
+    """Store max(existing, stamp) under `timeframe` (ADR-0031:
+    watermarks are monotonic; no setter ever moves one backward,
+    whatever bar a stale or misroled checker output carried).
+    Returns the stored stamp. An unparseable existing stamp or a
+    non-object watermarks field raises SetupError (NEEDS AGENT)
+    rather than overwriting state that cannot be ordered."""
+    tf = str(timeframe).lower()
+    normalized = _normalize_watermark_stamp(stamp)
+    watermarks = setup.get("watermarks")
+    if watermarks is None:
+        watermarks = {}
+        setup["watermarks"] = watermarks
+    if not isinstance(watermarks, dict):
+        raise SetupError(
+            "watermarks is not an object (%r); refusing to advance "
+            "the %s watermark (NEEDS AGENT)" % (watermarks, tf))
+    existing = watermarks.get(tf)
+    if existing:
+        existing_normalized = _normalize_watermark_stamp(existing)
+        if parse_iso(existing_normalized) >= parse_iso(normalized):
+            watermarks[tf] = existing_normalized
+            return existing_normalized
+    watermarks[tf] = normalized
+    return normalized
+
+
 def set_exit_watermark(setup, checker_out):
-    """Set the exit watermark to the open of the last closed bar on the
-    exit timeframe (§4 Watermark). Returns the new value, or None when
-    the checker returned no exit watermark. One function for both uses
-    (the old seed_exit_watermark and advance_exit_watermark had
-    byte-identical bodies): seeded once at entry/fill time, and
-    advanced after every run where an in_trade setup's exit is
-    evaluated and does NOT fire — see the comment at those call sites
-    for why the advance matters (Nov 27: raising an exit level without
-    re-seeding would have closed three positions on the next run, so
-    the watermark must already sit past the bars the new level would
-    have fired on). The checker reports the exit bar's open in
-    exit_bar_utc, or the newest closed bar on the exit timeframe in
-    the watermark block. The value is normalized to the checker's
-    watermark format (ISO with Z). The monitor persists the change via
-    the save_setup branch (watermarks is not None). Blind-window
-    behavior is preserved: the watermark sits at the last bar the
-    checker evaluated, so bars that closed while blind are still in
-    the walk when it comes back (the checker widens the exit fetch
-    past its normal 10 bars to cover the gap, capped at 500; an
-    uncoverable gap flags NEEDS AGENT and never advances)."""
-    # The checker reports the exit bar's open in exit_bar_utc, or the
-    # newest closed bar on the exit timeframe in the watermark block.
+    """Set the exit watermark to the open of the newest closed bar on
+    the exit timeframe (§4 Watermark), monotonically: the stored
+    value is max(existing, newest) and never regresses (ADR-0031).
+    Returns the stored value, or None when the checker returned no
+    exit watermark. One function for both uses (seeded once at
+    entry/fill time, and advanced after every run where an in_trade
+    setup's exit is evaluated and does NOT fire). The identity is
+    the watermark block's newest_open_utc, else the contract
+    exit_newest_bar, else legacy exit_bar_utc (which for a price
+    exit is the HIT bar, never the watermark identity when a role
+    field is present). Blind-window behavior is preserved: the
+    watermark sits at the last bar the checker evaluated, so bars
+    that closed while blind are still in the walk when it comes
+    back (the checker widens the exit fetch past its normal 10 bars
+    to cover the gap, capped at 500; an uncoverable gap flags NEEDS
+    AGENT and never advances)."""
     wm = checker_out.get("watermark") or {}
     exit_wm = wm.get("exit") or {}
     # One timeframe key, the checker's own when it reports one
@@ -863,28 +905,34 @@ def set_exit_watermark(setup, checker_out):
                or exit_timeframe(setup)).lower()
     newest = exit_wm.get("newest_open_utc")
     if not newest:
+        role = checker_out.get("exit_newest_bar") or {}
+        newest = role.get("open_utc")
+    if not newest:
         newest = checker_out.get("exit_bar_utc")
     if not newest:
         return None
-    # Normalize to the checker's watermark format (ISO with Z).
-    if "T" not in newest:
-        newest = newest.replace(" ", "T") + "Z"
-    setup.setdefault("watermarks", {})[exit_tf] = newest
-    return newest
+    return _advance_watermark(setup, exit_tf, newest)
 
 
 def advance_watermark(setup, checker_out):
     """Advance the trigger watermark to the newest closed bar the checker
     evaluated (§4 Watermark; Batch E item 15: every evaluated bar
     advances it, so a blocked trigger re-evaluates the newest bar
-    next run instead of re-firing a stale creation bar)."""
+    next run instead of re-firing a stale creation bar).
+    Monotonic (ADR-0031): max(existing, newest), never backward.
+    Identity: the watermark block, else the contract
+    newest_closed_bar. Returns the stored stamp or None."""
     wm = checker_out.get("watermark") or {}
     trig = wm.get("trigger") or {}
     newest = trig.get("newest_open_utc")
+    if not newest:
+        role = checker_out.get("newest_closed_bar") or {}
+        newest = role.get("open_utc")
     tf = (trig.get("timeframe")
           or setup.get("timeframe") or "1h").lower()
     if newest:
-        setup.setdefault("watermarks", {})[tf] = newest
+        return _advance_watermark(setup, tf, newest)
+    return None
 
 
 def exit_timeframe(setup):
@@ -903,20 +951,11 @@ def exit_watermark(setup):
 
 def set_exit_watermark_stamp(setup, stamp):
     """Seed the exit watermark to an explicit bar-open stamp (ISO
-    with Z), never moving it backward. Returns the stored value.
-    Batch E item 16: fill seeding computes the stamp from the fill
-    bound (venue fill time, else last unfilled check) so exit bars
-    closing after the fill are walked and pre-entry bars are not,
-    including when the checker errored and gave no watermark."""
-    tf = exit_timeframe(setup)
-    watermarks = setup.setdefault("watermarks", {})
-    stored = watermarks.get(tf)
-    if stored:
-        try:
-            if parse_iso(stored) >= parse_iso(stamp):
-                return stored
-        except (ValueError, TypeError):
-            pass
-    watermarks[tf] = stamp
-    return stamp
+    with Z), monotonically: max(existing, stamp), never backward
+    (ADR-0031). Returns the stored value. Batch E item 16: fill
+    seeding computes the stamp from the fill bound (venue fill
+    time, else last unfilled check) so exit bars closing after the
+    fill are walked and pre-entry bars are not, including when the
+    checker errored and gave no watermark."""
+    return _advance_watermark(setup, exit_timeframe(setup), stamp)
 

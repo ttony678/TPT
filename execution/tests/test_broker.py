@@ -751,6 +751,8 @@ class IBKRBrokerTest(unittest.TestCase):
 
 def checker_out(close=48000.0, **kw):
     out = {"status": "no_trigger", "close": close, "now_price": close,
+           "now_price_asof": dt.datetime.now(dt.timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"),
            "timeframe": "4h",
            "watermark": {"exit": {"stored": None,
                                   "newest_open_utc": "2026-12-09T00:00:00Z"}},
