@@ -634,4 +634,31 @@ INCIDENTS = [
         )],
         "tests": ["execution/tests/test_health.py"],
     },
+    {
+        "id": "publish-lag-synth-closed-bar",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 closed-bar synthesis from 30m sub-bars "
+               "(lib/instrument.py fetch_bars)",
+        "description": "The retry deploy still went blind Dec 22, "
+                       "2026: at 00:13 PT the ETH 4h newest closed "
+                       "bar was still 00:00 UTC (253 min old) after "
+                       "5 retries, because spot kline publish lag "
+                       "ran ~14 minutes, past the 62s retry bound. "
+                       "The chart's 04:00 UTC candle was its live "
+                       "candle aggregated from complete 30m spot "
+                       "bars, and aggregating those sub-bars "
+                       "reproduced the later-published 4h bar "
+                       "exactly. The fix aggregates the missing "
+                       "newest closed bar from complete same-source "
+                       "30m sub-bars in fetch_bars; incomplete "
+                       "coverage or a deeper gap never synthesizes. "
+                       "Reverting the synthesis guard reproduces "
+                       "the blind skip.",
+        "revert": [(
+            "lib/instrument.py",
+            "        if newest != expected - dt.timedelta(seconds=interval):",
+            "        if True:  # publish-lag synthesis reverted",
+        )],
+        "tests": ["execution/tests/test_instrument.py"],
+    },
 ]

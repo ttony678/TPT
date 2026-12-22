@@ -570,5 +570,87 @@ class TestQuotePrecision(unittest.TestCase):
                 get=lambda url: {"code": 10002, "data": []})
 
 
+class PublishLagSynthesisTests(unittest.TestCase):
+    """Dec 22, 2026: spot 4h history lagged the close ~14 min while
+    the 30m sub-bars were complete. fetch_bars aggregates the missing
+    newest closed bar from complete same-source 30m sub-bars only."""
+
+    def _feed(self, native, subs, calls):
+        class Feed:
+            @staticmethod
+            def spot_bars(sym, tf, limit=10, end_time_s=None):
+                calls.append(("spot", tf, limit, end_time_s))
+                return list(subs if tf == "30m" else native)
+
+            @staticmethod
+            def perp_bars(sym, tf, limit=10, end_time_s=None):
+                calls.append(("perp", tf, limit, end_time_s))
+                return list(subs if tf == "30m" else native)
+
+            spot_last_price = staticmethod(lambda sym: 1.0)
+            perp_last_price = staticmethod(lambda sym: 2.0)
+        return Feed
+
+    def _setup(self, missing_sub=None, gap_bars=1):
+        inst = instrument.CryptoInstrument("ETHUSDT", "spot")
+        expected = inst.newest_closed_bar_open(
+            dt.datetime.now(UTC), "4h")
+        native = [{"open_utc": expected - dt.timedelta(hours=4 * gap_bars),
+                   "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5}]
+        subs = []
+        for i in range(8):
+            if i == missing_sub:
+                continue
+            subs.append({
+                "open_utc": expected + dt.timedelta(minutes=30 * i),
+                "open": 100.0 + i, "high": 110.0 + i,
+                "low": 90.0 + i, "close": 105.0 + i})
+        return expected, native, list(reversed(subs))
+
+    def test_missing_newest_closed_bar_aggregated_from_30m(self):
+        expected, native, subs = self._setup()
+        calls = []
+        inst = instrument.CryptoInstrument(
+            "ETHUSDT", "spot", feed=self._feed(native, subs, calls))
+        bars = inst.fetch_bars("4h", limit=10)
+        self.assertEqual(bars[0], {
+            "open_utc": expected, "open": 100.0, "high": 117.0,
+            "low": 90.0, "close": 112.0})
+        self.assertEqual(bars[1:], native)
+        self.assertEqual(calls[1], ("spot", "30m", 10, None))
+
+    def test_incomplete_sub_bars_return_native_untouched(self):
+        _expected, native, subs = self._setup(missing_sub=3)
+        inst = instrument.CryptoInstrument(
+            "ETHUSDT", "spot", feed=self._feed(native, subs, []))
+        self.assertEqual(inst.fetch_bars("4h"), native)
+
+    def test_deeper_gap_not_synthesized(self):
+        _expected, native, subs = self._setup(gap_bars=2)
+        calls = []
+        inst = instrument.CryptoInstrument(
+            "ETHUSDT", "spot", feed=self._feed(native, subs, calls))
+        self.assertEqual(inst.fetch_bars("4h"), native)
+        self.assertEqual(len(calls), 1)
+
+    def test_bounded_fetch_not_synthesized(self):
+        _expected, native, subs = self._setup()
+        calls = []
+        inst = instrument.CryptoInstrument(
+            "ETHUSDT", "spot", feed=self._feed(native, subs, calls))
+        self.assertEqual(
+            inst.fetch_bars("4h", limit=5, end_time_s=123), native)
+        self.assertEqual(len(calls), 1)
+
+    def test_perp_synthesizes_from_perp_sub_bars_only(self):
+        expected, native, subs = self._setup()
+        calls = []
+        inst = instrument.CryptoInstrument(
+            "ETHUSDT", "perp", feed=self._feed(native, subs, calls))
+        bars = inst.fetch_bars("4h")
+        self.assertEqual(bars[0]["open_utc"], expected)
+        self.assertTrue(all(c[0] == "perp" for c in calls))
+
+
 if __name__ == "__main__":
     unittest.main()
