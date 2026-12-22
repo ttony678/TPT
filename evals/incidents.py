@@ -1390,9 +1390,9 @@ INCIDENTS = [
                        "so a second one is sent. Not seen live.",
         "revert": [(
             "lib/placement.py",
-            "    # monitor's. Absent: the same clientId is reused below.\n"
+            "    # their only look. Absent: the same clientId is reused below.\n"
             "    found = reconcile_placement_intent(ctx, setup)\n",
-            "    # monitor's. Absent: the same clientId is reused below.\n"
+            "    # their only look. Absent: the same clientId is reused below.\n"
             "    found = None\n",
         )],
         "tests": ["execution/tests/test_e2e_orders.py"],

@@ -169,9 +169,10 @@ class Above1hTriggerTests(unittest.TestCase):
         ctx = make_ctx(now=NOW, dry_run=False)
         ctx.brokers["ibkr"] = FakeBroker("ibkr")
         with self.assertRaises(store.SetupError):
+            s = ib_setup(timeframe="4h", trigger_price=7250)
             placement.run_entry_guards(
-                ctx, ib_setup(timeframe="4h", trigger_price=7250),
-                checker_out(now_price=7260.0))
+                ctx, s, checker_out(now_price=7260.0),
+                placement.Wanted(s, "market"))
 
     def test_monitor_flags_ibkr_4h_trigger_never_trades(self):
         with tempfile.TemporaryDirectory() as tmp:

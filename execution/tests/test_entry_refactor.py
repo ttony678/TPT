@@ -633,8 +633,12 @@ class IdempotencyGuardTest(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(setup, f)
             ctx.setup_paths = {setup["id"]: path}
-            return placement.run_entry_guards(
-                ctx, setup, checker_out("no_trigger", 48000.0))
+            # The guards take the wanted order since ADR-0040, and leave
+            # the price they judged on it.
+            want = placement.Wanted(setup, "limit", 48000.0)
+            status = placement.run_entry_guards(
+                ctx, setup, checker_out("no_trigger", 48000.0), want)
+            return status, want.current
 
     def test_position_id_match_returns_in_trade(self):
         setup = limit_setup(position_id="pos-1")
