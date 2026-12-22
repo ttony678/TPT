@@ -808,6 +808,31 @@ def render_block(entry, kind):
         if entry.get("current") is not None:
             lines.append("Current: %s" % fmt_num(entry["current"]))
         lines.append("Reason: %s" % entry.get("reason"))
+    elif kind == "error" and entry.get("feed_down"):
+        # Feed-down ERROR block (ADR-0036, owner's pick Dec 22,
+        # 2026): an open position whose exit feed is stale or down
+        # renders in ERROR, not LIVE (unverified) and never nowhere.
+        # The position's own terms carry over (Entry/TP/SL/Exit, no
+        # Current or Unrealized: nothing was read this run), then
+        # the Reason. The header carries leverage like a live block
+        # when it was recorded at entry.
+        _lev = entry.get("leverage")
+        if _lev is not None:
+            lines.append("**%s %s — %s, %sx (error)**"
+                         % (ticker, direction, venue, fmt_num(_lev)))
+        else:
+            lines.append("**%s %s — %s (error)**"
+                         % (ticker, direction, venue))
+        lines.append("Entry: %s" % fmt_num(entry.get("entry")))
+        if entry.get("tp") is not None:
+            lines.append("TP: %s" % fmt_num(entry["tp"]))
+        if entry.get("sl") is not None:
+            lines.append("SL: %s" % fmt_num(entry["sl"]))
+        if entry.get("exit") is not None:
+            lines.append("Exit: %s" % entry["exit"])
+            if entry.get("exit_anchors"):
+                lines.append("      " + entry["exit_anchors"])
+        lines.append("Reason: %s" % entry.get("reason"))
     elif kind == "error":
         # ERROR block (§4 ERROR): Trigger/Target/Current/Reason, like a
         # skip block, but the header carries (error) so it reads as a
@@ -996,6 +1021,45 @@ def collect_error(ctx, setup, reason, current=None):
     })
 
 
+def collect_feed_error(ctx, setup, venue, reason):
+    """Record a feed-down ERROR item for a setup holding exposure
+    (in trade, or a partial held) whose exit feed is stale or down
+    this run (ADR-0036). It replaces the LIVE (unverified) entry for
+    blindness and the missing entry for a checker feed error: the
+    position is listed, loudly, with its terms and the reason its
+    exit was not checked. Recording one also marks the run feed-down
+    so the monitor schedules five-minute retries until the next
+    regular poll. Deduped by setup id: one block per position."""
+    sid = setup.get("id")
+    reasons = getattr(ctx, "feed_down_reasons", None)
+    if reasons is not None and not any(
+            r.get("setup_id") == sid for r in reasons):
+        reasons.append({"setup_id": sid, "venue": venue,
+                        "detail": reason})
+    if any(e.get("setup_id") == sid for e in ctx.error_items):
+        return
+    try:
+        exit_line = exit_text(setup)
+    except store.SetupError:
+        exit_line = None
+    ctx.error_items.append({
+        "ticker": store.ticker_for(setup),
+        "direction": _direction_label(setup),
+        "venue": venue_label(venue),
+        "setup_id": sid,
+        "feed_down": True,
+        "entry": setup.get("entry_price"),
+        "tp": setup.get("target"),
+        "sl": store.stop_of(setup),
+        "exit": exit_line,
+        "exit_anchors": exit_anchor_pair(setup, _ctx_zone(ctx))
+        if exit_line else None,
+        "leverage": setup.get("position_leverage"),
+        "reason": reason,
+        "origin": setup.get("origin"),
+    })
+
+
 def collect_skip(ctx, setup, reason, current=None):
     """Record a SKIP item for the report (§4 SKIP). A setup that met its
     trigger this run but was not entered because a guard failed, or that
@@ -1085,7 +1149,8 @@ def collect_exit(ctx, setup, close_price, realized, checker_out,
 
 def collect_unverified_live(ctx, st, venue, path):
     """Record an unverified LIVE entry for an in-trade setup on a venue
-    that is offline / expired / blind this run (Bug 3, Nov 26): the
+    that is offline / expired this run (Bug 3, Nov 26; blindness
+    renders in ERROR instead, ADR-0036): the
     position exists, it just cannot be verified. `st` is the setup dict
     as read from `path` (raw: it may fail validation, e.g. an invalid
     direction; rendering must not crash or invent a side)."""
@@ -1129,6 +1194,11 @@ def collect_waiting(ctx, setup, venue, path):
     with no order yet, has no WAIT entry."""
     sid = setup["id"]
     etype = store.entry_type(setup)
+    # A partial whose exit feed is down already has its feed-down
+    # ERROR block (ADR-0036); it is never also in WAIT.
+    if any(e.get("setup_id") == sid and e.get("feed_down")
+           for e in ctx.error_items):
+        return
     if etype in ("line", "line_limit") and any(
             e.get("setup_id") == sid for e in ctx.error_items):
         # ERROR-never-also-in-WAIT for line entries (a line limit

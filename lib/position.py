@@ -570,8 +570,8 @@ def check_close_blind(ctx, setup):
 
     A read that fails or cannot be reconciled flags NEEDS AGENT and
     leaves the setup as it was, still "in_trade" so the run loop lists
-    it LIVE (unverified) instead of dropping an open position from the
-    report. IBKR reads nothing: a filled leg is only one of its close
+    it in ERROR (ADR-0036) instead of dropping an open position from
+    the report. IBKR reads nothing: a filled leg is only one of its close
     signals and the path is unproven live (paused, paper)."""
     if setup["venue"] != "bitunix":
         return "in_trade"
@@ -895,11 +895,14 @@ def manage_partial(ctx, setup):
         checker_out = checker_runner.run_checker_cached(ctx, sid)
     except Exception as e:
         reason = ("Partial position exists (filled %s of %s); "
+                  "feed down, exit not checked; retrying every "
+                  "5m until the next poll")
+        report.collect_feed_error(
+            ctx, setup, setup["venue"],
+            reason % (setup.get("filled_qty"), setup.get("size")))
+        ctx.error(sid, "partial position exit",
                   "checker error, exit not evaluated: %s "
-                  "(NEEDS AGENT)"
-                  % (setup.get("filled_qty"), setup.get("size"), e))
-        report.collect_error(ctx, setup, reason)
-        ctx.error(sid, "partial position exit", reason)
+                  "(NEEDS AGENT)" % e)
         return "watching"
     if checker_out.get("exit_evaluation_incomplete"):
         raise SetupError(str(checker_out["exit_evaluation_incomplete"]))

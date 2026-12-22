@@ -453,6 +453,7 @@ deployment uses America/Los_Angeles):
 | Job | When | Runs |
 |---|---|---|
 | trading-monitor | :01 and :31 | `python3 execution/monitor.py`, then `outbox/feed.py` with credentials sourced |
+| trading-monitor-feed-retry | every 5 min | `python3 execution/monitor.py --feed-retry-only`, then `outbox/feed.py` only when it ran (not skipped) |
 | outbox-watcher | :10 and :40 | entry/exit rows from the monitor handoff |
 | outbox-worker | every 5 min | sends pending publisher deliveries |
 | outbox-digest | 20:00 daily | holdings/waiting digest |

@@ -707,8 +707,8 @@ class TradeWorld:
         return os.path.exists(self.path(archived=True))
 
     # --- entry points ---
-    def run_monitor(self):
-        self.result = monitor.run(self.now)
+    def run_monitor(self, **kw):
+        self.result = monitor.run(self.now, **kw)
         return self.result
 
     def _cli(self, script, *args):

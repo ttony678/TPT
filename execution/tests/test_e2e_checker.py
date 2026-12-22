@@ -104,9 +104,8 @@ class PairingTests(WorldCase):
 
 class FeedTests(WorldCase):
     def test_feed_down_in_trade_is_loud_and_the_target_still_counts(self):
-        # The report does not list the position on such a run. Whether
-        # it should is Tony's call (the format is frozen), so this
-        # asserts only the handoff.
+        # ADR-0036 (Tony's pick): the position lists in ERROR with
+        # its terms, never nowhere, and the run schedules retries.
         with TradeWorld() as w:
             w.write_setup(trigger_price=47100.0, exit=EXIT)
             w.close_bar(47150.0)
@@ -114,7 +113,12 @@ class FeedTests(WorldCase):
             w.venue.feed_down = True
             w.close_bar(46850.0)
             w.run_monitor()
-            self.stands(w, 0.02, "in_trade", [MARKET])
+            self.stands(w, 0.02, "in_trade", [MARKET],
+                        ["**ERROR:** BTC long",
+                         "Feed down, exit not checked; retrying "
+                         "every 5m until the next poll"])
+            self.assertNotIn("**LIVE:**", w.report())
+            self.assertTrue(w.result["feed_retry"]["pending"])
             self.assertIn("feed down", w.errors())
             self.assertEqual(len(w.venue.tpsl), 2)
 
@@ -148,7 +152,9 @@ class FeedTests(WorldCase):
                 w.close_bar(close)
                 w.run_monitor()
             self.assertIn("Bitunix stale", w.report())
-            self.stands(w, 0.02, "in_trade", [MARKET], "**LIVE:** BTC long")
+            self.stands(w, 0.02, "in_trade", [MARKET],
+                        ["**ERROR:** BTC long",
+                         "Bar feed stale, exit not checked"])
 
             w.venue.hidden_bars = set()
             w.close_bar(47150.0)

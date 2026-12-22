@@ -1223,4 +1223,29 @@ INCIDENTS = [
         )],
         "tests": ["execution/tests/test_e2e_transport.py"],
     },
+    {
+        "id": "feed-down-position-unlisted",
+        "date": "2026-12-22",
+        "fix": "ADR-0036 feed-down ERROR block and five-minute "
+               "retries (execution/monitor.py, lib/report.py, "
+               "lib/feed_retry.py)",
+        "description": "Found by the Dec 22 test audit: a checker "
+                       "feed error on an open position dropped it "
+                       "from the report entirely, a stale exit feed "
+                       "rendered it LIVE (unverified), and neither "
+                       "was rechecked until the next 30-minute poll. "
+                       "The revert disables the feed-down "
+                       "collector, so no ERROR block collects and no "
+                       "retry window schedules.",
+        "revert": [(
+            "lib/report.py",
+            "    sid = setup.get(\"id\")\n"
+            "    reasons = getattr(ctx, \"feed_down_reasons\", None)",
+            "    return\n"
+            "    sid = setup.get(\"id\")\n"
+            "    reasons = getattr(ctx, \"feed_down_reasons\", None)",
+        )],
+        "tests": ["execution/tests/test_feed_retry.py",
+                  "execution/tests/test_e2e_checker.py"],
+    },
 ]
