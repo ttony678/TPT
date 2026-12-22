@@ -440,6 +440,14 @@ class OneSettlementTests(unittest.TestCase):
         self.assertEqual(self.callers_of("place_market", "place_limit"),
                          {"submit_order"})
 
+    def test_one_path_leads_to_it(self):
+        # ADR-0040: a new kind of entry order is a row in GUARDS.
+        self.assertEqual(self.callers_of("submit_order"), {"ensure_order"})
+        self.assertEqual(self.callers_of("run_entry_guards"),
+                         {"ensure_order"})
+        self.assertEqual(self.callers_of("ensure_order"),
+                         {"place", "move_limit", "replace_limit"})
+
 
 if __name__ == "__main__":
     if os.environ.get("TPT_RECORD_LOST_ORDERS"):

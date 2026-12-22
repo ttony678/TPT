@@ -723,6 +723,33 @@ class RuleTests(unittest.TestCase):
                   "died after the send")
 
 
+class DirectionClaimTests(unittest.TestCase):
+    def test_a_move_needs_no_claim_to_lock_its_direction(self):
+        # Only a first order or a re-place records the same-run claim. A
+        # move, sent or found, has its order on file when the next setup
+        # runs, and the file locks the direction by itself.
+        for found in (False, True):
+            with self.subTest(found_by_client_id=found):
+                case = Case("monitor, line moved")
+                if found:
+                    lost_resting(case)
+                s = case.setup
+                ctx = tbd.ctx_with(case.venue, s)
+                self.assertEqual(
+                    placement.move_limit(ctx, s, PRICE).status, "watching")
+                placement.persist_setup(ctx, s)
+                self.assertEqual(ctx.placed_claims, set())
+                other = ter.limit_setup(id="btc-later")
+                path = os.path.join(os.path.dirname(ctx._setup_path),
+                                    "btc-later.json")
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(other, f)
+                ctx.setup_paths["btc-later"] = path
+                self.assertEqual(
+                    placement.find_duplicate_setup(ctx, other), s["id"])
+                ctx._tmpdir.cleanup()
+
+
 NO_LINE = ("market", "place.py, limit", "monitor, limit", "edit, price",
            "edit, TP/SL", "edit, no order")
 # The refusals that do not stop a caller, on purpose except the last.

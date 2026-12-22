@@ -3,16 +3,15 @@
 The guarded single-order execution, the one new component of the monitor
 split (design-monitor-split-workflows.md §4). Placement owns:
 
-- the entry guards (run_entry_guards): idempotency, pairing, the
-  market-close trigger (market entries only), the placement guard, the
-  position cap, and the account state (Broker.ensure_account: the
-  setup's declared leverage/margin mode or the 5x Cross default);
-- the replacements (Dec 10, polymorphic replacement): each limit
-  entry type's own re-place guard set (move_limit for the line-limit
-  bar-roll move, replace_limit for the plain-limit re-place), with
-  the TP guard measured on the limit price, not the current price;
-- the Broker call (place_market / place_limit) and recording the order
-  id and price on the setup (place, move_limit, replace_limit);
+- the one path of every entry order (ensure_order, ADR-0040): settle
+  a lost earlier order, run the guards, take a move's old order off,
+  send once, record it. place, move_limit and replace_limit only say
+  which order is wanted;
+- the entry guards (GUARDS, one row per kind of order): idempotency,
+  pairing, the market-close trigger (market entries only), the target,
+  the same-direction lockout, the position cap, and the account state
+  (Broker.ensure_account: the setup's declared leverage/margin mode or
+  the 5x Cross default);
 - the placement-failure path (record_placement_failure: retry counting,
   3 failures -> trigger_failed);
 - fill detection (check_order_fill: the order status via the Broker;
@@ -416,7 +415,7 @@ def require_close_qty_safe(setup, qty):
 # such an order calls it first and only acts on its answer:
 #
 #   monitor, start of each setup   resolve_placement_intent
-#   place / move_limit / replace_limit   before they send
+#   ensure_order                    before it sends
 #   an edit's repair, fill check, expiry   before they conclude
 #   submit_order                    on a "duplicate" reply
 #
@@ -2312,8 +2311,8 @@ def submit_order(ctx, setup, kind, price=None, label="entry",
                  retry_status="watching", fail_current=None,
                  clear_on_failure=()):
     """Send one entry order and settle the venue's reply (ADR-0034).
-    The only code that sends an entry order: place, move_limit and
-    replace_limit each run their own guards, then call this.
+    The only code that sends an entry order; ensure_order runs the
+    guards, then calls this.
 
     `price` None sends a MARKET order, a price a LIMIT, both for the
     setup size. A setup with any fill on record is refused: that fill
@@ -2380,6 +2379,7 @@ def ensure_order(ctx, setup, kind, price=None, checker_out=None):
     """Get the wanted entry order on the exchange (ADR-0040): the one
     path of every entry order. Only its GUARDS differ by kind.
 
+      it rests already       nothing to do
       a lost earlier order   settled first; found: that is the order
       guards                 any stop: nothing is sent
       a move's old order     cancelled, then its fill read again; any
@@ -2393,6 +2393,8 @@ def ensure_order(ctx, setup, kind, price=None, checker_out=None):
         # Audit item 8: never a 0.0/negative limit (a sub-cent line
         # value can round to 0.0). Refused before any side effect.
         store.require_positive_limit_price(price)
+    if want.moves and _rests_as_wanted(setup, price):
+        return PlacementResult(False, "watching")
     # place.py and an edit never run the monitor's check, so this is
     # their only look. Absent: the same clientId is reused below.
     found = reconcile_placement_intent(ctx, setup)
@@ -2417,6 +2419,15 @@ def ensure_order(ctx, setup, kind, price=None, checker_out=None):
     if not sent.placed and not want.again:
         sent.current = want.current
     return sent
+
+
+def _rests_as_wanted(setup, price):
+    """The line's value did not move since its order was placed. An
+    edit still to be applied never matches: the TP/SL on the resting
+    order is what changed, and its price does not show that."""
+    rests_at = setup.get("line_limit_price")
+    return rests_at is not None and not setup.get("pending_op") \
+        and instrument.prices_match(rests_at, price, 4)
 
 
 def _cancel_old_order(ctx, setup, want, reason):
