@@ -235,3 +235,53 @@ export function chartLoadingSurface(args: {
     return "switch-banner";
   return "none";
 }
+
+// Last-view save (Dec 21 2026 bug: closed on BTC 1d,
+// reopened on LTC 1d). The 700ms latest-wins debounce meant
+// a quick close could kill the app before the save request
+// even started; the hide flush only began it then. Saves now
+// start immediately on pick, serialized so rapid flipping
+// cannot land out of order: one in flight, only the latest
+// queued pick follows it. flush() on hide starts a queued
+// pick if the in-flight slot is somehow free.
+export class LastViewSaver<V> {
+  private inFlight: V | null = null;
+  private pending: V | null = null;
+
+  constructor(
+    private send: (view: V) => Promise<unknown>,
+    private onError: () => void = () => {},
+  ) {}
+
+  queue(view: V): void {
+    if (this.inFlight !== null) {
+      this.pending = view;
+      return;
+    }
+    this.start(view);
+  }
+
+  flush(): void {
+    if (this.inFlight === null && this.pending !== null) {
+      const next = this.pending;
+      this.pending = null;
+      this.start(next);
+    }
+  }
+
+  private start(view: V): void {
+    this.inFlight = view;
+    let result: Promise<unknown>;
+    try {
+      result = this.send(view);
+    } catch {
+      result = Promise.reject(new Error("save failed"));
+    }
+    result
+      .catch(() => this.onError())
+      .finally(() => {
+        this.inFlight = null;
+        this.flush();
+      });
+  }
+}

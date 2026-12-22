@@ -3,9 +3,9 @@
 // $TPT_HOME/chart/{drawings,setups,prefs}.json + cache.db, owned
 // by core chart_store.py (ADR chart-data-home). These tables seed
 // the files once (ids preserved) and serve reads if the files are
-// unreachable; nothing writes them anymore. Drop the tables and
-// the seed plumbing in actions.ts once prod counts are verified.
-// One exception: tpt_setups_mirror (below) is a live bridge copy,
+// unreachable. Exceptions: drawings and last_view write through
+// on every mutation (Dec 21 2026 shadow-durability bugs), and
+// tpt_setups_mirror (below) is a live bridge copy,
 // written by importTptSetups. See SYNC.md at the artifact root.
 import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 

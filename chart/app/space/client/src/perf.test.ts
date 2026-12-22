@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   chartLoadingSurface,
+  LastViewSaver,
   computeMidDots,
   exactIdx,
   fractionalIdx,
@@ -239,5 +240,71 @@ describe("chartLoadingSurface", () => {
     expect(
       chartLoadingSurface({ ...base, shown: "mismatched", fetching: false }),
     ).toBe("none");
+  });
+});
+
+describe("LastViewSaver (close BTC, reopen BTC)", () => {
+  test("pick starts saving immediately, before any close/hide", async () => {
+    const sent: string[] = [];
+    let release: () => void = () => {};
+    const saver = new LastViewSaver<{ symbol: string; tf: string }>(
+      (v) => {
+        sent.push(v.symbol);
+        return new Promise<void>((r) => {
+          release = r;
+        });
+      },
+    );
+    // Tony picks BTC 1d and closes right away: the save is
+    // already in flight, not waiting out a debounce timer
+    // that the close would kill.
+    saver.queue({ symbol: "BTCUSDT", tf: "1d" });
+    expect(sent).toEqual(["BTCUSDT"]);
+    saver.flush(); // pagehide: nothing extra to start
+    expect(sent).toEqual(["BTCUSDT"]);
+    release();
+    await Promise.resolve();
+  });
+
+  test("rapid flipping serializes latest-wins, never out of order", async () => {
+    const sent: string[] = [];
+    const releases: (() => void)[] = [];
+    const saver = new LastViewSaver<{ symbol: string; tf: string }>((v) => {
+      sent.push(v.symbol);
+      return new Promise<void>((r) => releases.push(r));
+    });
+    saver.queue({ symbol: "LTCUSDT", tf: "1d" });
+    saver.queue({ symbol: "ETHUSDT", tf: "1d" });
+    saver.queue({ symbol: "BTCUSDT", tf: "1d" });
+    // Only the first is in flight; ETH is superseded by BTC
+    // in the queue and never sent after it.
+    expect(sent).toEqual(["LTCUSDT"]);
+    releases.shift()?.();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sent).toEqual(["LTCUSDT", "BTCUSDT"]);
+    releases.shift()?.();
+    await Promise.resolve();
+  });
+
+  test("a failed save reports and does not wedge the next pick", async () => {
+    const sent: string[] = [];
+    let errors = 0;
+    const saver = new LastViewSaver<{ symbol: string; tf: string }>(
+      async (v) => {
+        sent.push(v.symbol);
+        if (v.symbol === "LTCUSDT") throw new Error("down");
+      },
+      () => {
+        errors++;
+      },
+    );
+    saver.queue({ symbol: "LTCUSDT", tf: "1d" });
+    saver.queue({ symbol: "BTCUSDT", tf: "1d" });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errors).toBe(1);
+    expect(sent).toEqual(["LTCUSDT", "BTCUSDT"]);
   });
 });

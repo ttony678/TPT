@@ -17,6 +17,7 @@ import { asc, eq } from "drizzle-orm";
 import { privileged } from "@space/privileged";
 import * as schema from "./schema";
 import { friendlyUpstreamError } from "./upstream-error";
+import { getDurableLastView, saveDurableLastView } from "./lastview";
 
 // "!" allowed for futures favorites like MES1! (core FAVORITES).
 const symbolSchema = z
@@ -313,8 +314,10 @@ function toDrawing(row: DrawingRow) {
 // One-time migration seed (Dec 20 2026 unwind): snapshot of the
 // Space DB tables, sent with store ops until cutover is verified.
 // Core chart_store.py applies it per absent file only (ids
-// preserved), then ignores it; the DB is never written again and
-// serves reads only as a fallback when the files are unreachable.
+// preserved), then ignores it; the DB serves reads as a fallback
+// when the files are unreachable. Exceptions: drawings and
+// last_view write through to the DB on every mutation (Dec 21
+// 2026 durability bugs, shadow files are not durable).
 // Remove this snapshot + fallback once prod counts are verified.
 async function seedSnapshot(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
@@ -438,48 +441,75 @@ async function writeThroughDrawing(ctx: Ctx, d: DrawingShape) {
     });
 }
 
+
+// Last-view durability write-through (Dec 21 2026 bug: closed
+// on BTC 1d, reopened on LTC 1d). Same shadow hazard as
+// drawings: saveLastView wrote only shadow prefs.json, so a
+// vanished shadow reseeded the stale DB row (LTC) on reopen.
+// The DB row is written first and wins reads; the file copy
+// is repaired from it. Logic + exact repro in ./lastview.ts.
+async function writeThroughLastView(
+  ctx: Ctx,
+  view: { symbol: string; tf: z.infer<typeof tfSchema> },
+) {
+  const now = new Date();
+  await ctx
+    .db<typeof schema>()
+    .insert(schema.lastView)
+    .values({ id: 1, symbol: view.symbol, tf: view.tf, updatedAt: now })
+    .onConflictDoUpdate({
+      target: schema.lastView.id,
+      set: { symbol: view.symbol, tf: view.tf, updatedAt: now },
+    });
+}
+
+async function readDbLastView(ctx: Ctx) {
+  const [row] = await ctx
+    .db<typeof schema>()
+    .select()
+    .from(schema.lastView)
+    .where(eq(schema.lastView.id, 1))
+    .limit(1);
+  return row ? { symbol: row.symbol, tf: row.tf } : null;
+}
+
 export const Actions = {
   getLastView: defineAction({
     description:
-      "Returns the last ticker and timeframe Tony was on from $TPT_HOME/chart/prefs.json, restored on open instead of resetting to ETH 1d (defaults ETHUSDT 1d before the first save).",
+      "Returns the last ticker and timeframe Tony was on, restored on open instead of resetting to ETH 1d (defaults ETHUSDT 1d before the first save). The durable Space DB row wins over the shadow prefs.json copy, which is repaired from it.",
     privileged: [privileged.chartStore],
     request: z.object({}),
     response: z.object({ symbol: z.string(), tf: tfSchema }),
     async handler(ctx) {
-      try {
-        return await store<{ symbol: string; tf: z.infer<typeof tfSchema> }>(
-          ctx,
-          "getLastView",
-          {},
-        );
-      } catch {
-        // Read-only Space DB fallback until cutover is verified.
-        const [row] = await ctx
-          .db<typeof schema>()
-          .select()
-          .from(schema.lastView)
-          .where(eq(schema.lastView.id, 1))
-          .limit(1);
-        return row
-          ? { symbol: row.symbol, tf: row.tf }
-          : { symbol: "ETHUSDT", tf: "1d" as const };
-      }
+      // Durable DB row wins; a stale/reseeded shadow prefs
+      // copy is repaired from it, never the other way round.
+      return getDurableLastView({
+        readDb: () => readDbLastView(ctx),
+        readFile: () =>
+          store<{ symbol: string; tf: z.infer<typeof tfSchema> }>(
+            ctx,
+            "getLastView",
+            {},
+          ),
+        repairFile: (view) => store(ctx, "saveLastView", view),
+        fallback: { symbol: "ETHUSDT", tf: "1d" as const },
+      });
     },
   }),
 
   saveLastView: defineAction({
     description:
-      "Saves the ticker and timeframe Tony just switched to in $TPT_HOME/chart/prefs.json, so the chart reopens where he left it.",
+      "Saves the ticker and timeframe Tony just switched to, durable Space DB first then $TPT_HOME/chart/prefs.json, so the chart reopens where he left it even if the shadow file vanishes.",
     privileged: [privileged.chartStore],
     request: z.object({ symbol: symbolSchema, tf: tfSchema }),
     response: z.object({ symbol: z.string(), tf: tfSchema }),
     async handler(ctx, args) {
       // No push: another open chart keeps its view, never yanked.
-      return store<{ symbol: string; tf: z.infer<typeof tfSchema> }>(
-        ctx,
-        "saveLastView",
-        args,
-      );
+      // DB first (durable), shadow prefs file second.
+      return saveDurableLastView(args, {
+        writeDb: (view) => writeThroughLastView(ctx, view),
+        writeFile: (view) => store(ctx, "saveLastView", view),
+      });
     },
   }),
 

@@ -95,3 +95,17 @@ writes through to the durable Space DB, listDrawings merges
 DB rows the file lost, and core _drawings() repairs a stale
 nextId ahead of max(id) so allocation never reuses an id.
 File store remains core working copy + mirror export source.
+
+Last-view durability write-through (Dec 21 2026 bug: Tony
+closed on BTC 1d and reopened on LTC 1d): same shadow hazard
+as drawings, plus a client race. saveLastView wrote only the
+shadow prefs.json, so a vanished shadow reseeded the stale DB
+row (LTC) on reopen; and the client's 700ms save debounce let
+a quick close kill the app before the save request started.
+Fix: client saves start immediately on pick, serialized
+latest-wins (LastViewSaver, perf.ts); server writes the
+durable Space DB row first, then the shadow file, and reads
+trust the DB row and repair a stale file copy from it
+(server/src/lastview.ts, exact close/reopen tests both
+layers). Indicator prefs and setups still share the shadow
+hazard and are not write-through yet.

@@ -747,6 +747,7 @@ import {
 import {
   chartLoadingSurface,
   exactIdx,
+  LastViewSaver,
   fractionalIdx,
   MidDotsCache,
   nearestIdx,
@@ -1885,34 +1886,31 @@ export function App() {
       setViewReady(true);
     }
   }, [lastViewQuery.data, lastViewQuery.isError, viewReady]);
-  const saveLastViewMut = useMutation({
-    mutationFn: (v: { symbol: string; tf: Timeframe }) => api.saveLastView(v),
-    onSuccess: (v) => queryClient.setQueryData(["lastView"], v),
-    onError: () => setNotice("Couldn't save last ticker/timeframe."),
-  });
-  // Switch speed (Dec 21 2026): rapid ticker/TF flipping used
-  // to spawn a server save per switch, competing with the
-  // chart fetch it accompanied. Latest-wins debounce; a hide
-  // flushes best-effort so closing still records the view.
-  const pendingViewRef = useRef<{ symbol: string; tf: Timeframe } | null>(
-    null,
-  );
-  const saveViewTimerRef = useRef<number | null>(null);
-  const flushSaveLastView = () => {
-    if (saveViewTimerRef.current !== null) {
-      window.clearTimeout(saveViewTimerRef.current);
-      saveViewTimerRef.current = null;
-    }
-    const pending = pendingViewRef.current;
-    pendingViewRef.current = null;
-    if (pending) saveLastViewMut.mutate(pending);
-  };
-  const queueSaveLastView = (v: { symbol: string; tf: Timeframe }) => {
-    pendingViewRef.current = v;
-    if (saveViewTimerRef.current !== null)
-      window.clearTimeout(saveViewTimerRef.current);
-    saveViewTimerRef.current = window.setTimeout(flushSaveLastView, 700);
-  };
+  // Last-view save (Dec 21 2026 bug: closed on BTC 1d,
+  // reopened on LTC 1d): the old 700ms debounce let a quick
+  // close kill the app before the save even started, and the
+  // server wrote only the non-durable shadow prefs file.
+  // Saves start immediately on pick, serialized latest-wins
+  // (LastViewSaver in perf.ts) so rapid flipping cannot land
+  // out of order; the server writes through to the durable
+  // Space DB first (server/src/lastview.ts). Hide flush is a
+  // backstop for a queued pick, not the primary save.
+  const lastViewSaverRef = useRef<LastViewSaver<{
+    symbol: string;
+    tf: Timeframe;
+  }> | null>(null);
+  if (lastViewSaverRef.current === null) {
+    lastViewSaverRef.current = new LastViewSaver(
+      (v) =>
+        api
+          .saveLastView(v)
+          .then((saved) => queryClient.setQueryData(["lastView"], saved)),
+      () => setNotice("Couldn't save last ticker/timeframe."),
+    );
+  }
+  const flushSaveLastView = () => lastViewSaverRef.current?.flush();
+  const queueSaveLastView = (v: { symbol: string; tf: Timeframe }) =>
+    lastViewSaverRef.current?.queue(v);
   useEffect(() => {
     const onHide = () => {
       if (document.visibilityState === "hidden") flushSaveLastView();
