@@ -607,4 +607,31 @@ INCIDENTS = [
         )],
         "tests": ["chart/tests/test_lazy_indicators.py"],
     },
+    {
+        "id": "stale-probe-publish-lag-blind",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 stale-probe exponential retry (lib/health.py)",
+        "description": "The Dec 22, 2026 00:01 PT monitor run "
+                       "probed ETH 4h one minute after the "
+                       "midnight PT close (1453.01 over the "
+                       "1448.02 trigger), but Bitunix spot "
+                       "kline had not yet published the "
+                       "just-closed bar: newest closed bar "
+                       "opened 00:00 UTC, 241 min old, so 4h "
+                       "went blind and every 4h setup skipped "
+                       "the run, though the chart showed the "
+                       "bar moments later. The fix re-runs the "
+                       "checker fetch on a stale Bitunix probe "
+                       "with exponential backoff (2/4/8/16/32s, "
+                       "62s bound) before marking blind; a "
+                       "fresh retry replaces the cached probe. "
+                       "Reverting the retry delays to empty "
+                       "reproduces the one-probe blind skip.",
+        "revert": [(
+            "lib/health.py",
+            "STALE_PROBE_RETRY_DELAYS = (2, 4, 8, 16, 32)",
+            "STALE_PROBE_RETRY_DELAYS = ()  # publish-lag retry reverted",
+        )],
+        "tests": ["execution/tests/test_health.py"],
+    },
 ]
