@@ -107,20 +107,35 @@ def run_checker_cached(ctx, setup_id):
 
 def newest_closed_bar(checker_out):
     """The newest closed bar's open time from a checker output, as an aware
-    UTC datetime, or None if the output carries none."""
-    for key in ("closed_bar_utc",):
-        v = checker_out.get(key)
+    UTC datetime, or None if the output carries none.
+
+    The bar identity (`bar.open_utc`, else `bars[0]`) wins over
+    `closed_bar_utc`: the identity is the newest bar the checker
+    fetched (through instrument fetch_bars, publish-lag synthesis
+    included), while `closed_bar_utc` is the EVALUATED bar, which
+    is the creation bar when that candidate triggered first and can
+    be hours older than the newest fetched bar. Reading the eval
+    bar as the newest made the health probe blind a fresh feed
+    (Dec 22, 2026 00:17 PT: probe newest closed read 00:00 UTC,
+    257 min old, after retries, though synthesis had the 04:00
+    bar). `closed_bar_utc` remains the fallback for outputs that
+    carry no bar identity."""
+    bar = checker_out.get("bar") or {}
+    candidates = [bar.get("open_utc")]
+    bars = checker_out.get("bars") or []
+    if bars and isinstance(bars[0], dict):
+        candidates.append(bars[0].get("open_utc"))
+    for v in candidates:
         if v:
             try:
-                d = dt.datetime.strptime(v, "%Y-%m-%d %H:%M")
-                return d.replace(tzinfo=dt.timezone.utc)
+                return parse_iso(v)
             except ValueError:
                 pass
-    bar = checker_out.get("bar") or {}
-    v = bar.get("open_utc")
+    v = checker_out.get("closed_bar_utc")
     if v:
         try:
-            return parse_iso(v)
+            d = dt.datetime.strptime(v, "%Y-%m-%d %H:%M")
+            return d.replace(tzinfo=dt.timezone.utc)
         except ValueError:
             pass
     return None
