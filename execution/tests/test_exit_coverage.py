@@ -286,18 +286,17 @@ class BlockByRoleTests(RunCase):
         s = self.run_monitor(
             setup, out(STALE["4h"], FRESH["30m"],
                        line_limit_price=96000.0), broker)
-        self.assertEqual((s["status"], self.handoff["errors"]),
-                         ("watching", []))
+        self.assertEqual(s["status"], "in_trade")
         self.assertEqual(s["watermarks"]["30m"], FRESH["30m"],
                          "the exit was evaluated")
-        for call in ("place_limit", "place_market", "cancel_order"):
+        for call in ("place_limit", "place_market"):
             self.assertNotIn(call, broker.names())
 
-    def test_partial_stale_exit_keeps_entry_side_only(self):
+    def test_partial_stale_exit_settles_entry_side_only(self):
         broker = self.partial_broker()
         s = self.run_monitor(
             partial(), out(FRESH["4h"], STALE["30m"], **HIT), broker)
-        self.assertEqual(s["status"], "watching")
+        self.assertEqual(s["status"], "in_trade")
         self.assertIn(("order_detail", "ord-1"), broker.calls)
         self.assertNotIn("close_market", broker.names())
         self.assertEqual(s["watermarks"], {"30m": WM})

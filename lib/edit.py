@@ -917,6 +917,41 @@ def reconcile_tpsl(ctx, setup, target, stop):
     return "aligned"
 
 
+def follow_filled_qty(ctx, setup):
+    """TP/SL of a trade smaller than its setup size (ADR-0038). The
+    entry order carried it, so it may be sized to the order: re-place
+    it at the position's quantity. A row with no quantity covers the
+    whole position and stays. A declared leg that does not rest, or
+    cannot be told apart, raises for the caller to flag."""
+    target, stop = tpsl_levels(setup)
+    if target is None and stop is None:
+        return
+    position = store.find_by_position_id(
+        ctx.broker_for(setup).positions(setup["symbol"]),
+        setup.get("position_id"))
+    try:
+        held = float(position.get("qty"))
+    except (AttributeError, TypeError, ValueError):
+        raise SetupError("position quantity unreadable")
+    if abs(held - float(setup["filled_qty"])) > 1e-9:
+        return  # already flagged when the fill was taken
+    _rows, unattributed, current = _resting_tpsl(
+        ctx.broker_for(setup), setup)
+    if unattributed:
+        raise SetupError("pending TP/SL order(s) with no positionId "
+                         "cannot be attributed")
+    missing = [name for name, want, have in (
+        ("TP", target, current[0]), ("stop", stop, current[1]))
+        if want is not None and have is None]
+    if missing:
+        raise SetupError("no %s rests for position %s"
+                         % (" and no ".join(missing),
+                            setup.get("position_id")))
+    if any(q is not None and abs(q - held) > 1e-9 for q in current[2:4]) \
+            or not _levels_match(current[:2], (target, stop)):
+        reconcile_tpsl(ctx, setup, target, stop)
+
+
 # --- pending_op repair (monitor, before normal processing) -------------------
 
 def _apply_fragment(setup, fragment):
@@ -1111,17 +1146,6 @@ def _repair_entry_move(ctx, setup, op):
             ctx, setup, price, label=label,
             stored_price_field=stored_field)
     if result.status == "watching" and setup.get("order_id"):
-        if op.get("kind") == "replace_entry" \
-                and _partially_filled(setup) \
-                and setup.get("position_id") \
-                and setup.get("venue") == "bitunix":
-            # The remainder now rests with the new TP/SL attached;
-            # the already-filled part's position still carries the
-            # old levels. Converge it too, or the partial keeps
-            # exits the file no longer describes. Failure raises
-            # with pending_op in place for the next run.
-            desired = tpsl_levels(setup)
-            reconcile_tpsl(ctx, setup, desired[0], desired[1])
         setup.pop("pending_op", None)
         ctx.log("%s: pending entry move done; order %s resting at %s"
                 % (sid, setup["order_id"], price))
@@ -1131,14 +1155,17 @@ def _repair_entry_move(ctx, setup, op):
         if result.status == "in_trade" \
                 and setup.get("venue") == "bitunix" \
                 and setup.get("position_id"):
-            # Fully filled across orders during the move (the
-            # remainder completed the size): the position carries
-            # the old TP/SL, so converge it to the file's levels
-            # before clearing, exactly like the filled-first
-            # branch above. Failure raises with pending_op in
-            # place for the next run (Dec 13, 2026).
+            # Filled during the move: the position carries the old
+            # TP/SL, so converge it to the file's levels before
+            # clearing, exactly like the filled-first branch above.
+            # Failure raises with pending_op in place for the next
+            # run (Dec 13, 2026), in trade so its exit is checked.
             desired = tpsl_levels(setup)
-            reconcile_tpsl(ctx, setup, desired[0], desired[1])
+            try:
+                reconcile_tpsl(ctx, setup, desired[0], desired[1])
+            except (SetupError, RuntimeError, OSError):
+                setup["status"] = "in_trade"
+                raise
         setup.pop("pending_op", None)
         return result.status
     # Retryable failure counted by Placement; pending_op stays so the

@@ -255,14 +255,16 @@ class SubmitPathRuleTests(unittest.TestCase):
                 self.assertIn(snap["result"]["status"],
                               ("watching", "trigger_retry"))
 
-    def test_partial_held_sends_only_the_remainder(self):
-        for _caller, snap in self.each("accepted, partial held"):
-            sent = [c for c in snap["calls"] if "trade/place_order" in c]
-            self.assertEqual(len(sent), 1)
-            self.assertIn('"qty": "0.012"', sent[0])
-        for _caller, snap in self.each("rejected, third, partial held"):
-            self.assertEqual(snap["result"]["status"], "watching")
-            self.assertEqual(snap["skipped"], [])
+    def test_partial_held_sends_no_order(self):
+        # What filled is the whole trade (ADR-0038).
+        for scenario in ("accepted, partial held",
+                         "rejected, third, partial held"):
+            for _caller, snap in self.each(scenario):
+                self.assertFalse([c for c in snap["calls"]
+                                  if "trade/place_order" in c])
+                self.assertIn(snap["result"]["status"],
+                              ("in_trade", "watching"))
+                self.assertEqual(snap["skipped"], [])
 
     def test_ibkr_has_no_intent_and_records_its_bracket_legs(self):
         for caller, run in (
@@ -294,13 +296,11 @@ class Died(BaseException):
 
 class MoveCrashTests(unittest.TestCase):
     """A run that dies around a move's send leaves only the file.
-    The next run must end with one order for the unfilled part."""
+    The next run must end with one order."""
 
-    def crash_then_run(self, held, accepted):
+    def crash_then_run(self, accepted):
         venue = SubmitVenue()
-        if held:
-            venue.positions.append(position(0.008))
-        s, move = CALLERS["line move"](venue, held)
+        s, move = CALLERS["line move"](venue, False)
         s["created"] = tbd.NOW.isoformat()
         ctx = tbd.ctx_with(venue, s)
         send = venue.__call__
@@ -325,24 +325,21 @@ class MoveCrashTests(unittest.TestCase):
                 if o["status"] in ("NEW_", "PART_FILLED")]
         return status, left, live
 
-    def test_next_run_ends_with_one_order_for_the_rest(self):
-        for held in (False, True):
-            for accepted in (False, True):
-                with self.subTest(partial=held, venue_accepted=accepted):
-                    status, s, live = self.crash_then_run(held, accepted)
-                    self.assertEqual(status, "watching")
-                    self.assertEqual([o["orderId"] for o in live],
-                                     [s["order_id"]])
-                    self.assertAlmostEqual(float(live[0]["qty"]),
-                                           0.012 if held else 0.02)
-                    self.assertEqual(s.get("filled_qty_base", 0),
-                                     0.008 if held else 0)
-                    self.assertNotIn("placement_intent", s)
+    def test_next_run_ends_with_one_order(self):
+        for accepted in (False, True):
+            with self.subTest(venue_accepted=accepted):
+                status, s, live = self.crash_then_run(accepted)
+                self.assertEqual(status, "watching")
+                self.assertEqual([o["orderId"] for o in live],
+                                 [s["order_id"]])
+                self.assertAlmostEqual(float(live[0]["qty"]), 0.02)
+                self.assertEqual(s.get("filled_qty_base", 0), 0)
+                self.assertNotIn("placement_intent", s)
 
 
 class FillUnderMoveCancelTests(unittest.TestCase):
     """The old order fills between the move's read and its cancel.
-    The replacement must cover only what is still unfilled."""
+    What filled is the whole trade; no replacement goes out."""
 
     def run_move(self, caller, before, after, position_qty="same",
                  **over):
@@ -370,45 +367,21 @@ class FillUnderMoveCancelTests(unittest.TestCase):
         return [c[3] for c in self.venue.calls
                 if c[1].endswith("/trade/place_order")]
 
-    def test_replacement_is_sized_after_the_cancel(self):
+    def test_fill_under_the_cancel_is_the_trade(self):
         for caller in ("line move", "plain move"):
-            for before, after, rest in ((0, "0.005", 0.015),
-                                        (0.008, "0.015", 0.005)):
+            for before, after in ((0, "0.005"), (0.008, "0.015")):
                 with self.subTest(caller=caller, before=before):
                     result = self.run_move(caller, before, after)
-                    self.assertEqual(result.status, "watching")
-                    self.assertEqual(self.sent()[0]["qty"], str(rest))
+                    self.assertEqual(result.status, "in_trade")
+                    self.assertEqual(self.sent(), [])
                     s = self.setup
                     self.assertEqual(s["filled_qty"], float(after))
-                    self.assertEqual(s["filled_qty_base"], float(after))
-                    # A live position from here on: attributed, with
-                    # its exit walk seeded.
+                    self.assertNotIn("filled_qty_base", s)
+                    self.assertNotIn("placement_intent", s)
+                    # Attributed, with its exit walk seeded.
                     self.assertEqual(s["position_id"], "pos-1")
                     self.assertIn("entry_price", s)
                     self.assertIn("1d", s["watermarks"])
-
-    def test_intent_on_disk_carries_the_final_quantity(self):
-        venue = SubmitVenue("lost")
-        s, move = CALLERS["line move"](venue, False)
-        old = venue.orders[s["order_id"]]
-        ctx = tbd.ctx_with(venue, s)
-        venue.path = ctx._setup_path
-
-        def at_cancel(method, path, **kw):
-            if path.endswith("/trade/cancel_orders"):
-                old["tradeQty"] = "0.005"
-                venue.positions[:] = [position("0.005")]
-            return venue(method, path, **kw)
-
-        ctx.broker_for(s).signer = at_cancel
-        move(ctx, s)
-        self.assertAlmostEqual(
-            venue.file_at_send["placement_intent"]["qty"], 0.015)
-        # The reply was lost; the next run adopts that same order.
-        adopted = placement.reconcile_placement_intent(
-            tbd.ctx_with(venue, s), s)
-        self.assertEqual(s["order_id"], str(adopted))
-        self.assertEqual(venue.place_calls, 1)
 
     def test_complete_fill_places_nothing(self):
         result = self.run_move("line move", 0, "0.02")
@@ -418,7 +391,7 @@ class FillUnderMoveCancelTests(unittest.TestCase):
         self.assertNotIn("placement_intent", self.setup)
         self.assertEqual(self.ctx.in_trade_count["bitunix"], 1)
 
-    def test_unsizable_remainder_stops_before_sending(self):
+    def test_unconfirmed_fill_stops_before_sending(self):
         # The fill unreadable after the cancel, or the position not
         # what the fills say: nothing is sent, and the intent that
         # was never sent does not stay on disk.

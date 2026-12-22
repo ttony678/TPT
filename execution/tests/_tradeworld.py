@@ -30,7 +30,8 @@ other unless a test asks for lag. How sure we are of each behavior:
                  has side, ctime and maxQty; a market close that
                  fills short ends CANCELED with tradeQty, and whether
                  history then lists the position is a test's choice;
-                 any other error code
+                 how much of a partly filled order its TP/SL covers
+                 (tpsl_covers_order); any other error code
 
 Every order the setup under test sends is checked as it arrives: the
 quantity it could end up holding may never exceed the setup size.
@@ -90,6 +91,7 @@ def load_script(name, *parts):
 signer_script = load_script("tw_bitunix_signer", "bitunix", "bitunix.py")
 place_script = load_script("tw_place_cli", "execution", "place.py")
 close_script = load_script("tw_close_cli", "execution", "close.py")
+edit_script = load_script("tw_edit_cli", "execution", "edit_setup.py")
 
 
 def num(value):
@@ -135,6 +137,9 @@ class FakeBitunix:
         # unknown live, brief workflow 3).
         self.close_fraction = 1.0
         self.history_on_partial_close = False
+        # A fill's TP/SL covers what the position holds, or (True) the
+        # whole order however little of it filled.
+        self.tpsl_covers_order = False
         # Minutes a write stays invisible to each read.
         self.order_lag = self.position_lag = self.history_lag = 0
         self.faults = []
@@ -305,7 +310,8 @@ class FakeBitunix:
         return round(total - sum(h["_ours"] for h in self.history), 9)
 
     def open_position(self, side, qty, price=None, ours=False,
-                      symbol="BTCUSDT", target=None, stop=None):
+                      symbol="BTCUSDT", target=None, stop=None,
+                      types=(None, None), covers=None):
         """A fill. Same symbol and side merge, as hedge mode does."""
         price = self.price if price is None else price
         pos = next((p for p in self.positions
@@ -323,7 +329,9 @@ class FakeBitunix:
             (old * float(pos["avgOpenPrice"]) + float(qty) * price) / new)
         pos["qty"], pos["_max"] = num(new), max(new, pos["_max"])
         pos["_ours"] += float(qty) if ours else 0.0
-        for kind, level in (("tp", target), ("sl", stop)):
+        covers = num(new if covers is None else covers)
+        for kind, level, stop_type in (("tp", target, types[0]),
+                                       ("sl", stop, types[1])):
             if level is None:
                 continue
             row = next((r for r in self.tpsl if kind + "Price" in r
@@ -332,9 +340,10 @@ class FakeBitunix:
                 self.tpsl.append({
                     "id": self.new_id(), "symbol": symbol,
                     "positionId": pos["positionId"],
-                    kind + "Price": str(level), kind + "Qty": num(new)})
+                    kind + "Price": str(level), kind + "Qty": covers,
+                    kind + "StopType": stop_type})
             else:
-                row[kind + "Qty"] = num(new)
+                row[kind + "Qty"] = covers
         self._mark()
         return pos
 
@@ -391,13 +400,18 @@ class FakeBitunix:
         self.open_position(order["side"], qty, price,
                            ours=bool(order["clientId"]),
                            symbol=order["symbol"],
-                           target=order["_tp"], stop=order["_sl"])
+                           target=order["_tp"], stop=order["_sl"],
+                           types=order["_types"],
+                           covers=(order["qty"] if self.tpsl_covers_order
+                                   else None))
 
     def move_price(self, price):
         """The last price trades through to `price`: resting limits
         it reaches fill, then TP/SL it reaches fire at their level."""
         self.price = price
         for o in self.resting():
+            if o["price"] is None:
+                continue
             limit = float(o["price"])
             if price <= limit if o["side"] == "BUY" else price >= limit:
                 self.fill(o)
@@ -503,7 +517,8 @@ class FakeBitunix:
                  "tradeQty": "0", "avgPrice": None,
                  "orderType": d["orderType"], "status": "NEW_",
                  "ctime": now, "mtime": now, "_at": self.clock(),
-                 "_tp": d.get("tpPrice"), "_sl": d.get("slPrice")}
+                 "_tp": d.get("tpPrice"), "_sl": d.get("slPrice"),
+                 "_types": (d.get("tpStopType"), d.get("slStopType"))}
         self.orders.append(order)
         return order
 
@@ -524,6 +539,17 @@ class FakeBitunix:
             raise CodedError(30004, "tp/sl order not exist")
         return {"orderId": d["orderId"]}
 
+    def _place_tpsl(self, d):
+        """TP/SL on an open position, as the edit CLI places it."""
+        for kind in ("tp", "sl"):
+            if d.get(kind + "Price") is not None:
+                self.tpsl.append({
+                    "id": self.new_id(), "symbol": d["symbol"],
+                    "positionId": d["positionId"],
+                    **{kind + k: d[kind + k]
+                       for k in ("Price", "Qty", "StopType")}})
+        return {"orderId": self.tpsl[-1]["id"]}
+
     ENDPOINTS = {
         "GET account": _account,
         "GET account/get_leverage_margin_mode": _get_leverage,
@@ -537,6 +563,7 @@ class FakeBitunix:
         "POST trade/cancel_orders": _cancel_orders,
         "GET tpsl/get_pending_orders": _get_tpsl,
         "POST tpsl/cancel_order": _cancel_tpsl,
+        "POST tpsl/place_order": _place_tpsl,
     }
 
 
@@ -723,6 +750,17 @@ class TradeWorld:
                             *(["completed"] if archived else []),
                             self.sid + ".json")
 
+    def patch_file(self, **fields):
+        """Set fields on the setup file; None removes one."""
+        s = self.file()
+        for key, value in fields.items():
+            s.pop(key, None)
+            if value is not None:
+                s[key] = value
+        with open(self.path(), "w", encoding="utf-8") as f:
+            json.dump(s, f)
+        return s
+
     def file(self):
         """The setup as it stands on disk, archived or not."""
         where = self.path()
@@ -751,6 +789,9 @@ class TradeWorld:
     def close_cli(self, *args):
         return self._cli(close_script, *args)
 
+    def edit_cli(self, *args):
+        return self._cli(edit_script, *args)
+
     # --- what happened ---
     def report(self):
         return self.result["report"] or ""
@@ -769,7 +810,7 @@ class TradeWorld:
         for method, path, _params, d in self.venue.calls:
             if method != "POST":
                 continue
-            if path.endswith("place_order"):
+            if path.endswith("trade/place_order"):
                 out.append(" ".join(str(x) for x in (
                     d["tradeSide"], d["side"], d["orderType"], d["qty"],
                     d.get("price")) if x is not None))

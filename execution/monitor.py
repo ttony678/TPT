@@ -344,17 +344,21 @@ def process_setup(ctx, setup, path, blind=False, exit_blind=None):
     skipped (no trigger, no exit, no placement or move priced off
     bars); order lifecycle still runs (expiry, pending_op repair,
     fill detection, and the TP/SL close check in trade).
-    `exit_blind` is the exit feed of a watching setup holding a
-    partial, whose two feeds go stale independently; it defaults to
+    `exit_blind` is the exit feed of a watching setup with a fill on
+    file, whose two feeds go stale independently; it defaults to
     `blind`.
 
     A setup reaching a terminal status frees its cap slot for a
     later setup in the same run (Batch C item 9: resting orders
     hold slots, so expiry/cancel frees one exactly like a close)."""
     counted_before = placement.cap_counted(setup)
+    was_waiting = setup.get("status") in ("watching", "trigger_retry")
     new_status = _process_setup(
         ctx, setup, path, blind=blind,
         exit_blind=blind if exit_blind is None else exit_blind)
+    if was_waiting and new_status == "in_trade" \
+            and setup["venue"] == "bitunix" and store.partial_held(setup):
+        new_status = _finish_partial_entry(ctx, setup)
     if new_status in ("expired", "trigger_failed",
                       "closed_past_target"):
         # Backstop for every no-entry outcome (ADR-0032).
@@ -396,19 +400,25 @@ def _process_setup(ctx, setup, path, blind=False, exit_blind=False):
     repair_settles = not expired and isinstance(op, dict) \
         and op.get("kind") in ("move_limit", "replace_entry")
     if status in ("watching", "trigger_retry") and not repair_settles \
+            and not (venue == "bitunix" and store.partial_held(setup)) \
             and placement.resolve_placement_intent(
                 ctx, setup) == "in_trade":
         return "in_trade"
-    # A partial whose recorded position is gone settles next, blind or
-    # not (ADR-0037): the rest of the entry comes off, and the setup
-    # archives only when nothing of ours is open or resting. Nothing
-    # below may expire it, fill-check it, or place for it first. A
-    # pending_op's own repair owns the order while it is set.
-    if status in ("watching", "trigger_retry") \
-            and setup.get("pending_op") is None:
-        settled = position_mgr.settle_gone_partial(ctx, setup)
-        if settled is not None:
-            return settled
+    # A fill already on file settles next, blind or not (ADR-0037,
+    # ADR-0038): it is the whole trade, so the rest of the entry comes
+    # off and it is in trade, or closed when its position is gone.
+    # Nothing below may expire it, fill-check it, or place for it
+    # first; a pending edit is then applied to the trade.
+    if status in ("watching", "trigger_retry"):
+        taken = position_mgr.take_recorded_partial(
+            ctx, setup, exit_blind=exit_blind)
+        if taken in store.TERMINAL_STATUSES:
+            setup.pop("pending_op", None)
+        if taken not in (None, "in_trade"):
+            return taken
+        if taken is not None:
+            status = setup["status"] = taken
+            expired = False
     # max_wait expiry (§4 step 2): watching or trigger_retry only. An in_trade
     # position past max_wait does not auto-close; max_wait ends the watch.
     # Expiry runs before pending_op repair: an expired watch cancels its
@@ -417,14 +427,6 @@ def _process_setup(ctx, setup, path, blind=False, exit_blind=False):
         new_status = position_mgr.expire(ctx, setup)
         if new_status in store.TERMINAL_STATUSES:
             setup.pop("pending_op", None)
-        # A partial on expiry already flagged NEEDS AGENT and had
-        # its remainder cancelled; exit management runs next run
-        # through the watching path, not as a second flag here.
-        # With no order left there is no such path (expiry flags it
-        # every run), so its exit is evaluated here.
-        if not setup.get("order_id"):
-            return _manage_partial_exit(ctx, setup, new_status,
-                                        exit_blind)
         return new_status
     # Write-ahead intent repair (Dec 11, edit CLI): a pending_op left
     # by an interrupted multi-step venue operation (TP/SL move, limit
@@ -464,9 +466,9 @@ def _process_setup(ctx, setup, path, blind=False, exit_blind=False):
             setup.pop("pending_op", None)
         return status
     if status == "in_trade":
-        # Repair just found this fill. Its exit feed was probed only
-        # if a partial was already held; otherwise its exit waits for
-        # the next run, like any other new fill.
+        # Taken above, or repair just found this fill. Its exit feed
+        # was probed only if the fill was already on file; otherwise
+        # its exit waits for the next run, like any other new fill.
         if setup_was_waiting:
             blind = exit_blind or not exit_feed_probed
         # Blind: no bar evaluation, only the order API's answer to
@@ -488,7 +490,7 @@ def _process_setup(ctx, setup, path, blind=False, exit_blind=False):
         new_status = _lifecycle_fill(ctx, setup)
         if repair_failed:
             return new_status
-        return _manage_partial_exit(ctx, setup, new_status, exit_blind)
+        return _flag_ibkr_partial(ctx, setup, new_status)
     # Route through the Entry (Dec 10). Close triggers
     # (line/price/market) run the checker here, as before; limit
     # entries do not (the line limit runs it inside its Entry).
@@ -497,23 +499,42 @@ def _process_setup(ctx, setup, path, blind=False, exit_blind=False):
     if isinstance(strategy, entry.TriggerEntry):
         checker_out = checker_runner.run_checker_cached(ctx, sid)
     new_status = strategy.watch(ctx, setup, checker_out)
-    return _manage_partial_exit(ctx, setup, new_status, exit_blind)
+    return _flag_ibkr_partial(ctx, setup, new_status)
 
 
-def _manage_partial_exit(ctx, setup, status, exit_blind):
-    """Batch E item 16: a partial position is exit-managed while
-    the remainder rests (the Entry watch recorded the partial;
-    Position owns the exit). Only with an exit configured: without
-    one the TP/SL on the position is the protection. Never on stale
-    exit bars (ADR-0033)."""
-    if status != "watching" or not setup.get("exit") \
-            or not store.partial_held(setup):
-        return status
-    if exit_blind:
-        ctx.log("%s: partial exit not evaluated (exit bars stale)"
-                % setup["id"])
-        return status
-    return position_mgr.manage_partial(ctx, setup)
+def _flag_ibkr_partial(ctx, setup, status):
+    """An IBKR partial stays `watching` (ADR-0038: its rest cannot be
+    cancelled under full-size bracket legs, unproven live), so a
+    configured exit is not managed: flag it every run."""
+    if status == "watching" and setup["venue"] == "ibkr" \
+            and setup.get("exit") and store.partial_held(setup):
+        reason = ("Partial position exists (filled %s of %s) with "
+                  "an exit configured; IBKR partial exit handling "
+                  "is unproven, not exit-managing (NEEDS AGENT)"
+                  % (setup.get("filled_qty"), setup.get("size")))
+        report.collect_error(ctx, setup, reason)
+        ctx.error(setup["id"], "partial position exit", reason)
+    return status
+
+
+def _finish_partial_entry(ctx, setup):
+    """A Bitunix setup went in trade this run with less than its size
+    (ADR-0038). Its position may have closed already: settle that in
+    the same run. Still open: its TP/SL must cover what filled, not
+    what was ordered. A TP/SL that cannot be put right is flagged and
+    the trade carries on. A pending edit's own repair owns the TP/SL
+    while it is unresolved."""
+    settled = position_mgr.settle_gone_partial(ctx, setup)
+    if settled is not None:
+        setup.pop("pending_op", None)
+        return settled
+    if setup.get("pending_op") is None:
+        try:
+            edit_ops.follow_filled_qty(ctx, setup)
+        except (SetupError, RuntimeError, OSError) as e:
+            ctx.error(setup["id"], "TP/SL not confirmed for what filled",
+                      "%s (NEEDS AGENT)" % str(e)[:300])
+    return "in_trade"
 
 
 # --- Main run ---------------------------------------------------------------
@@ -1052,23 +1073,24 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         # run); a setup that entered this run renders as a LIVE block on
         # the entry run (unrealized 0.0; the next run reads the real one).
         # A blind setup that is still watching stays omitted, as a
-        # blocked watching setup always was, unless a partial is
-        # held and its exit feed is the stale one. A blind in-trade
+        # blocked watching setup always was. A blind in-trade
         # setup lists in ERROR (ADR-0036), including a fill found
         # by lifecycle detection while blind: its exit was not
         # checked either. Lifecycle transitions to terminal report
         # normally.
         try:
-            if exit_blind and new_status == "watching" \
-                    and store.partial_held(setup):
-                report.collect_feed_error(
-                    ctx, setup, venue, FEED_STALE_REASON)
-            if new_status == "watching" and not blind:
+            live = any(e["setup_id"] == sid for e in ctx.live)
+            if new_status == "watching" and not blind and not live:
                 report.collect_waiting(ctx, setup, venue, path)
-            if blind and new_status == "in_trade":
+            # A fill already on file was taken as the trade and its
+            # exit checked this run, on its own feed (ADR-0038).
+            stale = exit_blind if store.partial_held(before_setup) \
+                else blind
+            if stale and new_status == "in_trade":
                 report.collect_feed_error(
                     ctx, setup, venue, FEED_STALE_REASON)
-            elif new_status == "in_trade" and old_status != "in_trade":
+            elif new_status == "in_trade" and old_status != "in_trade" \
+                    and not live:
                 report.collect_entered(ctx, setup, venue, path)
         except store.SetupError as e:
             # A collector refusing corrupt state must not kill

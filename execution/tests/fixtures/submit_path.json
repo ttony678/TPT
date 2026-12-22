@@ -46,44 +46,34 @@
   "accepted, partial held": {
    "calls": [
     "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}",
-    "GET account/get_leverage_margin_mode {\"marginCoin\": \"USDT\", \"symbol\": \"BTCUSDT\"}",
-    "POST trade/place_order {\"clientId\": \"btc-long-limit-1\", \"effect\": \"GTC\", \"orderType\": \"LIMIT\", \"price\": \"47000.0\", \"qty\": \"0.012\", \"side\": \"BUY\", \"symbol\": \"BTCUSDT\", \"tpOrderType\": \"MARKET\", \"tpPrice\": \"50000\", \"tpStopType\": \"LAST_PRICE\", \"tradeSide\": \"OPEN\"}"
+    "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}"
    ],
    "cap": 1,
    "errors": [],
-   "file at send": {
-    "placement_intent": {
-     "client_id": "btc-long-limit-1",
-     "kind": "limit",
-     "price": 47000.0,
-     "qty": 0.012,
-     "submitted_at": "2026-12-12T13:00:00+00:00"
-    },
-    "placement_seq": 1
-   },
+   "file at send": null,
    "log": [
-    "btc-long-limit: submitting place limit order: BUY 0.012 BTCUSDT @ 47000.0 GTC, TP 50000, stop None, clientId btc-long-limit-1",
-    "btc-long-limit: place_order accepted by venue, order id 1001",
-    "btc-long-limit: entry order submitted and recorded, venue order id 1001 (limit placement)"
+    "btc-long-limit: order/position already exists (idempotency); treating entry as placed",
+    "btc-long-limit: could not read the fill position after entry; entry_price is the guard price (unverified)"
    ],
    "notes": [
-    "btc-long-limit limit order placed @ 47000.0"
+    "btc-long-limit limit filled @ 47000.0"
    ],
    "report errors": [],
    "result": {
     "adopted": false,
-    "current": 47000.0,
-    "order_id": "1001",
-    "placed": true,
-    "price": 47000.0,
-    "status": "watching",
+    "current": null,
+    "order_id": null,
+    "placed": false,
+    "price": null,
+    "status": "in_trade",
     "stop_order_id": null,
     "tp_order_id": null
    },
    "setup": {
-    "entry_attempts": 0,
-    "order_id": "1001",
-    "placement_seq": 1
+    "entry_price_unverified": true,
+    "watermarks": {
+     "1d": "2026-12-09T00:00:00Z"
+    }
    },
    "skipped": []
   },
@@ -460,50 +450,34 @@
   "rejected, third, partial held": {
    "calls": [
     "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}",
-    "GET account/get_leverage_margin_mode {\"marginCoin\": \"USDT\", \"symbol\": \"BTCUSDT\"}",
-    "POST trade/place_order {\"clientId\": \"btc-long-limit-1\", \"effect\": \"GTC\", \"orderType\": \"LIMIT\", \"price\": \"47000.0\", \"qty\": \"0.012\", \"side\": \"BUY\", \"symbol\": \"BTCUSDT\", \"tpOrderType\": \"MARKET\", \"tpPrice\": \"50000\", \"tpStopType\": \"LAST_PRICE\", \"tradeSide\": \"OPEN\"}"
+    "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}"
    ],
-   "cap": 0,
-   "errors": [
-    "Limit placement failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}, NEEDS AGENT: a partial position exists; not archiving"
-   ],
-   "file at send": {
-    "placement_intent": {
-     "client_id": "btc-long-limit-1",
-     "kind": "limit",
-     "price": 47000.0,
-     "qty": 0.012,
-     "submitted_at": "2026-12-12T13:00:00+00:00"
-    },
-    "placement_seq": 1
-   },
+   "cap": 1,
+   "errors": [],
+   "file at send": null,
    "log": [
-    "btc-long-limit: submitting place limit order: BUY 0.012 BTCUSDT @ 47000.0 GTC, TP 50000, stop None, clientId btc-long-limit-1",
-    "btc-long-limit: place_order submission failed: bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}",
-    "btc-long-limit: limit placement submission failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}; NEEDS AGENT: a partial position exists; not archiving",
-    "NEEDS AGENT [btc-long-limit] limit placement failure: Limit placement failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}, NEEDS AGENT: a partial position exists; not archiving"
+    "btc-long-limit: order/position already exists (idempotency); treating entry as placed",
+    "btc-long-limit: could not read the fill position after entry; entry_price is the guard price (unverified)"
    ],
    "notes": [
-    "btc-long-limit limit placement failed (attempt 3 of 3)"
+    "btc-long-limit limit filled @ 47000.0"
    ],
-   "report errors": [
-    "Limit placement failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}, NEEDS AGENT: a partial position exists; not archiving"
-   ],
+   "report errors": [],
    "result": {
     "adopted": false,
-    "current": 47000.0,
+    "current": null,
     "order_id": null,
     "placed": false,
     "price": null,
-    "status": "watching",
+    "status": "in_trade",
     "stop_order_id": null,
     "tp_order_id": null
    },
    "setup": {
-    "entry_attempts": 3,
-    "last_entry_attempt": 3,
-    "last_entry_error": "bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}",
-    "placement_seq": 1
+    "entry_price_unverified": true,
+    "watermarks": {
+     "1d": "2026-12-09T00:00:00Z"
+    }
    },
    "skipped": []
   }
@@ -556,45 +530,35 @@
   "accepted, partial held": {
    "calls": [
     "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}",
-    "GET account/get_leverage_margin_mode {\"marginCoin\": \"USDT\", \"symbol\": \"BTCUSDT\"}",
-    "POST trade/place_order {\"clientId\": \"btc-long-ll-1\", \"effect\": \"GTC\", \"orderType\": \"LIMIT\", \"price\": \"47000.0\", \"qty\": \"0.012\", \"side\": \"BUY\", \"symbol\": \"BTCUSDT\", \"tpOrderType\": \"MARKET\", \"tpPrice\": \"50000\", \"tpStopType\": \"LAST_PRICE\", \"tradeSide\": \"OPEN\"}"
+    "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}"
    ],
    "cap": 1,
    "errors": [],
-   "file at send": {
-    "placement_intent": {
-     "client_id": "btc-long-ll-1",
-     "kind": "line_limit",
-     "price": 47000.0,
-     "qty": 0.012,
-     "submitted_at": "2026-12-12T13:00:00+00:00"
-    },
-    "placement_seq": 1
-   },
+   "file at send": null,
    "log": [
-    "btc-long-ll: submitting place limit order: BUY 0.012 BTCUSDT @ 47000.0 GTC, TP 50000, stop None, clientId btc-long-ll-1",
-    "btc-long-ll: place_order accepted by venue, order id 1001",
-    "btc-long-ll: entry order submitted and recorded, venue order id 1001 (line-limit placement)"
+    "btc-long-ll: order/position already exists (idempotency); treating entry as placed",
+    "btc-long-ll: could not read the fill position after entry; entry_price is the guard price (unverified)"
    ],
    "notes": [
-    "btc-long-ll line-limit order placed @ 47000.0"
+    "btc-long-ll line-limit filled @ 47500.0"
    ],
    "report errors": [],
    "result": {
     "adopted": false,
-    "current": 47000.0,
-    "order_id": "1001",
-    "placed": true,
-    "price": 47000.0,
-    "status": "watching",
+    "current": null,
+    "order_id": null,
+    "placed": false,
+    "price": null,
+    "status": "in_trade",
     "stop_order_id": null,
     "tp_order_id": null
    },
    "setup": {
-    "entry_attempts": 0,
-    "line_limit_price": 47000.0,
-    "order_id": "1001",
-    "placement_seq": 1
+    "entry_price": 47500.0,
+    "entry_price_unverified": true,
+    "watermarks": {
+     "1d": "2026-12-09T00:00:00Z"
+    }
    },
    "skipped": []
   },
@@ -973,50 +937,35 @@
   "rejected, third, partial held": {
    "calls": [
     "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}",
-    "GET account/get_leverage_margin_mode {\"marginCoin\": \"USDT\", \"symbol\": \"BTCUSDT\"}",
-    "POST trade/place_order {\"clientId\": \"btc-long-ll-1\", \"effect\": \"GTC\", \"orderType\": \"LIMIT\", \"price\": \"47000.0\", \"qty\": \"0.012\", \"side\": \"BUY\", \"symbol\": \"BTCUSDT\", \"tpOrderType\": \"MARKET\", \"tpPrice\": \"50000\", \"tpStopType\": \"LAST_PRICE\", \"tradeSide\": \"OPEN\"}"
+    "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}"
    ],
-   "cap": 0,
-   "errors": [
-    "Line-limit placement failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}, NEEDS AGENT: a partial position exists; not archiving"
-   ],
-   "file at send": {
-    "placement_intent": {
-     "client_id": "btc-long-ll-1",
-     "kind": "line_limit",
-     "price": 47000.0,
-     "qty": 0.012,
-     "submitted_at": "2026-12-12T13:00:00+00:00"
-    },
-    "placement_seq": 1
-   },
+   "cap": 1,
+   "errors": [],
+   "file at send": null,
    "log": [
-    "btc-long-ll: submitting place limit order: BUY 0.012 BTCUSDT @ 47000.0 GTC, TP 50000, stop None, clientId btc-long-ll-1",
-    "btc-long-ll: place_order submission failed: bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}",
-    "btc-long-ll: line-limit placement submission failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}; NEEDS AGENT: a partial position exists; not archiving",
-    "NEEDS AGENT [btc-long-ll] line-limit placement failure: Line-limit placement failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}, NEEDS AGENT: a partial position exists; not archiving"
+    "btc-long-ll: order/position already exists (idempotency); treating entry as placed",
+    "btc-long-ll: could not read the fill position after entry; entry_price is the guard price (unverified)"
    ],
    "notes": [
-    "btc-long-ll line-limit placement failed (attempt 3 of 3)"
+    "btc-long-ll line-limit filled @ 47500.0"
    ],
-   "report errors": [
-    "Line-limit placement failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}, NEEDS AGENT: a partial position exists; not archiving"
-   ],
+   "report errors": [],
    "result": {
     "adopted": false,
-    "current": 47000.0,
+    "current": null,
     "order_id": null,
     "placed": false,
     "price": null,
-    "status": "watching",
+    "status": "in_trade",
     "stop_order_id": null,
     "tp_order_id": null
    },
    "setup": {
-    "entry_attempts": 3,
-    "last_entry_attempt": 3,
-    "last_entry_error": "bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}",
-    "placement_seq": 1
+    "entry_price": 47500.0,
+    "entry_price_unverified": true,
+    "watermarks": {
+     "1d": "2026-12-09T00:00:00Z"
+    }
    },
    "skipped": []
   }
@@ -1081,48 +1030,35 @@
     "POST trade/cancel_orders {\"orderList\": [{\"orderId\": \"1001\"}], \"symbol\": \"BTCUSDT\"}",
     "GET trade/get_order_detail {\"orderId\": \"1001\"}",
     "GET trade/get_order_detail {\"orderId\": \"1001\"}",
-    "POST trade/place_order {\"clientId\": \"btc-long-ll-1\", \"effect\": \"GTC\", \"orderType\": \"LIMIT\", \"price\": \"47000.0\", \"qty\": \"0.012\", \"side\": \"BUY\", \"symbol\": \"BTCUSDT\", \"tpOrderType\": \"MARKET\", \"tpPrice\": \"50000\", \"tpStopType\": \"LAST_PRICE\", \"tradeSide\": \"OPEN\"}"
+    "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}"
    ],
    "cap": 1,
-   "errors": [],
-   "file at send": {
-    "filled_qty_base": 0.008,
-    "order_id": null,
-    "placement_intent": {
-     "client_id": "btc-long-ll-1",
-     "kind": "move_limit",
-     "price": 47000.0,
-     "qty": 0.012,
-     "submitted_at": "2026-12-12T13:00:00+00:00"
-    },
-    "placement_seq": 1
-   },
+   "errors": [
+    "filled position adopted with no exit watermark seed; exit walk is unbounded (NEEDS AGENT)"
+   ],
+   "file at send": null,
    "log": [
-    "btc-long-ll: partially filled 0.008 of 0.02; moving remainder 0.012",
-    "btc-long-ll: submitting place limit order: BUY 0.012 BTCUSDT @ 47000.0 GTC, TP 50000, stop None, clientId btc-long-ll-1",
-    "btc-long-ll: place_order accepted by venue, order id 1002",
-    "btc-long-ll: line-limit re-place submitted and recorded, venue order id 1002 @ 47000.0"
+    "btc-long-ll: line-limit filled 0.008 of 0.02; that is the whole trade",
+    "NEEDS AGENT [btc-long-ll] exit watermark unseeded: filled position adopted with no exit watermark seed; exit walk is unbounded (NEEDS AGENT)"
    ],
    "notes": [
-    "btc-long-ll line-limit moved to 47000.0"
+    "btc-long-ll line-limit filled @ 47000.0"
    ],
    "report errors": [],
    "result": {
     "adopted": false,
     "current": null,
-    "order_id": "1002",
-    "placed": true,
-    "price": 47000.0,
-    "status": "watching",
+    "order_id": null,
+    "placed": false,
+    "price": null,
+    "status": "in_trade",
     "stop_order_id": null,
     "tp_order_id": null
    },
    "setup": {
-    "entry_attempts": 0,
-    "filled_qty_base": 0.008,
-    "line_limit_price": 47000.0,
-    "order_id": "1002",
-    "placement_seq": 1
+    "entry_price": 47000.0,
+    "position_leverage": 5,
+    "position_margin_mode": "CROSS"
    },
    "skipped": []
   },
@@ -1561,55 +1497,35 @@
     "POST trade/cancel_orders {\"orderList\": [{\"orderId\": \"1001\"}], \"symbol\": \"BTCUSDT\"}",
     "GET trade/get_order_detail {\"orderId\": \"1001\"}",
     "GET trade/get_order_detail {\"orderId\": \"1001\"}",
-    "POST trade/place_order {\"clientId\": \"btc-long-ll-1\", \"effect\": \"GTC\", \"orderType\": \"LIMIT\", \"price\": \"47000.0\", \"qty\": \"0.012\", \"side\": \"BUY\", \"symbol\": \"BTCUSDT\", \"tpOrderType\": \"MARKET\", \"tpPrice\": \"50000\", \"tpStopType\": \"LAST_PRICE\", \"tradeSide\": \"OPEN\"}"
+    "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}"
    ],
-   "cap": 0,
+   "cap": 1,
    "errors": [
-    "Line-limit re-place failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}, NEEDS AGENT: a partial position exists; not archiving"
+    "filled position adopted with no exit watermark seed; exit walk is unbounded (NEEDS AGENT)"
    ],
-   "file at send": {
-    "filled_qty_base": 0.008,
-    "order_id": null,
-    "placement_intent": {
-     "client_id": "btc-long-ll-1",
-     "kind": "move_limit",
-     "price": 47000.0,
-     "qty": 0.012,
-     "submitted_at": "2026-12-12T13:00:00+00:00"
-    },
-    "placement_seq": 1
-   },
+   "file at send": null,
    "log": [
-    "btc-long-ll: partially filled 0.008 of 0.02; moving remainder 0.012",
-    "btc-long-ll: submitting place limit order: BUY 0.012 BTCUSDT @ 47000.0 GTC, TP 50000, stop None, clientId btc-long-ll-1",
-    "btc-long-ll: place_order submission failed: bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}",
-    "btc-long-ll: line-limit re-place submission failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}; NEEDS AGENT: a partial position exists; not archiving",
-    "NEEDS AGENT [btc-long-ll] line-limit re-place failure: Line-limit re-place failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}, NEEDS AGENT: a partial position exists; not archiving"
+    "btc-long-ll: line-limit filled 0.008 of 0.02; that is the whole trade",
+    "NEEDS AGENT [btc-long-ll] exit watermark unseeded: filled position adopted with no exit watermark seed; exit walk is unbounded (NEEDS AGENT)"
    ],
    "notes": [
-    "btc-long-ll line-limit re-place failed (attempt 3 of 3)"
+    "btc-long-ll line-limit filled @ 47000.0"
    ],
-   "report errors": [
-    "Line-limit re-place failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}, NEEDS AGENT: a partial position exists; not archiving"
-   ],
+   "report errors": [],
    "result": {
     "adopted": false,
     "current": null,
     "order_id": null,
     "placed": false,
     "price": null,
-    "status": "watching",
+    "status": "in_trade",
     "stop_order_id": null,
     "tp_order_id": null
    },
    "setup": {
-    "entry_attempts": 3,
-    "filled_qty_base": 0.008,
-    "last_entry_attempt": 3,
-    "last_entry_error": "bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}",
-    "line_limit_price": null,
-    "order_id": null,
-    "placement_seq": 1
+    "entry_price": 47000.0,
+    "position_leverage": 5,
+    "position_margin_mode": "CROSS"
    },
    "skipped": []
   }
@@ -2099,47 +2015,35 @@
     "POST trade/cancel_orders {\"orderList\": [{\"orderId\": \"1001\"}], \"symbol\": \"BTCUSDT\"}",
     "GET trade/get_order_detail {\"orderId\": \"1001\"}",
     "GET trade/get_order_detail {\"orderId\": \"1001\"}",
-    "POST trade/place_order {\"clientId\": \"btc-long-limit-1\", \"effect\": \"GTC\", \"orderType\": \"LIMIT\", \"price\": \"47000.0\", \"qty\": \"0.012\", \"side\": \"BUY\", \"symbol\": \"BTCUSDT\", \"tpOrderType\": \"MARKET\", \"tpPrice\": \"50000\", \"tpStopType\": \"LAST_PRICE\", \"tradeSide\": \"OPEN\"}"
+    "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}"
    ],
    "cap": 1,
-   "errors": [],
-   "file at send": {
-    "filled_qty_base": 0.008,
-    "order_id": null,
-    "placement_intent": {
-     "client_id": "btc-long-limit-1",
-     "kind": "move_limit",
-     "price": 47000.0,
-     "qty": 0.012,
-     "submitted_at": "2026-12-12T13:00:00+00:00"
-    },
-    "placement_seq": 1
-   },
+   "errors": [
+    "filled position adopted with no exit watermark seed; exit walk is unbounded (NEEDS AGENT)"
+   ],
+   "file at send": null,
    "log": [
-    "btc-long-limit: partially filled 0.008 of 0.02; moving remainder 0.012",
-    "btc-long-limit: submitting place limit order: BUY 0.012 BTCUSDT @ 47000.0 GTC, TP 50000, stop None, clientId btc-long-limit-1",
-    "btc-long-limit: place_order accepted by venue, order id 1002",
-    "btc-long-limit: limit re-place submitted and recorded, venue order id 1002 @ 47000.0"
+    "btc-long-limit: limit filled 0.008 of 0.02; that is the whole trade",
+    "NEEDS AGENT [btc-long-limit] exit watermark unseeded: filled position adopted with no exit watermark seed; exit walk is unbounded (NEEDS AGENT)"
    ],
    "notes": [
-    "btc-long-limit limit moved to 47000.0"
+    "btc-long-limit limit filled @ 47000.0"
    ],
    "report errors": [],
    "result": {
     "adopted": false,
     "current": null,
-    "order_id": "1002",
-    "placed": true,
-    "price": 47000.0,
-    "status": "watching",
+    "order_id": null,
+    "placed": false,
+    "price": null,
+    "status": "in_trade",
     "stop_order_id": null,
     "tp_order_id": null
    },
    "setup": {
-    "entry_attempts": 0,
-    "filled_qty_base": 0.008,
-    "order_id": "1002",
-    "placement_seq": 1
+    "entry_price": 47000.0,
+    "position_leverage": 5,
+    "position_margin_mode": "CROSS"
    },
    "skipped": []
   },
@@ -2572,54 +2476,35 @@
     "POST trade/cancel_orders {\"orderList\": [{\"orderId\": \"1001\"}], \"symbol\": \"BTCUSDT\"}",
     "GET trade/get_order_detail {\"orderId\": \"1001\"}",
     "GET trade/get_order_detail {\"orderId\": \"1001\"}",
-    "POST trade/place_order {\"clientId\": \"btc-long-limit-1\", \"effect\": \"GTC\", \"orderType\": \"LIMIT\", \"price\": \"47000.0\", \"qty\": \"0.012\", \"side\": \"BUY\", \"symbol\": \"BTCUSDT\", \"tpOrderType\": \"MARKET\", \"tpPrice\": \"50000\", \"tpStopType\": \"LAST_PRICE\", \"tradeSide\": \"OPEN\"}"
+    "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}"
    ],
-   "cap": 0,
+   "cap": 1,
    "errors": [
-    "Limit re-place failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}, NEEDS AGENT: a partial position exists; not archiving"
+    "filled position adopted with no exit watermark seed; exit walk is unbounded (NEEDS AGENT)"
    ],
-   "file at send": {
-    "filled_qty_base": 0.008,
-    "order_id": null,
-    "placement_intent": {
-     "client_id": "btc-long-limit-1",
-     "kind": "move_limit",
-     "price": 47000.0,
-     "qty": 0.012,
-     "submitted_at": "2026-12-12T13:00:00+00:00"
-    },
-    "placement_seq": 1
-   },
+   "file at send": null,
    "log": [
-    "btc-long-limit: partially filled 0.008 of 0.02; moving remainder 0.012",
-    "btc-long-limit: submitting place limit order: BUY 0.012 BTCUSDT @ 47000.0 GTC, TP 50000, stop None, clientId btc-long-limit-1",
-    "btc-long-limit: place_order submission failed: bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}",
-    "btc-long-limit: limit re-place submission failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}; NEEDS AGENT: a partial position exists; not archiving",
-    "NEEDS AGENT [btc-long-limit] limit re-place failure: Limit re-place failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}, NEEDS AGENT: a partial position exists; not archiving"
+    "btc-long-limit: limit filled 0.008 of 0.02; that is the whole trade",
+    "NEEDS AGENT [btc-long-limit] exit watermark unseeded: filled position adopted with no exit watermark seed; exit walk is unbounded (NEEDS AGENT)"
    ],
    "notes": [
-    "btc-long-limit limit re-place failed (attempt 3 of 3)"
+    "btc-long-limit limit filled @ 47000.0"
    ],
-   "report errors": [
-    "Limit re-place failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}, NEEDS AGENT: a partial position exists; not archiving"
-   ],
+   "report errors": [],
    "result": {
     "adopted": false,
     "current": null,
     "order_id": null,
     "placed": false,
     "price": null,
-    "status": "watching",
+    "status": "in_trade",
     "stop_order_id": null,
     "tp_order_id": null
    },
    "setup": {
-    "entry_attempts": 3,
-    "filled_qty_base": 0.008,
-    "last_entry_attempt": 3,
-    "last_entry_error": "bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}",
-    "order_id": null,
-    "placement_seq": 1
+    "entry_price": 47000.0,
+    "position_leverage": 5,
+    "position_margin_mode": "CROSS"
    },
    "skipped": []
   }
@@ -2670,46 +2555,27 @@
   },
   "accepted, partial held": {
    "calls": [
-    "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}",
-    "GET account/get_leverage_margin_mode {\"marginCoin\": \"USDT\", \"symbol\": \"BTCUSDT\"}",
-    "POST trade/place_order {\"clientId\": \"btc-long-limit-1\", \"effect\": \"GTC\", \"orderType\": \"LIMIT\", \"price\": \"47000.0\", \"qty\": \"0.012\", \"side\": \"BUY\", \"symbol\": \"BTCUSDT\", \"tpOrderType\": \"MARKET\", \"tpPrice\": \"50000\", \"tpStopType\": \"LAST_PRICE\", \"tradeSide\": \"OPEN\"}"
+    "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}"
    ],
-   "cap": 1,
+   "cap": 0,
    "errors": [],
-   "file at send": {
-    "placement_intent": {
-     "client_id": "btc-long-limit-1",
-     "kind": "replace_limit",
-     "price": 47000.0,
-     "qty": 0.012,
-     "submitted_at": "2026-12-12T13:00:00+00:00"
-    },
-    "placement_seq": 1
-   },
+   "file at send": null,
    "log": [
-    "btc-long-limit: submitting place limit order: BUY 0.012 BTCUSDT @ 47000.0 GTC, TP 50000, stop None, clientId btc-long-limit-1",
-    "btc-long-limit: place_order accepted by venue, order id 1001",
-    "btc-long-limit: limit re-place submitted and recorded, venue order id 1001 @ 47000.0"
+    "btc-long-limit: live order still resting; not re-placing"
    ],
-   "notes": [
-    "btc-long-limit limit order placed @ 47000.0"
-   ],
+   "notes": [],
    "report errors": [],
    "result": {
     "adopted": false,
-    "current": 47000.0,
-    "order_id": "1001",
-    "placed": true,
-    "price": 47000.0,
+    "current": null,
+    "order_id": null,
+    "placed": false,
+    "price": null,
     "status": "watching",
     "stop_order_id": null,
     "tp_order_id": null
    },
-   "setup": {
-    "entry_attempts": 0,
-    "order_id": "1001",
-    "placement_seq": 1
-   },
+   "setup": {},
    "skipped": []
   },
   "dry run": {
@@ -3084,36 +2950,16 @@
   },
   "rejected, third, partial held": {
    "calls": [
-    "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}",
-    "GET account/get_leverage_margin_mode {\"marginCoin\": \"USDT\", \"symbol\": \"BTCUSDT\"}",
-    "POST trade/place_order {\"clientId\": \"btc-long-limit-1\", \"effect\": \"GTC\", \"orderType\": \"LIMIT\", \"price\": \"47000.0\", \"qty\": \"0.012\", \"side\": \"BUY\", \"symbol\": \"BTCUSDT\", \"tpOrderType\": \"MARKET\", \"tpPrice\": \"50000\", \"tpStopType\": \"LAST_PRICE\", \"tradeSide\": \"OPEN\"}"
+    "GET position/get_pending_positions {\"symbol\": \"BTCUSDT\"}"
    ],
    "cap": 0,
-   "errors": [
-    "Limit placement failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}, NEEDS AGENT: a partial position exists; not archiving"
-   ],
-   "file at send": {
-    "placement_intent": {
-     "client_id": "btc-long-limit-1",
-     "kind": "replace_limit",
-     "price": 47000.0,
-     "qty": 0.012,
-     "submitted_at": "2026-12-12T13:00:00+00:00"
-    },
-    "placement_seq": 1
-   },
+   "errors": [],
+   "file at send": null,
    "log": [
-    "btc-long-limit: submitting place limit order: BUY 0.012 BTCUSDT @ 47000.0 GTC, TP 50000, stop None, clientId btc-long-limit-1",
-    "btc-long-limit: place_order submission failed: bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}",
-    "btc-long-limit: limit placement submission failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}; NEEDS AGENT: a partial position exists; not archiving",
-    "NEEDS AGENT [btc-long-limit] limit placement failure: Limit placement failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}, NEEDS AGENT: a partial position exists; not archiving"
+    "btc-long-limit: live order still resting; not re-placing"
    ],
-   "notes": [
-    "btc-long-limit limit placement failed (attempt 3 of 3)"
-   ],
-   "report errors": [
-    "Limit placement failed (attempt 3 of 3): bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}, NEEDS AGENT: a partial position exists; not archiving"
-   ],
+   "notes": [],
+   "report errors": [],
    "result": {
     "adopted": false,
     "current": null,
@@ -3124,12 +2970,7 @@
     "stop_order_id": null,
     "tp_order_id": null
    },
-   "setup": {
-    "entry_attempts": 3,
-    "last_entry_attempt": 3,
-    "last_entry_error": "bitunix error: {\"code\": 20003, \"msg\": \"rejected\"}",
-    "placement_seq": 1
-   },
+   "setup": {},
    "skipped": []
   }
  }

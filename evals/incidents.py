@@ -19,6 +19,16 @@ Candidates considered and dropped for now:
 - Mtime fill seeding guards (PR #39): the numeric-string timestamp
   incident below covers the parsing half; the seeding guards have
   no single-snippet revert that reproduces the original absence.
+
+Retired by ADR-0038 (a partial fill is the whole trade), which removed
+the code each one broke:
+- partial-read-as-full-entry: a partial with no order left never got its
+  remainder placed; no remainder is placed any more.
+- partial-exit-stale-quantity: a separate partial exit closed the
+  quantity read before its cancel; that exit is gone. The cancel race
+  itself is partial-fill-under-cancel-uncounted below.
+- remainder-quantity-float-noise: size - filled went out unrounded; no
+  order is sized from a remainder any more.
 """
 
 INCIDENTS = [
@@ -812,24 +822,6 @@ INCIDENTS = [
         "tests": ["execution/tests/test_order_safety.py"],
     },
     {
-        "id": "partial-read-as-full-entry",
-        "date": "2026-12-22",
-        "fix": "Dec 22, 2026 order and partial-fill safety (ADR-0032)",
-        "description": "Found by code reading, not seen live. A move "
-                       "whose cancel worked and re-place was rejected "
-                       "leaves a partial with no resting order. "
-                       "Idempotency saw the position and called the "
-                       "entry complete (line limit) or still resting "
-                       "(plain limit), so the remainder was never "
-                       "placed.",
-        "revert": [(
-            'lib/placement.py',
-            '        require_partial_position(ctx, setup)\n        return False\n',
-            '        pass  # the position alone decides\n',
-        )],
-        "tests": ["execution/tests/test_order_safety.py"],
-    },
-    {
         "id": "partial-archived-at-max-wait",
         "date": "2026-12-22",
         "fix": "Dec 22, 2026 order and partial-fill safety (ADR-0032)",
@@ -866,22 +858,6 @@ INCIDENTS = [
         "tests": ["execution/tests/test_order_safety.py"],
     },
     {
-        "id": "partial-exit-stale-quantity",
-        "date": "2026-12-22",
-        "fix": "Dec 22, 2026 order and partial-fill safety (ADR-0032)",
-        "description": "Found by code reading, not seen live. A "
-                       "partial exit read the position quantity before "
-                       "cancelling the remainder; a fill in between "
-                       "left a leftover position with its TP/SL "
-                       "already cancelled.",
-        "revert": [(
-            'lib/position.py',
-            '            mine = _reread_partial(ctx, setup, brk, mine)\n',
-            '            pass  # close the quantity read before the cancel\n',
-        )],
-        "tests": ["execution/tests/test_order_safety.py"],
-    },
-    {
         "id": "exit-judged-on-trigger-feed",
         "date": "2026-12-22",
         "fix": "ADR-0033 needed timeframes by role "
@@ -912,10 +888,8 @@ INCIDENTS = [
                        "exit bars. The revert returns after lifecycle.",
         "revert": [(
             "execution/monitor.py",
-            "        return _manage_partial_exit(ctx, setup, new_status, exit_blind)\n"
-            "    # Route",
-            "        return new_status\n"
-            "    # Route",
+            "            blind = exit_blind or not exit_feed_probed\n",
+            "            pass  # the trigger feed decides\n",
         )],
         "tests": ["execution/tests/test_exit_coverage.py"],
     },
@@ -1083,22 +1057,6 @@ INCIDENTS = [
         "tests": ["execution/tests/test_submit_path.py"],
     },
     {
-        "id": "remainder-quantity-float-noise",
-        "date": "2026-12-22",
-        "fix": "ADR-0034 remainder rounded to 9 decimals "
-               "(lib/placement.py remaining_qty)",
-        "description": "Found by the over-place test. size - filled went "
-                       "to the venue unrounded, so 0.02 - 0.015 was sent "
-                       "as 0.005000000000000001. The revert drops the "
-                       "rounding.",
-        "revert": [(
-            "lib/placement.py",
-            "    remainder = round(float(setup[\"size\"]) - filled, 9)",
-            "    remainder = float(setup[\"size\"]) - filled",
-        )],
-        "tests": ["execution/tests/test_submit_path.py"],
-    },
-    {
         "id": "order-not-found-yet-read-as-absent",
         "date": "2026-12-22",
         "fix": "ADR-0035 code 20007 is unknown (lib/broker.py)",
@@ -1131,7 +1089,7 @@ INCIDENTS = [
             "               if brk.position_matches(setup, p)]",
         ), (
             "lib/placement.py",
-            "            if filled and filled < float(setup[\"size\"]) - 1e-9:\n"
+            "            if filled:\n"
             "                pos",
             "            if False:\n"
             "                pos",
@@ -1262,8 +1220,9 @@ INCIDENTS = [
                        "the settle step for a waiting partial.",
         "revert": [(
             "execution/monitor.py",
-            "        settled = position_mgr.settle_gone_partial(ctx, setup)",
-            "        settled = None",
+            "        taken = position_mgr.take_recorded_partial(\n"
+            "            ctx, setup, exit_blind=exit_blind)",
+            "        taken = None",
         )],
         "tests": ["execution/tests/test_e2e_partials.py"],
     },
@@ -1329,10 +1288,95 @@ INCIDENTS = [
                        "records nothing on the full fill again.",
         "revert": [(
             "lib/placement.py",
-            "    if filled_qty_base(setup) <= 0 and not "
-            "store.partial_held(setup):",
-            "    if filled_qty_base(setup) <= 0:",
+            "        setup[\"filled_qty\"] = round(\n"
+            "            filled or held or float(setup[\"filled_qty\"]), 9)\n",
+            "",
         )],
         "tests": ["execution/tests/test_e2e_partials.py"],
+    },
+    {
+        "id": "partial-left-waiting",
+        "date": "2026-12-22",
+        "fix": "ADR-0038 a partial fill is the whole trade "
+               "(lib/placement.py)",
+        "description": "Dec 22 simplification audit. A partly filled "
+                       "limit stayed watching with the rest on the "
+                       "exchange, half entry and half position, which "
+                       "every later step had to special-case. The "
+                       "revert records the partial and keeps waiting.",
+        "revert": [(
+            "lib/placement.py",
+            "        return take_partial(ctx, setup, oid, detail, label, "
+            "_checker_out())\n    _note",
+            "        _record_partial_position(ctx, setup, detail)\n    _note",
+        )],
+        "tests": ["execution/tests/test_partial_is_trade.py"],
+    },
+    {
+        "id": "partial-fill-under-cancel-uncounted",
+        "date": "2026-12-22",
+        "fix": "ADR-0038 the order is read again after the cancel "
+               "(lib/placement.py entry_order_off)",
+        "description": "Not seen live. More of the entry can fill while "
+                       "the rest is being cancelled; trusting the read "
+                       "from before the cancel would guard less than is "
+                       "held, or miss that the cancel did not take.",
+        "revert": [(
+            "lib/placement.py",
+            "    if ctx.dry_run:\n        return detail\n    try:\n"
+            "        detail = brk.order_detail(oid)\n",
+            "    return detail\n    try:\n"
+            "        detail = brk.order_detail(oid)\n",
+        )],
+        "tests": ["execution/tests/test_partial_is_trade.py"],
+    },
+    {
+        "id": "close-cli-refuses-partial-trade",
+        "date": "2026-12-22",
+        "fix": "ADR-0038 close.py closes what filled (execution/close.py)",
+        "description": "Dec 22 simplification audit. close.py refused any "
+                       "trade whose filled quantity differed from the "
+                       "setup size, so a partial trade could not be "
+                       "closed by command. The revert refuses again.",
+        "revert": [(
+            "execution/close.py",
+            "        entry_error = _check_partial_entry(setup, brk, "
+            "expected_qty, out)",
+            "        entry_error = \"partial exposure is ambiguous\"",
+        )],
+        "tests": ["execution/tests/test_partial_is_trade.py"],
+    },
+    {
+        "id": "partial-tpsl-sized-to-order",
+        "date": "2026-12-22",
+        "fix": "ADR-0038 TP/SL follow the filled quantity (lib/edit.py "
+               "follow_filled_qty)",
+        "description": "Not seen live. The TP/SL ride the entry order, "
+                       "so they may be sized to the order, not to what "
+                       "filled. The revert leaves them as they rest.",
+        "revert": [(
+            "execution/monitor.py",
+            "            edit_ops.follow_filled_qty(ctx, setup)",
+            "            pass",
+        )],
+        "tests": ["execution/tests/test_partial_is_trade.py"],
+    },
+    {
+        "id": "partial-entry-trouble-stops-exit",
+        "date": "2026-12-22",
+        "fix": "ADR-0038 the exit runs while the entry is unsettled "
+               "(lib/position.py take_recorded_partial)",
+        "description": "Found while building ADR-0038. An unreadable "
+                       "entry order stopped the setup before the exit "
+                       "check of its open position. The revert stops "
+                       "there again.",
+        "revert": [(
+            "lib/position.py",
+            "        if exit_blind or not _recorded_position_open"
+            "(ctx, setup):\n"
+            "            raise\n",
+            "        raise\n",
+        )],
+        "tests": ["execution/tests/test_partial_is_trade.py"],
     },
 ]

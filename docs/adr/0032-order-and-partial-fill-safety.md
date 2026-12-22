@@ -1,5 +1,5 @@
 # ADR-0032: Unresolved orders settle first; a partial is never a full entry or an archive
-Date: 2026-12-22 · Status: accepted
+Date: 2026-12-22 · Status: accepted, partial-handling half superseded by ADR-0038 (2026-12-22: the first partial fill is the whole trade, no remainder is placed again and there is no separate partial exit; the intent, order-status and never-archive decisions stand)
 
 ## Context
 A code reading on Dec 22, 2026 found four paths where a live order or
