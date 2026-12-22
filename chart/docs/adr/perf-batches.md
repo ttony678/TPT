@@ -95,3 +95,15 @@ fade-in 260ms. New data still paints immediately
 (dimmed) on a cache hit; only the opacity clear waits
 out the hold, and a slow load past the hold clears at
 once. Reduced motion still skips the dim entirely.
+
+## No loading text, fade only (Dec 21 2026)
+Tony: remove loading text, fade is sufficient and clean.
+Supersedes the 100ms transition delay and one-loading-
+surface entries above: switch and cold start show no
+Loading text, banner, or overlay; the switch fade is the
+only transition signal and cold start paints when data
+lands. Error, stale-cache, and upstream notices remain:
+error panel on a failed first load (nothing painted,
+`chartErrorSurface` in perf.ts), banner over a painted
+chart. Core render() pins the rule; Space is the port.
+History prepend stays silent.

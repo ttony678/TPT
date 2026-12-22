@@ -2438,14 +2438,14 @@ document.getElementById('brokenToggle').onchange=e=>{{brokenOn=e.target.checked;
 document.getElementById('invToggle').onchange=e=>{{invOn=e.target.checked;drawMids();}};
 document.getElementById('positionsToggle').onchange=e=>{{positionsOn=e.target.checked;drawMids();}};
 document.getElementById('pnlToggle').onchange=e=>{{pnlOn=e.target.checked;drawMids();}};
-// 100ms transition delay (Tony Dec 21 2026): static render
-// preloads every TF, so a switch is synchronous and no
-// Loading indicator ever shows; the Space port gates its
-// one loading surface on this same delay (cold overlay
-// from restore through fetch, switch banner over the
-// previous chart, error panel instead of the overlay;
-// history prepend silent), so cold start never shows two
-// loading screens and cache-hit switches never flash.
+// No loading text (Tony Dec 21 2026): fade is sufficient
+// and clean. Switch and cold start show no Loading text,
+// banner, or overlay; the switch fade below is the only
+// transition signal. Error, stale-cache, and upstream
+// notices still show in the Space port (error panel when
+// nothing is painted, banner over a painted chart);
+// history prepend stays silent. Static render preloads
+// every TF, so its switch is synchronous.
 // Switch fade (Tony Dec 21 2026): the instant swap felt
 // jarring, so a TF switch dims the chart and eases back
 // to full opacity; data is never delayed (static render
@@ -2460,7 +2460,6 @@ document.getElementById('pnlToggle').onchange=e=>{{pnlOn=e.target.checked;drawMi
 // The Space port (perf.ts switchFade*) uses the same
 // dim/hold/fade-in, plus a 110ms fade-out while a slow
 // load is in flight over the previous chart.
-const TRANSITION_LOADING_DELAY_MS=100;
 const SWITCH_FADE_DIM_OPACITY=0.4,SWITCH_FADE_HOLD_MS=150,SWITCH_FADE_IN_MS=260;
 function switchFadeIn(){{if(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches)return;chartEl2.style.transition='none';chartEl2.style.opacity=String(SWITCH_FADE_DIM_OPACITY);void chartEl2.offsetWidth;requestAnimationFrame(()=>{{chartEl2.style.transition='opacity '+SWITCH_FADE_IN_MS+'ms ease-out '+SWITCH_FADE_HOLD_MS+'ms';chartEl2.style.opacity='1';}});}}
 function loadTf(t){{if(t!==curTf)switchFadeIn();endDrawAim();rayDrag=null;dragAnchor=null;dragBefore=null;

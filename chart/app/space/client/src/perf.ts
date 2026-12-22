@@ -187,61 +187,28 @@ export class MidDotsCache {
   }
 }
 
-// Transition delay (Tony Dec 21 2026): keep the previous
-// chart painted with no Loading banner/spinner for the
-// first 100ms of a ticker/TF switch; most switches are
-// cache hits and settle inside the window, so the indicator
-// never flashes. Only a genuinely slow load shows it.
-export const TRANSITION_LOADING_DELAY_MS = 100;
-export function showTransitionLoading(
-  startedAtMs: number | null,
-  nowMs: number,
-  delayMs = TRANSITION_LOADING_DELAY_MS,
-): boolean {
-  return startedAtMs !== null && nowMs - startedAtMs >= delayMs;
-}
+// No loading text (Tony Dec 21 2026): fade is sufficient
+// and clean. Switch and cold start show no Loading text,
+// banner, or overlay; the switch fade below is the only
+// transition signal (cold start simply paints when data
+// lands). Only a failed first load gets a surface: the
+// error panel, when nothing is painted. Errors over a
+// painted chart and stale-cache/upstream serves keep
+// their banner in App.tsx. History prepend is silent.
+export type ChartErrorSurface = "none" | "error-panel";
 
-// One loading surface (Tony Dec 21 2026, two loading screens
-// on LTC cold start): cold start used to paint a blank pane
-// while last-view/prefs restored (chart query disabled, so
-// no indicator), then start a fresh 100ms timer when the
-// fetch finally began and show the Loading overlay as a
-// second screen; an error retry could also stack the
-// overlay under the error panel. The delay now runs from
-// the first pending state (restore counts), and exactly
-// one surface wins: cold overlay while nothing is painted,
-// switch banner over the previous chart, error panel
-// instead of the overlay on a failed first load. History
-// prepend is deliberately not an input: a chunk load over
-// a painted chart never shows a loading surface.
-export type ChartLoadingSurface =
-  | "none"
-  | "cold-overlay"
-  | "switch-banner"
-  | "error-panel";
-
-export function chartLoadingSurface(args: {
+export function chartErrorSurface(args: {
   shown: "none" | "matching" | "mismatched";
-  fetching: boolean;
-  restoring: boolean;
   error: boolean;
-  delayElapsed: boolean;
-}): ChartLoadingSurface {
-  if (args.shown === "none" && args.error) return "error-panel";
-  if (!args.delayElapsed) return "none";
-  if (args.shown === "none" && (args.restoring || args.fetching))
-    return "cold-overlay";
-  if (args.shown === "mismatched" && args.fetching && !args.error)
-    return "switch-banner";
-  return "none";
+}): ChartErrorSurface {
+  return args.shown === "none" && args.error ? "error-panel" : "none";
 }
 
 // Switch fade (Tony Dec 21 2026): instant cache-hit
 // ticker/TF switches swapped the whole chart in one frame
 // and felt jarring. The chart layers dim on pick and fade
 // back when the matching payload paints; no data is
-// delayed and the 100ms loading delay above still gates
-// the banner. Tuned same day after BTC->LTC cached felt
+// delayed and no loading text ever shows. Tuned same day after BTC->LTC cached felt
 // instant: 0.55 dim cleared in the same paint it was set
 // (cache hit resolves before a dimmed frame can show), so
 // the fade was imperceptible. Now the new chart paints
@@ -249,8 +216,8 @@ export function chartLoadingSurface(args: {
 // 150ms from the pick (~9 frames at 60fps, switchFade-
 // ClearDelayMs), then opacity eases back over 260ms.
 // Data paint is never held, only the opacity clear. A
-// slow load fades the old chart out over 110ms under the
-// banner and clears immediately once resolved past the
+// slow load fades the old chart out over 110ms and
+// clears immediately once resolved past the
 // hold. Cold start (nothing painted), re-picking the
 // shown view, and prefers-reduced-motion never dim. Core
 // render() carries the same dim/hold/fade-in constants

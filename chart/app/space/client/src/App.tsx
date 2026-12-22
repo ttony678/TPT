@@ -6,7 +6,7 @@
 // Do not fork logic here: land changes in core first, then re-sync
 // rendering. See SYNC.md. Wrapper-only: symbol/timeframe selection,
 // server-persisted drawings, touch placement.
-// PORTED_FROM: render() sha256 9af5c7cc8575271cba56f5aa237ed17aa7fb8edeb36f62e1494cddb43da2229d
+// PORTED_FROM: render() sha256 ab9cc30321e4ee2831635b8d88ed344dcf986aea0cf4e605186a0043707ae47e
 // (sha256 of the render() source segment in core analysis_chart.py,
 // checked by scripts/sync-core.sh; update only after porting/reviewing
 // the render diff. Dec 18 2026: midpoint dots plain chosen color,
@@ -745,18 +745,16 @@ import {
   tickDelayMs,
 } from "./live";
 import {
-  chartLoadingSurface,
+  chartErrorSurface,
   exactIdx,
   LastViewSaver,
   fractionalIdx,
   MidDotsCache,
   nearestIdx,
-  showTransitionLoading,
   switchFadeClearDelayMs,
   switchFadeDimOnPick,
   switchFadeStyle,
   tfPrefetchOrder,
-  TRANSITION_LOADING_DELAY_MS,
   type MidDot,
 } from "./perf";
 import {
@@ -7795,49 +7793,18 @@ export function App() {
   // so the banner says so instead of dressing the old chart
   // as the new ticker.
   const shownPayload = chartQuery.data;
-  // One loading surface (Tony Dec 21 2026, two loading
-  // screens on LTC cold start): the 100ms delay runs from
-  // the first pending state, restore included, so cold
-  // start is blank-then-one-overlay instead of a blank
-  // restore pane followed by a second Loading screen when
-  // the fetch begins. The timer keys on pending alone:
-  // symbol/TF landing mid-wait (restore, rapid switch)
-  // never restarts it. chartLoadingSurface (perf.ts) picks
-  // exactly one of cold overlay / switch banner / error
-  // panel; history prepend loads silently over the painted
-  // chart and is never a surface.
-  const restoring = !viewReady || !prefsReady;
+  // No loading text (Tony Dec 21 2026): fade only.
+  // Switch/cold start show no Loading banner/overlay;
+  // only a failed first load (nothing painted) gets the
+  // error panel. Error/stale/upstream banners below stay.
   const shownState = !shownPayload
     ? "none"
     : shownPayload.symbol === symbol && shownPayload.tf === tf
       ? "matching"
       : "mismatched";
-  const loadingPending =
-    !chartQuery.isError &&
-    ((shownState === "none" && (restoring || chartQuery.isFetching)) ||
-      (shownState === "mismatched" && chartQuery.isFetching));
-  const [loadingDelayElapsed, setLoadingDelayElapsed] = useState(false);
-  useEffect(() => {
-    if (!loadingPending) {
-      setLoadingDelayElapsed(false);
-      return;
-    }
-    const startedAt = Date.now();
-    const timer = window.setTimeout(
-      () =>
-        setLoadingDelayElapsed(
-          showTransitionLoading(startedAt, Date.now()),
-        ),
-      TRANSITION_LOADING_DELAY_MS,
-    );
-    return () => window.clearTimeout(timer);
-  }, [loadingPending]);
-  const loadingSurface = chartLoadingSurface({
+  const errorSurface = chartErrorSurface({
     shown: shownState,
-    fetching: chartQuery.isFetching,
-    restoring,
     error: chartQuery.isError,
-    delayElapsed: loadingDelayElapsed,
   });
   // Switch fade bookkeeping: remember what is actually
   // painted (placeholder payload counts: it is the old
@@ -7893,9 +7860,7 @@ export function App() {
             text: `${payload.error ?? "Bitunix unreachable."} Showing cached ${symbol} ${tf} from ${shownTime}. Retrying automatically.`,
             retry: true,
           }
-        : loadingSurface === "switch-banner"
-          ? { text: `Loading ${symbol} ${tf}…`, retry: false }
-          : null;
+        : null;
 
   const toggleDefs: [keyof Toggles, string][] = [
     ["midpoints", "Midpoints"],
@@ -8380,19 +8345,10 @@ export function App() {
                 {hint}
               </p>
             )}
-            {/* Cold start only: nothing painted yet, one
-                surface from restore through fetch (generic
-                text: the restored symbol is not known when
-                the wait begins). A switch or refresh over a
-                painted chart uses the banner below, never a
-                full-screen dim (Dec 20 2026); a failed first
-                load replaces this with the error panel. */}
-            {loadingSurface === "cold-overlay" && (
-              <div className="absolute inset-0 z-[6] flex items-center justify-center bg-[#05070a]/70 text-sm opacity-90">
-                Loading chart…
-              </div>
-            )}
-            {loadingSurface === "error-panel" && (
+            {/* Failed first load only: error panel replaces
+                the (removed) cold overlay; no loading text
+                on switch/cold start, fade only. */}
+            {errorSurface === "error-panel" && (
               <div className="absolute inset-0 z-[6] flex flex-col items-center justify-center gap-3 bg-[#05070a]/85 px-6 text-center">
                 <p className="text-sm">{chartError}</p>
                 <p className="text-[12px] text-[#787b86]">

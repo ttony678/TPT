@@ -667,21 +667,20 @@ def test_perf_batches_1_to_4():
     lines=ac.trendlines(rows,closed=39)
     assert any(l['kind']=='high' and not l['broken'] for l in lines), lines
 
-def test_transition_loading_delay_pinned():
+def test_no_loading_text_fade_only_pinned():
     src=open(os.path.join(CORE,"analysis_chart.py")).read()
-    assert "TRANSITION_LOADING_DELAY_MS=100" in src
-    # One loading surface cold start (Tony Dec 21 2026, two
-    # loading screens on LTC): core pins the rule the Space
-    # port implements in perf.ts chartLoadingSurface.
-    assert "one loading surface" in src
-    assert "cold overlay" in src and "history prepend silent" in src
+    # No loading text (Tony Dec 21 2026): fade sufficient
+    # and clean; switch/cold show no Loading text/banner/
+    # overlay, error/stale/upstream notices remain in the
+    # Space port (perf.ts chartErrorSurface + App banner).
+    assert "No loading text" in src
+    assert "TRANSITION_LOADING_DELAY_MS" not in src
+    assert "Loading chart" not in src
     # Switch fade (Tony Dec 21 2026, instant switch felt
-    # jarring): subtle dim + ease back, data never delayed,
-    # reduced motion skips it. Space port: perf.ts
-    # switchFade* with the same dim/fade-in constants.
-    # Tuned Dec 21 2026 (BTC->LTC cached felt instant):
-    # stronger dim held 150ms via transition delay, then
-    # 260ms fade-in; data paint never held.
+    # jarring): dim + ease back, data never delayed,
+    # reduced motion skips it. Tuned same day (BTC->LTC
+    # cached felt instant): dim held 150ms via transition
+    # delay, then 260ms fade-in; data paint never held.
     assert "SWITCH_FADE_DIM_OPACITY=0.4,SWITCH_FADE_HOLD_MS=150,SWITCH_FADE_IN_MS=260" in src
     assert "SWITCH_FADE_HOLD_MS+'ms'" in src
     assert "function switchFadeIn()" in src
@@ -804,4 +803,4 @@ def test_labels_center_drawing_undo():
     subprocess.run(['node','--check','/tmp/chart-labels.js'],check=True)
 
 if __name__=='__main__':
-    test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_render_invariants();test_fixture_invariants();test_symbols();test_favorites_and_dataset();test_catalog_search_precision();test_shift_wheel_pan();test_deep_zoom_four_candles();test_ctrl_wheel_anchored_zoom();test_live_candle_first_30m();test_drawing_menu_trash_only();test_mobile_tv_gestures();test_sticky_cursor();test_static_drawings_localstorage();test_make_setup();test_setup_overlay();test_tpt_setup_overlay_import();test_exit_pick_on_chart();test_pane_clip_and_margins();test_perf_batches_1_to_4();test_labels_center_drawing_undo();test_transition_loading_delay_pinned();print('all chart tests pass')
+    test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_render_invariants();test_fixture_invariants();test_symbols();test_favorites_and_dataset();test_catalog_search_precision();test_shift_wheel_pan();test_deep_zoom_four_candles();test_ctrl_wheel_anchored_zoom();test_live_candle_first_30m();test_drawing_menu_trash_only();test_mobile_tv_gestures();test_sticky_cursor();test_static_drawings_localstorage();test_make_setup();test_setup_overlay();test_tpt_setup_overlay_import();test_exit_pick_on_chart();test_pane_clip_and_margins();test_perf_batches_1_to_4();test_labels_center_drawing_undo();test_no_loading_text_fade_only_pinned();print('all chart tests pass')

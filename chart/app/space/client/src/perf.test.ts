@@ -1,13 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
-  chartLoadingSurface,
+  chartErrorSurface,
   LastViewSaver,
   computeMidDots,
   exactIdx,
   fractionalIdx,
   MidDotsCache,
   nearestIdx,
-  showTransitionLoading,
   switchFadeClear,
   switchFadeClearDelayMs,
   switchFadeDimOnPick,
@@ -17,7 +16,6 @@ import {
   SWITCH_FADE_IN_MS,
   SWITCH_FADE_OUT_MS,
   tfPrefetchOrder,
-  TRANSITION_LOADING_DELAY_MS,
 } from "./perf";
 
 // Old per-paint O(n^2) defended scan, verbatim semantics:
@@ -198,56 +196,29 @@ describe("MidDotsCache (lazy midpoints)", () => {
   });
 });
 
-describe("showTransitionLoading", () => {
-  test("hidden before 100ms, shown at/after, hidden when idle", () => {
-    expect(TRANSITION_LOADING_DELAY_MS).toBe(100);
-    expect(showTransitionLoading(1000, 1000)).toBe(false);
-    expect(showTransitionLoading(1000, 1099)).toBe(false);
-    expect(showTransitionLoading(1000, 1100)).toBe(true);
-    expect(showTransitionLoading(null, 5000)).toBe(false);
-  });
-});
-
-describe("chartLoadingSurface", () => {
-  const cold = {
-    shown: "none" as const,
-    fetching: false,
-    restoring: true,
-    error: false,
-    delayElapsed: true,
-  };
-  test("cold start is one overlay from restore through fetch", () => {
-    // Restore wait (query disabled) and the fetch that
-    // follows are the same surface, never blank-then-loading.
-    expect(chartLoadingSurface(cold)).toBe("cold-overlay");
-    expect(
-      chartLoadingSurface({ ...cold, restoring: false, fetching: true }),
-    ).toBe("cold-overlay");
-    expect(chartLoadingSurface({ ...cold, delayElapsed: false })).toBe(
+describe("chartErrorSurface (no loading text, fade only)", () => {
+  test("cold start and switch show no loading surface", () => {
+    // Restore/fetch with nothing painted, and a switch
+    // over the previous chart: no overlay, no banner.
+    expect(chartErrorSurface({ shown: "none", error: false })).toBe("none");
+    expect(chartErrorSurface({ shown: "mismatched", error: false })).toBe(
+      "none",
+    );
+    expect(chartErrorSurface({ shown: "matching", error: false })).toBe(
       "none",
     );
   });
-  test("error panel replaces the overlay, even while retrying", () => {
-    expect(
-      chartLoadingSurface({
-        ...cold,
-        restoring: false,
-        fetching: true,
-        error: true,
-      }),
-    ).toBe("error-panel");
-  });
-  test("switch shows the banner only; painted chart shows none", () => {
-    const base = { restoring: false, error: false, delayElapsed: true };
-    expect(
-      chartLoadingSurface({ ...base, shown: "mismatched", fetching: true }),
-    ).toBe("switch-banner");
-    expect(
-      chartLoadingSurface({ ...base, shown: "matching", fetching: true }),
-    ).toBe("none");
-    expect(
-      chartLoadingSurface({ ...base, shown: "mismatched", fetching: false }),
-    ).toBe("none");
+  test("failed first load gets the error panel only", () => {
+    expect(chartErrorSurface({ shown: "none", error: true })).toBe(
+      "error-panel",
+    );
+    // Error over a painted chart: banner in App, no panel.
+    expect(chartErrorSurface({ shown: "mismatched", error: true })).toBe(
+      "none",
+    );
+    expect(chartErrorSurface({ shown: "matching", error: true })).toBe(
+      "none",
+    );
   });
 });
 
@@ -300,9 +271,7 @@ describe("switch fade (instant switch felt jarring)", () => {
     expect(switchFadeStyle(true).transitionDuration).toBe("110ms");
     expect(switchFadeStyle(false).opacity).toBe(1);
     expect(switchFadeStyle(false).transitionDuration).toBe("260ms");
-    // The fade never delays data or the loading banner:
-    // the 100ms transition delay is untouched.
-    expect(TRANSITION_LOADING_DELAY_MS).toBe(100);
+    // The fade never delays data; no loading text shows.
   });
   test("frame timing: cache hit holds, slow load clears at once", () => {
     const t0 = 10_000;
