@@ -1048,9 +1048,11 @@ def collect_live(ctx, setup, venue, checker_out, unrealized, position=None):
     venue_status = ctx.venues[venue]
     # Blindness is per timeframe (audit item 12): a live setup on a
     # fresh timeframe is verified even when another timeframe on the
-    # same venue probed stale.
-    entry["unverified"] = venue_status.blocks_timeframe(
-        setup.get("timeframe"))
+    # same venue probed stale. The timeframe that counts is the one
+    # this setup's status needs (ADR-0033): the exit's when in trade.
+    entry["unverified"] = any(
+        venue_status.blocks_timeframe(timeframe)
+        for _role, timeframe in store.needed_timeframes(setup))
     if position is not None:
         # The position's actual leverage/margin mode (Nov 26): from
         # the live position payload, for the live-block header.

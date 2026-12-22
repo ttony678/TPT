@@ -82,6 +82,33 @@ def venue_error_code(err):
     return int(m.group(1)) if m else None
 
 
+# The one reading of a venue order status (ADR-0032). Anything not
+# listed is "unknown" and the caller stops: it is never read as
+# resting (the order may be gone) or gone (it may still fill).
+_ORDER_STATES = {
+    "bitunix": {"new_": "resting", "part_filled": "partial",
+                "filled": "filled", "canceled": "gone",
+                "cancelled": "gone", "rejected": "gone"},
+    "ibkr": {"submitted": "resting", "presubmitted": "resting",
+             "partiallyfilled": "partial", "filled": "filled",
+             "cancelled": "gone", "canceled": "gone",
+             "cancelled.": "gone", "rejected": "gone"},
+}
+
+
+def order_state(detail, venue):
+    """resting | partial | filled | gone | unknown, from an order
+    detail. `partial` still rests on the exchange; `gone` may carry
+    a partial fill (read the filled quantity)."""
+    if not isinstance(detail, dict):
+        return "unknown"
+    status = detail.get("status")
+    if not status and venue == "ibkr":
+        status = detail.get("order_status")
+    return _ORDER_STATES.get(venue, {}).get(
+        str(status or "").lower(), "unknown")
+
+
 class Position(dict):
     """A unified position, returned by Broker.positions() and
     Broker.find_position_for_entry().
@@ -668,9 +695,9 @@ class BitunixBroker(Broker):
         return "dry-run-close" if oid is None else oid
 
     def cancel_order(self, ctx, setup, order_id, reason):
-        """Cancel (§5) and verify by re-reading the order detail (status
-        must be CANCELED). Returns True on a verified cancel; None in
-        dry-run (nothing was sent)."""
+        """Cancel (§5) and verify by re-reading the order detail (it
+        must read gone, order_state). Returns True on a verified
+        cancel; None in dry-run (nothing was sent)."""
         desc = "cancel order %s (%s)" % (order_id, reason)
         if ctx.dry_run:
             ctx.would(setup["id"], desc)
@@ -679,7 +706,7 @@ class BitunixBroker(Broker):
                     data={"symbol": setup["symbol"],
                           "orderList": [{"orderId": str(order_id)}]})
         detail = self.order_detail(order_id)
-        if (detail.get("status") or "") != "CANCELED":
+        if order_state(detail, self.venue) != "gone":
             raise RuntimeError("cancel did not take: order %s status %s"
                                % (order_id, detail.get("status")))
         return True
@@ -790,7 +817,7 @@ class BitunixBroker(Broker):
         fill = None
         try:
             detail = self.order_detail(close_order_id)
-            if ((detail.get("status") or "") == "FILLED"
+            if (order_state(detail, self.venue) == "filled"
                     and detail.get("avgPrice") is not None):
                 fill = float(detail["avgPrice"])
         except (RuntimeError, ValueError, TypeError):
@@ -1422,8 +1449,7 @@ class IBKRBroker(Broker):
         self.gateway("DELETE", "/iserver/account/%s/order/%s"
                      % (self.account_id(ctx), order_id))
         st = self.order_detail(order_id)
-        status = (st.get("status") or st.get("order_status") or "").lower()
-        if status not in ("cancelled", "canceled", "cancelled."):
+        if order_state(st, self.venue) != "gone":
             raise RuntimeError("cancel did not take: order %s status %s"
                                % (order_id, st.get("status")))
         return True
@@ -1479,7 +1505,7 @@ class IBKRBroker(Broker):
                 last = str(e)
                 self.sleep(1)
                 continue
-            if (st.get("status") or "").lower() == "filled":
+            if order_state(st, self.venue) == "filled":
                 avg = st.get("average_price")
                 if avg is not None:
                     try:

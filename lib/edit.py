@@ -1049,6 +1049,8 @@ def _repair_entry_move(ctx, setup, op):
                     lambda: checker_runner.run_checker_cached(
                         ctx, sid))
             if fill_status == "watching":
+                if stored_field and intent.get("price") is not None:
+                    setup[stored_field] = intent["price"]
                 setup.pop("pending_op", None)
                 ctx.log("%s: pending entry move done; replacement "
                         "order %s adopted by clientId" % (sid, adopted))

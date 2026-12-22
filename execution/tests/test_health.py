@@ -350,6 +350,10 @@ class PartialBlindMonitorRunTests(unittest.TestCase):
             fb = FakeBroker("bitunix", positions=[{
                 "positionId": "pos-d", "avgOpenPrice": 0.8, "qty": "64",
                 "side": "BUY", "unrealizedPNL": 1.28, "leverage": 5,
+                "marginMode": "CROSS"}, {
+                # Still open: the blind close check reads it (ADR-0033).
+                "positionId": "pos-c", "avgOpenPrice": 100.0, "qty": "1",
+                "side": "BUY", "unrealizedPNL": 10.0, "leverage": 5,
                 "marginMode": "CROSS"}])
             flag = os.path.join(tmp, "ignore-ibkr")
             with open(flag, "w") as f:

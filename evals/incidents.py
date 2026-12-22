@@ -33,14 +33,12 @@ INCIDENTS = [
                        "the venue.",
         "revert": [(
             "lib/placement.py",
-            '    if status in ("NEW_", "PART_FILLED"):\n'
             '        if position is not None:\n'
             '            _require_partial_quantity(setup, oid, detail, position)\n'
-            '        return "live"',
-            '    if status in ("NEW_", "PART_FILLED"):\n'
+            '    return "live"',
             '        if position is not None:\n'
             '            return "filled"\n'
-            '        return "live"',
+            '    return "live"',
         )],
         "tests": ["execution/tests/test_partial_replace_repair.py"],
     },
@@ -756,5 +754,295 @@ INCIDENTS = [
             "checker_out.get(\"close\")  # evaluated-close fallback",
         )],
         "tests": ["execution/tests/test_candle_contract.py"],
+    },
+    {
+        "id": "checker-outside-lib",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 checkers import only the repo's own lib/ "
+               "(bitunix/check_setup.py, ibkr/check_setup.py)",
+        "description": "Both checkers preferred a goals/monitor/lib "
+                       "folder outside the repo over the repo's own "
+                       "lib/, so a leftover copy there would silently "
+                       "replace deployed code. Found by code audit; no "
+                       "such folder existed on the machine at fix "
+                       "time. Reverting puts the outside folder first "
+                       "on the import path again.",
+        "revert": [(
+            "bitunix/check_setup.py",
+            "import instrument  # noqa: E402  (shared Instrument "
+            "abstraction, Dec 10)",
+            "sys.path.insert(0, os.path.join(os.path.abspath(__file__)"
+            ".rsplit(os.sep, 4)[0], \"goals\", \"monitor\", \"lib\"))\n"
+            "import instrument  # noqa: E402",
+        )],
+        "tests": ["execution/tests/test_checker_import_path.py"],
+    },
+    {
+        "id": "lost-entry-response-forgotten",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 order and partial-fill safety (ADR-0032)",
+        "description": "Found by code reading, not seen live. A market "
+                       "entry whose response was lost was only looked "
+                       "for when the trigger fired again: no_trigger "
+                       "went back to watching and past_target or "
+                       "expiry could archive the setup over a live "
+                       "position. The gate settles the intent before "
+                       "anything else runs.",
+        "revert": [(
+            'execution/monitor.py',
+            '            and placement.resolve_placement_intent(\n                ctx, setup) == "in_trade":',
+            '            and False:',
+        )],
+        "tests": ["execution/tests/test_order_safety.py"],
+    },
+    {
+        "id": "order-status-read-two-ways",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 order and partial-fill safety (ADR-0032)",
+        "description": "Found by code reading, not seen live. REJECTED "
+                       "read as gone before a re-place but as still "
+                       "resting in fill detection and expiry, so a "
+                       "rejected limit was watched forever. One "
+                       "classifier, order_state, reads every status.",
+        "revert": [(
+            'lib/broker.py',
+            '                "cancelled": "gone", "rejected": "gone"},\n    "ibkr"',
+            '                "cancelled": "gone", "rejected": "resting"},\n    "ibkr"',
+        )],
+        "tests": ["execution/tests/test_order_safety.py"],
+    },
+    {
+        "id": "partial-read-as-full-entry",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 order and partial-fill safety (ADR-0032)",
+        "description": "Found by code reading, not seen live. A move "
+                       "whose cancel worked and re-place was rejected "
+                       "leaves a partial with no resting order. "
+                       "Idempotency saw the position and called the "
+                       "entry complete (line limit) or still resting "
+                       "(plain limit), so the remainder was never "
+                       "placed.",
+        "revert": [(
+            'lib/placement.py',
+            '        require_partial_position(ctx, setup)\n        return False\n',
+            '        pass  # the position alone decides\n',
+        )],
+        "tests": ["execution/tests/test_order_safety.py"],
+    },
+    {
+        "id": "partial-archived-at-max-wait",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 order and partial-fill safety (ADR-0032)",
+        "description": "Found by code reading, not seen live. Expiry "
+                       "only looked for a partial when an order_id "
+                       "existed, so a partial whose re-place was "
+                       "rejected was archived as expired with the "
+                       "position open and unmanaged.",
+        "revert": [(
+            'lib/position.py',
+            '    elif placement.holds_fill(setup):\n',
+            '    elif False:\n',
+        ), (
+            'execution/monitor.py',
+            '        placement.refuse_archive_with_partial(\n            setup, "as %s" % new_status)\n',
+            '        pass  # backstop removed\n',
+        )],
+        "tests": ["execution/tests/test_order_safety.py"],
+    },
+    {
+        "id": "fill-during-cancel-archived",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 order and partial-fill safety (ADR-0032)",
+        "description": "Found by code reading, not seen live. A fill "
+                       "landing between the last order read and the "
+                       "expiry (or past-target) cancel was never "
+                       "looked at, so the setup was archived over the "
+                       "filled part.",
+        "revert": [(
+            'lib/placement.py',
+            '    return total_filled_qty(setup, detail) or 0\n',
+            '    return 0  # trust the read from before the cancel\n',
+        )],
+        "tests": ["execution/tests/test_order_safety.py"],
+    },
+    {
+        "id": "partial-exit-stale-quantity",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 order and partial-fill safety (ADR-0032)",
+        "description": "Found by code reading, not seen live. A "
+                       "partial exit read the position quantity before "
+                       "cancelling the remainder; a fill in between "
+                       "left a leftover position with its TP/SL "
+                       "already cancelled.",
+        "revert": [(
+            'lib/position.py',
+            '            mine = _reread_partial(ctx, setup, brk, mine)\n',
+            '            pass  # close the quantity read before the cancel\n',
+        )],
+        "tests": ["execution/tests/test_order_safety.py"],
+    },
+    {
+        "id": "exit-judged-on-trigger-feed",
+        "date": "2026-12-22",
+        "fix": "ADR-0033 needed timeframes by role "
+               "(lib/setup.py needed_timeframes)",
+        "description": "Found by code review, not a live loss. Health "
+                       "and the run loop judged staleness on the "
+                       "trigger timeframe only. A trade with a 4h "
+                       "trigger and a 30m exit lost its exit check "
+                       "while 4h was stale, and ran it on stale bars "
+                       "while 30m was. The revert makes an in-trade "
+                       "setup need its trigger feed again.",
+        "revert": [(
+            "lib/setup.py",
+            "        return (exit_role,)\n",
+            "        return (trigger,)\n",
+        )],
+        "tests": ["execution/tests/test_exit_coverage.py"],
+    },
+    {
+        "id": "partial-exit-lost-on-stale-trigger",
+        "date": "2026-12-22",
+        "fix": "ADR-0033 partial exit managed when only the "
+               "trigger feed is stale (execution/monitor.py)",
+        "description": "Found by code review. A watching setup holding"
+                       " a partial ran order lifecycle only while its "
+                       "trigger feed was stale, so the partial's "
+                       "close-based exit went unevaluated on fresh "
+                       "exit bars. The revert returns after lifecycle.",
+        "revert": [(
+            "execution/monitor.py",
+            "        return _manage_partial_exit(ctx, setup, new_status, exit_blind)\n"
+            "    # Route",
+            "        return new_status\n"
+            "    # Route",
+        )],
+        "tests": ["execution/tests/test_exit_coverage.py"],
+    },
+    {
+        "id": "blind-in-trade-close-unseen",
+        "date": "2026-12-22",
+        "fix": "ADR-0033 TP/SL close check while bars are "
+               "stale (lib/position.py check_close_blind)",
+        "description": "Found by code review. A position whose TP or "
+                       "SL filled while its bars were stale stayed "
+                       "LIVE (unverified) until the feed recovered, "
+                       "holding its cap slot, though the order API "
+                       "could answer. The revert returns in_trade "
+                       "without reading it.",
+        "revert": [(
+            "lib/position.py",
+            "    if setup[\"venue\"] != \"bitunix\":\n"
+            "        return \"in_trade\"\n"
+            "    before",
+            "    if setup[\"venue\"]:\n"
+            "        return \"in_trade\"\n"
+            "    before",
+        )],
+        "tests": ["execution/tests/test_exit_coverage.py"],
+    },
+    {
+        "id": "adopted-fill-skips-exit-bars",
+        "date": "2026-12-22",
+        "fix": "ADR-0033 adopted fill keeps its fill-time exit"
+               " watermark (lib/entry.py)",
+        "description": "Found by code review. Adopting a lost-response"
+                       " market fill seeded the exit watermark from "
+                       "the fill time, then the entry flow pushed it "
+                       "to the newest bar, so exit bars that closed "
+                       "between the fill and the adoption were never "
+                       "walked. The revert re-seeds every entry.",
+        "revert": [(
+            "lib/entry.py",
+            "        if result.adopted:\n",
+            "        if False:\n",
+        )],
+        "tests": ["execution/tests/test_exit_coverage.py"],
+    },
+    {
+        "id": "trigger-watermark-read-as-fill-seed",
+        "date": "2026-12-22",
+        "fix": "ADR-0033 a shared-timeframe trigger watermark "
+               "is not a fill seed (lib/placement.py)",
+        "description": "Found while building the adopted-fill fix. "
+                       "With the exit on the trigger timeframe both "
+                       "roles share one watermark key, and seeding "
+                       "kept the last bar the trigger evaluated as if "
+                       "it were an earlier fill seed. Once the push to"
+                       " the newest bar was gone, the exit walk would "
+                       "have covered pre-entry bars. The revert keeps "
+                       "any stored value.",
+        "revert": [(
+            "lib/placement.py",
+            "    if existing and not _trigger_owns_exit_watermark(setup):\n",
+            "    if existing:\n",
+        )],
+        "tests": ["execution/tests/test_exit_coverage.py"],
+    },
+    {
+        "id": "older-bar-reads-as-new",
+        "date": "2026-12-22",
+        "fix": "ADR-0033 newest <= stored is already evaluated"
+               " (lib/checker_common.py)",
+        "description": "Found by code review. The already-evaluated "
+                       "check tested equality only, so a feed serving "
+                       "a bar older than the stored watermark re-fired"
+                       " the trigger on it. The stale-feed check "
+                       "usually hides this. The revert restores "
+                       "equality.",
+        "revert": [(
+            "lib/checker_common.py",
+            "        newest.replace(\"Z\", \"+00:00\")) <= stored_dt",
+            "        newest.replace(\"Z\", \"+00:00\")) == stored_dt",
+        )],
+        "tests": ["execution/tests/test_exit_coverage.py"],
+    },
+    {
+        "id": 'stale-move-intent-hides-old-fill',
+        "date": "2026-12-22",
+        "fix": "ADR-0032 recorded order read before its replacement's intent",
+        "description": "Found by review before merge. A move's old order filled under the cancel; settling the leftover intent first saw the fill as an ambiguous replacement and wedged the setup in watching with its exit unmanaged.",
+        "revert": [(
+            'lib/placement.py',
+            '    if recorded_state == "filled":\n',
+            '    if False:\n',
+        )],
+        "tests": ["execution/tests/test_order_exit_interactions.py"],
+    },
+    {
+        "id": 'adopted-fill-walks-pre-entry-bars',
+        "date": "2026-12-22",
+        "fix": "ADR-0033 submission time bounds an adopted fill's exit walk",
+        "description": 'Found by review before merge. An adopted fill with no venue fill time left the exit watermark unseeded, so the next run could close the trade on an exit bar from before the entry.',
+        "revert": [(
+            'lib/placement.py',
+            '(t for t in (checked, sent_at) if t is not None)',
+            '(t for t in (checked,) if t is not None)',
+        )],
+        "tests": ["execution/tests/test_order_exit_interactions.py"],
+    },
+    {
+        "id": 'cme-daily-exit-stale-on-monday',
+        "date": "2026-12-22",
+        "fix": 'ADR-0033 IBKR exit freshness follows the session',
+        "description": "Found by review before merge. Probing the exit timeframe with a flat 24h rule called Friday's CME daily bar stale all Monday, blinding a healthy trade.",
+        "revert": [(
+            'lib/health.py',
+            '        return newest >= expected\n',
+            '        return False\n',
+        )],
+        "tests": ["execution/tests/test_order_exit_interactions.py"],
+    },
+    {
+        "id": 'repair-fill-exits-on-stale-bars',
+        "date": "2026-12-22",
+        "fix": 'ADR-0033 a fill found by edit repair is judged on its exit feed',
+        "description": 'Found by review. When edit repair recorded a fill and then failed its TP/SL step, the exit was evaluated although its bars were stale.',
+        "revert": [(
+            'execution/monitor.py',
+            '            blind = exit_blind or not exit_feed_probed\n',
+            '            pass\n',
+        )],
+        "tests": ["execution/tests/test_order_exit_interactions.py"],
     },
 ]

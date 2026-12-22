@@ -27,7 +27,7 @@ Lean instructions for the periodic `trading-monitor` job, and nothing else. The 
 - `paused`: deliberately off (for IBKR, the ignore flag; the user has taken over its positions). Normal; silent unless there is other news.
 - `offline`: cannot reach the venue. Its setups are skipped this run, never traded blind.
 - `expired`: the session dropped (IBKR 401). Re-authentication is the user's; report it, do not attempt it.
-- `stale`: the API answers but a timeframe's bar feed is behind. That timeframe trades nothing and is reported on every run it stays blind, with the duration; fresh timeframes on the same venue still process. Blindness is loud, never silently skipped.
+- `stale`: the API answers but a timeframe's bar feed is behind. That timeframe trades nothing and is reported on every run it stays blind, with the duration; an open Bitunix position on it can still be reported closed by its TP/SL; fresh timeframes on the same venue still process. Blindness is loud, never silently skipped.
 
 ## Escalation
 

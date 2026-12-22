@@ -25,6 +25,7 @@ Importers alias it (`import position as position_mgr`): `position` is
 the local name for a live position payload.
 """
 
+import copy
 import math
 
 import checker as checker_runner  # lib/checker.py (aliased: `checker` is a path)
@@ -32,6 +33,7 @@ import exit as exit_rules  # lib/exit.py (aliased: `exit` is a builtin)
 import placement  # lib/placement.py (partial-fill helpers for expire)
 import report  # lib/report.py
 import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
+from broker import order_state  # lib/broker.py (the one status reading)
 from report import fmt_num
 from setup import PT, SetupError
 
@@ -493,7 +495,7 @@ def manage(ctx, setup):
             except RuntimeError:
                 st = None
             if (isinstance(st, dict)
-                    and (st.get("status") or "").lower() == "filled"
+                    and order_state(st, venue) == "filled"
                     and st.get("average_price") is not None):
                 setup["entry_price"] = float(st["average_price"])
                 setup.pop("entry_price_unverified", None)
@@ -505,6 +507,28 @@ def manage(ctx, setup):
         return evaluate_exit_ibkr(ctx, setup, checker_out, pnl,
                                   attribution_ambiguous)
     # Bitunix: position gone = closed. Check the position first.
+    mine = _find_open_bitunix_position(ctx, setup, brk)
+    if mine is None:
+        return reconcile_bitunix_close(ctx, setup, brk, checker_out)
+    # Correct an unverified entry_price from the position's actual fill
+    # (bug 1 follow-up): the entry recorded the guard price because the
+    # fill could not be read at entry time; the position's avgOpenPrice is
+    # the fill.
+    if setup.get("entry_price_unverified") and mine.get("avgOpenPrice") is not None:
+        setup["entry_price"] = float(mine["avgOpenPrice"])
+        setup.pop("entry_price_unverified", None)
+        ctx.log("%s: corrected entry_price to the fill %s"
+                % (sid, setup["entry_price"]))
+    if checker_error is not None:
+        raise SetupError("checker error: %s" % checker_error)
+    return evaluate_exit_bitunix(ctx, setup, checker_out, mine)
+
+
+def _find_open_bitunix_position(ctx, setup, brk):
+    """This setup's open position, or None when its recorded position is
+    gone (it closed; the caller reconciles). Raises when no position_id
+    is recorded and none can be adopted."""
+    sid = setup["id"]
     positions = brk.positions(setup["symbol"])
     mine = store.find_by_position_id(positions, setup.get("position_id"))
     ctx.log("%s: position check: %s (%d open %s positions, "
@@ -514,7 +538,7 @@ def manage(ctx, setup):
                len(positions), setup["symbol"],
                setup.get("position_id")))
     if mine is None and setup.get("position_id"):
-        return reconcile_bitunix_close(ctx, setup, brk, checker_out)
+        return None
     if mine is None:
         # Self-healing adoption (bug 2b): no position_id was recorded at
         # entry, but there may be exactly one open position for the symbol
@@ -535,18 +559,35 @@ def manage(ctx, setup):
             # not guess; flag it.
             raise SetupError("no position found for %s and no position_id "
                              "recorded" % sid)
-    # Correct an unverified entry_price from the position's actual fill
-    # (bug 1 follow-up): the entry recorded the guard price because the
-    # fill could not be read at entry time; the position's avgOpenPrice is
-    # the fill.
-    if setup.get("entry_price_unverified") and mine.get("avgOpenPrice") is not None:
-        setup["entry_price"] = float(mine["avgOpenPrice"])
-        setup.pop("entry_price_unverified", None)
-        ctx.log("%s: corrected entry_price to the fill %s"
-                % (sid, setup["entry_price"]))
-    if checker_error is not None:
-        raise SetupError("checker error: %s" % checker_error)
-    return evaluate_exit_bitunix(ctx, setup, checker_out, mine)
+    return mine
+
+
+def check_close_blind(ctx, setup):
+    """In-trade setup whose exit bars are stale (ADR-0033): did its
+    TP/SL already close it? Needs only the order API, which blindness
+    does not take away. Gone -> the normal history reconcile, with no
+    checker output, so a stale bar never attributes the close. Still
+    open -> "in_trade", nothing evaluated and no watermark moved.
+
+    A read that fails or cannot be reconciled flags NEEDS AGENT and
+    leaves the setup as it was, still "in_trade" so the run loop lists
+    it LIVE (unverified) instead of dropping an open position from the
+    report. IBKR reads nothing: a filled leg is only one of its close
+    signals and the path is unproven live (paused, paper)."""
+    if setup["venue"] != "bitunix":
+        return "in_trade"
+    before = copy.deepcopy(setup)
+    try:
+        brk = ctx.broker_for(setup)
+        if _find_open_bitunix_position(ctx, setup, brk) is not None:
+            return "in_trade"
+        return reconcile_bitunix_close(ctx, setup, brk, {})
+    except (SetupError, RuntimeError, OSError, ValueError, KeyError) as e:
+        setup.clear()
+        setup.update(before)
+        ctx.error(setup["id"], "close check failed while bars are stale",
+                  "%s (NEEDS AGENT)" % str(e)[:300])
+        return "in_trade"
 
 
 def reconcile_bitunix_close(ctx, setup, brk, checker_out):
@@ -833,8 +874,9 @@ def manage_partial(ctx, setup):
     (Batch E item 16). The setup is still watching; filled_qty
     of it is a live position with TP/SL attached. On an exit
     hit: cancel the resting remainder first (so it cannot fill
-    during the close and change the quantity), then cancel the
-    TP/SL and close the filled quantity. No hit: advance the
+    during the close), re-read the position (the remainder may
+    have filled up to the cancel; ADR-0032), then cancel the
+    TP/SL and close the quantity just read. No hit: advance the
     exit watermark and stay watching. Attribution failure or a
     checker error flags NEEDS AGENT and leaves the remainder
     resting; the TP/SL still protects the partial. IBKR partial
@@ -890,19 +932,12 @@ def manage_partial(ctx, setup):
         store.set_exit_watermark(setup, checker_out)
         return "watching"
     # Exit fired on the partial: remainder off first, then the
-    # TP/SL, then close the filled quantity.
+    # TP/SL, then close the quantity the position holds now.
     oid = setup.get("order_id")
     if oid:
-        # The order itself, not old_order_state: this path only
-        # needs resting-or-not, without old_order_state's partial
-        # quantity reconciliation wedging the exit close. A
-        # resting remainder (NEW_ / PART_FILLED) cancels; a filled
-        # or gone order has nothing to cancel.
-        detail = brk.order_detail(oid)
-        if (detail.get("status") or "") in ("NEW_", "PART_FILLED"):
-            brk.cancel_order(ctx, setup, oid,
-                             "exit hit on partial position; "
-                             "cancelling remainder")
+        _cancel_remainder(ctx, setup, brk, oid)
+        if not ctx.dry_run:
+            mine = _reread_partial(ctx, setup, brk, mine)
     qty = mine.get("qty") or setup.get("filled_qty")
     close_oid = _cancel_then_close(
         ctx, setup, brk, mine.get("positionId"), qty,
@@ -915,6 +950,53 @@ def manage_partial(ctx, setup):
     close_price, realized = brk.read_close_fill(ctx, setup, close_oid)
     return close(ctx, setup, "closed_exit", close_price, checker_out,
                  realized=realized)
+
+
+def _cancel_remainder(ctx, setup, brk, oid):
+    """Take a partial's resting remainder off the exchange. Returns
+    only when the order is filled or gone; one that filled under the
+    cancel counts. Still live or unreadable raises before TP/SL is
+    touched. Reads the order itself, not old_order_state, whose
+    quantity reconciliation would wedge the exit close."""
+    state = placement.require_order_state(
+        setup, oid, brk.order_detail(oid))
+    if state in ("filled", "gone"):
+        return
+    try:
+        brk.cancel_order(ctx, setup, oid,
+                         "exit hit on partial position; "
+                         "cancelling remainder")
+    except (RuntimeError, SetupError) as e:
+        state = placement.require_order_state(
+            setup, oid, brk.order_detail(oid))
+        if state not in ("filled", "gone"):
+            raise SetupError(
+                "exit hit on a partial position but its remainder "
+                "%s is still live (%s); not closing, TP/SL left in "
+                "place (NEEDS AGENT)" % (oid, e))
+        ctx.log("%s: remainder %s was already %s when cancelled"
+                % (setup["id"], oid, state))
+
+
+def _reread_partial(ctx, setup, brk, mine):
+    """The partial's position after its remainder is off, with a
+    usable quantity, or raise before TP/SL is touched."""
+    try:
+        row = store.find_by_position_id(
+            brk.positions(setup["symbol"]), mine.get("positionId"))
+        qty = float(row.get("qty")) if row is not None else 0.0
+    except (RuntimeError, TypeError, ValueError) as e:
+        raise SetupError(
+            "exit hit on a partial position but its quantity could "
+            "not be re-read after the remainder was cancelled: %s; "
+            "not closing (NEEDS AGENT)" % e)
+    if not (math.isfinite(qty) and qty > 0):
+        raise SetupError(
+            "exit hit on a partial position but position %s is gone "
+            "after the remainder was cancelled; not closing (NEEDS "
+            "AGENT)" % mine.get("positionId"))
+    setup["filled_qty"] = qty
+    return row
 
 
 def expire(ctx, setup):
@@ -970,15 +1052,10 @@ def expire(ctx, setup):
         # Bitunix has none and makes no call.
         brk.account_id(ctx)
         detail = brk.order_detail(setup["order_id"])
-        status = detail.get("status") or ""
-        filled = (status.lower() == "filled"
-                  if setup["venue"] == "ibkr" else status == "FILLED")
-        cancelled = (status.lower() in ("cancelled", "canceled",
-                                         "rejected")
-                     if setup["venue"] == "ibkr"
-                     else status == "CANCELED")
+        state = placement.require_order_state(
+            setup, setup["order_id"], detail)
         label = "line-limit" if etype == "line_limit" else "limit"
-        if filled:
+        if state == "filled":
             # The order filled before max_wait elapsed: the setup is
             # in trade, not expired. Shared fill detection records
             # the fill and seeds the exit watermark; the next run
@@ -986,7 +1063,7 @@ def expire(ctx, setup):
             return placement.check_order_fill(
                 ctx, setup, setup["order_id"], label,
                 lambda: checker_runner.run_checker_cached(ctx, sid))
-        if cancelled:
+        if state == "gone":
             total = placement.total_filled_qty(setup, detail)
             if total is not None and total > 0:
                 # Cancelled after a partial fill: the filled part
@@ -1027,8 +1104,26 @@ def expire(ctx, setup):
         # before the cancel; the order stays resting.
         placement.require_bracket_safe_cancel(
             setup, "expire the resting limit")
-        brk.cancel_order(ctx, setup, setup["order_id"],
-                         "max_wait expiry")
+        if state != "gone":
+            brk.cancel_order(ctx, setup, setup["order_id"],
+                             "max_wait expiry")
+            if placement.filled_after_cancel(
+                    ctx, setup, setup["order_id"]) > 0:
+                # Filled between the read above and the cancel: a
+                # live position, not an expiry (ADR-0032).
+                return placement.check_order_fill(
+                    ctx, setup, setup["order_id"], label,
+                    lambda: checker_runner.run_checker_cached(ctx, sid))
+    elif placement.holds_fill(setup):
+        # No order rests (a move's cancel worked, its re-place was
+        # rejected) but the partial is still open: flagged every run
+        # past max_wait, never archived (ADR-0032).
+        reason = ("Partial position exists (filled %s of %s); "
+                  "not expiring (NEEDS AGENT)"
+                  % (setup.get("filled_qty"), setup.get("size")))
+        report.collect_error(ctx, setup, reason)
+        ctx.error(sid, "partial position on expiry", reason)
+        return "watching"
     # SKIP with Reason "Expired": the setup reached a terminal
     # non-entry outcome. No Current is available here (the checker
     # has not run for this setup yet this run), so it is omitted.

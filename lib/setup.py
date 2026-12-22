@@ -941,6 +941,51 @@ def exit_timeframe(setup):
             or setup.get("timeframe") or "1h").lower()
 
 
+def exit_configured(setup):
+    """True when the setup has a close-based exit (price or line): the
+    only thing exit-timeframe bars are read for."""
+    ex = setup.get("exit")
+    return isinstance(ex, dict) and (
+        ex.get("price") is not None or ex.get("line") is not None)
+
+
+def partial_held(setup):
+    """True when part of the entry filled: a live position exists
+    while the setup still watches."""
+    try:
+        return float(setup.get("filled_qty") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def needed_timeframes(setup):
+    """The bars this setup needs this run, as ((role, timeframe), ...)
+    (ADR-0033). Health probes exactly these and the run loop blocks
+    on exactly these, so a feed the setup does not read can never
+    hide one it does:
+
+      watching / trigger_retry  -> trigger
+      ... with a partial held   -> trigger + exit
+      in_trade                  -> exit
+
+    The "exit" role exists only with a close-based exit configured;
+    an in-trade setup without one falls back to its trigger
+    timeframe (nothing evaluates bars for it; that feed only decides
+    whether it reports as verified). Raw setups are accepted: a
+    missing timeframe is "", and a malformed exit is no exit."""
+    trigger_tf = str(setup.get("timeframe") or "").strip().lower()
+    trigger = ("trigger", trigger_tf)
+    if not exit_configured(setup):
+        return (trigger,)
+    exit_role = ("exit", str(setup["exit"].get("timeframe")
+                             or trigger_tf).strip().lower())
+    if setup.get("status") == "in_trade":
+        return (exit_role,)
+    if partial_held(setup):
+        return (trigger, exit_role)
+    return (trigger,)
+
+
 def exit_watermark(setup):
     """The stored exit watermark stamp, or None when unseeded."""
     wm = setup.get("watermarks")

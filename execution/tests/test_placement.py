@@ -1116,7 +1116,9 @@ class BatchACancelFailureTests(unittest.TestCase):
         self.assertEqual(len(ctx.errors), 1)
         self.assertIn("partial position", ctx.errors[0]["detail"])
         self.assertEqual(ctx.skipped, [])
-        # The next run places from scratch at the remainder only.
+        # The next run places from scratch at the remainder only,
+        # once the venue shows exactly that partial (ADR-0032).
+        fb.positions_list = [dict(matching_position(s), qty="4")]
         fb.place_error = None
         fb.place_result = "xrp-2"
         out = ter.checker_out("no_trigger", 0.80, line_limit_price=0.79)
