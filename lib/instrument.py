@@ -953,14 +953,67 @@ class CryptoInstrument(Instrument):
         return True
 
     # --- Data ---
-    def fetch_bars(self, timeframe, limit=10, end_time_s=None):
-        """Closed bars (open_utc, OHLC), newest first, from the declared
-        source. Never falls back from one source to the other."""
+    def _fetch_native(self, timeframe, limit, end_time_s=None):
         if self.bar_source == "perp":
             return self.feed.perp_bars(self.symbol, timeframe, limit=limit,
                                        end_time_s=end_time_s)
         return self.feed.spot_bars(self.symbol, timeframe, limit=limit,
                                    end_time_s=end_time_s)
+
+    def fetch_bars(self, timeframe, limit=10, end_time_s=None):
+        """Closed bars (open_utc, OHLC), newest first, from the declared
+        source. Never falls back from one source to the other.
+
+        Publish-lag synthesis (Dec 22, 2026): Bitunix spot history
+        lagged the ETH 4h close by ~14 minutes (newest closed bar
+        still 00:00 UTC at 08:13 UTC, after the stale-probe retries;
+        the 04:00 bar appeared by 08:15), while the 30m spot bars
+        covering that window were already complete -- the chart's
+        04:00 candle was its live candle aggregated from those 30m
+        bars. Aggregating the complete 30m sub-bars reproduces the
+        published 4h bar exactly (verified live Dec 22: open/high/
+        low/close identical). So when exactly the newest closed bar
+        is missing from native history and every 30m sub-bar of its
+        window is present and closed, prepend the aggregated bar.
+        Same source, same symbol; incomplete coverage, a deeper gap,
+        a bounded (end_time_s) fetch, or the 30m timeframe itself
+        return native history untouched and the stale/blind path
+        decides as before."""
+        bars = self._fetch_native(timeframe, limit, end_time_s)
+        if end_time_s is not None or timeframe == "30m" or not bars:
+            return bars
+        newest = bars[0].get("open_utc") if isinstance(bars[0], dict) \
+            else None
+        if newest is None:
+            return bars
+        interval = INTERVALS[timeframe][1]
+        expected = self.newest_closed_bar_open(
+            dt.datetime.now(UTC), timeframe)
+        if newest != expected - dt.timedelta(seconds=interval):
+            return bars
+        sub_secs = INTERVALS["30m"][1]
+        count = interval // sub_secs
+        try:
+            subs = self._fetch_native("30m", count + 2)
+        except Exception:
+            return bars
+        window = sorted(
+            (b for b in subs if isinstance(b, dict)
+             and expected <= b.get("open_utc", expected)
+             < expected + dt.timedelta(seconds=interval)),
+            key=lambda b: b["open_utc"])
+        if [b["open_utc"] for b in window] != [
+                expected + dt.timedelta(seconds=sub_secs * i)
+                for i in range(count)]:
+            return bars
+        synth = {
+            "open_utc": expected,
+            "open": window[0]["open"],
+            "high": max(b["high"] for b in window),
+            "low": min(b["low"] for b in window),
+            "close": window[-1]["close"],
+        }
+        return [synth] + list(bars)
 
     def last_price(self):
         if self.bar_source == "perp":
