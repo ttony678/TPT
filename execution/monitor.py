@@ -399,6 +399,16 @@ def _process_setup(ctx, setup, path, blind=False, exit_blind=False):
             and placement.resolve_placement_intent(
                 ctx, setup) == "in_trade":
         return "in_trade"
+    # A partial whose recorded position is gone settles next, blind or
+    # not (ADR-0037): the rest of the entry comes off, and the setup
+    # archives only when nothing of ours is open or resting. Nothing
+    # below may expire it, fill-check it, or place for it first. A
+    # pending_op's own repair owns the order while it is set.
+    if status in ("watching", "trigger_retry") \
+            and setup.get("pending_op") is None:
+        settled = position_mgr.settle_gone_partial(ctx, setup)
+        if settled is not None:
+            return settled
     # max_wait expiry (§4 step 2): watching or trigger_retry only. An in_trade
     # position past max_wait does not auto-close; max_wait ends the watch.
     # Expiry runs before pending_op repair: an expired watch cancels its

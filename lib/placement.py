@@ -2736,8 +2736,10 @@ def replace_limit(ctx, setup, checker_out):
 def _accumulated_total(setup, detail):
     """The accumulated filled total to record on a full fill, or
     None when there is no partial history to accumulate (the normal
-    full fill records no filled_qty, as before)."""
-    if filled_qty_base(setup) <= 0:
+    full fill records no filled_qty, as before). A partial recorded
+    on this same order counts as history: without it the full fill
+    kept the partial's quantity (ADR-0037)."""
+    if filled_qty_base(setup) <= 0 and not store.partial_held(setup):
         return None
     return total_filled_qty(setup, detail)
 

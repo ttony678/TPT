@@ -1248,4 +1248,91 @@ INCIDENTS = [
         "tests": ["execution/tests/test_feed_retry.py",
                   "execution/tests/test_e2e_checker.py"],
     },
+    {
+        "id": "partial-gone-archived-unsettled",
+        "date": "2026-12-22",
+        "fix": "ADR-0037 a gone partial settles before anything else "
+               "(execution/monitor.py, lib/position.py)",
+        "description": "Found by the Dec 22 simplification audit. A "
+                       "0.02 limit filled 0.008, the TP closed that "
+                       "part, and the 0.012 kept resting, watched "
+                       "silently. When it filled, the monitor took the "
+                       "old position's history row for the close and "
+                       "archived with 0.012 open. The revert drops "
+                       "the settle step for a waiting partial.",
+        "revert": [(
+            "execution/monitor.py",
+            "        settled = position_mgr.settle_gone_partial(ctx, setup)",
+            "        settled = None",
+        )],
+        "tests": ["execution/tests/test_e2e_partials.py"],
+    },
+    {
+        "id": "archive-with-entry-resting",
+        "date": "2026-12-22",
+        "fix": "ADR-0037 cancel the rest of the entry and read it "
+               "again before archiving (lib/position.py)",
+        "description": "Same audit. A recorded position that is gone "
+                       "was archived while the rest of its entry still "
+                       "rested on the exchange. The revert skips the "
+                       "cancel and re-read.",
+        "revert": [(
+            "lib/position.py",
+            "    filled = _cancel_rest_of_entry(ctx, setup, brk)",
+            "    filled = _recorded_qty(setup)",
+        )],
+        "tests": ["execution/tests/test_e2e_partials.py"],
+    },
+    {
+        "id": "archive-filled-not-closed",
+        "date": "2026-12-22",
+        "fix": "ADR-0037 filled must equal closed (lib/position.py)",
+        "description": "Same audit. The remainder filled as a new "
+                       "position after the TP closed the first part; "
+                       "the close was archived although our orders "
+                       "filled more than closed. The revert drops the "
+                       "quantity check.",
+        "revert": [(
+            "lib/position.py",
+            "    _require_filled_is_closed(setup, filled, rec)\n",
+            "",
+        )],
+        "tests": ["execution/tests/test_e2e_partials.py"],
+    },
+    {
+        "id": "short-close-archived",
+        "date": "2026-12-22",
+        "fix": "ADR-0037 the position must read gone after our close "
+               "(lib/position.py)",
+        "description": "Brief workflow 3, not seen live. A market close "
+                       "that fills short, if the venue lists a history "
+                       "row for the position anyway, was archived with "
+                       "the rest open and its TP/SL cancelled. The "
+                       "revert drops the re-read.",
+        "revert": [(
+            "lib/position.py",
+            "    if left is not None:\n        raise SetupError(\n"
+            "            \"close order %s left",
+            "    if False:\n        raise SetupError(\n"
+            "            \"close order %s left",
+        )],
+        "tests": ["execution/tests/test_e2e_partials.py"],
+    },
+    {
+        "id": "completed-partial-keeps-partial-qty",
+        "date": "2026-12-22",
+        "fix": "ADR-0037 a completed partial records the full size "
+               "(lib/placement.py)",
+        "description": "Same audit. A limit that filled 0.008, then the "
+                       "rest of the same order, kept filled_qty 0.008, "
+                       "so close.py refused the trade. The revert "
+                       "records nothing on the full fill again.",
+        "revert": [(
+            "lib/placement.py",
+            "    if filled_qty_base(setup) <= 0 and not "
+            "store.partial_held(setup):",
+            "    if filled_qty_base(setup) <= 0:",
+        )],
+        "tests": ["execution/tests/test_e2e_partials.py"],
+    },
 ]

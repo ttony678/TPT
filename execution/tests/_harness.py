@@ -367,6 +367,12 @@ class FakeBroker:
         self.calls.append(("close_market", position_id, qty))
         if ctx.dry_run:
             return "dry-run-close"
+        # The closed position leaves the venue, as a real close does;
+        # the monitor re-reads positions after a close (ADR-0037).
+        self.positions_list = [
+            p for p in self.positions_list
+            if not (isinstance(p, dict) and position_id is not None
+                    and str(p.get("positionId")) == str(position_id))]
         return "fake-close"
 
     def positions(self, symbol=None, ctx=None):

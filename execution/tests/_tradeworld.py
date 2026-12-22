@@ -27,7 +27,10 @@ other unless a test asks for lag. How sure we are of each behavior:
   assumed        a market order that fills only in part ends CANCELED
                  with tradeQty; reads can lag a write; a position's
                  TP/SL rows go when the position goes; a history row
-                 has side and ctime; any other error code
+                 has side, ctime and maxQty; a market close that
+                 fills short ends CANCELED with tradeQty, and whether
+                 history then lists the position is a test's choice;
+                 any other error code
 
 Every order the setup under test sends is checked as it arrives: the
 quantity it could end up holding may never exceed the setup size.
@@ -126,6 +129,12 @@ class FakeBitunix:
         self.orders, self.positions = [], []
         self.tpsl, self.history = [], []
         self.fill_fraction = 1.0     # of the next market order
+        # Of the next market close; below 1 it fills short and the
+        # rest stays open. With history_on_partial_close a history
+        # row appears for the position anyway (assumed worst case;
+        # unknown live, brief workflow 3).
+        self.close_fraction = 1.0
+        self.history_on_partial_close = False
         # Minutes a write stays invisible to each read.
         self.order_lag = self.position_lag = self.history_lag = 0
         self.faults = []
@@ -350,6 +359,10 @@ class FakeBitunix:
         self.positions.remove(pos)
         self.tpsl[:] = [r for r in self.tpsl
                         if r["positionId"] != pos["positionId"]]
+        # A row a partial close left (history_on_partial_close) is
+        # replaced by the final one, never listed twice.
+        self.history[:] = [h for h in self.history
+                           if h["positionId"] != pos["positionId"]]
         self.history.append({
             "positionId": pos["positionId"], "symbol": pos["symbol"],
             "side": pos["side"], "maxQty": num(pos["_max"]),
@@ -442,9 +455,24 @@ class FakeBitunix:
     def _place_order(self, d):
         if d["tradeSide"] == "CLOSE":
             order = self._record_order(dict(d, clientId=None))
-            self.reduce_position(d["positionId"], d["qty"])
-            order.update(status="FILLED", tradeQty=num(d["qty"]),
-                         avgPrice=num(self.price))
+            part, self.close_fraction = self.close_fraction, 1.0
+            done = round(float(d["qty"]) * part, 9)
+            pos = next((p for p in self.positions
+                        if p["positionId"] == str(d["positionId"])), None)
+            self.reduce_position(d["positionId"], done)
+            order.update(status="FILLED" if part >= 1 else "CANCELED",
+                         tradeQty=num(done), avgPrice=num(self.price))
+            if part < 1 and self.history_on_partial_close \
+                    and pos in self.positions:
+                self.history.append({
+                    "positionId": pos["positionId"],
+                    "symbol": pos["symbol"], "side": pos["side"],
+                    "maxQty": num(pos["_max"]),
+                    "entryPrice": pos["avgOpenPrice"],
+                    "closePrice": num(self.price),
+                    "realizedPNL": num(pos["_pnl"]),
+                    "ctime": pos["ctime"], "mtime": ms(self.clock()),
+                    "_at": self.clock(), "_ours": 0.0})
             return {"orderId": order["orderId"]}
         if float(d["qty"]) <= 0:
             self.problem("order for quantity %s" % d["qty"])

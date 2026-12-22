@@ -61,3 +61,4 @@ Keep records short and concrete. Engineering reasoning only: no hostnames, accou
 | [0034](0034-one-order-submit-path.md) | One order-submit path; a move sizes its replacement after the cancel | 2026-12-22 | accepted |
 | [0035](0035-end-to-end-fake-venue.md) | Whole-trade tests on a fake venue; unknown orders, short fills, unseen closes, refusals | 2026-12-22 | accepted |
 | [0036](0036-feed-down-error-and-retry.md) | Feed-down positions render in ERROR; retries every five minutes until the next poll | 2026-12-22 | accepted |
+| [0037](0037-no-archive-while-ours-open-or-resting.md) | No archive while any of ours is open or resting; a completed partial records its full size | 2026-12-22 | accepted |
