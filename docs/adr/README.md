@@ -63,3 +63,4 @@ Keep records short and concrete. Engineering reasoning only: no hostnames, accou
 | [0036](0036-feed-down-error-and-retry.md) | Feed-down positions render in ERROR; retries every five minutes until the next poll | 2026-12-22 | accepted |
 | [0037](0037-no-archive-while-ours-open-or-resting.md) | No archive while any of ours is open or resting; a completed partial records its full size | 2026-12-22 | accepted (extended by ADR-0038) |
 | [0038](0038-first-partial-fill-is-the-whole-trade.md) | The first partial fill is the whole trade | 2026-12-22 | accepted |
+| [0039](0039-one-lost-order-settlement.md) | One function settles a lost order | 2026-12-22 | accepted |

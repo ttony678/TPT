@@ -1379,4 +1379,75 @@ INCIDENTS = [
         )],
         "tests": ["execution/tests/test_partial_is_trade.py"],
     },
+    {
+        "id": "place-cli-resends-lost-order",
+        "date": "2026-12-22",
+        "fix": "ADR-0039 every caller settles first "
+               "(lib/placement.py)",
+        "description": "place.py run again after a lost reply "
+                       "reaches place() without the monitor's check. "
+                       "The revert skips its look at the lost order, "
+                       "so a second one is sent. Not seen live.",
+        "revert": [(
+            "lib/placement.py",
+            "    # monitor's. Absent: the same clientId is reused below.\n"
+            "    found = reconcile_placement_intent(ctx, setup)\n",
+            "    # monitor's. Absent: the same clientId is reused below.\n"
+            "    found = None\n",
+        )],
+        "tests": ["execution/tests/test_e2e_orders.py"],
+    },
+    {
+        "id": "move-resends-lost-order",
+        "date": "2026-12-22",
+        "fix": "ADR-0039 every caller settles first "
+               "(lib/placement.py)",
+        "description": "A move whose replacement's reply was lost is "
+                       "asked for again. The revert skips the look, "
+                       "and the move sends a second replacement. Not "
+                       "seen live.",
+        "revert": [(
+            "lib/placement.py",
+            "    # clientId is reused for the re-place below.\n"
+            "    found = reconcile_placement_intent(ctx, setup)\n",
+            "    # clientId is reused for the re-place below.\n"
+            "    found = None\n",
+        )],
+        "tests": ["execution/tests/test_lost_orders.py"],
+    },
+    {
+        "id": "re-place-resends-lost-order",
+        "date": "2026-12-22",
+        "fix": "ADR-0039 every caller settles first "
+               "(lib/placement.py)",
+        "description": "A plain limit is placed again while its "
+                       "earlier order's fate is unknown. The revert "
+                       "skips the look and sends a second one. Not "
+                       "seen live.",
+        "revert": [(
+            "lib/placement.py",
+            "    # reused below.\n"
+            "    found = reconcile_placement_intent(ctx, setup)\n",
+            "    # reused below.\n"
+            "    found = None\n",
+        )],
+        "tests": ["execution/tests/test_lost_orders.py"],
+    },
+    {
+        "id": "edit-repair-ignores-lost-replacement",
+        "date": "2026-12-22",
+        "fix": "ADR-0039 every caller settles first "
+               "(lib/edit.py)",
+        "description": "An edit's repair finds the old order "
+                       "cancelled while its replacement may rest. "
+                       "The revert skips the look, so the found "
+                       "replacement is not taken as the move. Not "
+                       "seen live.",
+        "revert": [(
+            "lib/edit.py",
+            "    found = placement.reconcile_placement_intent(ctx, setup)\n",
+            "    found = None\n",
+        )],
+        "tests": ["execution/tests/test_lost_orders.py"],
+    },
 ]

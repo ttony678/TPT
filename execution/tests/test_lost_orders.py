@@ -350,6 +350,97 @@ class LostOrderMatrixTests(unittest.TestCase):
                     self.assertEqual(snapshot(caller, answer), want)
 
 
+class LostOrderRuleTests(unittest.TestCase):
+    """The rules the snapshots must keep, stated once for every caller."""
+
+    def each(self, check, answers=None, skip=()):
+        for caller in CALLERS:
+            for answer in answers_for(caller):
+                if caller not in skip and answer in (answers or [answer]):
+                    with self.subTest(caller=caller, answer=answer):
+                        check(caller, *run(caller, answer))
+
+    def test_unclear_sends_nothing_and_archives_nothing(self):
+        def check(caller, venue, s, _before, ctx, ended):
+            # The duplicate reply answers the one order just sent.
+            self.assertEqual(len(sent(venue)),
+                             1 if caller == "duplicate reply" else 0)
+            self.assertIn("placement_intent", s)
+            self.assertIn("placement_intent", ctx.on_disk)
+            self.assertNotIn(s["status"], TERMINAL_STATUSES)
+            if isinstance(ended, dict):
+                self.assertIn("raised", ended)
+            else:
+                # An open partial's exit is still checked (ADR-0038).
+                self.assertEqual((caller, ended),
+                                 ("monitor, old partial", "watching"))
+                self.assertIn("NEEDS AGENT", ctx.errors[0]["detail"])
+        self.each(check, answers=UNCLEAR)
+
+    def test_the_order_is_looked_up_before_anything_is_sent(self):
+        def check(_caller, venue, *_rest):
+            calls = [short(c) or "" for c in venue.calls]
+            sends = [i for i, c in enumerate(calls)
+                     if c.startswith("trade/place_order")]
+            looks = [i for i, c in enumerate(calls)
+                     if "get_order_detail orderId" in c
+                     or "get_pending_orders clientId" in c]
+            self.assertTrue(looks)
+            self.assertLess(looks[0], (sends or [len(calls)])[0])
+        # Here the order is what was just sent; there was none before.
+        self.each(check, skip=("duplicate reply",))
+
+    def test_never_more_than_the_setup_size(self):
+        def check(_caller, venue, s, *_rest):
+            if not sent(venue):
+                return
+            resting = sum(float(o["qty"]) - float(o["tradeQty"])
+                          for o in venue.orders.values()
+                          if o["status"] in ("NEW_", "PART_FILLED"))
+            held = sum(float(p["qty"]) for p in venue.positions)
+            self.assertLessEqual(resting + held, s["size"] + 1e-9)
+        # The venue refuses that one's order, so it adds nothing.
+        self.each(check, skip=("duplicate reply",))
+
+
+class OneSettlementTests(unittest.TestCase):
+    """A ninth place that settles a lost order by itself fails here."""
+
+    def callers_of(self, *names):
+        found = set()
+        for path in glob.glob(os.path.join(ROOT, "lib", "*.py")) \
+                + glob.glob(os.path.join(ROOT, "execution", "*.py")):
+            with open(path, encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            for fn in ast.walk(tree):
+                if not isinstance(fn, ast.FunctionDef):
+                    continue
+                for node in ast.walk(fn):
+                    # A name, an attribute, or a getattr() string.
+                    used = getattr(node, "attr", None) \
+                        or getattr(node, "id", None) \
+                        or getattr(node, "value", None)
+                    if isinstance(used, str) and used in names:
+                        found.add(fn.name)
+        return found
+
+    def test_one_function_looks_a_lost_order_up(self):
+        self.assertEqual(self.callers_of("order_by_client_id"),
+                         {"reconcile_placement_intent"})
+
+    def test_the_callers_are_the_ones_the_matrix_covers(self):
+        self.assertEqual(self.callers_of("reconcile_placement_intent"), {
+            "resolve_placement_intent", "place", "move_limit",
+            "replace_limit", "check_order_fill", "submit_order",
+            "_repair_entry_move"})
+        self.assertEqual(self.callers_of("resolve_placement_intent"), {
+            "_process_setup", "take_recorded_partial", "expire"})
+
+    def test_one_function_sends_entry_orders(self):
+        self.assertEqual(self.callers_of("place_market", "place_limit"),
+                         {"submit_order"})
+
+
 if __name__ == "__main__":
     if os.environ.get("TPT_RECORD_LOST_ORDERS"):
         with open(FIXTURE, "w", encoding="utf-8") as f:

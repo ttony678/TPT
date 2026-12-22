@@ -1221,8 +1221,13 @@ class PositionPartialExpireIntent(unittest.TestCase):
 
 
     def test_expire_placement_intent_adopted(self):
+        # ADR-0039: expiry goes through the monitor's own check. A market
+        # order adopted unfilled is no case: the settlement never
+        # returns one (test_lost_orders, "place, market" resting).
+        def adopted(filled):
+            return placement.AdoptedIntent(
+                "o1", {"kind": "limit"}, filled=filled)
         orig_reconcile = placement.reconcile_placement_intent
-        orig_check = placement.check_order_fill
         orig_count = placement.count_cap_transition
         try:
             calls = []
@@ -1230,24 +1235,14 @@ class PositionPartialExpireIntent(unittest.TestCase):
                 lambda ctx, s: calls.append("count"))
             # Adopted filled: in_trade, never expired.
             placement.reconcile_placement_intent = (
-                lambda ctx, s: type("A", (), {"filled": True})())
+                lambda ctx, s: adopted(True))
             s = self.bx(placement_intent={"kind": "limit", "client_id": "c1"})
             ctx = self.ctx_for(s, FakeBroker("bitunix"), {})
             self.assertEqual(position_mgr.expire(ctx, s), "in_trade")
             self.assertEqual(calls, ["count"])
-            # Adopted resting market order: fill-check decides.
-            placement.reconcile_placement_intent = (
-                lambda ctx, s: type("A", (), {"filled": False})())
-            seen = []
-            placement.check_order_fill = (
-                lambda ctx, s, oid, label, fn:
-                seen.append(label) or "in_trade")
-            s = self.bx(placement_intent={"kind": "market", "client_id": "c1"})
-            del s["limit_price"]
-            ctx = self.ctx_for(s, FakeBroker("bitunix"), {})
-            self.assertEqual(position_mgr.expire(ctx, s), "in_trade")
-            self.assertEqual(seen, ["limit"])
             # Adopted resting limit: falls through to expiry cancel.
+            placement.reconcile_placement_intent = (
+                lambda ctx, s: adopted(False))
             s = self.bx(placement_intent={"kind": "limit", "client_id": "c1"})
             fb = FakeBroker("bitunix", order_details={
                 "o1": {"status": "NEW_"}})
@@ -1264,7 +1259,6 @@ class PositionPartialExpireIntent(unittest.TestCase):
             self.assertEqual(position_mgr.expire(ctx, s), "expired")
         finally:
             placement.reconcile_placement_intent = orig_reconcile
-            placement.check_order_fill = orig_check
             placement.count_cap_transition = orig_count
 
     def test_expire_filled_label_line_limit_vs_limit(self):
