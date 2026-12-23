@@ -138,9 +138,10 @@ source. A Chart Space is a lightweight wrapper, never a fork:
   `lib/setup_overlay.py` is the one extractor (geometry only,
   no size/P&L); core `render(tpt_overlay=...)` paints it and
   the static CLI builds the payload from `$TPT_HOME/setups`
-  (missing home labeled STALE). Watching glow+badge, live
-  solid direction ray + blue axis entry price, exit gunmetal
-  C-/C+. The Space port consumes the same geometry from the
+  (missing home labeled STALE). Watching thin white ray +
+  Wait C-/C+ pill (direction fill, right edge left of the
+  anchor), live solid direction ray anchored at its candle
+  + blue axis entry price, exit gunmetal C-/C+. The Space port consumes the same geometry from the
   mirror rows below.
 - Lazy indicators (Tony Dec 20 2026; `docs/adr/lazy-indicators.md`):
   only selected groups compute. Core `dataset()` takes the

@@ -38,6 +38,13 @@ export interface TptSetupOverlay {
   // Fill price when live; resting/trigger price when watching
   // a price entry; null for a pure line trigger.
   entryPrice: number | null;
+  // Exact fill epoch seconds when the setup file records one
+  // (entry_time/filled_at/fill_time); null/absent when it does
+  // not, which is every current TPT setup: the venue fill time
+  // is read at detection but never persisted to the file.
+  // Optional so a mirror imported before this field still
+  // paints, anchored by the entry line instead.
+  entryTime?: number | null;
   entryLine: TptOverlayLine | null;
   // Stored line-limit buffer percent (0 = legacy exact line);
   // null when the entry is not a line limit.
@@ -159,31 +166,102 @@ export function overlaySetupsForTicker<T extends TptSetupRow>(
   );
 }
 
-// No double-paint (ADR-0029): a chart-local live copy matching
-// an imported live setup on direction + entry price + TP is
-// the same trade hand-saved; the imported overlay paints and
-// the local copy is suppressed. Exact match only: a local copy
-// edited away from the file paints beside the imported one,
-// visibly, rather than being silently hidden.
-export interface LocalLiveCopy {
+// No double-paint (ADR-0029; watching added Dec 22 2026,
+// duplicate XRP WATCHING SHORT pills + SL twice): a
+// chart-local copy matching an imported setup in the same
+// state (live/watching; trigger_retry paints watching) on
+// direction + entry/trigger price + TP + SL is the same
+// setup hand-saved; the imported overlay paints and the
+// local copy is suppressed (never deleted). A watching
+// local copy has no entry price, so its horizontal
+// drawing's price is the trigger price; a trend drawing
+// carries no single price and never matches this way.
+// Exact match only: a local copy edited away from the file
+// paints beside the imported one, visibly, rather than
+// being silently hidden.
+export interface LocalSetupCopy {
   status: string;
   direction: string;
   entryPrice: number | null;
   tp: number | null;
+  sl: number | null;
+  // Price of the setup's horizontal drawing, null for a
+  // trend drawing.
+  drawingPrice: number | null;
 }
 
-export function isDuplicateLocalLive(
-  local: LocalLiveCopy,
+export function isDuplicateLocalSetup(
+  local: LocalSetupCopy,
   imported: readonly { overlay: TptSetupOverlay }[],
 ): boolean {
-  if (local.status !== "live" || local.entryPrice === null) return false;
+  const state =
+    local.status === "live"
+      ? "live"
+      : local.status === "watching"
+        ? "watching"
+        : null;
+  if (state === null) return false;
+  const price =
+    state === "live"
+      ? local.entryPrice
+      : (local.entryPrice ?? local.drawingPrice);
+  if (price === null) return false;
   return imported.some(
     ({ overlay }) =>
-      overlay.state === "live" &&
+      overlay.state === state &&
       overlay.direction === local.direction &&
-      overlay.entryPrice === local.entryPrice &&
-      overlay.tp === local.tp,
+      overlay.entryPrice === price &&
+      overlay.tp === local.tp &&
+      overlay.sl === local.sl,
   );
+}
+
+// Entry-line anchor (Tony Dec 22 2026, looking at the LTC
+// live long: "Can we also anchor our entry lines to the
+// right candle?"). The live entry horizontal is a ray that
+// starts at its candle, never a line spanning the pane from
+// the left edge, and TP/SL (and a price exit) start at the
+// same x. Anchor hierarchy, best data first: the exact fill
+// time when known; else the setup entry line's initial
+// anchor candle; else a caller-supplied fallback candle (a
+// local setup's drawing anchor, or the matching local
+// horizontal ray's anchor for a price-only TPT entry). No
+// anchor at all returns null and the caller keeps the
+// left-edge span: an exact fill point is never invented
+// from order-check or created timestamps. Pure so local
+// setups and the TPT overlay share one rule.
+export interface EntryAnchorInput {
+  entryTime?: number | null;
+  entryLine?: TptOverlayLine | null;
+  fallbackEpoch?: number | null;
+}
+
+function positiveEpoch(v: number | null | undefined): number | null {
+  return v !== null && v !== undefined && Number.isFinite(v) && v > 0
+    ? v
+    : null;
+}
+
+export function entryAnchorEpoch(input: EntryAnchorInput): number | null {
+  return (
+    positiveEpoch(input.entryTime) ??
+    positiveEpoch(input.entryLine?.a.time) ??
+    positiveEpoch(input.fallbackEpoch)
+  );
+}
+
+// Anchor x clamped into the plot for the entry/TP/SL ray
+// start: an anchor scrolled off the left edge starts at 0
+// (the ray began before the visible window, so it spans
+// what is visible), an anchor past the price axis caps at
+// the axis instead of painting backward across the pane,
+// and no anchor (null) keeps the left-edge span.
+export function entryStartX(
+  anchorX: number | null,
+  plotRight: number,
+): number {
+  if (anchorX === null || !Number.isFinite(anchorX)) return 0;
+  return Math.max(0, Math.min(anchorX, plotRight));
 }
 
 const TIMEFRAME_SECONDS: Record<string, number> = {
@@ -404,4 +482,22 @@ export function mirrorFreshnessLabel(
     return `STALE mirrored (unknown age)${hash}`;
   }
   return `STALE mirrored ${timeLabel ?? ""}${hash}`.trim();
+}
+
+// Setup badge placement (Tony Dec 22 2026): the WATCHING
+// pill's right edge sticks immediately left of the setup's
+// initial anchor, so the pill reads as attached to where the
+// line starts instead of floating at the price axis. Clamped
+// inside the plot: too few bars left of the anchor presses
+// the pill right toward the price axis (left edge pinned at
+// 4px, right edge past the anchor); an anchor at/past the
+// right edge caps the pill 2px clear of the price axis, so
+// it never overflows into it. Same clamp as core setupBadge;
+// App.tsx passes the anchor point, core parity uncommitted.
+export function setupBadgeX(
+  anchorX: number,
+  badgeW: number,
+  plotRight: number,
+): number {
+  return Math.max(4, Math.min(anchorX - badgeW, plotRight - badgeW - 2));
 }

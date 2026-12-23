@@ -322,7 +322,7 @@ def test_static_drawings_localstorage():
     assert "localStorage.getItem('drawings:'+'{symbol}')" in src
     assert "localStorage.setItem('drawings:'+'{symbol}',dj)" in src  # dirty-checked save
     assert 'Array.isArray(saved)' in src and '}}catch(_){{}}' in src
-    assert 'function paintMids(){{remapDrawings();saveDrawings();' in src  # coalesced paint still saves
+    assert 'function paintMids(){{syncAimBar();remapDrawings();saveDrawings();' in src  # coalesced paint still saves
     assert 'function remapDrawings()' in src and 'an.idx=nearestIdx(an.time)' in src
     assert 'data=d.data;precomputeDataset();remapDrawings();' in src  # TF switch
     h=ac.render('ETHUSDT','1d',rows,{'1d':rows,'4h':rows})
@@ -427,7 +427,8 @@ def test_make_setup():
     assert 'fmtMaxWaitMs(waitMs)' in src  # calendar keeps hour/minute
     assert "'Max wait: '" in src and 'from created, expires ' in src
     assert 'maxWait:v(' in src and 'createdAt:' in src
-    assert '⌛ EXPIRED' in src and "parts.push('exp '+" in src  # badge parts join with ·
+    assert "(expired?'Expired ':'Wait ')" in src and "parts.push('exp '+" in src  # badge parts join with ·
+    assert 'EXPIRED' not in src and 'WATCHING' not in src
     assert 'setupPaneDrag' not in src  # pane static, not draggable
     # No trigger preselect; timeframe defaults 1d only (Tony).
     assert "suTrigger').value=existing?existing.trigger:''" in src
@@ -453,7 +454,7 @@ def test_make_setup():
 
 
 def test_setup_overlay():
-    # Setup overlay (Tony Dec 18): watching badge + glow, live entry
+    # Setup overlay (Tony Dec 18): watching badge + white ray, live entry
     # ray green/red with fill marker and muted setup line, TP/SL
     # dotted, Positions toggle, P&L/qty hidden by default, exit
     # pick existing/draw/price/none in Make setup, reanchor updates
@@ -466,7 +467,26 @@ def test_setup_overlay():
     assert 'id="pnlToggle">' in src  # unchecked: hidden by default
     assert 'positionsOn=true,pnlOn=false' in src
     # No LIVE badge since Dec 20 2026: entry ray color means live.
-    assert 'WATCHING' in src and '● LIVE' not in src
+    # Waiting look (Dec 22 2026 final, Space parity): thin
+    # white ray like a normal horizontal ray (single 1.5px
+    # stroke, no outline/shading/glow; 3px read too thick)
+    # from the anchor right only, Wait C+/C- badge filled and
+    # outlined green for longs / red for shorts, expired
+    # gray with no waiting stroke, no yellow, no long/short.
+    assert "'Wait '" in src and 'WATCHING' not in src and '● LIVE' not in src
+    assert '#ffd54f' not in src
+    assert "if(!live&&!expired){{ctx.strokeStyle='#ffffff';" in src
+    assert 'ctx.lineWidth=3' not in src and 'lineWidth=6' not in src
+    # Pill right edge sticks left of the anchor, clamped /
+    # pressed toward price (setupBadge bx clamp).
+    assert 'const bx=Math.max(4,Math.min(x-w,OW-(window.__axisW||65)-w-2))' in src
+    assert "pts[0],pts[1],expired?'#b0bec5':dirColor,expired?'#b0bec5':dirColor" in src
+    assert "expired?'#b0bec5':dirColor" in src  # badge fill: gray/direction
+    assert "su.direction==='long'?'C+':'C-'" in src
+    # Local live entry anchors at fill time, else the drawing
+    # anchor (startX=pts[0]); no invented fill point.
+    assert "const fillIdx=su.entryTime?nearestIdx(su.entryTime):null" in src
+    assert 'ctx.moveTo(startX,ey);ctx.lineTo(rx,ey)' in src
     assert "su.direction==='long'?'#00e676':'#ff5252'" in src  # entry ray color
     # No ENTRY word since Dec 20 2026: blue axis price label only.
     assert "'ENTRY '+" not in src and 'rgba(209,212,220,0.35)' in src  # muted live line
@@ -484,7 +504,7 @@ def test_setup_overlay():
 def test_tpt_setup_overlay_import():
     # Automatic TPT overlay (Tony Dec 20 2026): active setup
     # files paint entry/TP/SL/exit without a hand-saved chart
-    # copy. Watching glow+badge vs live solid ray, stale labeled
+    # copy. Watching white ray+badge vs live solid ray, stale labeled
     # on-chart, no P&L/qty in the imported shape.
     import json, tempfile
     src=open(os.path.join(CORE,'analysis_chart.py')).read()
@@ -543,7 +563,26 @@ def test_tpt_setup_overlay_import():
     assert "key:'last'" not in src  # no library last-price obstacle
     assert 'close </span>' not in src  # chip wording gone
     assert "live?'rgba(209,212,220,0.65)'" in src
-    assert 'ctx.lineWidth=live?2:6' in src
+    # Waiting entry-line form: thin white ray (single 1.5px
+    # stroke), anchor-start right only; price-only form same
+    # white ray from the matching local ray anchor. Wait
+    # badge direction-filled+outlined, never yellow.
+    assert 'ctx.lineWidth=live?2:1.5' in src and 'lineWidth=6' not in src
+    assert 'ctx.lineWidth=3' not in src
+    assert "ctx.strokeStyle=live?'rgba(209,212,220,0.65)':'#ffffff'" in src
+    assert "badgeX,badgeY===null?24:(entryPts?entryPts[1]:badgeY),dirColor,dirColor" in src
+    assert '#ffd54f' not in src and 'WATCHING' not in src
+    assert "ov.status==='trigger_retry'?'Retry ':'Wait '" in src
+    assert "ov.direction==='long'?'C+':'C-'" in src
+    # Live entry/TP/SL anchoring: fill time when carried, else
+    # entry-line initial anchor, else matching local ray anchor;
+    # live entry price draws even with an entry line, from
+    # startX, never the pane's left edge by default.
+    assert 'ov.entryPrice&&(live||!entryPts)' in src
+    assert 'const fillX=live&&ov.entryTime?xAtLogical(epochToLogical(ov.entryTime)):null' in src
+    assert 'const ax=fillX!==null?fillX:(entryPts?entryPts[0]:(anchorRay?xAtLogical(anchorRay.a.idx):null))' in src
+    assert 'tptHLine(ctx,ov.entryPrice,startX,dirColor,2,[])' in src
+    assert 'tptHLine(ctx,price,startX,color,1.5' in src
     ov={'setups':[{'id':'ltc-1','overlay':{
         'state':'watching','status':'watching','direction':'long',
         'timeframe':'1d','entryKind':'line_limit','entryPrice':41.84,
@@ -746,7 +785,14 @@ def test_labels_center_drawing_undo():
         "drawG={{k:'desktop',id:e.pointerId}}",
         "drawAim.cursor=aimCursorAtEvent(e)",
         "e.key==='Escape'&&drawAim",
-        "'Horizontal Ray · click places'",
+        # Drawing chip (Dec 22 2026): tiny bottom-left
+        # status+X, no instruction text, only X touches,
+        # fades while dragging/pinching.
+        "'Horizontal':(drawAim.stage===2?'Trend 2/2':'Trend 1/2')",
+        "bar.style.opacity=aiming?'0':'1'",
+        "#aimBar{{display:none;position:fixed;left:max(12px",
+        "pointer-events:none;transition:opacity .15s",
+        "#aimBar button{{margin:0;width:44px;height:44px;pointer-events:auto;",
         "ctx.arc(ax,ay,3,0,7)",
         "ctx.fillStyle=isCand?'#ffb74d':'#2962ff'",
         # One click lights only the selected drawing's anchors:
@@ -773,7 +819,7 @@ def test_labels_center_drawing_undo():
     ]:
         assert needle in src, needle
     for gone in ['drawMode','pendingAnchor',"'ENTRY '+","'● LIVE '",
-                 "'EXIT '+(su.direction"]:
+                 "'EXIT '+(su.direction","Ray · tap confirms","Ray · click places"]:
         assert gone not in src, gone
     # Desktop release confirms in drawUp, never drawMove
     # (a misplaced block there is unreachable: !MOBILE returns

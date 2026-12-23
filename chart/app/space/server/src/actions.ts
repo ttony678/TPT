@@ -8,10 +8,10 @@
 // read-only DB fallback until the file cutover is verified
 // (Dec 20 2026 unwind, core ADR chart-data-home). See SYNC.md.
 import {
-  defineAction,
-  z,
-  type ActionsModule,
-  type Ctx,
+defineAction,
+z,
+type ActionsModule,
+type Ctx,
 } from "@hatch/space-sdk";
 import { asc, eq } from "drizzle-orm";
 import { privileged } from "@space/privileged";
@@ -193,6 +193,12 @@ const tptOverlaySchema = z.object({
     .enum(["line", "line_limit", "limit", "trigger_price", "market"])
     .nullable(),
   entryPrice: z.number().positive().nullable(),
+  // Exact fill epoch seconds when the setup file records one;
+  // null/absent today (TPT never persists the venue fill
+  // time), so the chart anchors the live entry ray at the
+  // entry line's initial anchor candle instead. Optional so
+  // a mirror imported before this field still validates.
+  entryTime: z.number().positive().nullable().optional(),
   entryLine: tptOverlayLineSchema.nullable(),
   lineLimitBufferPct: z.number().min(0).max(100).nullable(),
   tp: z.number().positive().nullable(),

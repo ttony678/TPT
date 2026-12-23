@@ -659,5 +659,65 @@ class PublishLagSynthesisTests(unittest.TestCase):
         self.assertTrue(all(c[0] == "perp" for c in calls))
 
 
+
+class TestHttpGetJsonRetry(unittest.TestCase):
+    """Fetch connection-drop retry (Dec 22, 2026): shared
+    2/4/8 backoff rungs, connection drops only; HTTP status
+    and bad payload never retry."""
+
+    def _run(self, outcomes):
+        import http.client
+        import io
+        import urllib.error
+        calls, sleeps = [], []
+
+        def fake_urlopen(req, timeout=None):
+            calls.append(req.full_url)
+            out = outcomes[len(calls) - 1]
+            if isinstance(out, Exception):
+                raise out
+            return io.BytesIO(out)
+
+        with mock.patch.object(instrument.urllib.request, "urlopen",
+                               fake_urlopen), \
+                mock.patch.object(instrument, "_fetch_retry_sleep",
+                                  sleeps.append):
+            try:
+                return instrument.http_get_json("https://x.test/k"), calls, sleeps
+            except Exception as e:  # noqa: BLE001 - asserted by caller
+                return e, calls, sleeps
+
+    def test_drops_retry_on_shared_backoff_then_succeed(self):
+        import http.client
+        out, calls, sleeps = self._run([
+            http.client.RemoteDisconnected("closed"),
+            http.client.IncompleteRead(b"partial"),
+            b'{"ok": true}',
+        ])
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleeps, [2, 4])
+        self.assertEqual(instrument.FETCH_RETRY_DELAYS, (2, 4, 8))
+        self.assertEqual(instrument.BACKOFF_DELAYS, (2, 4, 8, 16, 32))
+
+    def test_exhausted_drops_raise_with_attempt_count(self):
+        out, calls, sleeps = self._run(
+            [ConnectionResetError("reset")] * 4)
+        self.assertIsInstance(out, RuntimeError)
+        self.assertIn("after 4 attempts", str(out))
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(sleeps, [2, 4, 8])
+
+    def test_http_status_and_bad_payload_never_retry(self):
+        import urllib.error
+        http_err = urllib.error.HTTPError(
+            "https://x.test/k", 503, "down", None, None)
+        out, calls, sleeps = self._run([http_err])
+        self.assertIs(out, http_err)
+        self.assertEqual((len(calls), sleeps), (1, []))
+        out, calls, sleeps = self._run([b"not json"])
+        self.assertIsInstance(out, ValueError)
+        self.assertEqual((len(calls), sleeps), (1, []))
+
 if __name__ == "__main__":
     unittest.main()

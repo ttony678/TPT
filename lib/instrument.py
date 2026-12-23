@@ -49,7 +49,10 @@ import datetime as dt
 import json
 import math
 import os
+import http.client
 import subprocess
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
@@ -143,10 +146,41 @@ PERP_INTERVALS = {
 BAR_SOURCES = ("spot", "perp")
 
 
+# One exponential-backoff policy shape (Tony Dec 22, 2026:
+# reuse the existing retry policy, do not invent numbers).
+# The health stale-probe retries the full ladder
+# (lib/health.py STALE_PROBE_RETRY_DELAYS); a single fetch
+# retries only the first three rungs, then the feed-down
+# ERROR + 5m retry layer takes over unchanged.
+BACKOFF_DELAYS = (2, 4, 8, 16, 32)
+FETCH_RETRY_DELAYS = BACKOFF_DELAYS[:3]
+
+
+def _fetch_retry_sleep(seconds):
+    """Sleep between fetch retries; named so tests patch it."""
+    time.sleep(seconds)
+
+
 def http_get_json(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return json.load(r)
+    # Bitunix public endpoint intermittently drops connections
+    # (IncompleteRead/RemoteDisconnected, Dec 22, 2026). Retry only
+    # connection drops, never HTTP status or bad payload.
+    for attempt in range(1, len(FETCH_RETRY_DELAYS) + 2):
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return json.load(r)
+        except urllib.error.HTTPError:
+            raise
+        except (http.client.IncompleteRead,
+                http.client.RemoteDisconnected,
+                ConnectionResetError, urllib.error.URLError) as e:
+            if attempt > len(FETCH_RETRY_DELAYS):
+                raise RuntimeError(
+                    "%s (after %d attempts)"
+                    % (e, attempt)) from e
+            _fetch_retry_sleep(FETCH_RETRY_DELAYS[attempt - 1])
 
 
 def _crypto_grid_open(open_utc, timeframe):
