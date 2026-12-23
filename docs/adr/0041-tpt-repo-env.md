@@ -1,4 +1,4 @@
-# ADR-0031: TPT_REPO names the clone; TPT_HOME names user files
+# ADR-0041: TPT_REPO names the clone; TPT_HOME names user files
 Date: 2026-12-21 · Status: accepted
 
 Extends ADR-0025 (user files under TPT_HOME). The owner directed

@@ -751,6 +751,8 @@ class IBKRBrokerTest(unittest.TestCase):
 
 def checker_out(close=48000.0, **kw):
     out = {"status": "no_trigger", "close": close, "now_price": close,
+           "now_price_asof": dt.datetime.now(dt.timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"),
            "timeframe": "4h",
            "watermark": {"exit": {"stored": None,
                                   "newest_open_utc": "2026-12-09T00:00:00Z"}},
@@ -926,31 +928,26 @@ class FlowParityTest(unittest.TestCase):
         self.assertEqual(monitor.process_setup(ctx, setup, "x.json"), "expired")
         self.assertIn(("cancel_order", "o5", "max_wait expiry"), fake.calls)
 
-    def test_max_wait_expiry_with_partial_position_flags_not_archives(self):
-        # Item 4: an expiring limit whose order is partially filled
-        # must NOT be archived. The remainder is cancelled so it
-        # cannot fill further, the partial fill is recorded, and the
-        # setup stays watching with a NEEDS AGENT flag. The partial
-        # position is NOT auto-closed.
+    def test_max_wait_expiry_with_partial_position_is_in_trade(self):
+        # An expiring limit whose order is partially filled is never
+        # archived: the rest is cancelled and what filled is the
+        # whole trade (ADR-0038).
         setup = bx_setup(id="btc-long-limit", limit_price=47000.0,
                          order_id="o5", max_wait="1 day",
                          created="2026-12-01T00:00:00Z")
         setup.pop("line")
-        fake = FakeBroker("bitunix")
+        fake = FakeBroker("bitunix", positions=[
+            {"positionId": "p5", "side": "BUY", "qty": "0.01",
+             "avgOpenPrice": 47000.0}])
         fake.order_details["o5"] = {"status": "PART_FILLED",
                                     "qty": "0.02", "tradeQty": "0.01"}
         ctx = self.ctx_for(setup, fake)
         self.assertTrue(store.max_wait_expired(setup, ctx.now))
         self.assertEqual(monitor.process_setup(ctx, setup, "x.json"),
-                         "watching")
+                         "in_trade")
         self.assertEqual(setup.get("filled_qty"), 0.01)
-        self.assertIn(("cancel_order", "o5",
-                       "max_wait expiry (partial fill; remainder)"),
+        self.assertIn(("cancel_order", "o5", "rest of a partial entry"),
                       fake.calls)
-        self.assertEqual(len(ctx.errors), 1)
-        self.assertEqual(ctx.errors[0]["setup_id"], "btc-long-limit")
-        self.assertIn("NEEDS AGENT", ctx.errors[0]["detail"])
-        self.assertEqual(len(ctx.error_items), 1)
         self.assertEqual(ctx.skipped, [])
 
 

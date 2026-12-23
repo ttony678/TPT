@@ -703,12 +703,10 @@ class MonitorLineLimitTest(unittest.TestCase):
                    for c in handoff["setups_changed"]]
         self.assertIn(("btc-long-ll", "watching", "expired"), changed)
 
-    def test_expiry_with_partial_position_flags_not_archives(self):
-        # Item 4: an expiring line limit whose order is partially
-        # filled must NOT be archived. The remainder is cancelled
-        # (WOULD, dry-run) so it cannot fill further, the partial is
-        # reported, and the setup stays watching with a NEEDS AGENT
-        # flag. The partial position is NOT auto-closed.
+    def test_expiry_with_partial_position_is_in_trade(self):
+        # An expiring line limit whose order is partially filled is
+        # never archived: the rest is cancelled (WOULD, dry-run) and
+        # what filled is the whole trade (ADR-0038).
         self.write_setup(ll_setup_file(
             order_id="ord-1", line_limit_price=47000.0,
             created="2026-12-06T10:00:00-08:00"))
@@ -720,27 +718,23 @@ class MonitorLineLimitTest(unittest.TestCase):
         self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
             "code": 0, "data": {"status": "PART_FILLED", "qty": "0.02",
                                 "tradeQty": "0.01"}}
+        self.venue_mock["GET /api/v1/futures/position/get_pending_positions"] = {
+            "code": 0, "data": [{"positionId": "p1", "symbol": "BTCUSDT",
+                                 "side": "BUY", "qty": "0.01",
+                                 "avgOpenPrice": "47000"}]}
         handoff = self.run_monitor(utc(2026, 12, 9, 18, 1))
         actions = [a["action"] for a in handoff["dry_run_actions"]]
         cancels = [a for a in actions if a.startswith("cancel order")]
         self.assertEqual(len(cancels), 1)
         self.assertIn("ord-1", cancels[0])
-        self.assertIn("max_wait expiry (partial fill; remainder)",
-                      cancels[0])
-        # Flagged NEEDS AGENT (handoff error) and in the report's
-        # ERROR section, not as a SKIP Expired.
-        self.assertEqual(len(handoff["errors"]), 1)
-        self.assertEqual(handoff["errors"][0]["setup_id"], "btc-long-ll")
-        self.assertIn("NEEDS AGENT", handoff["errors"][0]["detail"])
+        self.assertIn("rest of a partial entry", cancels[0])
         report = handoff["report"] or ""
-        self.assertIn("**ERROR:** BTC long", report)
-        self.assertIn("Partial position exists", report)
+        self.assertIn("**LIVE:** BTC long", report)
         self.assertNotIn("Reason: Expired", report)
-        # Not expired: no status change, file still in the setups
-        # dir (not archived).
+        # Not expired: file still in the setups dir (not archived).
         changed = [(c["setup_id"], c["old_status"], c["new_status"])
                    for c in handoff["setups_changed"]]
-        self.assertNotIn(("btc-long-ll", "watching", "expired"), changed)
+        self.assertEqual(changed, [("btc-long-ll", "watching", "in_trade")])
         self.assertTrue(os.path.exists(os.path.join(
             self.bitunix_dir, "btc-long-ll.json")))
 
@@ -790,9 +784,9 @@ class MonitorLineLimitTest(unittest.TestCase):
         report = handoff["report"] or ""
         self.assertIn("**WAIT:** BTC short @46900", report)
 
-    def test_short_partial_fill_moves_remainder_only(self):
-        # Half filled (0.01 of 0.02), line moved: the re-place is
-        # the 0.01 remainder, never the full size again.
+    def test_short_partial_fill_is_the_whole_trade(self):
+        # Half filled (0.01 of 0.02), line moved: the rest comes off
+        # and nothing is placed again (ADR-0038).
         self.write_setup(short_ll_setup_file(order_id="ord-1",
                                              line_limit_price=47000.0))
         self.checker_mock = {
@@ -803,12 +797,16 @@ class MonitorLineLimitTest(unittest.TestCase):
         self.venue_mock["GET /api/v1/futures/trade/get_order_detail"] = {
             "code": 0, "data": {"status": "PART_FILLED", "qty": "0.02",
                                 "tradeQty": "0.01"}}
+        self.venue_mock["GET /api/v1/futures/position/get_pending_positions"] = {
+            "code": 0, "data": [{"positionId": "p1", "symbol": "BTCUSDT",
+                                 "side": "SELL", "qty": "0.01",
+                                 "avgOpenPrice": "47000"}]}
         handoff = self.run_monitor(utc(2026, 12, 9, 18, 31))
         actions = [a["action"] for a in handoff["dry_run_actions"]]
-        placed = [a for a in actions if a.startswith("place limit order")]
-        self.assertEqual(len(placed), 1)
-        self.assertIn("SELL 0.01 BTCUSDT", placed[0])
-        self.assertIn("@ 46900.0 GTC", placed[0])
+        self.assertEqual([a for a in actions if a.startswith("place ")], [])
+        self.assertTrue(any(a.startswith("cancel order ord-1")
+                            for a in actions), actions)
+        self.assertIn("**LIVE:** BTC short", handoff["report"])
 
     def test_short_move_past_target_closes(self):
         # The line fell through the 44000 target: a fill at the new

@@ -757,13 +757,21 @@ def seed_edit_watermarks(setup, new_setup, roots, now):
                 "it fire on a pre-edit bar" % (label, timeframe, e))
         stamp = newest.astimezone(dt.timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ")
+        # Monotonic (ADR-0031): max(existing, stamp). An existing
+        # stamp that cannot be ordered refuses the edit loudly
+        # instead of being silently overwritten.
+        timeframe = str(timeframe).lower()
         stored = watermarks.get(timeframe)
         if stored:
             try:
-                if store.parse_iso(stored) >= newest:
-                    continue  # never move a watermark backward
+                stored_dt = store.parse_iso(stored)
             except (ValueError, TypeError):
-                pass
+                raise EditRefused(
+                    "cannot seed the %s watermark: stored watermark "
+                    "%r is unparseable; refusing the level edit "
+                    "rather than overwriting it" % (label, stored))
+            if stored_dt >= newest:
+                continue  # never move a watermark backward
         watermarks[timeframe] = stamp
         notes.append(
             "%s watermark seeded to %s (%s): the edited %s applies "
@@ -909,6 +917,41 @@ def reconcile_tpsl(ctx, setup, target, stop):
     return "aligned"
 
 
+def follow_filled_qty(ctx, setup):
+    """TP/SL of a trade smaller than its setup size (ADR-0038). The
+    entry order carried it, so it may be sized to the order: re-place
+    it at the position's quantity. A row with no quantity covers the
+    whole position and stays. A declared leg that does not rest, or
+    cannot be told apart, raises for the caller to flag."""
+    target, stop = tpsl_levels(setup)
+    if target is None and stop is None:
+        return
+    position = store.find_by_position_id(
+        ctx.broker_for(setup).positions(setup["symbol"]),
+        setup.get("position_id"))
+    try:
+        held = float(position.get("qty"))
+    except (AttributeError, TypeError, ValueError):
+        raise SetupError("position quantity unreadable")
+    if abs(held - float(setup["filled_qty"])) > 1e-9:
+        return  # already flagged when the fill was taken
+    _rows, unattributed, current = _resting_tpsl(
+        ctx.broker_for(setup), setup)
+    if unattributed:
+        raise SetupError("pending TP/SL order(s) with no positionId "
+                         "cannot be attributed")
+    missing = [name for name, want, have in (
+        ("TP", target, current[0]), ("stop", stop, current[1]))
+        if want is not None and have is None]
+    if missing:
+        raise SetupError("no %s rests for position %s"
+                         % (" and no ".join(missing),
+                            setup.get("position_id")))
+    if any(q is not None and abs(q - held) > 1e-9 for q in current[2:4]) \
+            or not _levels_match(current[:2], (target, stop)):
+        reconcile_tpsl(ctx, setup, target, stop)
+
+
 # --- pending_op repair (monitor, before normal processing) -------------------
 
 def _apply_fragment(setup, fragment):
@@ -1000,18 +1043,15 @@ def _repair_entry_move(ctx, setup, op):
             "unproven live, refusing (NEEDS AGENT)" % op.get("kind"))
     if op.get("kind") == "move_limit":
         price = op.get("to")
-        label, stored_field = "limit", None
     else:  # replace_entry: same price, new TP/SL attached
         if setup.get("limit_price") is not None:
             price = setup.get("limit_price")
-            label, stored_field = "limit", None
         else:
             # Line-limit: re-price from the line NOW, never the
             # stale stored price (Batch F item 18). The checker
             # output carries the current bar's line value; without
             # it the repair waits flagged instead of re-placing
             # at a price the line has moved away from.
-            label, stored_field = "line-limit", "line_limit_price"
             checker_out = checker_runner.run_checker_cached(ctx, sid)
             price = (checker_out or {}).get("line_limit_price")
             if price is None:
@@ -1020,46 +1060,31 @@ def _repair_entry_move(ctx, setup, op):
                     "with no fresh line value from the checker; "
                     "not re-placing at the stale stored price "
                     "(NEEDS AGENT)")
-    # Batch D: reconcile a leftover placement intent before the
-    # fill check on the recorded order id. The crash window this
-    # closes: replacement placed, order_id never persisted, file
-    # holds the old cancelled id; concluding cancelled here would
-    # archive the setup under a live replacement. An adopted
-    # replacement satisfies the pending move; an adopted entry
-    # order becomes the recorded order and repair proceeds.
-    intent = placement.placement_intent(setup)
-    if intent is not None:
-        intent_kind = intent.get("kind")
-        adopted = placement.reconcile_placement_intent(ctx, setup)
-        if adopted is not None \
-                and intent_kind in ("move_limit", "replace_limit"):
-            if getattr(adopted, "position", False):
-                fill_status = "in_trade"
-            else:
-                fill_status = placement.check_order_fill(
-                    ctx, setup, adopted, label,
-                    lambda: checker_runner.run_checker_cached(
-                        ctx, sid))
-            if fill_status == "watching":
-                setup.pop("pending_op", None)
-                ctx.log("%s: pending entry move done; replacement "
-                        "order %s adopted by clientId" % (sid, adopted))
-                return "watching"
-            if fill_status == "in_trade" \
-                    and setup.get("venue") == "bitunix":
-                desired = tpsl_levels(setup)
-                try:
-                    reconcile_tpsl(ctx, setup, desired[0], desired[1])
-                except (SetupError, RuntimeError, OSError):
-                    setup["status"] = "in_trade"
-                    raise
-            setup.pop("pending_op", None)
-            return fill_status
+    line = setup.get("limit_price") is None
+    label = "line-limit" if line else "limit"
+    # A lost order settles before the fill check on the recorded order
+    # id (Batch D). The crash window this closes: replacement placed,
+    # order_id never persisted, file holds the old cancelled id;
+    # concluding cancelled here would archive the setup under a live
+    # replacement. An adopted replacement is the pending move, done; an
+    # adopted entry order becomes the recorded order and repair
+    # proceeds.
+    found = placement.reconcile_placement_intent(ctx, setup)
+    moved = found is not None \
+        and found.kind in ("move_limit", "replace_limit")
     oid = setup.get("order_id")
-    if oid:
-        fill_status = placement.check_order_fill(
-            ctx, setup, oid, label,
-            lambda: checker_runner.run_checker_cached(ctx, sid))
+    if oid or moved:
+        fill_status = "in_trade" if moved and found.position \
+            else placement.check_order_fill(
+                ctx, setup, oid, label,
+                lambda: checker_runner.run_checker_cached(ctx, sid))
+        if moved and fill_status == "watching":
+            if line and found.price is not None:
+                setup["line_limit_price"] = found.price
+            setup.pop("pending_op", None)
+            ctx.log("%s: pending entry move done; replacement "
+                    "order %s adopted by clientId" % (sid, found))
+            return "watching"
         if fill_status != "watching":
             # Filled or cancelled on the exchange: the move is moot.
             # A fill still needs its TP/SL converged (handled by the
@@ -1080,38 +1105,21 @@ def _repair_entry_move(ctx, setup, op):
                     setup["status"] = "in_trade"
                     raise
             setup.pop("pending_op", None)
-            ctx.log("%s: pending entry move cleared; order %s"
-                    % (sid, fill_status))
+            if not moved:
+                ctx.log("%s: pending entry move cleared; order %s"
+                        % (sid, fill_status))
             return fill_status
-        result = placement.move_limit(
-            ctx, setup, price, label=label,
-            stored_price_field=stored_field)
-    elif setup.get("limit_price") is not None:
+    if not oid and not line:
         # The old order is already gone (a previous move cancelled it
-        # and the re-place failed): the plain-limit replacement path
-        # places at the file's limit_price under its guards.
+        # and the re-place failed): a new order, at the file's
+        # limit_price.
         result = placement.replace_limit(ctx, setup, None)
     else:
-        # Line-limit with no resting order: move_limit's
-        # from-scratch path places at the fresh line price under
-        # the replacement guards. (replace_limit reads
-        # setup["limit_price"] and KeyErrored here, Batch F
-        # item 18.)
-        result = placement.move_limit(
-            ctx, setup, price, label=label,
-            stored_price_field=stored_field)
+        # With no order resting, a line limit is placed from scratch
+        # here, without the cap and lockout checks (ADR-0040, known
+        # gap).
+        result = placement.move_limit(ctx, setup, price)
     if result.status == "watching" and setup.get("order_id"):
-        if op.get("kind") == "replace_entry" \
-                and _partially_filled(setup) \
-                and setup.get("position_id") \
-                and setup.get("venue") == "bitunix":
-            # The remainder now rests with the new TP/SL attached;
-            # the already-filled part's position still carries the
-            # old levels. Converge it too, or the partial keeps
-            # exits the file no longer describes. Failure raises
-            # with pending_op in place for the next run.
-            desired = tpsl_levels(setup)
-            reconcile_tpsl(ctx, setup, desired[0], desired[1])
         setup.pop("pending_op", None)
         ctx.log("%s: pending entry move done; order %s resting at %s"
                 % (sid, setup["order_id"], price))
@@ -1121,14 +1129,17 @@ def _repair_entry_move(ctx, setup, op):
         if result.status == "in_trade" \
                 and setup.get("venue") == "bitunix" \
                 and setup.get("position_id"):
-            # Fully filled across orders during the move (the
-            # remainder completed the size): the position carries
-            # the old TP/SL, so converge it to the file's levels
-            # before clearing, exactly like the filled-first
-            # branch above. Failure raises with pending_op in
-            # place for the next run (Dec 13, 2026).
+            # Filled during the move: the position carries the old
+            # TP/SL, so converge it to the file's levels before
+            # clearing, exactly like the filled-first branch above.
+            # Failure raises with pending_op in place for the next
+            # run (Dec 13, 2026), in trade so its exit is checked.
             desired = tpsl_levels(setup)
-            reconcile_tpsl(ctx, setup, desired[0], desired[1])
+            try:
+                reconcile_tpsl(ctx, setup, desired[0], desired[1])
+            except (SetupError, RuntimeError, OSError):
+                setup["status"] = "in_trade"
+                raise
         setup.pop("pending_op", None)
         return result.status
     # Retryable failure counted by Placement; pending_op stays so the

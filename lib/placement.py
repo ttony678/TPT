@@ -3,16 +3,15 @@
 The guarded single-order execution, the one new component of the monitor
 split (design-monitor-split-workflows.md §4). Placement owns:
 
-- the entry guards (run_entry_guards): idempotency, pairing, the
-  market-close trigger (market entries only), the placement guard, the
-  position cap, and the account state (Broker.ensure_account: the
-  setup's declared leverage/margin mode or the 5x Cross default);
-- the replacements (Dec 10, polymorphic replacement): each limit
-  entry type's own re-place guard set (move_limit for the line-limit
-  bar-roll move, replace_limit for the plain-limit re-place), with
-  the TP guard measured on the limit price, not the current price;
-- the Broker call (place_market / place_limit) and recording the order
-  id and price on the setup (place, move_limit, replace_limit);
+- the one path of every entry order (ensure_order, ADR-0040): settle
+  a lost earlier order, run the guards, take a move's old order off,
+  send once, record it. place, move_limit and replace_limit only say
+  which order is wanted;
+- the entry guards (GUARDS, one row per kind of order): idempotency,
+  pairing, the market-close trigger (market entries only), the target,
+  the same-direction lockout, the position cap, and the account state
+  (Broker.ensure_account: the setup's declared leverage/margin mode or
+  the 5x Cross default);
 - the placement-failure path (record_placement_failure: retry counting,
   3 failures -> trigger_failed);
 - fill detection (check_order_fill: the order status via the Broker;
@@ -29,6 +28,7 @@ Dry-run places nothing: the Broker records what it would have done.
 """
 
 import datetime as dt
+import math
 import os
 import re
 
@@ -408,11 +408,18 @@ def require_close_qty_safe(setup, qty):
 
 # --- Placement intent (Batch D: ambiguous-placement idempotency) -----------
 # A sibling of pending_op, not a pending_op kind: pending_op is
-# edit-intent converged by repair before normal processing, while a
-# placement intent is reconciled inside the placement paths
-# themselves (place / move_limit / replace_limit / fill detection /
-# expiry / entry-move repair), exactly where a retry would otherwise
-# place a second order. Lifecycle:
+# edit-intent converged by repair before normal processing. A
+# leftover placement intent is an order whose fate is unknown, and
+# reconcile_placement_intent is the one place that settles it
+# (ADR-0039). Everything that could send, archive, or conclude over
+# such an order calls it first and only acts on its answer:
+#
+#   monitor, start of each setup   resolve_placement_intent
+#   ensure_order                    before it sends
+#   an edit's repair, fill check, expiry   before they conclude
+#   submit_order                    on a "duplicate" reply
+#
+# Lifecycle:
 #
 #   begin:    persist {kind, client_id, price, qty} atomically in
 #             the setup file BEFORE the venue call (Bitunix only;
@@ -431,7 +438,7 @@ def require_close_qty_safe(setup, qty):
 #             stays; the next attempt reconciles by clientId
 #             before placing anything, and exhaustion never
 #             archives the setup while the intent is unresolved
-#   reconcile: query-before-retry is the ONLY guard against a
+#   settle:   query-before-retry is the ONLY guard against a
 #             double order. Found resting -> adopt order_id;
 #             found filled -> adopt and record the fill; order
 #             definitively absent from BOTH pending and detail
@@ -492,7 +499,7 @@ def placement_intent(setup):
     return None
 
 
-def begin_placement_intent(ctx, setup, kind, price=None, qty=None):
+def begin_placement_intent(ctx, setup, kind, price=None):
     """Record write-ahead placement intent and persist it before
     the venue call. Returns the intent dict, or None when no
     intent applies (dry-run, or a venue without clientId
@@ -510,7 +517,8 @@ def begin_placement_intent(ctx, setup, kind, price=None, qty=None):
         # fails stop instead of adopting the wrong order.
         existing["kind"] = kind
         existing["price"] = price
-        existing["qty"] = qty if qty is not None else setup.get("size")
+        existing["qty"] = setup.get("size")
+        existing["submitted_at"] = _utc_iso(ctx.now)
         _persist_setup(ctx, setup)
         return existing
     try:
@@ -521,10 +529,23 @@ def begin_placement_intent(ctx, setup, kind, price=None, qty=None):
     intent = {"kind": kind,
               "client_id": make_client_id(setup.get("id"), seq),
               "price": price,
-              "qty": qty if qty is not None else setup.get("size")}
+              "qty": setup.get("size"),
+              "submitted_at": _utc_iso(ctx.now)}
     setup["placement_intent"] = intent
     _persist_setup(ctx, setup)
     return intent
+
+
+def _utc_iso(when):
+    return when.astimezone(dt.timezone.utc).isoformat()
+
+
+def _intent_submitted_at(intent):
+    """When the intent's order was sent, or None on an intent written
+    before the field existed. Its fill is never earlier, so this
+    bounds the exit walk when the venue gives no fill time
+    (ADR-0033)."""
+    return _parse_venue_time(intent.get("submitted_at"))
 
 
 def _clear_placement_intent(setup):
@@ -562,8 +583,9 @@ def _adopted_row_matches(setup, intent, row):
 
 
 def reconcile_placement_intent(ctx, setup):
-    """Converge a leftover placement intent against the venue
-    before any new placement (Batch D, hardened Dec 13 after the
+    """The one settlement of a lost order (ADR-0039): converge a
+    leftover placement intent against the venue before any new
+    placement (Batch D, hardened Dec 13 after the
     LTC test proved the venue does not deduplicate clientId
     post-fill). Query-before-retry is the only guard against a
     double order, so re-placing requires definitive not-found
@@ -571,15 +593,18 @@ def reconcile_placement_intent(ctx, setup):
     clientId (order_by_client_id enforces that), plus a position
     check for a fill neither read can see.
 
-    Returns an AdoptedIntent (the adopted order_id as a str, with
-    .filled set when the order already filled and the fill was
-    recorded here; .position set when a position was adopted
-    with no order id), or None when the venue definitively has
-    no order and no attributable position (safe to place with
-    the same clientId). Raises SetupError (NEEDS AGENT, intent
-    left in place, nothing placed) on any query failure or
-    ambiguous attribution. No intent / dry-run / non-Bitunix:
-    None."""
+      found filled    -> AdoptedIntent, .filled; fill recorded here
+                         (.position when only the position was found)
+      found resting   -> AdoptedIntent; order_id recorded
+      absent          -> None; the intent stays, so an order sent now
+                         reuses its clientId
+      unclear         -> SetupError NEEDS AGENT, intent kept: the
+                         caller sends nothing and archives nothing
+
+    No intent / dry-run / non-Bitunix: None. The monitor's check and
+    the three senders then take what was found with
+    take_settled_order; the others go on to read it as the recorded
+    order."""
     intent = placement_intent(setup)
     if intent is None or ctx.dry_run \
             or setup.get("venue") != "bitunix":
@@ -591,15 +616,45 @@ def reconcile_placement_intent(ctx, setup):
             "placement intent %s cannot be reconciled: broker has "
             "no order_by_client_id (NEEDS AGENT)"
             % intent["client_id"])
+    # The recorded order first. A replacement is placed only after the
+    # recorded order's cancel is verified, so one that filled or still
+    # rests proves the intent's order was never placed; its own fill
+    # must not be mistaken for the replacement's (ADR-0032).
+    recorded, detail = setup.get("order_id"), None
+    recorded_state = "gone"
+    if recorded:
+        detail = brk.order_detail(recorded)
+        recorded_state = require_order_state(setup, recorded, detail)
+    if recorded_state == "filled":
+        _clear_placement_intent(setup)
+        _record_adopted_fill(
+            ctx, setup,
+            {"price": setup.get("limit_price")
+             or setup.get("line_limit_price"),
+             "submitted_at": intent.get("submitted_at")}, detail)
+        ctx.log("%s: recorded order %s filled; placement intent %s was "
+                "never placed, cleared"
+                % (setup["id"], recorded, intent["client_id"]))
+        return AdoptedIntent(recorded, intent, filled=True)
     try:
         row = finder(setup["symbol"], intent["client_id"])
     except SetupError:
         raise
+    except broker_mod.OrderUnknownError as e:
+        if recorded_state not in ("resting", "partial"):
+            raise SetupError(
+                "could not reconcile placement intent %s: %s; not "
+                "placing (NEEDS AGENT)"
+                % (intent["client_id"], str(e)[:200]))
+        # The recorded order still rests, so no replacement was sent.
+        row = None
     except RuntimeError as e:
         raise SetupError(
             "could not reconcile placement intent %s: %s; not "
             "placing (NEEDS AGENT)"
             % (intent["client_id"], str(e)[:200]))
+    if row is None and recorded_state in ("resting", "partial"):
+        return None
     if row is None:
         return _adopt_intent_position(ctx, setup, intent, brk)
     oid = row.get("orderId") or row.get("id")
@@ -608,6 +663,13 @@ def reconcile_placement_intent(ctx, setup):
             "placement intent %s matched an unattributable order "
             "%r; not placing (NEEDS AGENT)"
             % (intent["client_id"], row))
+    state = require_order_state(setup, oid, row)
+    if intent.get("kind") == "market" and state == "partial":
+        row = entry_order_off(ctx, setup, str(oid), row)
+        state = require_order_state(setup, oid, row)
+    if intent.get("kind") == "market" and state != "filled":
+        return _reconcile_unfilled_market(
+            ctx, setup, intent, row, str(oid), state)
     setup["order_id"] = str(oid)
     _clear_placement_intent(setup)
     filled = _record_adopted_fill(ctx, setup, intent, row)
@@ -615,22 +677,115 @@ def reconcile_placement_intent(ctx, setup):
             "intent reconciled%s)"
             % (setup["id"], oid, intent["client_id"],
                ", already filled" if filled else ""))
-    return AdoptedIntent(str(oid), filled=filled)
+    return AdoptedIntent(oid, intent, filled=filled)
+
+
+def _reconcile_unfilled_market(ctx, setup, intent, row, oid, state):
+    """A market intent whose order exists but is not FILLED
+    (ADR-0032). Entry has no path that watches a resting market
+    order, so one resting unfilled stops NEEDS AGENT with the intent
+    kept. Gone with nothing filled is the same as no order: the
+    intent clears here, so a later entry takes a fresh clientId.
+    Gone after a partial fill is a live position: attributed and
+    recorded in trade, or NEEDS AGENT. Raises before any mutation."""
+    filled = order_filled_qty(row, setup["venue"])
+    if state != "gone" or filled is None:
+        raise SetupError(
+            "market entry order %s (clientId %s) reads %r, filled "
+            "%s; neither in trade nor gone (NEEDS AGENT)"
+            % (oid, intent["client_id"], row.get("status"), filled))
+    if filled <= 0:
+        _clear_placement_intent(setup)
+        ctx.log("%s: market entry order %s is gone unfilled; intent "
+                "%s cleared" % (setup["id"], oid, intent["client_id"]))
+        return None
+    brk = broker_for_setup(ctx, setup)
+    if brk.find_position_for_entry(setup, qty=filled) is None:
+        raise SetupError(
+            "market entry order %s is gone after filling %s of %s, "
+            "but no matching position could be attributed (NEEDS "
+            "AGENT)" % (oid, filled, setup.get("size")))
+    setup["order_id"] = oid
+    _clear_placement_intent(setup)
+    detect_fill(ctx, setup, oid, {}, "market", filled_qty=filled,
+                fill_time=order_fill_time(row),
+                sent_at=_intent_submitted_at(intent))
+    return AdoptedIntent(oid, intent, filled=True)
+
+
+def resolve_placement_intent(ctx, setup):
+    """Settle a leftover placement intent before anything else looks
+    at a waiting setup (ADR-0032): expiry, a no-trigger bar, or a
+    past-target verdict must never act on a setup whose order may be
+    live. Needs the order API only, so it also runs blind.
+
+    Returns "in_trade" when the order filled (fill recorded, exit
+    watermark at the fill-time seed), else None to continue: a
+    resting order is recorded, a definitively absent one clears the
+    intent. An unclear answer raises NEEDS AGENT with the intent
+    kept."""
+    intent = placement_intent(setup)
+    if intent is None or ctx.dry_run \
+            or setup.get("venue") != "bitunix":
+        return None
+    sid = setup["id"]
+    found = reconcile_placement_intent(ctx, setup)
+    if found is None:
+        _clear_placement_intent(setup)
+        ctx.log("%s: placement intent %s has no order or position; "
+                "cleared" % (sid, intent["client_id"]))
+        return None
+    _record_placed_claim(ctx, setup)
+    take_settled_order(ctx, setup, found)
+    if not found.filled:
+        return None
+    if store.exit_configured(setup) \
+            and store.exit_watermark(setup) is None:
+        # No bound at all (already flagged NEEDS AGENT): start the
+        # exit walk now, since an unseeded one reads the newest
+        # closed bar, which may predate the entry.
+        seed_exit_watermark_for_fill(ctx, setup, sent_at=ctx.now)
+    ctx.main_notes.append(
+        "%s entry fill found by clientId @ %s"
+        % (sid, setup.get("entry_price")))
+    return "in_trade"
 
 
 class AdoptedIntent(str):
-    """The adopted order_id from reconcile_placement_intent, as a
-    plain str for existing callers, carrying what was adopted:
-    filled (the fill is already recorded; transition in_trade,
-    never treat as resting) and position (a position adopted
-    with no order id; the value is the positionId and must not
-    be recorded as order_id or fill-checked as an order)."""
+    """What reconcile_placement_intent found: the adopted order_id as
+    a plain str, plus
+    filled:   the fill is already recorded; transition in_trade,
+              never treat as resting
+    position: a position adopted with no order id; the value is the
+              positionId and must not be recorded as order_id or
+              fill-checked as an order
+    kind, price: of the intent it settled."""
 
-    def __new__(cls, value, filled=False, position=False):
+    def __new__(cls, value, intent, filled=False, position=False):
         obj = super().__new__(cls, value)
-        obj.filled = filled
-        obj.position = position
+        obj.filled, obj.position = filled, position
+        obj.kind, obj.price = intent.get("kind"), intent.get("price")
         return obj
+
+
+def take_settled_order(ctx, setup, found, note=None):
+    """The setup owns the order the settlement found: reset the
+    attempts, hold its cap slot, keep the price a line limit rests
+    at, and note it (`note`, else the usual wording). Nothing is sent.
+    Returns the caller's PlacementResult: "in_trade" when it filled,
+    else "watching"."""
+    setup["entry_attempts"] = 0
+    count_cap_transition(ctx, setup)
+    if found.filled:
+        return PlacementResult(True, "in_trade",
+                               None if found.position else found)
+    if store.entry_type(setup) == "line_limit" \
+            and found.price is not None:
+        setup["line_limit_price"] = found.price
+    ctx.main_notes.append("%s %s" % (
+        setup["id"], note or "order %s adopted by clientId (placement "
+        "intent reconciled)" % found))
+    return PlacementResult(True, "watching", found, price=found.price)
 
 
 def _record_adopted_fill(ctx, setup, intent, row):
@@ -639,14 +794,13 @@ def _record_adopted_fill(ctx, setup, intent, row):
     filled_qty, and exit watermark seeded from the fill bound,
     exactly like detect_fill, so callers transition in_trade
     instead of treating a filled order as resting. A partial
-    fill records the partial position (exit-managed while the
-    remainder rests) and returns False."""
-    status = str(row.get("status") or "").upper()
+    fill records the partial position and returns False; the caller
+    takes it as the trade (ADR-0038)."""
     total = total_filled_qty(setup, row)
     want = intent.get("qty")
     if want is None:
         want = setup.get("size")
-    fully = status == "FILLED"
+    fully = broker_mod.order_state(row, setup["venue"]) == "filled"
     if not fully and total is not None and want is not None:
         try:
             fully = total - filled_qty_base(setup) \
@@ -665,14 +819,17 @@ def _record_adopted_fill(ctx, setup, intent, row):
                     read_in_dry_run=True,
                     filled_qty=total if total else want)
         seeded = seed_exit_watermark_for_fill(
-            ctx, setup, None, fill_time=order_fill_time(row))
+            ctx, setup, None, fill_time=order_fill_time(row),
+            sent_at=_intent_submitted_at(intent))
         if seeded is None and (setup.get("exit") or {}):
             ctx.error(setup["id"], "exit watermark unseeded",
                       "adopted filled order with no exit watermark "
                       "seed; exit walk is unbounded (NEEDS AGENT)")
         return True
     if total is not None and total > filled_qty_base(setup):
-        _record_partial_position(ctx, setup, row)
+        _record_partial_position(
+            ctx, setup, row,
+            sent_at=_intent_submitted_at(intent))
     return False
 
 
@@ -768,7 +925,8 @@ def _adopt_intent_position(ctx, setup, intent, brk):
     if p.get("marginMode") is not None:
         setup["position_margin_mode"] = p.get("marginMode")
     setup["filled_qty"] = base + float(want_qty)
-    seeded = seed_exit_watermark_for_fill(ctx, setup, None)
+    seeded = seed_exit_watermark_for_fill(
+        ctx, setup, None, sent_at=_intent_submitted_at(intent))
     if seeded is None and (setup.get("exit") or {}):
         ctx.error(setup["id"], "exit watermark unseeded",
                   "adopted position with no exit watermark seed; "
@@ -777,7 +935,7 @@ def _adopt_intent_position(ctx, setup, intent, brk):
     ctx.log("%s: adopted position %s for placement intent %s "
             "(order not found by clientId; position exact)"
             % (setup["id"], p["positionId"], intent["client_id"]))
-    return AdoptedIntent(str(p["positionId"]), filled=True,
+    return AdoptedIntent(p["positionId"], intent, filled=True,
                          position=True)
 
 
@@ -796,15 +954,71 @@ def _placement_failure_definitive(err):
 
 # --- Guards ----------------------------------------------------------------
 
-def placement_guard_passes(setup, checker_out):
-    """Placement guard (§4 step 4, §2): re-read current price immediately
-    before placing; if it has reached the target, treat as past_target.
-    Returns (passes, current_price)."""
+# Placement-guard freshness bound (ADR-0031): now_price must have
+# been read within this many seconds of the guard. The checker is
+# re-run fresh immediately before placing (never the probe cache),
+# so a compliant read is seconds old; 300s absorbs a slow checker
+# subprocess (120s timeout) plus pairing, and nothing older is a
+# current price. A timestamp further than this in the future is
+# equally untrustworthy (clock skew / fabricated output).
+NOW_PRICE_MAX_AGE_SECS = 300
+
+
+def _fresh_now_price(checker_out, now=None):
+    """The placement guard's current price: checker_out's now_price,
+    required fresh (ADR-0031). Missing, non-finite/non-positive,
+    missing/unparseable now_price_asof, stale, or future-dated all
+    refuse loudly (SetupError, NEEDS AGENT). The evaluated bar's
+    close is NEVER a fallback: it is a past candle's close, and
+    judging past-target on it is the Dec 22, 2026 wrong-candle bug
+    class. `now` defaults to the wall clock (the guard instant)."""
     current = checker_out.get("now_price")
     if current is None:
-        current = checker_out.get("close")
-    if current is None:
-        raise SetupError("checker gave no current price for the placement guard")
+        raise SetupError(
+            "checker gave no now_price for the placement guard; "
+            "refusing to place on the evaluated bar's close "
+            "(NEEDS AGENT)")
+    if (not isinstance(current, (int, float))
+            or isinstance(current, bool)
+            or not math.isfinite(current) or current <= 0):
+        raise SetupError(
+            "checker now_price %r is not a positive finite price; "
+            "refusing to place (NEEDS AGENT)" % (current,))
+    asof_raw = checker_out.get("now_price_asof")
+    if not asof_raw:
+        raise SetupError(
+            "checker gave now_price without now_price_asof; its "
+            "freshness cannot be proven, refusing to place "
+            "(NEEDS AGENT)")
+    try:
+        asof = store.parse_iso(asof_raw)
+    except (ValueError, TypeError):
+        raise SetupError(
+            "checker now_price_asof %r is unparseable; refusing "
+            "to place (NEEDS AGENT)" % (asof_raw,))
+    reference = now or dt.datetime.now(dt.timezone.utc)
+    age = (reference - asof).total_seconds()
+    if age > NOW_PRICE_MAX_AGE_SECS:
+        raise SetupError(
+            "checker now_price is stale (%ds old, asof %s, bound "
+            "%ds); refusing to place on a stale current price "
+            "(NEEDS AGENT)"
+            % (int(age), asof_raw, NOW_PRICE_MAX_AGE_SECS))
+    if age < -NOW_PRICE_MAX_AGE_SECS:
+        raise SetupError(
+            "checker now_price_asof %s is %ds in the future; "
+            "refusing to place on an untrustworthy timestamp "
+            "(NEEDS AGENT)" % (asof_raw, int(-age)))
+    return float(current)
+
+
+def placement_guard_passes(setup, checker_out, now=None):
+    """Placement guard (§4 step 4, §2): re-read current price immediately
+    before placing; if it has reached the target, treat as past_target.
+    The price is the fresh now_price only (ADR-0031, _fresh_now_price);
+    the evaluated close never substitutes. Returns (passes,
+    current_price)."""
+    current = _fresh_now_price(checker_out, now=now)
     target = setup.get("target")
     if target is None:
         return True, current
@@ -834,6 +1048,48 @@ def price_past_target(setup, price):
     return price <= target
 
 
+def require_order_state(setup, oid, detail):
+    """order_state of this setup's order, stopping loudly on a status
+    we do not recognize."""
+    state = broker_mod.order_state(detail, setup["venue"])
+    if state == "unknown":
+        raise SetupError(
+            "order %s has unrecognized status %r; refusing to guess "
+            "resting vs gone (NEEDS AGENT)"
+            % (oid, detail.get("status")
+               if isinstance(detail, dict) else detail))
+    return state
+
+
+def holds_fill(setup):
+    """True when any filled quantity is recorded, whatever the size;
+    an unreadable one counts, since archiving on it could strand a
+    position."""
+    try:
+        return float(setup.get("filled_qty") or 0) > 0
+    except (TypeError, ValueError):
+        return True
+
+
+def refuse_archive_with_partial(setup, why):
+    """Raise instead of archiving a setup that holds a fill."""
+    if holds_fill(setup):
+        raise SetupError(
+            "partial position exists (filled %s of %s); not closing "
+            "%s (NEEDS AGENT)"
+            % (setup.get("filled_qty"), setup.get("size"), why))
+
+
+def filled_after_cancel(ctx, setup, oid):
+    """Total filled once an order is cancelled: a fill can land
+    between the last read and the cancel, and archiving on the
+    earlier read would strand it. 0 when nothing filled."""
+    if ctx.dry_run:
+        return 0
+    detail = broker_for_setup(ctx, setup).order_detail(oid)
+    return total_filled_qty(setup, detail) or 0
+
+
 def check_idempotency(ctx, setup):
     """Idempotency first (§4 entry flow step 1): check whether THIS setup
     already has an order or position. The setup's own order_id / position_id
@@ -852,24 +1108,19 @@ def check_idempotency(ctx, setup):
     if venue == "ibkr":
         ctx.ibkr_account()
         if oid:
-            st = brk.order_detail(oid)
-            status = (st.get("status") or "").lower()
-            if status in ("submitted", "presubmitted", "filled",
-                          "partiallyfilled"):
+            if require_order_state(
+                    setup, oid, brk.order_detail(oid)) != "gone":
                 return True
         # A position_id on IBKR cannot be attributed from the ledger (the
         # ledger gives a venue-wide total, not a per-setup position), so the
         # order_id is the identifier here.
         return False
     # Bitunix: the setup's own order, or its own position by position_id.
-    if pid and store.find_by_position_id(
-            brk.positions(setup["symbol"]), pid) is not None:
+    if oid and require_order_state(
+            setup, oid, brk.order_detail(oid)) != "gone":
         return True
-    if oid:
-        detail = brk.order_detail(oid)
-        if (detail.get("status") or "") in ("NEW_", "PART_FILLED", "FILLED"):
-            return True
-    return False
+    return bool(pid) and store.find_by_position_id(
+        brk.positions(setup["symbol"]), pid) is not None
 
 
 def old_order_state(ctx, setup, oid):
@@ -881,59 +1132,40 @@ def old_order_state(ctx, setup, oid):
     expected, a filled one means the setup is in_trade, and a gone
     one means place from scratch. A read error propagates (fail
     closed): guessing "gone" on a transport failure would risk a
-    second live order. Statuses mirror check_order_fill (a fill is
-    FILLED / filled; a partial fill is still live).
+    second live order, and so does an unrecognized status. A partial
+    fill is still live.
 
     The ORDER DETAIL decides, never position existence alone
     (Dec 13, 2026): a visible Bitunix position beside a live order
     is a partial fill whose remainder still rests, so it reads
-    "live" and the caller moves the remainder and converges the
+    "live" and the caller takes what filled as the trade and converges the
     filled part's TP/SL. Reading it "filled" abandoned the
     remainder under the old TP/SL and silently lost edited levels.
     A visible position whose quantity cannot be reconciled with
     the order accounting (filled_qty_base + tradeQty) is ambiguous
-    and raises NEEDS AGENT instead of guessing a remainder. IBKR
+    and raises NEEDS AGENT instead of guessing what filled. IBKR
     is unchanged: no position shortcut ever applied there, and a
     partiallyfilled bracket entry still reads "live" (edit repair
     refuses IBKR entry moves before reaching a move)."""
     venue = setup["venue"]
     brk = broker_for_setup(ctx, setup)
     detail = brk.order_detail(oid)
-    status = (detail.get("status") or "")
-    if venue == "ibkr":
-        status = status.lower()
-        if status == "filled":
-            return "filled"
-        if status in ("submitted", "presubmitted", "partiallyfilled"):
-            return "live"
-        return "gone"
-    if status == "FILLED":
-        return "filled"
+    state = require_order_state(setup, oid, detail)
+    if state in ("filled", "gone"):
+        # Gone, partial position or not: nothing rests to cancel.
+        return state
     pid = setup.get("position_id")
-    position = None
-    if pid:
+    if venue != "ibkr" and pid:
         position = store.find_by_position_id(
             brk.positions(setup["symbol"]), pid)
-    if status in ("NEW_", "PART_FILLED"):
         if position is not None:
             _require_partial_quantity(setup, oid, detail, position)
-        return "live"
-    if status in ("CANCELED", "CANCELLED", "REJECTED"):
-        # Gone, partial position or not: the caller sizes any
-        # from-scratch placement to the remainder, and expiry has
-        # nothing resting to cancel.
-        return "gone"
-    if position is not None:
-        raise SetupError(
-            "order %s status %r is unrecognized but a position "
-            "exists for this setup; refusing to guess filled vs "
-            "partial (NEEDS AGENT)" % (oid, status))
-    return "gone"
+    return "live"
 
 
 def _require_partial_quantity(setup, oid, detail, position):
     """A visible position beside a live order must reconcile with
-    the order accounting before any remainder is sized from it:
+    the order accounting before anything is decided from it:
     total filled (filled_qty_base + this order's tradeQty) must be
     determinable, positive, no more than this order's qty on this
     order, and equal to the position's qty. Anything else is
@@ -991,17 +1223,11 @@ def is_partial_fill(detail, setup):
     if not isinstance(detail, dict):
         return False
     venue = setup.get("venue")
-    status = (detail.get("status") or "")
-    if venue == "ibkr":
-        if status.lower() == "filled":
-            return False
-        if status.lower() == "partiallyfilled":
-            return True
-    else:
-        if status == "FILLED":
-            return False
-        if status == "PART_FILLED":
-            return True
+    state = broker_mod.order_state(detail, venue)
+    if state == "filled":
+        return False
+    if state == "partial":
+        return True
     filled = order_filled_qty(detail, venue)
     size = setup.get("size")
     if filled is None or size is None:
@@ -1017,11 +1243,9 @@ def is_partial_fill(detail, setup):
 # setup has placed. `filled_qty_base` is the part of that total filled
 # by prior orders (replaced or cancelled), excluding the current
 # resting order, whose fill is read from its order detail. The split
-# is what makes repeated partial fills accumulate instead of
-# overwriting: total = base + current order's tradeQty, and the base
-# advances to the total only when a new order replaces the old one
-# (or the old one is gone), never while the same order rests, so
-# re-reading the same order cannot double-count.
+# comes from when a partial's remainder was re-placed as a new order.
+# That ended with ADR-0038 (a partial is the whole trade), so nothing
+# writes a base any more; it is still read for setups filed before.
 
 def filled_qty_base(setup):
     """Filled quantity from prior orders, excluding the current
@@ -1057,28 +1281,6 @@ def record_partial_fill(ctx, setup, detail):
     return total
 
 
-def remaining_qty(setup):
-    """Unfilled remainder to place when a partial position already
-    exists: size - filled_qty (the accumulated total). None when
-    nothing has filled yet (place the full setup size, as before)."""
-    filled = setup.get("filled_qty")
-    if not filled:
-        return None
-    try:
-        filled = float(filled)
-    except (TypeError, ValueError):
-        return None
-    if filled <= 0:
-        return None
-    remainder = float(setup["size"]) - filled
-    if remainder <= 0:
-        raise SetupError(
-            "setup %s already filled %s of %s; refusing to place "
-            "more (NEEDS AGENT)" % (setup.get("id"), filled,
-                                    setup.get("size")))
-    return remainder
-
-
 def _line_involved(setup):
     """True when any trend line participates in this setup: entry
     line, line limit, or a line exit (Batch E item 14)."""
@@ -1109,6 +1311,8 @@ def pairing_check(ctx, setup, checker_out=None):
     out = checker_runner.run_checker(path, anchor_check=True,
                       checker_mock=getattr(ctx, "checker_mock", None))
     status = out.get("status")
+    if status == "anchor_refused" and out.get("reason"):
+        ctx.log("%s: pairing refused: %s" % (setup["id"], out["reason"]))
     if status == "anchor_ok":
         return True
     if status == "anchor_refused":
@@ -1164,24 +1368,26 @@ def record_fill(ctx, setup, venue, entry_id, guard_price,
     brk = broker_for_setup(ctx, setup)
     if venue == "bitunix":
         pos = brk.find_position_for_entry(setup, qty=filled_qty)
+        if pos is None and filled_qty is None and entry_id:
+            # No position of the full size: the order may have filled
+            # short, so match what it did fill (ADR-0035).
+            # Still filling: cut off there, that is the trade (ADR-0038).
+            try:
+                detail = brk.order_detail(entry_id)
+                if broker_mod.order_state(detail, venue) == "partial":
+                    detail = entry_order_off(ctx, setup, entry_id, detail)
+                filled = total_filled_qty(setup, detail)
+            except (RuntimeError, SetupError) as e:
+                filled = None
+                ctx.log("%s: could not read the entry order: %s" % (sid, e))
+            if filled:
+                pos = brk.find_position_for_entry(setup, qty=filled)
+                if pos is not None and filled < float(setup["size"]) - 1e-9:
+                    setup["filled_qty"] = filled
+                    ctx.log("%s: entry filled %s of %s"
+                            % (sid, filled, setup["size"]))
         if pos is not None:
-            avg = pos.get("avgOpenPrice")
-            if avg is not None:
-                setup["entry_price"] = float(avg)
-            pid = pos.get("positionId")
-            if pid is not None:
-                setup["position_id"] = str(pid)
-            # The position's actual leverage/margin mode (Nov 26):
-            # recorded under position_* keys (distinct from the setup's
-            # declared leverage/margin_mode and from the global default),
-            # so the entry-run and unverified live blocks can show the
-            # header with the real values. Persisted in the setup file
-            # like position_id.
-            if pos.get("leverage") is not None:
-                setup["position_leverage"] = pos.get("leverage")
-            if pos.get("marginMode") is not None:
-                setup["position_margin_mode"] = pos.get("marginMode")
-            setup.pop("entry_price_unverified", None)
+            _record_position(setup, pos)
         else:
             setup["entry_price_unverified"] = True
             ctx.log("%s: could not read the fill position after entry; "
@@ -1193,7 +1399,7 @@ def record_fill(ctx, setup, venue, entry_id, guard_price,
             st = None
             ctx.log("%s: could not read the entry order status: %s" % (sid, e))
         if isinstance(st, dict) and (
-                (st.get("status") or "").lower() == "filled"
+                broker_mod.order_state(st, venue) == "filled"
                 or filled_qty is not None):
             avg = st.get("average_price")
             if avg is not None:
@@ -1205,6 +1411,85 @@ def record_fill(ctx, setup, venue, entry_id, guard_price,
             setup["entry_price_unverified"] = True
             ctx.log("%s: entry order not yet Filled; entry_price is the "
                     "guard price (unverified)" % sid)
+
+
+def _record_position(setup, pos):
+    """The fill price, positionId, and actual leverage/margin mode of
+    this setup's open position. The last two go under position_* keys,
+    apart from the declared leverage / margin_mode, so the live-block
+    header shows what the position really is (Nov 26)."""
+    if pos.get("avgOpenPrice") is not None:
+        setup["entry_price"] = float(pos["avgOpenPrice"])
+    if pos.get("positionId") is not None:
+        setup["position_id"] = str(pos["positionId"])
+    if pos.get("leverage") is not None:
+        setup["position_leverage"] = pos.get("leverage")
+    if pos.get("marginMode") is not None:
+        setup["position_margin_mode"] = pos.get("marginMode")
+    setup.pop("entry_price_unverified", None)
+
+
+def find_own_position(ctx, setup, brk, positions, detail=None):
+    """The open position of a Bitunix setup that has no position_id,
+    found through what its own entry order filled (ADR-0035). Records
+    the attribution. None when the position has already closed:
+    position_id is then set from its history row, for the caller to
+    reconcile. Raises before any mutation otherwise. `detail` is the
+    entry order as the caller just read it. A recorded partial with
+    no order left goes by the recorded quantity."""
+    sid, oid = setup["id"], setup.get("order_id")
+    if detail is None and oid:
+        detail = brk.order_detail(oid)
+        if broker_mod.order_state(detail, "bitunix") == "partial":
+            detail = entry_order_off(ctx, setup, oid, detail)
+    if detail is None and not store.partial_held(setup):
+        raise SetupError("no position found for %s and no position_id "
+                         "recorded (NEEDS AGENT)" % sid)
+    filled = (total_filled_qty(setup, detail) if detail is not None
+              else float(setup["filled_qty"]))
+    if not filled:
+        raise SetupError(
+            "no position found for %s and no position_id recorded: its "
+            "entry order %s reads %r and %s (NEEDS AGENT)"
+            % (sid, oid, detail.get("status"),
+               "its fill is unreadable" if filled is None
+               else "filled nothing"))
+    matches = [p for p in positions
+               if brk.position_matches(setup, p, qty=filled)]
+    if len(matches) > 1:
+        raise SetupError(
+            "%s has no position_id and %d open positions match its fill "
+            "of %s; not guessing (NEEDS AGENT)"
+            % (sid, len(matches), filled))
+    row = matches[0] if matches else None
+    if row is None and detail is not None:
+        filled_at, since = order_fill_time(detail), None
+        if filled_at is None:
+            # Cancelled: its mtime is the cancel. A market order fills
+            # as it is created; a limit filled some time between the
+            # two (ADR-0038).
+            filled_at = since = _parse_venue_time(detail.get("ctime"))
+            if store.entry_type(setup) in ("limit", "line_limit"):
+                filled_at = _parse_venue_time(detail.get("mtime"))
+        if filled_at is not None:
+            row = brk.closed_position_for_fill(setup, filled, filled_at,
+                                               since=since)
+    if row is None:
+        raise SetupError(
+            "entry order %s filled %s but no open or closed position "
+            "can be matched to it; will retry next run (NEEDS AGENT if "
+            "it persists)" % (oid, filled))
+    setup["position_id"] = str(row["positionId"])
+    if store.partial_held(setup) \
+            or filled < float(setup["size"]) - 1e-9:
+        setup["filled_qty"] = filled
+    if not matches and row.get("entryPrice") is not None:
+        setup["entry_price"] = float(row["entryPrice"])
+        setup.pop("entry_price_unverified", None)
+    ctx.log("%s: attributed %s position %s from entry order %s, filled "
+            "%s of %s" % (sid, "open" if matches else "closed",
+                          setup["position_id"], oid, filled, setup["size"]))
+    return row if matches else None
 
 
 def _parse_venue_time(value):
@@ -1244,8 +1529,8 @@ def order_fill_time(detail):
     than the order's own creation is inconsistent and refused."""
     if not isinstance(detail, dict):
         return None
-    status = str(detail.get("status") or "").upper()
-    if status in ("CANCELED", "CANCELLED", "REJECTED"):
+    if "gone" in (broker_mod.order_state(detail, "bitunix"),
+                  broker_mod.order_state(detail, "ibkr")):
         return None
     created = None
     for key in ("ctime", "createTime"):
@@ -1262,8 +1547,17 @@ def order_fill_time(detail):
     return None
 
 
+def _trigger_owns_exit_watermark(setup):
+    """True when the stored exit watermark was written by the trigger
+    side: a close-trigger/market entry sharing the exit's timeframe
+    key. Limit entries never advance a trigger watermark."""
+    return (store.entry_type(setup) in ("line", "price", "market")
+            and store.exit_timeframe(setup)
+            == (setup.get("timeframe") or "1h").lower())
+
+
 def seed_exit_watermark_for_fill(ctx, setup, checker_out=None,
-                                 fill_time=None):
+                                 fill_time=None, sent_at=None):
     """Seed the exit watermark for a fill (Batch E item 16).
 
     The seed sits on the newest exit bar that had closed by the
@@ -1271,8 +1565,9 @@ def seed_exit_watermark_for_fill(ctx, setup, checker_out=None,
     the fill and no pre-entry bar. The bound is the venue fill
     time when reported (`mtime`, live-verified Dec 13, 2026;
     see order_fill_time), else `order_checked_at` (the last run
-    the order was seen unfilled, so the fill is after it), else
-    the detection-time checker output. A reported fill time is
+    the order was seen unfilled, so the fill is after it) or
+    `sent_at` (when an adopted order was submitted), whichever is
+    later, else the detection-time checker output. A reported fill time is
     adopted only when consistent: not after detection (`ctx.now`)
     and not before the last unfilled check. An inconsistent one
     is discarded loudly in the log and the bound falls back, so
@@ -1282,10 +1577,13 @@ def seed_exit_watermark_for_fill(ctx, setup, checker_out=None,
     from the bound instead of seeding nothing. An existing seed
     (a partial fill seeded earlier) is kept: moving it forward
     at full-fill detection would skip exit bars crossed while
-    the partial rested, and it never moves backward. Returns
-    the stamp or None."""
+    the partial rested, and it never moves backward. One stored
+    value is not a seed (ADR-0033): on a trigger entry whose exit
+    shares the trigger timeframe it is the last bar the TRIGGER
+    evaluated, before the fill, so the fill bound still moves it
+    forward. Returns the stamp or None."""
     existing = store.exit_watermark(setup)
-    if existing:
+    if existing and not _trigger_owns_exit_watermark(setup):
         return existing
     checked = _parse_venue_time(setup.get("order_checked_at"))
     bound = fill_time
@@ -1304,7 +1602,8 @@ def seed_exit_watermark_for_fill(ctx, setup, checker_out=None,
                 % (setup.get("id"), bound, checked))
         bound = None
     if bound is None:
-        bound = checked
+        bound = max((t for t in (checked, sent_at) if t is not None),
+                    default=None)
     if bound is not None:
         try:
             inst = instrument.instrument_for(setup)
@@ -1316,6 +1615,8 @@ def seed_exit_watermark_for_fill(ctx, setup, checker_out=None,
             stamp = newest.astimezone(dt.timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ")
             return store.set_exit_watermark_stamp(setup, stamp)
+    if existing:
+        return existing
     if isinstance(checker_out, dict) and checker_out:
         return store.set_exit_watermark(setup, checker_out)
     return None
@@ -1330,7 +1631,6 @@ def adopt_filled_position(ctx, setup, checker_out=None, label="limit",
     bar could then fire the exit, or ambiguous adoption errored
     before exit evaluation). Counts the cap slot exactly once."""
     venue = setup["venue"]
-    sid = setup["id"]
     guard_price = (setup.get("limit_price")
                    or setup.get("line_limit_price"))
     if guard_price is None and isinstance(checker_out, dict):
@@ -1340,8 +1640,19 @@ def adopt_filled_position(ctx, setup, checker_out=None, label="limit",
         setup["filled_qty"] = filled_qty
     record_fill(ctx, setup, venue, setup.get("order_id"), guard_price,
                 read_in_dry_run=True, filled_qty=filled_qty)
+    return _enter_trade(ctx, setup, checker_out, label, fill_time)
+
+
+def _enter_trade(ctx, setup, checker_out, label, fill_time=None,
+                 sent_at=None):
+    """The end of every detected fill, once its price and position are
+    recorded: seed the exit watermark from the fill bound, not
+    detection time, so exit bars crossed while the fill was undetected
+    are walked (Batch E item 16); count the cap slot; note it. No
+    event line: the fill renders as a LIVE block on this run."""
+    sid = setup["id"]
     seeded = seed_exit_watermark_for_fill(
-        ctx, setup, checker_out, fill_time=fill_time)
+        ctx, setup, checker_out, fill_time=fill_time, sent_at=sent_at)
     if seeded is None and (setup.get("exit") or {}):
         ctx.error(sid, "exit watermark unseeded",
                   "filled position adopted with no exit watermark "
@@ -1353,7 +1664,7 @@ def adopt_filled_position(ctx, setup, checker_out=None, label="limit",
 
 
 def detect_fill(ctx, setup, oid, checker_out, label, filled_qty=None,
-                fill_time=None):
+                fill_time=None, sent_at=None):
     """Shared fill detection for limit and line-limit entries (Dec 9
     refactor, item 2). The caller has already confirmed the order
     status is FILLED (Bitunix) / filled (IBKR). Records the actual
@@ -1375,28 +1686,139 @@ def detect_fill(ctx, setup, oid, checker_out, label, filled_qty=None,
     the fill is partial (Batch A item 5): recorded on the setup and
     used to attribute the position."""
     venue = setup["venue"]
-    sid = setup["id"]
     guard_price = checker_out.get("close") or checker_out.get("now_price")
     if filled_qty is not None:
         setup["filled_qty"] = filled_qty
     record_fill(ctx, setup, venue, oid, guard_price,
                       read_in_dry_run=True, filled_qty=filled_qty)
-    fill = setup.get("entry_price")
-    # Batch E item 16: seed from the fill bound, not detection
-    # time, so exit bars crossed while the fill was undetected
-    # are walked; a checker-error fallback still seeds.
-    seeded = seed_exit_watermark_for_fill(
-        ctx, setup, checker_out, fill_time=fill_time)
-    if seeded is None and (setup.get("exit") or {}):
-        ctx.error(sid, "exit watermark unseeded",
-                  "fill recorded with no exit watermark seed; exit "
-                  "walk is unbounded (NEEDS AGENT)")
-    count_in_trade_transition(ctx, setup)
-    # No event line: the fill renders as a LIVE block on this run
-    # (added by the main loop from the status change). The main-chat
-    # one-liner is kept.
-    ctx.main_notes.append("%s %s filled @ %s" % (sid, label, fill))
-    return "in_trade"
+    return _enter_trade(ctx, setup, checker_out, label, fill_time, sent_at)
+
+
+# --- A partial fill is the whole trade (ADR-0038) ---------------------------
+#
+#   any of the entry filled
+#     take_partial:    record what filled so far -> save
+#     entry_order_off: cancel the rest -> read the order again
+#     open_with_fill:  find the position -> in_trade with that quantity
+#
+# The save comes before the cancel: a run that dies or stops between
+# them leaves the fill on file, and position.take_recorded_partial
+# picks it up from there on the next run.
+
+def entry_order_off(ctx, setup, oid, detail):
+    """Our entry order's detail once it can fill no further. `detail`
+    is the last read; an order still working is cancelled and read
+    again, so a fill that lands under the cancel is in what this
+    returns. A cancel that failed because the order had just filled
+    or gone is fine: the second read decides. Unreadable,
+    unrecognized, or still live raises NEEDS AGENT. IBKR refuses
+    before the cancel (bracket legs are full size)."""
+    if require_order_state(setup, oid, detail) in ("filled", "gone"):
+        return detail
+    require_bracket_safe_cancel(
+        setup, "cancel the rest of a partial entry", partial=True)
+    brk = broker_for_setup(ctx, setup)
+    try:
+        brk.cancel_order(ctx, setup, oid, "rest of a partial entry")
+    except (RuntimeError, SetupError) as e:
+        ctx.log("%s: cancel of entry order %s failed: %s; reading it "
+                "again" % (setup["id"], oid, e))
+    if ctx.dry_run:
+        return detail
+    try:
+        detail = brk.order_detail(oid)
+    except RuntimeError as e:
+        raise SetupError(
+            "entry order %s could not be read after its cancel: %s; not "
+            "archiving, no new entry (NEEDS AGENT)" % (oid, str(e)[:200]))
+    state = require_order_state(setup, oid, detail)
+    if state not in ("filled", "gone"):
+        raise SetupError(
+            "entry order %s still rests (%s) after its cancel; not "
+            "archiving, no new entry (NEEDS AGENT)" % (oid, state))
+    return detail
+
+
+def take_partial(ctx, setup, oid, detail, label, checker_out=None):
+    """A run sees part of the entry order filled: cancel the rest and
+    make what filled the whole trade. Returns "in_trade", or raises
+    NEEDS AGENT when what filled cannot be confirmed."""
+    if not total_filled_qty(setup, detail):
+        raise SetupError(
+            "cannot determine filled quantity for order %s, which reads "
+            "%r; nothing cancelled (NEEDS AGENT)"
+            % (oid, detail.get("status")))
+    if not setup.get("position_id"):
+        _record_partial_position(ctx, setup, detail)
+        persist_setup(ctx, setup)
+    detail = entry_order_off(ctx, setup, oid, detail)
+    if total_filled_qty(setup, detail) is None:
+        raise SetupError(
+            "cannot read the filled quantity of cancelled order %s; not "
+            "archiving, no new entry (NEEDS AGENT)" % oid)
+    return open_with_fill(ctx, setup, detail, label, checker_out)
+
+
+def open_with_fill(ctx, setup, detail, label, checker_out=None):
+    """The entry can fill no further: what it filled is the trade.
+    `detail` is the entry order read after that, None when no order is
+    left and the recorded quantity is all there is. Returns
+    "in_trade".
+
+    A position that has closed already also returns "in_trade", with
+    its position_id set and the recorded quantity left alone: the
+    monitor settles that close in the same run, comparing the two
+    (position.settle_gone_partial).
+
+    A recorded position that is open but does not match what filled
+    is flagged and still taken: a doubt about quantity must never
+    stop its exit check. With no position recorded there is nothing
+    to guard, so no exact match raises NEEDS AGENT."""
+    if setup["venue"] != "bitunix":
+        return detect_fill(
+            ctx, setup, setup.get("order_id"), checker_out or {}, label,
+            filled_qty=(total_filled_qty(setup, detail)
+                        or filled_qty_base(setup)),
+            fill_time=order_fill_time(detail))
+    sid, pid = setup["id"], setup.get("position_id")
+    brk = broker_for_setup(ctx, setup)
+    try:
+        positions = brk.positions(setup["symbol"])
+        if pid:
+            mine = store.find_by_position_id(positions, pid)
+        else:
+            mine = find_own_position(ctx, setup, brk, positions, detail)
+    except (RuntimeError, SetupError) as e:
+        reason = ("Part of the entry filled (%s of %s) but its position "
+                  "could not be confirmed; not archiving, no new entry "
+                  "(NEEDS AGENT)"
+                  % (total_filled_qty(setup, detail)
+                     if detail is not None else setup.get("filled_qty"),
+                     setup.get("size")))
+        report.collect_error(ctx, setup, reason)
+        raise SetupError("%s: %s" % (reason, str(e)[:200]))
+    if mine is None:
+        return "in_trade"
+    if pid:
+        filled = (total_filled_qty(setup, detail) if detail is not None
+                  else float(setup["filled_qty"]))
+        try:
+            held = float(mine.get("qty"))
+        except (TypeError, ValueError):
+            held = None
+        if not filled or held is None or abs(filled - held) > 1e-9:
+            ctx.error(sid, "entry quantity mismatch",
+                      "position %s holds %s but our entry filled %s; its "
+                      "exit is still checked (NEEDS AGENT)"
+                      % (pid, mine.get("qty"), filled))
+        setup["filled_qty"] = round(
+            filled or held or float(setup["filled_qty"]), 9)
+    _record_position(setup, mine)
+    ctx.log("%s: %s filled %s of %s; that is the whole trade"
+            % (sid, label, setup.get("filled_qty") or setup.get("size"),
+               setup.get("size")))
+    return _enter_trade(ctx, setup, checker_out, label,
+                        fill_time=order_fill_time(detail))
 
 
 def _fresh_current_price(ctx, setup, checker_out):
@@ -1404,7 +1826,9 @@ def _fresh_current_price(ctx, setup, checker_out):
     E item 13): the checker output the guards were handed may be
     the health probe's cached run from minutes earlier. A fresh
     checker run (never the cache) is the price source; its
-    now_price wins. Only a cached output is stale: an output
+    now_price (with now_price_asof) wins, and a fresh output with
+    no usable now_price refuses at the guard rather than falling
+    back to the cache. Only a cached output is stale: an output
     that did not come from this run's checker cache (creation
     placement just ran the checker; unit fakes hand canned
     output) is already fresh. A fresh-run failure raises:
@@ -1417,153 +1841,280 @@ def _fresh_current_price(ctx, setup, checker_out):
         return checker_out
     fresh = checker_runner.run_checker(
         path, checker_mock=getattr(ctx, "checker_mock", None))
-    if isinstance(fresh, dict) and (
-            fresh.get("now_price") is not None
-            or fresh.get("close") is not None):
-        return fresh
-    return checker_out
+    # The fresh output wins unconditionally (ADR-0031): if its
+    # now_price is missing/stale the guard refuses loudly on it.
+    # Falling back to the cached output (or its evaluated close)
+    # would place on exactly the stale price this re-read exists
+    # to avoid.
+    return fresh
 
 
-def run_entry_guards(ctx, setup, checker_out, check_market_close=False,
-                     limit_price=None):
-    """Shared entry guards (§4 entry flow steps 1, 2, 4, 5, 6), used by
-    the market placement and both limit placement paths (Dec 9 refactor, item 1).
-    Returns (early_status, current): the status to return early when a
-    guard stops the entry ("in_trade" on idempotency, "watching" on a
-    pairing refusal, cap, or market-close trigger, "closed_past_target"
-    on the placement guard), or (None, current) when all guards pass
-    and the caller should place the order. `current` is the
-    placement-guard price (now_price, else close); it is None until
-    the placement guard has run, and the caller passes it to
-    record_placement_failure for the SKIP/ERROR items. The
-    market-close guard runs only when `check_market_close` is set
-    (the market placement; limit placements have no trigger event to be at market
-    close). The account-state check (Bitunix only) runs last,
-    immediately before placement, so a new position takes the setup's
-    declared leverage/margin mode or the 5x Cross default. A guard
-    failure here is the same in every flow; any intentional difference
-    between flows is a parameter (check_market_close, the retry status
-    passed to record_placement_failure), never a quiet divergence."""
-    venue = setup["venue"]
-    sid = setup["id"]
-    # 0. Close-trigger timeframe capability (the instrument's
-    # SUPPORTED_TIMEFRAMES, ADR-0005), enforced here as defense
-    # in depth behind load validation (Batch G item 22): however
-    # the file got here, it never trades. Exit timeframes are
-    # not restricted. An unknown/mismatched venue+class or an
-    # unbuilt class refuses here too, before any placement.
-    if setup.get("line") is not None \
-            or setup.get("trigger_price") is not None:
-        try:
-            supported = instrument.trigger_timeframes_for(setup)
-            _class_name, inst_cls = instrument.instrument_class_for(
-                setup)
-        except instrument.InstrumentError as e:
-            raise SetupError("%s (NEEDS AGENT)" % e)
-        if inst_cls is None:
-            raise SetupError(
-                "instrument_class %r is not built; refusing to "
-                "place (NEEDS AGENT)" % _class_name)
-        if str(setup.get("timeframe") or "").lower() \
-                not in supported:
-            raise SetupError(
-                "above-1h close trigger (%s) on %s refused: "
-                "Bitunix-only (ADR-0005), supported trigger "
-                "timeframes %s, use 30m or 1h (NEEDS AGENT)"
-                % (setup.get("timeframe"), venue,
-                   "/".join(sorted(supported))))
-    # 1. Idempotency first.
-    if check_idempotency(ctx, setup):
-        ctx.log("%s: order/position already exists (idempotency); treating "
-                "entry as placed" % sid)
-        return "in_trade", None
-    # 2. Pairing check (no-op only when no line is involved at
-    # all; a line exit pairs even on a price/market entry).
-    if not pairing_check(ctx, setup, checker_out):
-        # ERROR, not an event line: the setup cannot arm (chart_feed/
-        # anchor mismatch). It stays watching, but the WAIT append is
-        # skipped for a setup with an ERROR item this run, so the ERROR
-        # item is its only report presence.
-        _pairing_refused(ctx, setup, checker_out.get("now_price"))
-        return "watching", None
-    # 3. Market-close trigger (IBKR only; settlement exception gated).
-    #    Trigger entries only (the market placement); a limit placement has no
-    #    trigger event to be at market close.
-    if check_market_close and checker_out.get("market_close_trigger"):
-        if checker_out.get("evaluated_on_settlement") and SETTLEMENT_EXCEPTION_ACTIVE:
-            pass  # settlement exception: the market is still open, proceed
-        else:
-            # ERROR, not an event line: the setup triggered but the
-            # market is closed, so it needs a manual entry. It stays
-            # watching, but the WAIT append is skipped for a setup with
-            # an ERROR item this run, so the ERROR item is its only
-            # report presence.
-            report.collect_error(ctx, setup,
-                          "Triggered at market close; manual entry required",
-                          checker_out.get("now_price"))
-            ctx.main_notes.append("%s triggered at market close; manual entry"
-                                  % sid)
-            store.advance_watermark(setup, checker_out)
-            return "watching", None
-    # 4. Placement guard (Batch E item 13). A limit placement
-    # measures the LIMIT price, exactly like the replacements: a
-    # fill happens at that price, so a limit beyond the target
-    # refuses even when current is below it, and a pullback limit
-    # below the target places even when current is already past
-    # it. A market placement measures the current price, re-read
-    # fresh immediately before placing (never the health probe's
-    # cached checker output).
-    if limit_price is not None:
-        passes = not price_past_target(setup, limit_price)
-        current = limit_price
-    else:
-        passes, current = placement_guard_passes(
+# --- Guards of an entry order (ADR-0040) -------------------------------------
+#
+# GUARDS says which guards each kind of entry order meets, in order:
+# where two kinds differ on purpose, the difference is a row there. A
+# guard returns None to go on, or the status the setup ends the run
+# with; it raises when it cannot tell.
+
+class Wanted:
+    """The entry order a caller wants on the exchange.
+
+    kind    market, limit, line_limit: the setup's first order.
+            replace_limit: a plain limit that has none resting.
+            move_limit: a limit, in place of the one that rests.
+            Saved in the placement intent.
+    price   the limit price, None for a market order.
+    current is the price the guards judged, for the report; live, that
+    a move's old order still rests, so it must come off first."""
+
+    def __init__(self, setup, kind, price=None):
+        self.kind, self.price = kind, price
+        self.moves = kind == "move_limit"
+        self.again = self.moves or kind == "replace_limit"
+        self.name = ("line-limit" if store.entry_type(setup) == "line_limit"
+                     else "limit")
+        self.label = ("entry" if kind == "market"
+                      else self.name + (" re-place" if self.moves
+                                        else " placement"))
+        self.current, self.live = None, False
+
+
+def _guard_timeframe(ctx, setup, checker_out, want):
+    """Close-trigger timeframe capability (the instrument's
+    SUPPORTED_TIMEFRAMES, ADR-0005), enforced here as defense in depth
+    behind load validation (Batch G item 22): however the file got
+    here, it never trades. Exit timeframes are not restricted. An
+    unknown/mismatched venue+class or an unbuilt class refuses here
+    too, before any placement."""
+    if setup.get("line") is None and setup.get("trigger_price") is None:
+        return None
+    try:
+        supported = instrument.trigger_timeframes_for(setup)
+        class_name, inst_cls = instrument.instrument_class_for(setup)
+    except instrument.InstrumentError as e:
+        raise SetupError("%s (NEEDS AGENT)" % e)
+    if inst_cls is None:
+        raise SetupError(
+            "instrument_class %r is not built; refusing to "
+            "place (NEEDS AGENT)" % class_name)
+    if str(setup.get("timeframe") or "").lower() not in supported:
+        raise SetupError(
+            "above-1h close trigger (%s) on %s refused: "
+            "Bitunix-only (ADR-0005), supported trigger "
+            "timeframes %s, use 30m or 1h (NEEDS AGENT)"
+            % (setup.get("timeframe"), setup["venue"],
+               "/".join(sorted(supported))))
+    return None
+
+
+def _guard_not_placed(ctx, setup, checker_out, want):
+    """Idempotency of a first order: this setup's own order or position
+    already exists, so it is in trade. The fill, position and exit
+    watermark are recorded like a detected fill (Batch E item 16)."""
+    if not check_idempotency(ctx, setup):
+        return None
+    ctx.log("%s: order/position already exists (idempotency); treating "
+            "entry as placed" % setup["id"])
+    return adopt_filled_position(ctx, setup, checker_out, want.name)
+
+
+def _guard_none_rests(ctx, setup, checker_out, want):
+    """Idempotency of a re-place: the setup already owns a live order,
+    which its fill check watches, so it stays as it is."""
+    if not check_idempotency(ctx, setup):
+        return None
+    ctx.log("%s: live order still resting; not re-placing" % setup["id"])
+    return "watching"
+
+
+def _guard_old_order(ctx, setup, checker_out, want):
+    """What the order to move is doing. It is expected to exist, so
+    this is a move's idempotency: filled means in trade, gone means
+    there is nothing to cancel, live must come off before the new one
+    goes out. Moving a resting bracket entry would cancel only the
+    entry and orphan its TP/stop legs, so that refuses first."""
+    oid = setup.get("order_id")
+    if not oid:
+        return None
+    try:
+        known_partial = bool(
+            filled_qty_base(setup) > 0
+            or float(setup.get("filled_qty") or 0) > 0)
+    except (TypeError, ValueError):
+        known_partial = True  # unreadable fill: fail closed
+    require_bracket_safe_cancel(
+        setup, "move the resting limit", partial=known_partial)
+    state = old_order_state(ctx, setup, oid)
+    if state == "filled":
+        # Filled since fill detection ran: recorded like a detected
+        # fill (Batch E item 16).
+        return adopt_filled_position(ctx, setup, checker_out, want.name)
+    want.live = state == "live"
+    return None
+
+
+def _guard_old_fill(ctx, setup, checker_out, want):
+    """Any fill is the whole trade (ADR-0038): nothing moves. When how
+    much filled cannot be determined on a partially filled order,
+    refuse (fail closed, never guess)."""
+    oid = setup.get("order_id")
+    detail = broker_for_setup(ctx, setup).order_detail(oid) if oid else None
+    total = (total_filled_qty(setup, detail) if oid
+             else setup.get("filled_qty"))
+    if total is None and want.live and is_partial_fill(detail, setup):
+        raise SetupError(
+            "cannot determine filled quantity for order %s; "
+            "refusing to move the %s (NEEDS AGENT)" % (oid, want.name))
+    if not total and not holds_fill(setup):
+        return None
+    require_bracket_safe_cancel(
+        setup, "move the resting limit", partial=True)
+    if want.live:
+        return take_partial(ctx, setup, oid, detail, want.name, checker_out)
+    return open_with_fill(ctx, setup, detail, want.name, checker_out)
+
+
+def _guard_pairing(ctx, setup, checker_out, want):
+    """The line still matches its anchors (Batch E item 14); a no-op
+    when no line is involved, entry or exit. An edit has no checker
+    output, so an order placed again reports its own price."""
+    if pairing_check(ctx, setup, checker_out):
+        return None
+    if want.again:
+        want.current = want.price
+    _pairing_refused(ctx, setup, want.price if want.again
+                     else checker_out.get("now_price"))
+    return "watching"
+
+
+def _guard_market_open(ctx, setup, checker_out, want):
+    """Market-close trigger (IBKR only; settlement exception gated).
+    Market orders only: a limit has no trigger event to be at market
+    close. ERROR, not an event line: the setup needs a manual entry,
+    and a setup with an ERROR item gets no WAIT line."""
+    if not checker_out.get("market_close_trigger") or (
+            checker_out.get("evaluated_on_settlement")
+            and SETTLEMENT_EXCEPTION_ACTIVE):
+        return None
+    report.collect_error(ctx, setup,
+                         "Triggered at market close; manual entry required",
+                         checker_out.get("now_price"))
+    ctx.main_notes.append("%s triggered at market close; manual entry"
+                          % setup["id"])
+    store.advance_watermark(setup, checker_out)
+    return "watching"
+
+
+def _guard_target(ctx, setup, checker_out, want):
+    """The price that would fill is not past the target (Batch E item
+    13). A limit fills at its own price: beyond the target it refuses
+    even when current is below it, and a pullback limit places even
+    when current is already past it. A market order fills at the
+    current price, re-read fresh, never the health probe's cached
+    checker output."""
+    if want.price is None:
+        passes, want.current = placement_guard_passes(
             setup, _fresh_current_price(ctx, setup, checker_out))
-    if not passes:
-        # SKIP, not an event line: the past-target skip renders in the
-        # SKIP section (Trigger/Target/Current/Reason), and the raw
-        # "<id> past target at placement guard ..." line no longer
-        # appears in the report. The main-chat one-liner is kept.
-        report.collect_skip(ctx, setup, "TP exceeded", current)
-        ctx.main_notes.append("%s past target; closed" % sid)
-        ctx.log("%s past target at placement guard (now %s, target %s)"
-                % (sid, current, setup.get("target")))
-        return "closed_past_target", current
-    # 4b. Same-direction lockout (Item 6, widened): another live
-    #    setup already claims this (venue, symbol, direction) slot,
-    #    regardless of size. Adds are not supported yet. The setup
-    #    stays watching, so it can place once the claimant resolves
-    #    (closes, expires, or fails), like a cap skip.
+    else:
+        passes = not price_past_target(setup, want.price)
+        want.current = want.price
+    if passes:
+        return None
+    if want.live:
+        # Nothing may rest on a closed setup.
+        oid = setup["order_id"]
+        failed = _cancel_old_order(ctx, setup, want, "past target; closing")
+        if failed is not None:
+            return failed
+        if filled_after_cancel(ctx, setup, oid) > 0:
+            return check_order_fill(ctx, setup, oid, want.name,
+                                    checker_out or {})
+    refuse_archive_with_partial(setup, "past-target")
+    # SKIP, not an event line; the main-chat one-liner is kept.
+    sid = setup["id"]
+    report.collect_skip(ctx, setup, "TP exceeded", want.current)
+    ctx.main_notes.append("%s past target; closed" % sid)
+    ctx.log("%s past target at %s %s, target %s)"
+            % (sid, "replacement guard (price" if want.again
+               else "placement guard (now", want.current,
+               setup.get("target")))
+    return "closed_past_target"
+
+
+def _guard_direction_free(ctx, setup, checker_out, want):
+    """Same-direction lockout (Item 6, widened): another live setup
+    already claims this (venue, symbol, direction), whatever its size.
+    Adds are not supported yet. The setup stays watching, so it can
+    place once the claimant resolves (closes, expires, or fails), like
+    a cap skip."""
     dup = find_duplicate_setup(ctx, setup)
-    if dup is not None:
-        _refuse_same_direction(ctx, setup, dup, current)
-        return "watching", current
-    # 5. Position cap (10 per venue, count-based; resting orders
-    #    hold slots too, Batch C item 9). A setup that already
-    #    holds its slot (resting order counted in the baseline, now
-    #    re-placing) does not count against itself.
+    if dup is None:
+        return None
+    _refuse_same_direction(ctx, setup, dup, want.current)
+    return "watching"
+
+
+def _guard_cap(ctx, setup, checker_out, want):
+    """Position cap (10 per venue, count-based; resting orders hold
+    slots too, Batch C item 9). A setup that already holds its slot
+    does not count against itself."""
+    sid, venue = setup["id"], setup["venue"]
     held = ctx.in_trade_count[venue]
     if _cap_key(setup) in _cap_counted_ids(ctx):
         held -= 1
-    if held >= MAX_POSITIONS_PER_VENUE:
-        # SKIP, not an event line: the cap skip renders in the SKIP
-        # section each run it is skipped, until a slot frees. The
-        # main-chat one-liner is kept.
-        report.collect_skip(ctx, setup,
-                     "At cap (%d/%d)" % (held,
-                                         MAX_POSITIONS_PER_VENUE),
-                     current)
-        ctx.main_notes.append("%s entry skipped: %s at cap" % (sid, venue))
-        ctx.log("%s entry skipped: %s at cap (%d/%d)"
-                % (sid, venue, held,
-                   MAX_POSITIONS_PER_VENUE))
-        return "watching", current
-    # 6. Account state, through the Broker (Bitunix: leverage/margin
-    #    mode, set-if-differ, 5x Cross default; IBKR: the paper-account
-    #    readiness check, i.e. the account id, already resolved by the
-    #    idempotency check, so no extra gateway call).
+    if held < MAX_POSITIONS_PER_VENUE:
+        return None
+    # SKIP, not an event line: it renders each run it is skipped,
+    # until a slot frees.
+    report.collect_skip(ctx, setup, "At cap (%d/%d)"
+                        % (held, MAX_POSITIONS_PER_VENUE), want.current)
+    ctx.main_notes.append("%s entry skipped: %s at cap" % (sid, venue))
+    ctx.log("%s entry skipped: %s at cap (%d/%d)"
+            % (sid, venue, held, MAX_POSITIONS_PER_VENUE))
+    return "watching"
+
+
+def _guard_account(ctx, setup, checker_out, want):
+    """Account state, through the Broker (Bitunix: leverage/margin
+    mode, set-if-differ, 5x Cross default; IBKR: the paper-account
+    readiness check). Raises when it is not as it must be."""
     broker_for_setup(ctx, setup).ensure_account(ctx, setup)
-    return None, current
+
+
+def _guard_trigger_entry(ctx, setup, checker_out, want):
+    """A limit setup never becomes a market order: stop loudly. (The
+    message keeps its pre-split wording, "do_entry".)"""
+    etype = store.entry_type(setup)
+    if etype not in ("line", "price", "market"):
+        raise SetupError("do_entry saw entry type %r; limit entries "
+                         "route to the limit flows" % etype)
+
+
+# A move has no lockout or cap check: its order already claims the
+# direction and holds the slot. It meets the account check before its
+# order is touched, and the target check last, since refusing there
+# cancels.
+_FIRST_LIMIT = (_guard_not_placed, _guard_pairing, _guard_target,
+                _guard_direction_free, _guard_cap, _guard_account)
+GUARDS = {
+    "market": (_guard_timeframe, _guard_not_placed, _guard_pairing,
+               _guard_market_open, _guard_target, _guard_direction_free,
+               _guard_cap, _guard_account, _guard_trigger_entry),
+    "limit": _FIRST_LIMIT,
+    "line_limit": _FIRST_LIMIT,
+    "replace_limit": (_guard_none_rests,) + _FIRST_LIMIT[1:],
+    "move_limit": (_guard_old_order, _guard_pairing, _guard_account,
+                   _guard_old_fill, _guard_target),
+}
+
+
+def run_entry_guards(ctx, setup, checker_out, want):
+    """The status that stops this entry order, or None to send it."""
+    for guard in GUARDS[want.kind]:
+        status = guard(ctx, setup, checker_out, want)
+        if status is not None:
+            return status
+    return None
 
 
 def record_placement_failure(ctx, setup, err, label, retry_status,
@@ -1670,10 +2221,15 @@ class PlacementResult:
     current:     the placement-guard price (None until that guard ran).
     stop_order_id: the IBKR bracket stop id (market and plain limit
                  only; audit item 7).
+    adopted:     True when nothing was placed now: an earlier order's
+                 fill was found and recorded, exit watermark included
+                 (ADR-0033), so the caller must not re-seed it.
     """
 
     def __init__(self, placed, status, order_id=None, tp_order_id=None,
-                 price=None, current=None, stop_order_id=None):
+                 price=None, current=None, stop_order_id=None,
+                 adopted=False):
+        self.adopted = adopted
         self.placed = placed
         self.status = status
         self.order_id = order_id
@@ -1746,513 +2302,272 @@ def _record_bracket_legs(ctx, setup, tp_id, stop_id):
         setup.pop("bracket_legs_missing", None)
 
 
-def place(ctx, setup, checker_out, price=None):
-    """Place one entry order for the setup, guarded (§4 entry flow).
+# submit_order's status when the venue has the order and the caller
+# still has to record what it owns (stored price, fill, cap slot).
+SUBMITTED = "submitted"
 
-    `price` None places a MARKET order (a close trigger fired: line or
-    price entry); a price places a LIMIT at that price (a plain limit's
-    `limit_price`, or a line limit's checker `line_limit_price`). The
-    caller (Entry, or bin/place.py at creation) chooses the price; this
-    function never picks one.
 
-    1. The entry guards (run_entry_guards) run first, every time. Any
-       guard stop returns a result with placed=False and the status
-       the guard decided; nothing is placed.
-    2. The Broker comes from ctx (ctx.broker_for).
-    3. place_market / place_limit. A limit entry reaching the market
-       path raises SetupError loudly (the Dec 9 item-8 guard): a snipe
-       never becomes a market order.
-    4. On success: records order_id (and the IBKR bracket tp_order_id
-       for market and plain-limit entries; line_limit_price for a line
-       limit), records the fill for a market entry (record_fill), and
-       resets entry_attempts.
-    5. On a Broker failure: record_placement_failure (retry counting;
-       the third failure is trigger_failed).
+def submit_order(ctx, setup, kind, price=None, label="entry",
+                 retry_status="watching", fail_current=None,
+                 clear_on_failure=()):
+    """Send one entry order and settle the venue's reply (ADR-0034).
+    The only code that sends an entry order; ensure_order runs the
+    guards, then calls this.
 
-    A market entry's post-fill steps (watermarks, cap count, main-chat
-    note) stay with the caller (TriggerEntry); a limit placement's
-    main-chat note is added here. Returns a PlacementResult."""
-    sid = setup["id"]
-    venue = setup["venue"]
-    market = price is None
-    if not market:
-        # Audit item 8: never place a 0.0/negative limit (a sub-cent
-        # line value can round to 0.0). Refuse before any guard or
-        # account-state side effect; SetupError flags NEEDS AGENT.
-        store.require_positive_limit_price(price)
-    # Batch D: a leftover placement intent (lost response or crash
-    # after a previous placement) reconciles by clientId before
-    # any guard or new placement. Found: the order already exists,
-    # adopt it and place nothing. Not found: proceed, reusing the
-    # same clientId below. Query failure raises NEEDS AGENT.
-    intent = placement_intent(setup)
-    if intent is not None and not ctx.dry_run:
-        intent_kind, intent_price = intent.get("kind"), intent.get("price")
-        adopted = reconcile_placement_intent(ctx, setup)
-        if adopted is not None:
-            _record_placed_claim(ctx, setup)
-            setup["entry_attempts"] = 0
-            if getattr(adopted, "filled", False) \
-                    or intent_kind == "market":
-                # Already filled (reconcile recorded the fill) or
-                # a market order, which fills on placement: the
-                # setup is in trade, never resting.
-                if not getattr(adopted, "filled", False):
-                    guard_price = checker_out.get("close") \
-                        or checker_out.get("now_price")
-                    record_fill(ctx, setup, venue, adopted,
-                                guard_price)
-                count_cap_transition(ctx, setup)
-                return PlacementResult(
-                    True, "in_trade",
-                    None if getattr(adopted, "position", False)
-                    else adopted)
-            if store.entry_type(setup) == "line_limit" \
-                    and intent_price is not None:
-                setup["line_limit_price"] = intent_price
-            count_cap_transition(ctx, setup)
-            ctx.main_notes.append(
-                "%s order %s adopted by clientId (placement intent "
-                "reconciled)" % (sid, adopted))
-            return PlacementResult(True, "watching", adopted,
-                                   price=intent_price)
-    guard_status, current = run_entry_guards(
-        ctx, setup, checker_out, check_market_close=market,
-        limit_price=None if market else price)
-    if guard_status is not None:
-        if guard_status == "in_trade":
-            # Idempotency found this setup's existing order/position.
-            # Batch E item 16: record the fill, position, and exit
-            # watermark like a detected fill (and count the cap
-            # slot, audit item 10) instead of entering in_trade bare.
-            label = ("line-limit" if store.entry_type(setup)
-                     == "line_limit" else "limit")
-            adopt_filled_position(ctx, setup, checker_out, label)
-        return PlacementResult(False, guard_status, current=current)
-    etype = store.entry_type(setup)
-    brk = broker_for_setup(ctx, setup)
-    if market:
-        # A limit entry must never reach the market path: stop loudly.
-        # (The message keeps its pre-split wording, "do_entry", so the
-        # NEEDS AGENT text in the run log and handoff is unchanged.)
-        if etype not in ("line", "price", "market"):
-            raise SetupError("do_entry saw entry type %r; limit entries "
-                             "route to the limit flows" % etype)
-        label, retry_status, fail_current = "entry", "trigger_retry", current
-    elif etype == "line_limit":
-        label, retry_status, fail_current = ("line-limit placement",
-                                             "watching", None)
-    else:
-        label, retry_status, fail_current = ("limit placement", "watching",
-                                             None)
-    # Batch D: write-ahead placement intent, persisted before the
-    # venue call (Bitunix only; dry-run and IBKR get None). A
-    # leftover intent reconciled not-found above is reused, so a
-    # retry carries the same clientId; the venue does not
-    # deduplicate it (live Dec 13), so the reconcile above is
-    # the only guard and it required definitive not-found.
-    intent = None
-    qty = None
-    if not market:
-        # Batch A item 4: a partial position already exists (a
-        # move's re-place failed after its cancel, so this run
-        # places from scratch): size to the unfilled remainder,
-        # never the full setup size. The accumulated fill becomes
-        # the base the new order's fills add to; recorded before
-        # the intent persist so a crash adopts with the base set.
-        qty = remaining_qty(setup)
-        if qty is not None:
-            setup["filled_qty_base"] = float(setup["filled_qty"])
-    intent = begin_placement_intent(
-        ctx, setup, "market" if market else etype,
-        price=None if market else price, qty=qty)
+    `price` None sends a MARKET order, a price a LIMIT, both for the
+    setup size. A setup with any fill on record is refused: that fill
+    is its whole trade (ADR-0038). The caller must
+    have reconciled any leftover intent and verified that nothing
+    else rests: the venue does not deduplicate (ADR-0016).
+
+      intent saved -> venue call
+        accepted         -> order_id recorded, intent cleared
+        duplicate        -> the existing order is adopted; not
+                            findable: NEEDS AGENT, intent kept
+        clear rejection  -> intent cleared, attempt counted
+        anything unclear -> intent kept, attempt counted, never
+                            archived
+
+    `label`, `retry_status` and `fail_current` word a failure
+    (record_placement_failure); `clear_on_failure` names fields that
+    described an order no longer resting. Returns a PlacementResult:
+    status SUBMITTED for the caller to finish, or a final one."""
+    if holds_fill(setup):
+        raise SetupError(
+            "setup %s already filled %s of %s, which is its whole trade; "
+            "refusing another entry order (NEEDS AGENT)"
+            % (setup.get("id"), setup.get("filled_qty"),
+               setup.get("size")))
+    # None in dry-run and on IBKR, which get no intent.
+    intent = begin_placement_intent(ctx, setup, kind, price=price)
     client_id = intent["client_id"] if intent else None
+    brk = broker_for_setup(ctx, setup)
     try:
-        if market:
-            entry_id, tp_id, stop_id = split_entry_result(
-                brk.place_market(ctx, setup, client_id=client_id))
+        if price is None:
+            sent = brk.place_market(ctx, setup, client_id=client_id)
         else:
-            entry_id, tp_id, stop_id = split_entry_result(
-                brk.place_limit(ctx, setup, price=price, qty=qty,
-                                client_id=client_id))
+            sent = brk.place_limit(ctx, setup, price=price,
+                                   client_id=client_id)
+        entry_id, tp_id, stop_id = split_entry_result(sent)
     except broker_mod.DuplicateClientOrderError:
-        # The venue already holds this clientId: adopt that order,
-        # never place a second. Unfindable despite the duplicate
-        # signal is divergence: NEEDS AGENT, intent stays.
-        adopted = reconcile_placement_intent(ctx, setup)
-        if adopted is None:
+        found = reconcile_placement_intent(ctx, setup)
+        if found is None:
             raise SetupError(
                 "duplicate clientId %s but no order found by "
                 "clientId; not placing (NEEDS AGENT)" % client_id)
-        if getattr(adopted, "filled", False):
-            setup["entry_attempts"] = 0
-            count_cap_transition(ctx, setup)
-            return PlacementResult(
-                True, "in_trade",
-                None if getattr(adopted, "position", False)
-                else adopted)
-        entry_id, tp_id, stop_id = adopted, None, None
+        if found.filled:
+            result = take_settled_order(ctx, setup, found)
+            result.adopted = True
+            return result
+        entry_id, tp_id, stop_id = found, None, None
     except (RuntimeError, SetupError) as e:
-        if intent is not None \
-                and _placement_failure_definitive(e):
+        for field in clear_on_failure:
+            setup.pop(field, None)
+        if intent is not None and _placement_failure_definitive(e):
             _clear_placement_intent(setup)
             intent = None
-        status = record_placement_failure(
+        return PlacementResult(False, record_placement_failure(
             ctx, setup, e, label, retry_status, fail_current,
-            resting_order=intent is not None)
-        return PlacementResult(False, status, current=current)
+            resting_order=intent is not None))
     _clear_placement_intent(setup)
     setup["order_id"] = entry_id
-    ctx.log("%s: entry order submitted and recorded, venue order "
-            "id %s (%s)" % (sid, entry_id, label))
-    # This run's placement claims the (venue, symbol, direction)
-    # slot (Item 6): a same-direction setup processed later in this
-    # run sees it even before this setup's file is saved.
-    _record_placed_claim(ctx, setup)
-    if etype == "line_limit":
-        # The line limit's TP/SL ride on the order; its stored price
-        # is the line value it was placed at (compared on the next bar).
-        tp_id = None
-        stop_id = None
-        setup["line_limit_price"] = price
-    else:
-        _record_bracket_legs(ctx, setup, tp_id, stop_id)
-        tp_id = setup.get("tp_order_id")
-        stop_id = setup.get("stop_order_id")
-    if market:
-        guard_price = checker_out.get("close") or checker_out.get("now_price")
-        record_fill(ctx, setup, venue, entry_id, guard_price)
-        setup["entry_attempts"] = 0
-        return PlacementResult(True, "in_trade", entry_id, tp_id,
-                               current=current, stop_order_id=stop_id)
-    setup["entry_attempts"] = 0
-    # The resting order holds a cap slot from placement (Batch C
-    # item 9): it fills into a position with no further guard.
-    count_cap_transition(ctx, setup)
-    if etype == "line_limit":
-        ctx.main_notes.append("%s line-limit order placed @ %s" % (sid, price))
-    else:
-        ctx.main_notes.append("%s limit order placed @ %s" % (sid, price))
-    return PlacementResult(True, "watching", entry_id, tp_id, price=price,
-                           current=current, stop_order_id=stop_id)
+    return PlacementResult(True, SUBMITTED, entry_id, tp_id, price=price,
+                           stop_order_id=stop_id)
 
 
-def _close_past_target(ctx, setup, price):
-    """Close the setup past-target (SKIP "TP exceeded"), measured on
-    `price` (a limit price, not the current price). The caller cancels
-    any resting order first, so nothing is left resting on a closed
-    setup. Returns "closed_past_target"."""
-    sid = setup["id"]
-    report.collect_skip(ctx, setup, "TP exceeded", price)
-    ctx.main_notes.append("%s past target; closed" % sid)
-    ctx.log("%s past target at replacement guard (price %s, target %s)"
-            % (sid, price, setup.get("target")))
-    return "closed_past_target"
+def ensure_order(ctx, setup, kind, price=None, checker_out=None):
+    """Get the wanted entry order on the exchange (ADR-0040): the one
+    path of every entry order. Only its GUARDS differ by kind.
+
+      it rests already       nothing to do
+      a lost earlier order   settled first; found: that is the order
+      guards                 any stop: nothing is sent
+      a move's old order     cancelled, then its fill read again; any
+                             fill is the trade, and nothing is sent
+      submit_order           once
+
+    Raises NEEDS AGENT on an unclear answer and sends nothing after
+    it. Returns a PlacementResult."""
+    want = Wanted(setup, kind, price)
+    if price is not None:
+        # Audit item 8: never a 0.0/negative limit (a sub-cent line
+        # value can round to 0.0). Refused before any side effect.
+        store.require_positive_limit_price(price)
+    if want.moves and _rests_as_wanted(setup, price):
+        return PlacementResult(False, "watching")
+    # place.py and an edit never run the monitor's check, so this is
+    # their only look. Absent: the same clientId is reused below.
+    found = reconcile_placement_intent(ctx, setup)
+    # A resting entry found by a move is not the move: it is the order
+    # to move.
+    if found is not None and (not want.moves or found.filled
+                              or found.kind == "move_limit"):
+        return _take_found(ctx, setup, found, want)
+    status = run_entry_guards(ctx, setup, checker_out, want)
+    if status is None and want.moves:
+        status = _old_order_off(ctx, setup, checker_out, want)
+    if status is not None:
+        return PlacementResult(False, status, current=want.current)
+    market = kind == "market"
+    sent = submit_order(
+        ctx, setup, kind, price=price, label=want.label,
+        retry_status="trigger_retry" if market else "watching",
+        fail_current=want.current if market else None,
+        clear_on_failure=("line_limit_price",) if want.moves else ())
+    if sent.status == SUBMITTED:
+        return _record_sent(ctx, setup, checker_out, want, sent)
+    if not sent.placed and not want.again:
+        sent.current = want.current
+    return sent
 
 
-def move_limit(ctx, setup, price, label="line-limit",
-               stored_price_field="line_limit_price", checker_out=None):
-    """Move a resting limit order to `price` (W4, a new bar moved
-    the line): the line-limit REPLACEMENT (Dec 10, polymorphic
-    replacement). Its guard set is its own, not run_entry_guards':
-    the TP guard measures the NEW limit price (a fill happens at the
-    line value, not the current price); the old order existing is
-    expected, so idempotency as written does not apply (its state is
-    verified instead: a filled order means in_trade, a gone order
-    means place from scratch); there is no cap check (a move opens
-    no new position). Account state runs before touching the live
-    order, as before. Cancel the old order (the Broker verifies the
-    cancel and raises if it does not take), place the new one,
-    record it. If the re-place fails after a successful cancel, the
-    order id and stored price are cleared so the next run places
-    from scratch, and the failure counts like any placement failure
-    (record_placement_failure). A cancel failure keeps the old order
-    recorded (it is still live) and counts the same way. The caller
-    (LineLimitEntry.adjust) has already decided the price differs.
-    Returns a PlacementResult (status "watching" on success,
-    "in_trade" when the old order already filled,
-    "closed_past_target" when the new price is past the target). A
-    partially filled order moves at the UNFILLED REMAINDER only, so
-    total exposure never exceeds the setup size (Item 3); the filled
-    quantity accumulates across replaced orders (filled_qty_base +
-    the current order's tradeQty, Batch A item 4), so repeated
-    partial fills never re-place quantity already held. When the
-    filled quantity cannot be determined, the move is refused
-    (NEEDS AGENT), and when the new price is past the target with a
-    partial position, the setup is not closed past-target (the
-    partial would be orphaned) but flagged instead. A cancel
-    failure that exhausts retries never archives the setup while
-    the old order still rests (Batch A item 5).
+def _rests_as_wanted(setup, price):
+    """The line's value did not move since its order was placed. An
+    edit still to be applied never matches: the TP/SL on the resting
+    order is what changed, and its price does not show that."""
+    rests_at = setup.get("line_limit_price")
+    return rests_at is not None and not setup.get("pending_op") \
+        and instrument.prices_match(rests_at, price, 4)
 
-    Generalized Dec 11 for the edit CLI's pending_op repair: a plain
-    limit whose limit_price was edited (label="limit",
-    stored_price_field=None) and a resting entry re-placed so its
-    attached TP/SL matches an edited target/stop move through this
-    same guarded replacement. Defaults preserve the line-limit
-    behavior and wording exactly."""
-    sid = setup["id"]
-    # Audit item 8: refuse a non-positive new price before touching
-    # anything; the resting order stays exactly as it is.
-    store.require_positive_limit_price(price)
-    # Bracket-leg guard (Dec 16 audit): moving a resting bracket
-    # entry cancels only the entry and orphans its TP/stop legs;
-    # a known partial would then re-place at remainder qty, which
-    # the bracket broker refuses after the cancel. Refuse before
-    # touching anything. The partial discovered from the order
-    # detail below is guarded again before the cancel.
-    if setup.get("order_id"):
-        try:
-            known_partial = bool(
-                filled_qty_base(setup) > 0
-                or float(setup.get("filled_qty") or 0) > 0)
-        except (TypeError, ValueError):
-            known_partial = True  # unreadable fill: fail closed
-        require_bracket_safe_cancel(
-            setup, "move the resting limit", partial=known_partial)
-    # Batch D: a leftover replacement intent (crash or lost
-    # response after the replacement was placed) reconciles before
-    # anything concludes the old order is gone: a live replacement
-    # is adopted, never orphaned under the old cancelled id. An
-    # entry-kind intent adopted here is the resting order itself;
-    # the move then proceeds against it. Not found: proceed,
-    # reusing the same clientId for the re-place below.
-    intent = placement_intent(setup)
-    if intent is not None and not ctx.dry_run:
-        intent_kind, intent_price = intent.get("kind"), intent.get("price")
-        adopted = reconcile_placement_intent(ctx, setup)
-        if adopted is not None \
-                and getattr(adopted, "filled", False):
-            # The replacement (or entry) filled fast: adopt as
-            # in_trade, never place a second replacement.
-            setup["entry_attempts"] = 0
-            count_cap_transition(ctx, setup)
-            return PlacementResult(
-                True, "in_trade",
-                None if getattr(adopted, "position", False)
-                else adopted)
-        if adopted is not None and intent_kind == "move_limit":
-            if stored_price_field and intent_price is not None:
-                setup[stored_price_field] = intent_price
-            setup["entry_attempts"] = 0
-            count_cap_transition(ctx, setup)
-            ctx.main_notes.append(
-                "%s %s replacement adopted by clientId @ %s"
-                % (sid, label, intent_price))
-            return PlacementResult(True, "watching", adopted,
-                                   price=intent_price)
-    oid = setup.get("order_id")
-    brk = broker_for_setup(ctx, setup)
-    # 1. Verify the old order's state before touching it. A filled
-    #    order means the setup is in_trade (the fill itself is
-    #    recorded by detect_fill, which runs before the move); a gone
-    #    order means place from scratch, with no cancel.
-    state = old_order_state(ctx, setup, oid) if oid else "gone"
-    if state == "filled":
-        # The order filled after fill detection (or this backstop was
-        # reached directly). Batch E item 16: record fill, position,
-        # and exit watermark like a detected fill (cap slot counted
-        # exactly once inside).
-        adopt_filled_position(ctx, setup, checker_out, label)
-        return PlacementResult(False, "in_trade")
-    # 1b. Pairing (Batch E item 14): a line edit since placement
-    # re-pairs before the move; a refusal leaves the old order
-    # resting untouched and stays watching. No line anywhere
-    # (plain-limit edit repair) is a no-op.
-    if not pairing_check(ctx, setup, checker_out):
-        _pairing_refused(ctx, setup, price)
-        return PlacementResult(False, "watching", current=price)
-    # 2. Account state BEFORE touching the live order.
-    brk.ensure_account(ctx, setup)
-    # 3. Partial fill: size the re-place to the unfilled remainder,
-    #    so total exposure never exceeds the setup size (Item 3).
-    #    The filled quantity accumulates across replaced orders
-    #    (Batch A item 4): filled_qty_base (prior orders) + this
-    #    order's tradeQty. When it cannot be determined on a
-    #    partially filled order, refuse to move and flag NEEDS
-    #    AGENT (fail closed, never guess).
-    qty = None  # full setup size
-    partial = False
-    total_filled = None
-    if state == "live":
-        detail = brk.order_detail(oid)
-        total_filled = total_filled_qty(setup, detail)
-        if total_filled is None:
-            if is_partial_fill(detail, setup) \
-                    or filled_qty_base(setup) > 0:
-                raise SetupError(
-                    "cannot determine filled quantity for order %s; "
-                    "refusing to move the %s (NEEDS AGENT)"
-                    % (oid, label))
-        elif total_filled > 0:
-            partial = True
-    elif oid or setup.get("filled_qty"):
-        # The old order is gone (cancelled externally, or cleared
-        # after a failed re-place): any accumulated fill is live
-        # exposure, so the from-scratch placement is still sized to
-        # the remainder. Re-read the gone order for fills since the
-        # last record when there is one to read.
-        if oid:
-            total_filled = total_filled_qty(
-                setup, brk.order_detail(oid))
-        if total_filled is None:
-            try:
-                total_filled = float(setup.get("filled_qty") or 0)
-            except (TypeError, ValueError):
-                total_filled = 0.0
-        if total_filled > 0:
-            partial = True
-    if partial:
-        size = setup.get("size")
-        if size is None:
-            raise SetupError(
-                "cannot determine filled quantity for order %s; "
-                "refusing to move the %s (NEEDS AGENT)" % (oid, label))
-        setup["filled_qty"] = total_filled
-        remainder = float(size) - total_filled
-        if remainder <= 0:
-            # Fully filled across orders: adopt like a detected
-            # fill (Batch E item 16).
-            adopt_filled_position(ctx, setup, checker_out, label,
-                                  filled_qty=total_filled)
-            return PlacementResult(False, "in_trade")
-        qty = remainder
-        ctx.log("%s: partially filled %s of %s; moving remainder %s"
-                % (sid, total_filled, size, remainder))
-    if partial:
-        # Bracket-leg guard, partial discovered from the detail:
-        # refuse before the TP guard can cancel anything.
-        require_bracket_safe_cancel(
-            setup, "move the resting limit", partial=True)
-    # 4. TP guard on the NEW limit price, not the current price. On
-    #    refusal the old order is cancelled as part of closing, so
-    #    no stale order is left resting.
-    if price_past_target(setup, price):
-        if partial:
-            # A partial position exists: closing past-target would
-            # archive the setup and orphan it (Item 4's invariant).
-            # Leave the old order resting and flag it; a human
-            # decides what to do with the partial position.
-            raise SetupError(
-                "partial position exists (filled %s of %s); not closing "
-                "past-target (NEEDS AGENT)"
-                % (setup.get("filled_qty"), setup.get("size")))
-        if state == "live":
-            try:
-                brk.cancel_order(ctx, setup, oid, "past target; closing")
-            except (RuntimeError, SetupError) as e:
-                # The old order is still live: keep it recorded and
-                # count the failure; the next run retries the close.
-                # Exhaustion never archives it (Batch A item 5).
-                status = record_placement_failure(
-                    ctx, setup, e, label + " re-place", "watching",
-                    resting_order=True)
-                return PlacementResult(False, status)
-        return PlacementResult(False, _close_past_target(ctx, setup, price),
-                               current=price)
-    # 5. Cancel the old order (verified by the Broker), then re-place
-    #    at the new price, sized to the unfilled remainder when the
-    #    old order was partially filled (qty None = full setup size).
-    #    Batch D: the replacement's write-ahead intent (clientId)
-    #    persists BEFORE the cancel, so a crash anywhere in
-    #    cancel+place leaves a rediscoverable record; repair
-    #    reconciles it before concluding cancelled/terminal.
-    intent = begin_placement_intent(ctx, setup, "move_limit",
-                                    price=price, qty=qty)
-    client_id = intent["client_id"] if intent else None
-    if state == "live":
-        try:
-            brk.cancel_order(ctx, setup, oid,
-                             "line moved; re-place at %s" % price)
-        except (RuntimeError, SetupError) as e:
-            # The old order is still live: keep it recorded and count
-            # the failure; the next run retries the move. Exhaustion
-            # never archives it (Batch A item 5).
-            status = record_placement_failure(
-                ctx, setup, e, label + " re-place", "watching",
-                resting_order=True)
-            return PlacementResult(False, status)
-    if partial:
-        # The old order is gone now (cancelled, or already gone):
-        # its fills become the base the replacement order's fills
-        # add to, so the next move accumulates instead of
-        # overwriting (Batch A item 4). Advanced before placing, so
-        # a failed re-place still leaves consistent accounting for
-        # the from-scratch retry.
-        setup["filled_qty_base"] = total_filled
+
+def _cancel_old_order(ctx, setup, want, reason):
+    """Take a move's old order off (the Broker verifies it). None when
+    it is off. Failed: it still rests, so it stays recorded, the
+    failure counts, and the status to stop with is returned; running
+    out of attempts never archives over it (Batch A item 5)."""
     try:
-        entry_id, tp_id, stop_id = split_entry_result(
-            brk.place_limit(ctx, setup, price=price, qty=qty,
-                            client_id=client_id))
-    except broker_mod.DuplicateClientOrderError:
-        adopted = reconcile_placement_intent(ctx, setup)
-        if adopted is None:
-            raise SetupError(
-                "duplicate clientId %s but no order found by "
-                "clientId; not placing (NEEDS AGENT)" % client_id)
-        if getattr(adopted, "filled", False):
-            setup["entry_attempts"] = 0
-            count_cap_transition(ctx, setup)
-            return PlacementResult(
-                True, "in_trade",
-                None if getattr(adopted, "position", False)
-                else adopted)
-        entry_id, tp_id, stop_id = adopted, None, None
+        broker_for_setup(ctx, setup).cancel_order(
+            ctx, setup, setup["order_id"], reason)
     except (RuntimeError, SetupError) as e:
-        # The old order is gone; order_id clears so the next run
-        # places from scratch. Batch D: a definitive rejection
-        # clears the intent too; an ambiguous failure keeps it,
-        # so the next run reconciles by clientId before placing
-        # and exhaustion never archives under a possible live
-        # replacement.
-        setup.pop("order_id", None)
-        if stored_price_field:
-            setup.pop(stored_price_field, None)
-        if intent is not None \
-                and _placement_failure_definitive(e):
+        return record_placement_failure(
+            ctx, setup, e, want.label, "watching", resting_order=True)
+    return None
+
+
+def _old_order_off(ctx, setup, checker_out, want):
+    """The last step before a move's new order goes out: the old one is
+    cancelled and its fill read again (ADR-0034). None when it is off
+    with nothing filled, else the status to stop with."""
+    # The intent (clientId) is saved BEFORE the cancel, so a crash
+    # anywhere in between leaves a record that can be looked up.
+    begin_placement_intent(ctx, setup, want.kind, price=want.price)
+    oid = setup.get("order_id")
+    if want.live:
+        failed = _cancel_old_order(ctx, setup, want,
+                                   "line moved; re-place at %s" % want.price)
+        if failed is not None:
+            return failed
+    if want.live and not ctx.dry_run:
+        # The order could fill until the cancel took. When it did, no
+        # replacement goes out, so no intent may say otherwise; order_id
+        # stays, so a run that stops here reads this order's fill next
+        # time.
+        detail = broker_for_setup(ctx, setup).order_detail(oid)
+        total = total_filled_qty(setup, detail)
+        unreadable = total is None and setup["venue"] == "bitunix"
+        if total or unreadable:
             _clear_placement_intent(setup)
-            intent = None
-        status = record_placement_failure(
-            ctx, setup, e, label + " re-place", "watching",
-            resting_order=intent is not None)
-        return PlacementResult(False, status)
-    _clear_placement_intent(setup)
-    setup["order_id"] = entry_id
-    ctx.log("%s: %s re-place submitted and recorded, venue order "
-            "id %s @ %s" % (sid, label, entry_id, price))
-    # Bracket leg ids (IBKR) are recorded, never discarded
-    # (Batch F item 18); Bitunix returns None for both.
-    _record_bracket_legs(ctx, setup, tp_id, stop_id)
-    if stored_price_field:
-        setup[stored_price_field] = price
+            _persist_setup(ctx, setup)
+        if unreadable:
+            raise SetupError(
+                "cannot read the filled quantity of cancelled order "
+                "%s; not placing its replacement (NEEDS AGENT)" % oid)
+        if total:
+            ctx.log("%s: order %s filled %s under the cancel"
+                    % (setup["id"], oid, total))
+            return open_with_fill(ctx, setup, detail, want.name, checker_out)
+    # Its id goes in the save that records the new intent: a run that
+    # died before the replacement was recorded would otherwise read the
+    # cancelled order and archive the setup.
+    setup.pop("order_id", None)
+    return None
+
+
+def _take_found(ctx, setup, found, want):
+    """The lost order turned out to be the wanted one."""
+    if want.moves:
+        return take_settled_order(
+            ctx, setup, found, "%s replacement adopted by clientId @ %s"
+            % (want.name, found.price))
+    _record_placed_claim(ctx, setup)
+    if want.again:
+        result = take_settled_order(
+            ctx, setup, found, "limit order %s adopted by clientId "
+            "(placement intent reconciled)" % found)
+        result.price, result.current = found.price, want.price
+        return result
+    result = take_settled_order(ctx, setup, found)
+    result.adopted = found.filled
+    return result
+
+
+def _record_sent(ctx, setup, checker_out, want, sent):
+    """The venue has the order: record what the setup now owns."""
+    sid, oid = setup["id"], sent.order_id
+    if want.again:
+        ctx.log("%s: %s re-place submitted and recorded, venue order "
+                "id %s @ %s" % (sid, want.name, oid, want.price))
+    else:
+        ctx.log("%s: entry order submitted and recorded, venue order "
+                "id %s (%s)" % (sid, oid, want.label))
+    if not want.moves:
+        # A same-direction setup processed later in this run sees the
+        # claim even before this setup's file is saved (Item 6). A
+        # move's setup had its order on file already.
+        _record_placed_claim(ctx, setup)
+    if want.name == "line-limit":
+        # The line value it rests at, compared on the next bar. Bitunix
+        # only, so its TP/SL ride on the order: there are no legs.
+        setup["line_limit_price"] = want.price
+    else:
+        _record_bracket_legs(ctx, setup, sent.tp_order_id,
+                             sent.stop_order_id)
+    legs = dict(tp_order_id=setup.get("tp_order_id"),
+                stop_order_id=setup.get("stop_order_id"))
+    if want.kind == "market":
+        record_fill(ctx, setup, setup["venue"], oid,
+                    checker_out.get("close") or checker_out.get("now_price"))
+        setup["entry_attempts"] = 0
+        return PlacementResult(True, "in_trade", oid, current=want.current,
+                               **legs)
     setup["entry_attempts"] = 0
-    # The replacement rests in the same cap slot (Batch C item 9);
-    # exactly-once counting makes this a no-op when the old order
-    # was already counted, and claims the slot when it was not.
+    # It holds a cap slot from placement (Batch C item 9): it fills into
+    # a position with no further guard. Counted once, so a move keeps
+    # the slot it has.
     count_cap_transition(ctx, setup)
-    ctx.main_notes.append("%s %s moved to %s" % (sid, label, price))
-    return PlacementResult(True, "watching", entry_id, price=price)
+    if want.moves:
+        ctx.main_notes.append("%s %s moved to %s"
+                              % (sid, want.name, want.price))
+        return PlacementResult(True, "watching", oid, price=want.price)
+    ctx.main_notes.append("%s %s order placed @ %s"
+                          % (sid, want.name, want.price))
+    return PlacementResult(True, "watching", oid, price=want.price,
+                           current=want.current, **legs)
+
+
+def place(ctx, setup, checker_out, price=None):
+    """The setup's first order. The caller (Entry, or place.py at
+    creation) chooses the price: None is a MARKET order (a close
+    trigger fired), a price a LIMIT at it. A market entry's post-fill
+    steps (watermarks, cap count, main-chat note) stay with the caller
+    (TriggerEntry)."""
+    return ensure_order(
+        ctx, setup, "market" if price is None else store.entry_type(setup),
+        price, checker_out)
+
+
+def move_limit(ctx, setup, price, checker_out=None):
+    """A limit at `price` in place of the setup's resting one: the line
+    moved, or an edit changed the price or the TP/SL that rides on the
+    order. With no order left it places from scratch. If the new order
+    fails after the cancel, the next run places again."""
+    return ensure_order(ctx, setup, "move_limit", price, checker_out)
 
 
 def replace_limit(ctx, setup, checker_out):
-    """Re-place a plain limit after the order is gone (the plain-limit
-    REPLACEMENT, Dec 10, polymorphic replacement). The retry /
-    re-place path for a `limit_price` setup with no live order
-    (creation placement failed, or the order was cancelled/rejected
-    and the setup is being re-armed from scratch). Its guard set is
-    its own, not run_entry_guards': the TP guard measures the FIXED
-    limit price (a fill happens at that price, not the current
-    price); idempotency is adapted (refuse only when a live order is
-    actually still resting); the same-direction lockout applies (but
-    never against the setup itself); the position cap applies (a
-    re-place is a new placement and needs a slot); account state
-    runs before placing, as before. Place the limit, record the
-    order id.
-    `checker_out` is accepted for the Entry's uniform replace
-    signature; the replacement does not read the current price.
-    Returns a PlacementResult (status "watching" on success,
-    "closed_past_target" when the fixed price is past the target)."""
-    sid = setup["id"]
-    venue = setup["venue"]
+    """A plain limit with no order resting: its creation placement
+    failed, or an edit's move stopped after the cancel. The current
+    price is not read, so an edit passes no checker output."""
     if setup.get("limit_price") is None:
         # A line-limit setup reaching the plain-limit replacement
         # is a routing error, never a KeyError (Batch F item 18).
@@ -2260,139 +2575,18 @@ def replace_limit(ctx, setup, checker_out):
             "replace_limit on a setup with no limit_price; "
             "line-limit replacements route through move_limit "
             "(NEEDS AGENT)")
-    price = setup["limit_price"]
-    # Audit item 8: a stored non-positive limit_price never places.
-    store.require_positive_limit_price(price)
-    # Batch D: reconcile a leftover placement intent before the
-    # adapted idempotency check or any re-place: a lost-response
-    # order is adopted, never duplicated. Not found: proceed,
-    # reusing the same clientId below.
-    intent = placement_intent(setup)
-    if intent is not None and not ctx.dry_run:
-        intent_price = intent.get("price")
-        adopted = reconcile_placement_intent(ctx, setup)
-        if adopted is not None:
-            _record_placed_claim(ctx, setup)
-            setup["entry_attempts"] = 0
-            count_cap_transition(ctx, setup)
-            if getattr(adopted, "filled", False):
-                return PlacementResult(
-                    True, "in_trade",
-                    None if getattr(adopted, "position", False)
-                    else adopted, price=intent_price, current=price)
-            ctx.main_notes.append(
-                "%s limit order %s adopted by clientId (placement "
-                "intent reconciled)" % (sid, adopted))
-            return PlacementResult(True, "watching", adopted,
-                                   price=intent_price, current=price)
-    brk = broker_for_setup(ctx, setup)
-    # 1. Adapted idempotency: refuse only when a live order is
-    #    actually still resting. (No order_id at all is the common
-    #    case: creation placement failed, nothing to refuse on.)
-    if check_idempotency(ctx, setup):
-        ctx.log("%s: live order still resting; not re-placing" % sid)
-        return PlacementResult(False, "watching")
-    # 1b. Pairing (Batch E item 14): a creation-time pairing
-    # refusal must not be placed by the next monitor run's
-    # re-place. A plain limit with a line exit pairs the exit
-    # line; no line anywhere is a no-op.
-    if not pairing_check(ctx, setup, checker_out):
-        _pairing_refused(ctx, setup, price)
-        return PlacementResult(False, "watching", current=price)
-    # 2. TP guard on the FIXED limit price, not the current price.
-    if price_past_target(setup, price):
-        return PlacementResult(False, _close_past_target(ctx, setup, price),
-                               current=price)
-    # 2b. Same-direction lockout (Item 6, widened): another live
-    #     setup already claims this (venue, symbol, direction) slot,
-    #     regardless of size. Adds are not supported yet. The setup
-    #     stays watching, so it can place once the claimant resolves.
-    #     The setup never claims against itself, so re-placing its
-    #     own order is unaffected.
-    dup = find_duplicate_setup(ctx, setup)
-    if dup is not None:
-        _refuse_same_direction(ctx, setup, dup, price)
-        return PlacementResult(False, "watching", current=price)
-    # 3. Position cap: a re-place is a new placement, needs a slot.
-    #    A setup already holding its slot (counted resting order or
-    #    partial exposure, Batch C item 9) does not count against
-    #    itself.
-    held = ctx.in_trade_count[venue]
-    if _cap_key(setup) in _cap_counted_ids(ctx):
-        held -= 1
-    if held >= MAX_POSITIONS_PER_VENUE:
-        report.collect_skip(ctx, setup,
-                     "At cap (%d/%d)" % (held,
-                                         MAX_POSITIONS_PER_VENUE),
-                     price)
-        ctx.main_notes.append("%s entry skipped: %s at cap" % (sid, venue))
-        ctx.log("%s entry skipped: %s at cap (%d/%d)"
-                % (sid, venue, held,
-                   MAX_POSITIONS_PER_VENUE))
-        return PlacementResult(False, "watching", current=price)
-    # 4. Account state, then place. Batch A item 4: with a partial
-    # position already filled, place only the unfilled remainder.
-    brk.ensure_account(ctx, setup)
-    qty = remaining_qty(setup)
-    if qty is not None:
-        setup["filled_qty_base"] = float(setup["filled_qty"])
-    # Batch D: write-ahead intent persisted before the venue call.
-    intent = begin_placement_intent(ctx, setup, "replace_limit",
-                                    price=price, qty=qty)
-    client_id = intent["client_id"] if intent else None
-    try:
-        entry_id, tp_id, stop_id = split_entry_result(
-            brk.place_limit(ctx, setup, price=price, qty=qty,
-                            client_id=client_id))
-    except broker_mod.DuplicateClientOrderError:
-        adopted = reconcile_placement_intent(ctx, setup)
-        if adopted is None:
-            raise SetupError(
-                "duplicate clientId %s but no order found by "
-                "clientId; not placing (NEEDS AGENT)" % client_id)
-        if getattr(adopted, "filled", False):
-            setup["entry_attempts"] = 0
-            count_cap_transition(ctx, setup)
-            return PlacementResult(
-                True, "in_trade",
-                None if getattr(adopted, "position", False)
-                else adopted)
-        entry_id, tp_id, stop_id = adopted, None, None
-    except (RuntimeError, SetupError) as e:
-        if intent is not None \
-                and _placement_failure_definitive(e):
-            _clear_placement_intent(setup)
-            intent = None
-        status = record_placement_failure(
-            ctx, setup, e, "limit placement", "watching", None,
-            resting_order=intent is not None)
-        return PlacementResult(False, status)
-    _clear_placement_intent(setup)
-    setup["order_id"] = entry_id
-    ctx.log("%s: limit re-place submitted and recorded, venue "
-            "order id %s @ %s" % (sid, entry_id, price))
-    _record_bracket_legs(ctx, setup, tp_id, stop_id)
-    tp_id = setup.get("tp_order_id")
-    stop_id = setup.get("stop_order_id")
-    # This run's placement claims the (venue, symbol, direction,
-    # size) slot (Item 6).
-    _record_placed_claim(ctx, setup)
-    setup["entry_attempts"] = 0
-    # The re-placed resting order holds its cap slot (Batch C
-    # item 9), exactly once.
-    count_cap_transition(ctx, setup)
-    ctx.main_notes.append("%s limit order placed @ %s" % (sid, price))
-    return PlacementResult(True, "watching", entry_id, tp_id, price=price,
-                           current=price, stop_order_id=stop_id)
+    return ensure_order(ctx, setup, "replace_limit", setup["limit_price"],
+                        checker_out)
 
 
 # --- Watching a resting order ----------------------------------------------
 
 def _accumulated_total(setup, detail):
-    """The accumulated filled total to record on a full fill, or
-    None when there is no partial history to accumulate (the normal
-    full fill records no filled_qty, as before)."""
-    if filled_qty_base(setup) <= 0:
+    """The filled total to record on a full fill, or None when no
+    partial was recorded before it (the normal full fill records no
+    filled_qty). Without it the full fill kept the partial's quantity
+    (ADR-0037)."""
+    if filled_qty_base(setup) <= 0 and not store.partial_held(setup):
         return None
     return total_filled_qty(setup, detail)
 
@@ -2400,38 +2594,16 @@ def _accumulated_total(setup, detail):
 def _cancelled_partial_status(ctx, setup, oid, label, checker_out_fn,
                               detail):
     """A cancelled/rejected limit order that partially filled
-    (Batch A item 5): the filled part is a live position and must
-    never be archived as trigger_failed unmanaged. Returns
-    "in_trade" when the partial position is attributed and recorded
-    (fill price, positionId, exit watermark, cap slot, via
-    detect_fill), "watching" with a NEEDS AGENT flag when it cannot
-    be attributed (the next run retries), or None when nothing
-    filled and the caller takes the terminal path."""
-    total = total_filled_qty(setup, detail)
-    if total is None:
-        # This order's fill is unreadable; a prior partial is still
-        # known exposure and must not be archived either.
-        total = filled_qty_base(setup)
+    (Batch A item 5): what filled is the trade and must never be
+    archived as trigger_failed unmanaged. Returns "in_trade", raises
+    NEEDS AGENT when its position cannot be confirmed, or None when
+    nothing filled and the caller takes the terminal path."""
+    # This order's fill may be unreadable; a prior partial is still
+    # known exposure and must not be archived either.
+    total = total_filled_qty(setup, detail) or filled_qty_base(setup)
     if total <= 0:
         return None
-    sid = setup["id"]
-    setup["filled_qty"] = total
-    if setup["venue"] == "bitunix":
-        brk = broker_for_setup(ctx, setup)
-        if brk.find_position_for_entry(setup, qty=total) is None:
-            reason = ("Limit order cancelled with a partial fill "
-                      "(filled %s of %s) but no matching position "
-                      "could be attributed; not archiving "
-                      "(NEEDS AGENT)" % (total, setup.get("size")))
-            report.collect_error(ctx, setup, reason)
-            ctx.error(sid, "cancelled partial fill", reason)
-            return "watching"
-    ctx.log("%s: %s order cancelled after partial fill %s of %s; "
-            "the partial position is in trade"
-            % (sid, label, total, setup.get("size")))
-    return detect_fill(ctx, setup, oid, checker_out_fn(), label,
-                       filled_qty=total,
-                       fill_time=order_fill_time(detail))
+    return open_with_fill(ctx, setup, detail, label, checker_out_fn())
 
 
 def _note_order_checked(ctx, setup):
@@ -2444,12 +2616,11 @@ def _note_order_checked(ctx, setup):
             dt.timezone.utc).isoformat()
 
 
-def _record_partial_position(ctx, setup, detail):
+def _record_partial_position(ctx, setup, detail, sent_at=None):
     """Record a partial fill as a live position (Batch E item
     16): accumulated quantity, fill price/positionId, and the
-    exit watermark seeded from the fill bound, so the partial
-    is exit-managed while the remainder rests instead of being
-    invisible until full fill or expiry. Returns the total."""
+    exit watermark seeded from the fill bound, readable only until
+    the order is cancelled. Returns the total."""
     total = record_partial_fill(ctx, setup, detail)
     if total is None or total <= 0:
         return total
@@ -2461,7 +2632,8 @@ def _record_partial_position(ctx, setup, detail):
                     setup.get("order_id"), guard_price,
                     read_in_dry_run=True, filled_qty=total)
         seed_exit_watermark_for_fill(
-            ctx, setup, None, fill_time=order_fill_time(detail))
+            ctx, setup, None, fill_time=order_fill_time(detail),
+            sent_at=sent_at)
     return total
 
 
@@ -2470,11 +2642,10 @@ def check_order_fill(ctx, setup, oid, label, checker_out):
     the plain limit and the line limit. Reads the order through the
     Broker: filled -> detect_fill (records the fill, returns
     "in_trade"); cancelled/rejected on the exchange -> SKIP and
-    "trigger_failed" (no auto-retry), unless part of it filled
-    (Batch A item 5): a cancelled partially-filled limit transitions
-    the filled part to "in_trade" with attribution, or flags NEEDS
-    AGENT and stays "watching" when the partial position cannot be
-    attributed, never a silent archive; otherwise "watching".
+    "trigger_failed" (no auto-retry), unless part of it filled;
+    any part filled, resting or cancelled -> the rest is cancelled and
+    what filled is the trade, "in_trade" (ADR-0038), or NEEDS AGENT
+    when it cannot be confirmed; otherwise "watching".
 
     `checker_out` is the checker output, or a zero-argument callable
     returning it: the plain limit passes a callable so the checker only
@@ -2484,9 +2655,9 @@ def check_order_fill(ctx, setup, oid, label, checker_out):
     needs checker output (guard price / exit watermark seed), and an
     error there degrades to the stored limit price as the guard price
     and seeds the exit watermark from the fill bound (Batch E item
-    16), never to a missed fill. A partial fill records the partial
-    position (fill, positionId, exit watermark) so it is
-    exit-managed while the remainder rests."""
+    16), never to a missed fill. An IBKR partial is only recorded and
+    stays "watching": its bracket legs are full size, so its rest
+    cannot be cancelled safely (unproven live)."""
     venue = setup["venue"]
     sid = setup["id"]
     brk = broker_for_setup(ctx, setup)
@@ -2511,12 +2682,14 @@ def check_order_fill(ctx, setup, oid, label, checker_out):
     if venue == "ibkr":
         ctx.ibkr_account()
         st = brk.order_detail(oid)
-        status = (st.get("status") or "").lower()
-        if status == "filled":
+        state = require_order_state(setup, oid, st)
+        if state == "filled":
             return detect_fill(ctx, setup, oid, _checker_out(), label,
                                filled_qty=_accumulated_total(setup, st),
                                fill_time=order_fill_time(st))
-        if status in ("cancelled", "canceled", "rejected"):
+        if state == "gone":
+            status = str(st.get("status")
+                         or st.get("order_status")).lower()
             partial_status = _cancelled_partial_status(
                 ctx, setup, oid, label, _checker_out, st)
             if partial_status is not None:
@@ -2526,7 +2699,7 @@ def check_order_fill(ctx, setup, oid, label, checker_out):
                                 % status)
             ctx.main_notes.append("%s %s order %s" % (sid, label, status))
             return "trigger_failed"
-        if status == "partiallyfilled":
+        if state == "partial":
             # A partial fill is still watching, but the accumulated
             # fill is recorded on the setup so the position is
             # tracked, not invisible (Item 3, Batch A item 4).
@@ -2536,17 +2709,18 @@ def check_order_fill(ctx, setup, oid, label, checker_out):
         _note_order_checked(ctx, setup)
         return "watching"
     detail = brk.order_detail(oid)
-    status = detail.get("status") or ""
-    if status == "FILLED":
+    state = require_order_state(setup, oid, detail)
+    if state == "filled":
         # A filled recorded order with a leftover intent: the
         # intent's replacement was never placed (placement follows
         # the cancel, and a cancelled order cannot fill), so the
         # intent is stale and clears with the fill.
         _clear_placement_intent(setup)
+        if store.partial_held(setup) or filled_qty_base(setup) > 0:
+            return open_with_fill(ctx, setup, detail, label, _checker_out())
         return detect_fill(ctx, setup, oid, _checker_out(), label,
-                           filled_qty=_accumulated_total(setup, detail),
                            fill_time=order_fill_time(detail))
-    if status == "CANCELED":
+    if state == "gone":
         # Batch D: a leftover placement intent beside a cancelled
         # recorded order means a replacement may have been placed
         # but never recorded (crash in cancel+place). Reconcile by
@@ -2554,31 +2728,26 @@ def check_order_fill(ctx, setup, oid, label, checker_out):
         # is adopted and fill-checked, never archived under. Not
         # found: the terminal path below is safe. Query failure
         # raises NEEDS AGENT.
-        if placement_intent(setup) is not None and not ctx.dry_run:
-            adopted = reconcile_placement_intent(ctx, setup)
-            if adopted is not None:
-                if getattr(adopted, "position", False):
-                    # Position adopted with no order id: fill
-                    # already recorded, nothing to fill-check.
-                    count_cap_transition(ctx, setup)
-                    return "in_trade"
-                return check_order_fill(ctx, setup, adopted, label,
-                                        checker_out)
+        found = reconcile_placement_intent(ctx, setup)
+        if found is not None:
+            if found.position:
+                # Position adopted with no order id: fill already
+                # recorded, nothing to fill-check.
+                count_cap_transition(ctx, setup)
+                return "in_trade"
+            return check_order_fill(ctx, setup, found, label, checker_out)
         partial_status = _cancelled_partial_status(
             ctx, setup, oid, label, _checker_out, detail)
         if partial_status is not None:
             return partial_status
+        word = ("rejected" if str(detail["status"]).upper()
+                == "REJECTED" else "cancelled")
         report.collect_skip(ctx, setup,
-                            "Limit order cancelled on the exchange; no auto-retry")
-        ctx.main_notes.append("%s %s order cancelled" % (sid, label))
+                            "Limit order %s on the exchange; no auto-retry"
+                            % word)
+        ctx.main_notes.append("%s %s order %s" % (sid, label, word))
         return "trigger_failed"
-    if status == "PART_FILLED":
-        # A partial fill is still watching, but the accumulated fill
-        # is recorded on the setup so the position is tracked, not
-        # invisible (Item 3, Batch A item 4). The move sizes its
-        # re-place to the remainder.
-        _record_partial_position(ctx, setup, detail)
-        _note_order_checked(ctx, setup)
-        return "watching"
+    if state == "partial" or total_filled_qty(setup, detail):
+        return take_partial(ctx, setup, oid, detail, label, _checker_out())
     _note_order_checked(ctx, setup)
     return "watching"

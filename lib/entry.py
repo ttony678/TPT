@@ -3,10 +3,10 @@
 Each entry type is a class behind one interface (watch / place / adjust /
 detect_fill / replace). The monitor routes a watching/trigger_retry setup to
 `entry_for(setup).watch(ctx, setup, checker_out)` instead of branching on
-entry type. Replacement (Dec 10) is polymorphic: each limit entry type
-defines its own replace, with its own guard set (a plain limit re-places
-after the order is gone; a line limit moves on a new bar); trigger
-entries have no replacement.
+entry type. Replacement (Dec 10) is polymorphic: a plain limit re-places
+after the order is gone; a line limit moves on a new bar; trigger
+entries have no replacement. All of them are one path in Placement
+(ensure_order, ADR-0040), where the guards that differ are a table.
 
 Entry keeps the STRATEGY: which price to place at (a market order on a
 fired close trigger, the fixed `limit_price`, the checker's
@@ -22,7 +22,7 @@ A future PIPELINE is a sequence of Entry stages; it is NOT built here.
 """
 
 import checker as checker_runner  # lib/checker.py (aliased: `checker` is a path)
-import instrument  # lib/instrument.py (magnitude-aware price rounding)
+import instrument  # lib/instrument.py (InstrumentError)
 import placement  # lib/placement.py
 import report  # lib/report.py
 import setup as store  # lib/setup.py (aliased: `setup` is the setup dict)
@@ -134,8 +134,17 @@ class TriggerEntry(Entry):
             if result.status == "watching":
                 store.advance_watermark(setup, checker_out)
             return result.status
-        seeded = store.set_exit_watermark(setup, checker_out)
-        store.advance_watermark(setup, checker_out)
+        if result.adopted:
+            # A late fill (ADR-0033): the adoption seeded the exit
+            # watermark from the fill time. Neither setter runs: the
+            # exit one would skip every exit bar that closed between
+            # the fill and now, and the trigger one writes the same
+            # key when both share a timeframe. In trade, nothing
+            # reads the trigger watermark again.
+            seeded = None
+        else:
+            seeded = store.set_exit_watermark(setup, checker_out)
+            store.advance_watermark(setup, checker_out)
         if ctx.dry_run and seeded:
             ctx.would(sid, "seed the exit watermark to %s" % seeded)
         placement.count_in_trade_transition(ctx, setup)
@@ -163,12 +172,9 @@ class PlainLimitEntry(Entry):
         return self.detect_fill(ctx, setup, checker_out)
 
     def place(self, ctx, setup, checker_out=None):
-        """A LIMIT at the setup's fixed limit_price, through its
-        REPLACEMENT (the monitor retry / re-place path): the
-        replacement guards (TP on the fixed price, adapted
-        idempotency, cap, account state), not the first-placement
-        guards. Creation still places through placement.place
-        (bin/place.py)."""
+        """A LIMIT at the setup's fixed limit_price. Its first order
+        is place.py's, at creation, so in the monitor this is always
+        a re-place."""
         return self.replace(ctx, setup, checker_out)
 
     def replace(self, ctx, setup, checker_out=None):
@@ -311,13 +317,8 @@ class LineLimitEntry(Entry):
                                price=checker_out["line_limit_price"]).status
 
     def adjust(self, ctx, setup, checker_out):
-        """Move the limit (cancel + re-place through Placement) only when
-        the line's value moved (a new bar); otherwise keep it."""
-        ll_price = checker_out["line_limit_price"]
-        stored_price = setup.get("line_limit_price")
-        if stored_price is not None and instrument.prices_match(
-                stored_price, ll_price, 4):
-            return "watching"
+        """Move the limit when the line's value moved (a new bar).
+        Placement keeps an order that already rests at it."""
         return self.replace(ctx, setup, checker_out)
 
     def replace(self, ctx, setup, checker_out):

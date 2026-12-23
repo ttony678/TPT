@@ -12,7 +12,7 @@ The fresh-clone entry point for all of TPT, not just the chart
   python3 execution/bootstrap.py ai-brief  # markdown setup brief for an AI
 
 TPT_REPO names the clone for processes outside it (hosted chart
-webapp invoking the CLIs, ADR-0031): explicit values must validate
+webapp invoking the CLIs, ADR-0041): explicit values must validate
 as a TPT clone and match the clone running bootstrap, or doctor/
 init fail loud; unset derives from this file (in-clone callers
 unchanged) and doctor warns, because hosted/external processes
@@ -126,7 +126,7 @@ def _repo_problems(repo=None, env=None):
             "TPT_REPO %s does not match the clone running "
             "bootstrap %s: run bootstrap from $TPT_REPO or fix "
             "TPT_REPO, so doctor checks the code that will run "
-            "(ADR-0031)" % (resolved, running)]
+            "(ADR-0041)" % (resolved, running)]
     return (resolved if (environ.get("TPT_REPO") or "").strip()
             else running), paths.repo_source(environ), []
 
@@ -228,7 +228,7 @@ def doctor(home=None, repo=None, env=None, ssh_config=None):
             "derived from the running code, which is fine in-clone, "
             "but hosted/external processes (chart webapp invoking "
             "the CLIs) must set TPT_REPO explicitly and fail loud "
-            "without it, never guess (ADR-0031)")
+            "without it, never guess (ADR-0041)")
 
     if sys.version_info[:2] < PYTHON_FLOOR:
         problems.append(
@@ -381,7 +381,7 @@ was explicitly approved.)
 ## 3. TPT_REPO + TPT_HOME rules
 
 `TPT_REPO` is the code clone, `TPT_HOME` is user files, and
-credentials live outside both (ADR-0031). `lib/paths.py` is the
+credentials live outside both (ADR-0041). `lib/paths.py` is the
 one resolver for both. A process running inside the clone may
 leave `TPT_REPO` unset (derived from the running code, existing
 crons unchanged), but a hosted/external process (the chart
@@ -513,6 +513,7 @@ deployment uses America/Los_Angeles):
 | Job | When | Runs |
 |---|---|---|
 | trading-monitor | :01 and :31 | `python3 execution/monitor.py`, then `outbox/feed.py` with credentials sourced |
+| trading-monitor-feed-retry | every 5 min | `python3 execution/monitor.py --feed-retry-only`, then `outbox/feed.py` only when it ran (not skipped) |
 | outbox-watcher | :10 and :40 | entry/exit rows from the monitor handoff |
 | outbox-worker | every 5 min | sends pending publisher deliveries |
 | outbox-digest | 20:00 daily | holdings/waiting digest |

@@ -149,11 +149,96 @@ def http_get_json(url):
         return json.load(r)
 
 
+def _crypto_grid_open(open_utc, timeframe):
+    """True when `open_utc` sits exactly on the crypto UTC grid for
+    `timeframe` (30m/1h/4h/1d epoch-aligned, 1w Monday 00:00 UTC)."""
+    if open_utc.tzinfo is None:
+        return False
+    u = open_utc.astimezone(UTC)
+    if u.second or u.microsecond:
+        return False
+    if timeframe == "1w":
+        return u.weekday() == 0 and u.hour == 0 and u.minute == 0
+    secs = INTERVALS[timeframe][1]
+    return int(u.timestamp()) % secs == 0
+
+
+def normalize_crypto_bars(bars, timeframe, now=None, source="crypto"):
+    """Deterministic bar contract for Bitunix spot/perp series
+    (ADR-0031): CLOSED bars only, newest first.
+
+    The endpoints claim closed-only newest-first, but order and
+    identity are load-bearing (line math counts bars; bars[0] is the
+    newest closed bar), so nothing is trusted silently:
+    - a forming bar (close still in the future) is dropped, never
+      evaluated as closed (the CME fetch_* pattern);
+    - rows are sorted newest-first, so an ascending payload
+      normalizes instead of inverting newest/oldest;
+    - duplicate opens dedupe only when OHLC is identical; a
+      conflicting duplicate is silently-wrong data and raises;
+    - an off-grid open raises (a shifted grid would shift every
+      line/watermark derived from it);
+    - non-finite or non-positive OHLC raises.
+    Gaps are NOT refused here (bounded/historical fetches may span
+    them); the checker's contiguity check refuses gaps where line
+    math counts consecutive bars."""
+    now = now or dt.datetime.now(UTC)
+    secs = INTERVALS[timeframe][1]
+    by_open = {}
+    for b in bars or []:
+        if not isinstance(b, dict) or b.get("open_utc") is None:
+            raise RuntimeError(
+                "%s %s bar has no open_utc: %r; refusing to guess "
+                "its identity" % (source, timeframe, b))
+        open_utc = b["open_utc"]
+        if open_utc.tzinfo is None:
+            raise RuntimeError(
+                "%s %s bar open %r is naive; refusing to guess its "
+                "timezone" % (source, timeframe, open_utc))
+        open_utc = open_utc.astimezone(UTC)
+        if not _crypto_grid_open(open_utc, timeframe):
+            raise RuntimeError(
+                "%s %s bar open %s is off the UTC grid; refusing "
+                "to evaluate a shifted series"
+                % (source, timeframe,
+                   open_utc.strftime("%Y-%m-%dT%H:%M:%SZ")))
+        try:
+            ohlc = tuple(float(b[k]) for k in
+                         ("open", "high", "low", "close"))
+        except (KeyError, TypeError, ValueError):
+            raise RuntimeError(
+                "%s %s bar at %s has unusable OHLC: %r"
+                % (source, timeframe,
+                   open_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), b))
+        if not all(math.isfinite(v) and v > 0 for v in ohlc):
+            raise RuntimeError(
+                "%s %s bar at %s has non-finite/non-positive OHLC "
+                "%r; refusing to evaluate it"
+                % (source, timeframe,
+                   open_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), ohlc))
+        if open_utc + dt.timedelta(seconds=secs) > now:
+            continue  # forming: never a closed bar
+        bar = {"open_utc": open_utc, "open": ohlc[0], "high": ohlc[1],
+               "low": ohlc[2], "close": ohlc[3]}
+        prev = by_open.get(open_utc)
+        if prev is not None and prev != bar:
+            raise RuntimeError(
+                "%s %s duplicate bar at %s with conflicting OHLC "
+                "(%r vs %r); refusing to pick one silently"
+                % (source, timeframe,
+                   open_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   prev, bar))
+        by_open[open_utc] = bar
+    return [by_open[o] for o in sorted(by_open, reverse=True)]
+
+
 def spot_bars(symbol, timeframe, limit=10, end_time_s=None,
-              get=http_get_json):
+              get=http_get_json, now=None):
     """Last closed spot bars (open_utc datetime, OHLC floats), newest
     first. Spot: numeric-minute interval, `ts` ISO open, endTime in
-    seconds, code is the string "0"."""
+    seconds, code is the string "0". The parsed series passes
+    normalize_crypto_bars (closed-only, sorted, deduped, grid-checked)
+    before any caller sees it."""
     interval, _secs = INTERVALS[timeframe]
     url = ("%s/api/spot/v1/market/kline/history?symbol=%s&interval=%s&limit=%d"
            % (SPOT_HOST, symbol, interval, limit))
@@ -173,7 +258,8 @@ def spot_bars(symbol, timeframe, limit=10, end_time_s=None,
             "low": float(b["low"]),
             "close": float(b["close"]),
         })
-    return bars
+    return normalize_crypto_bars(bars, timeframe, now=now,
+                                 source="bitunix spot")
 
 
 def spot_last_price(symbol, get=http_get_json):
@@ -184,10 +270,11 @@ def spot_last_price(symbol, get=http_get_json):
 
 
 def perp_bars(symbol, timeframe, limit=10, end_time_s=None,
-              get=http_get_json):
+              get=http_get_json, now=None):
     """Last closed perp bars, same shape as spot_bars, newest first.
     Fapi: string interval, `time` ms open, endTime in ms (converted
-    from seconds), code is the integer 0."""
+    from seconds), code is the integer 0. Normalized exactly like
+    spot (normalize_crypto_bars)."""
     interval = PERP_INTERVALS[timeframe]
     url = ("%s/api/v1/futures/market/kline?symbol=%s&interval=%s&limit=%d"
            % (FAPI_HOST, symbol, interval, limit))
@@ -207,7 +294,8 @@ def perp_bars(symbol, timeframe, limit=10, end_time_s=None,
             "low": float(b["low"]),
             "close": float(b["close"]),
         })
-    return bars
+    return normalize_crypto_bars(bars, timeframe, now=now,
+                                 source="bitunix perp")
 
 
 _QUOTE_PRECISION_CACHE = {}
@@ -953,14 +1041,72 @@ class CryptoInstrument(Instrument):
         return True
 
     # --- Data ---
-    def fetch_bars(self, timeframe, limit=10, end_time_s=None):
-        """Closed bars (open_utc, OHLC), newest first, from the declared
-        source. Never falls back from one source to the other."""
+    def _fetch_native(self, timeframe, limit, end_time_s=None):
         if self.bar_source == "perp":
             return self.feed.perp_bars(self.symbol, timeframe, limit=limit,
                                        end_time_s=end_time_s)
         return self.feed.spot_bars(self.symbol, timeframe, limit=limit,
                                    end_time_s=end_time_s)
+
+    def fetch_bars(self, timeframe, limit=10, end_time_s=None, now=None):
+        """Closed bars (open_utc, OHLC), newest first, from the declared
+        source. Never falls back from one source to the other. Whatever
+        the feed returned passes normalize_crypto_bars first (ADR-0031:
+        closed-only, sorted newest-first, identical duplicates deduped,
+        conflicting duplicates and off-grid opens refused), so no
+        caller ever sees a forming or silently misordered bar.
+
+        Publish-lag synthesis (Dec 22, 2026): Bitunix spot history
+        lagged the ETH 4h close by ~14 minutes (newest closed bar
+        still 00:00 UTC at 08:13 UTC, after the stale-probe retries;
+        the 04:00 bar appeared by 08:15), while the 30m spot bars
+        covering that window were already complete -- the chart's
+        04:00 candle was its live candle aggregated from those 30m
+        bars. Aggregating the complete 30m sub-bars reproduces the
+        published 4h bar exactly (verified live Dec 22: open/high/
+        low/close identical). So when exactly the newest closed bar
+        is missing from native history and every 30m sub-bar of its
+        window is present and closed, prepend the aggregated bar.
+        Same source, same symbol; incomplete coverage, a deeper gap,
+        a bounded (end_time_s) fetch, or the 30m timeframe itself
+        return native history untouched and the stale/blind path
+        decides as before."""
+        now = now or dt.datetime.now(UTC)
+        bars = normalize_crypto_bars(
+            self._fetch_native(timeframe, limit, end_time_s),
+            timeframe, now=now, source="bitunix " + self.bar_source)
+        if end_time_s is not None or timeframe == "30m" or not bars:
+            return bars
+        newest = bars[0]["open_utc"]
+        interval = INTERVALS[timeframe][1]
+        expected = self.newest_closed_bar_open(now, timeframe)
+        if newest != expected - dt.timedelta(seconds=interval):
+            return bars
+        sub_secs = INTERVALS["30m"][1]
+        count = interval // sub_secs
+        try:
+            subs = normalize_crypto_bars(
+                self._fetch_native("30m", count + 2), "30m", now=now,
+                source="bitunix " + self.bar_source)
+        except Exception:
+            return bars
+        window = sorted(
+            (b for b in subs if isinstance(b, dict)
+             and expected <= b.get("open_utc", expected)
+             < expected + dt.timedelta(seconds=interval)),
+            key=lambda b: b["open_utc"])
+        if [b["open_utc"] for b in window] != [
+                expected + dt.timedelta(seconds=sub_secs * i)
+                for i in range(count)]:
+            return bars
+        synth = {
+            "open_utc": expected,
+            "open": window[0]["open"],
+            "high": max(b["high"] for b in window),
+            "low": min(b["low"] for b in window),
+            "close": window[-1]["close"],
+        }
+        return [synth] + list(bars)
 
     def last_price(self):
         if self.bar_source == "perp":

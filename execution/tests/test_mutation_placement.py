@@ -464,38 +464,6 @@ class IsPartialFillTests(unittest.TestCase):
                           want, repr(detail))
 
 
-class RemainingQtyTests(unittest.TestCase):
-    """Line 937: a positive partial fill leaves a remainder to
-    place; nothing (or a non-positive amount) filled leaves None,
-    meaning place the full size."""
-
-    def test_positive_partial_leaves_remainder(self):
-        s = base_setup(size=10, filled_qty=3)
-        self.assertEqual(placement.remaining_qty(s), 7.0)
-
-    def test_fractional_partial_leaves_remainder(self):
-        s = base_setup(size=10, filled_qty="3.5")
-        self.assertEqual(placement.remaining_qty(s), 6.5)
-
-    def test_nothing_filled_is_none(self):
-        for filled in (None, 0, "abc"):
-            s = base_setup(size=10, filled_qty=filled)
-            self.assertIsNone(placement.remaining_qty(s),
-                              repr(filled))
-        s = base_setup(size=10)
-        self.assertIsNone(placement.remaining_qty(s))
-
-    def test_negative_filled_is_none(self):
-        s = base_setup(size=10, filled_qty=-2)
-        self.assertIsNone(placement.remaining_qty(s))
-
-    def test_fully_or_over_filled_refuses(self):
-        for filled in (10, 12):
-            s = base_setup(size=10, filled_qty=filled)
-            with self.assertRaises(SetupError):
-                placement.remaining_qty(s)
-
-
 class RecordFillMarginModeTests(unittest.TestCase):
     """Line 1048: the position's actual margin mode is recorded
     when the venue reports one, and the setup is left untouched

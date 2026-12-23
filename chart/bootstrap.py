@@ -10,7 +10,7 @@ creates them on demand, and an empty file would block the Space
 seed migration, which applies per file only while absent. It never
 overwrites or deletes anything, so re-running is a no-op.
 
-TPT_REPO, when set, must validate as this clone (ADR-0031);
+TPT_REPO, when set, must validate as this clone (ADR-0041);
 unset derives from this file. doctor is read-only. It verifies the packaged core (files present,
 theme parses, vendored library non-empty) and the chart/app
 wrapper template (manifest present, PORTED_FROM matches core
@@ -86,7 +86,7 @@ def init(home=None):
 
 def _tpt_repo_problems(repo_root):
     """Explicit TPT_REPO must be a clone and be this clone;
-    unset derives (in-clone callers unchanged, ADR-0031)."""
+    unset derives (in-clone callers unchanged, ADR-0041)."""
     raw = (os.environ.get("TPT_REPO") or "").strip()
     if not raw:
         return []
@@ -101,7 +101,7 @@ def _tpt_repo_problems(repo_root):
     if resolved != os.path.abspath(repo_root):
         return ["TPT_REPO %s does not match the clone running "
                 "chart bootstrap %s: run it from $TPT_REPO or fix "
-                "TPT_REPO (ADR-0031)"
+                "TPT_REPO (ADR-0041)"
                 % (resolved, os.path.abspath(repo_root))]
     return []
 

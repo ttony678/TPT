@@ -372,7 +372,7 @@ class SetupHelpers(unittest.TestCase):
         s3 = {"timeframe": "1h"}
         self.assertEqual(store.set_exit_watermark(
             s3, {"exit_bar_utc": "2026-12-13 07:00"}),
-            "2026-12-13T07:00Z")
+            "2026-12-13T07:00:00Z")
         s4 = {"timeframe": "1h"}
         self.assertIsNone(store.set_exit_watermark(s4, {}))
         self.assertNotIn("watermarks", s4)
@@ -1010,7 +1010,7 @@ class PositionBranches(unittest.TestCase):
     def test_manage_partial_ibkr_refused(self):
         s = self.ib_setup(status="watching", filled_qty=0.5)
         ctx = self.ctx_for(s, FakeBroker("ibkr"), {})
-        self.assertEqual(position_mgr.manage_partial(ctx, s),
+        self.assertEqual(monitor._flag_ibkr_partial(ctx, s, "watching"),
                          "watching")
         self.assertTrue(any("IBKR partial" in str(e)
                             for e in ctx.errors))
@@ -1175,28 +1175,25 @@ class PositionPartialExpireIntent(unittest.TestCase):
                "side": "BUY", "qty": 0.01}
         out = {"exit_hit": False}
         fb = FakeBroker("bitunix", positions=[row])
-        s = self.bx()
+        s = self.bx(order_id=None)
         ctx = self.ctx_for(s, fb, out)
-        self.assertEqual(position_mgr.manage_partial(ctx, s),
-                         "watching")
+        self.assertEqual(position_mgr.take_recorded_partial(ctx, s),
+                         "in_trade")
         self.assertEqual(s["position_id"], "p9")
-        # Two matches: no adoption, error collected, still watching.
+        # Two matches: no adoption, NEEDS AGENT.
         fb = FakeBroker("bitunix", positions=[
             row, dict(row, positionId="p10")])
-        s = self.bx()
+        s = self.bx(order_id=None)
         ctx = self.ctx_for(s, fb, out)
-        self.assertEqual(position_mgr.manage_partial(ctx, s),
-                         "watching")
+        with self.assertRaisesRegex(store.SetupError, "NEEDS AGENT"):
+            position_mgr.take_recorded_partial(ctx, s)
         self.assertIsNone(s["position_id"])
-        self.assertTrue(any("cannot be" in str(e)
-                            for e in ctx.errors))
         # Zero matches: same refusal.
         fb = FakeBroker("bitunix", positions=[])
-        s = self.bx()
+        s = self.bx(order_id=None)
         ctx = self.ctx_for(s, fb, out)
-        self.assertEqual(position_mgr.manage_partial(ctx, s),
-                         "watching")
-        self.assertTrue(ctx.errors)
+        with self.assertRaisesRegex(store.SetupError, "NEEDS AGENT"):
+            position_mgr.take_recorded_partial(ctx, s)
 
     def test_exit_bitunix_dry_and_live(self):
         row = {"positionId": "p1", "qty": 0.02}
@@ -1209,47 +1206,28 @@ class PositionPartialExpireIntent(unittest.TestCase):
         self.assertEqual(s["close_price"], 46000.0)
         fb = FakeBroker("bitunix", close_fill=(45900.0, -2.0))
         s = self.bx(status="in_trade", position_id="p1")
+        s.pop("filled_qty")
         ctx = self.ctx_for(s, fb, out)
         self.assertEqual(position_mgr.evaluate_exit_bitunix(
             ctx, s, out, row), "closed_exit")
         self.assertEqual(s["close_price"], 45900.0)
         self.assertEqual(s["realized_pnl"], -2.0)
+        # "positions": the close is recorded only once the position
+        # reads gone (ADR-0037).
         self.assertEqual(fb.names(),
-                         ["cancel_tpsl", "close_market",
+                         ["cancel_tpsl", "close_market", "positions",
                           "read_close_fill"] if "read_close_fill"
                          in fb.names() else fb.names()[:2])
 
 
-    def test_partial_exit_hit_dry_and_live(self):
-        row = {"positionId": "p1", "symbol": "BTCUSDT",
-               "side": "BUY", "qty": 0.01}
-        out = {"exit_hit": True, "exit_close": 46000.0}
-        # Dry: placeholder close, remainder cancel attempted.
-        fb = FakeBroker("bitunix", positions=[row],
-                        order_details={"o1": {"status": "NEW_"}})
-        s = self.bx(position_id="p1")
-        ctx = self.ctx_for(s, fb, out)
-        ctx.dry_run = True
-        self.assertEqual(position_mgr.manage_partial(ctx, s),
-                         "closed_exit")
-        self.assertEqual(s["close_price"], 46000.0)
-        # Live: fill from read_close_fill, remainder cancelled first.
-        fb = FakeBroker("bitunix", positions=[row],
-                        order_details={"o1": {"status": "PART_FILLED"}},
-                        close_fill=(45900.0, -1.0))
-        s = self.bx(position_id="p1")
-        ctx = self.ctx_for(s, fb, out)
-        self.assertEqual(position_mgr.manage_partial(ctx, s),
-                         "closed_exit")
-        self.assertEqual(s["close_price"], 45900.0)
-        self.assertEqual(s["realized_pnl"], -1.0)
-        names = fb.names()
-        self.assertLess(names.index("cancel_order"),
-                        names.index("close_market"))
-
     def test_expire_placement_intent_adopted(self):
+        # ADR-0039: expiry goes through the monitor's own check. A market
+        # order adopted unfilled is no case: the settlement never
+        # returns one (test_lost_orders, "place, market" resting).
+        def adopted(filled):
+            return placement.AdoptedIntent(
+                "o1", {"kind": "limit"}, filled=filled)
         orig_reconcile = placement.reconcile_placement_intent
-        orig_check = placement.check_order_fill
         orig_count = placement.count_cap_transition
         try:
             calls = []
@@ -1257,24 +1235,14 @@ class PositionPartialExpireIntent(unittest.TestCase):
                 lambda ctx, s: calls.append("count"))
             # Adopted filled: in_trade, never expired.
             placement.reconcile_placement_intent = (
-                lambda ctx, s: type("A", (), {"filled": True})())
+                lambda ctx, s: adopted(True))
             s = self.bx(placement_intent={"kind": "limit", "client_id": "c1"})
             ctx = self.ctx_for(s, FakeBroker("bitunix"), {})
             self.assertEqual(position_mgr.expire(ctx, s), "in_trade")
             self.assertEqual(calls, ["count"])
-            # Adopted resting market order: fill-check decides.
-            placement.reconcile_placement_intent = (
-                lambda ctx, s: type("A", (), {"filled": False})())
-            seen = []
-            placement.check_order_fill = (
-                lambda ctx, s, oid, label, fn:
-                seen.append(label) or "in_trade")
-            s = self.bx(placement_intent={"kind": "market", "client_id": "c1"})
-            del s["limit_price"]
-            ctx = self.ctx_for(s, FakeBroker("bitunix"), {})
-            self.assertEqual(position_mgr.expire(ctx, s), "in_trade")
-            self.assertEqual(seen, ["limit"])
             # Adopted resting limit: falls through to expiry cancel.
+            placement.reconcile_placement_intent = (
+                lambda ctx, s: adopted(False))
             s = self.bx(placement_intent={"kind": "limit", "client_id": "c1"})
             fb = FakeBroker("bitunix", order_details={
                 "o1": {"status": "NEW_"}})
@@ -1291,7 +1259,6 @@ class PositionPartialExpireIntent(unittest.TestCase):
             self.assertEqual(position_mgr.expire(ctx, s), "expired")
         finally:
             placement.reconcile_placement_intent = orig_reconcile
-            placement.check_order_fill = orig_check
             placement.count_cap_transition = orig_count
 
     def test_expire_filled_label_line_limit_vs_limit(self):

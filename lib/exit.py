@@ -21,6 +21,8 @@ The legs:
 Importers alias it (`import exit as exit_rules`): `exit` is a builtin.
 """
 
+from broker import order_state  # lib/broker.py (the one status reading)
+
 
 class ExitResult:
     """What Exit decided for one in-trade setup this run.
@@ -119,7 +121,7 @@ def evaluate_legs(ctx, setup, brk):
         st = brk.order_detail(tp_id)
         _log(ctx, "%s: exit evaluation: TP leg %s status %s"
                 % (setup.get("id"), tp_id, st.get("status")))
-        if (st.get("status") or "").lower() == "filled":
+        if order_state(st, "ibkr") == "filled":
             return ExitResult(True, leg="tp", status="closed_tp",
                               price=st.get("average_price"),
                               level=setup.get("target"))
@@ -128,7 +130,7 @@ def evaluate_legs(ctx, setup, brk):
         st = brk.order_detail(stop_id)
         _log(ctx, "%s: exit evaluation: stop leg %s status %s"
                 % (setup.get("id"), stop_id, st.get("status")))
-        if (st.get("status") or "").lower() == "filled":
+        if order_state(st, "ibkr") == "filled":
             stop = setup.get("stop")
             return ExitResult(True, leg="sl", status="closed_other",
                               price=st.get("average_price"),

@@ -19,8 +19,10 @@ section 8) stays separate and unbuilt; this CLI never closes more
 than the one named setup, and never cancels symbol-wide.
 
 Guards, all fail-closed before any venue write: setup validates,
-status is in_trade (a watching partial refuses: its resting
-remainder makes the quantity ambiguous), no pending_op or placement
+status is in_trade (a watching partial refuses: the next monitor
+run cancels the rest and takes it as the trade), a trade smaller
+than the setup size has an entry order that is off the exchange and
+filled exactly that (ADR-0038), no pending_op or placement
 intent, recorded position_id, exactly one venue position with that
 id matching symbol, side, and the setup's filled quantity, and the
 pending TP/SL rows scoped to that position matching the declared
@@ -61,6 +63,7 @@ if BIN_DIR not in sys.path:
 import monitor  # noqa: E402  (RunContext; puts lib/ on sys.path)
 import paths  # noqa: E402  (lib/paths.py, TPT_HOME resolver)
 import atomic  # noqa: E402  (lib/atomic.py)
+import placement  # noqa: E402  (lib/placement.py)
 import position as position_mgr  # noqa: E402  (lib/position.py)
 import runlock  # noqa: E402  (lib/runlock.py)
 import setup as store  # noqa: E402  (lib/setup.py)
@@ -244,8 +247,8 @@ def _close_locked(path, reason, now, dry_run, brokers, lock_dir,
     if setup.get("status") != "in_trade":
         return finish(1, "refused",
                       "setup is %s, not in_trade; only a live "
-                      "position closes here (a watching partial's "
-                      "resting remainder makes quantity ambiguous)"
+                      "position closes here (the next monitor run takes "
+                      "a watching partial as the trade)"
                       % setup.get("status"))
     if setup.get("pending_op") is not None \
             or setup.get("placement_intent") is not None:
@@ -264,14 +267,11 @@ def _close_locked(path, reason, now, dry_run, brokers, lock_dir,
                       "setup quantity %r is not a positive number; "
                       "close not attempted (NEEDS AGENT)"
                       % (setup.get("filled_qty") or setup.get("size"),))
-    if setup.get("filled_qty") is not None \
-            and _num(setup.get("size")) is not None \
-            and abs(_num(setup["filled_qty"])
-                    - _num(setup["size"])) > 1e-9:
+    size = _num(setup.get("size"))
+    if size is not None and expected_qty > size + 1e-9:
         return finish(1, "refused",
-                      "filled_qty %s differs from size %s; partial "
-                      "exposure is ambiguous for a manual close "
-                      "(NEEDS AGENT)"
+                      "filled_qty %s is more than size %s; close not "
+                      "attempted (NEEDS AGENT)"
                       % (setup["filled_qty"], setup["size"]))
 
     ctx = monitor.RunContext(now, dry_run)
@@ -330,6 +330,10 @@ def _close_locked(path, reason, now, dry_run, brokers, lock_dir,
                       "setup quantity %s; close not attempted "
                       "(NEEDS AGENT)" % (pid, qty, expected_qty), ctx)
     out["qty"] = qty
+    if size is not None and expected_qty < size - 1e-9:
+        entry_error = _check_partial_entry(setup, brk, expected_qty, out)
+        if entry_error:
+            return finish(1, "refused", entry_error, ctx)
 
     try:
         pending = brk.pending_tpsl(setup["symbol"])
@@ -424,6 +428,37 @@ def _close_locked(path, reason, now, dry_run, brokers, lock_dir,
                       "self-heals into completed/ next monitor "
                       "run (NEEDS AGENT)" % (fill, str(e)[:300]), ctx)
     return finish(0, "closed", None, ctx)
+
+
+def _check_partial_entry(setup, brk, qty, out):
+    """Why a trade smaller than the setup size may not close yet, or
+    None. The rest of its entry must be off the exchange, or it could
+    fill after the close, and the order must have filled what the
+    trade holds (ADR-0038)."""
+    oid = setup.get("order_id")
+    if not oid:
+        out["notes"].append(
+            "filled %s of %s, no entry order recorded; the venue "
+            "position matches" % (qty, setup["size"]))
+        return None
+    try:
+        detail = brk.order_detail(oid)
+        state = placement.require_order_state(setup, oid, detail)
+    except (RuntimeError, store.SetupError) as e:
+        return ("entry order %s could not be read: %s; close not "
+                "attempted (NEEDS AGENT)" % (oid, str(e)[:300]))
+    if state not in ("filled", "gone"):
+        return ("entry order %s is still %s for the rest of %s; close "
+                "not attempted (NEEDS AGENT)" % (oid, state, setup["size"]))
+    filled = placement.total_filled_qty(setup, detail)
+    if filled is None:
+        out["notes"].append(
+            "entry order %s no longer reports what it filled; the "
+            "venue position matches the recorded %s" % (oid, qty))
+    elif abs(filled - qty) > 1e-9:
+        return ("entry order %s filled %s but the setup records %s; "
+                "close not attempted (NEEDS AGENT)" % (oid, filled, qty))
+    return None
 
 
 def _check_scoped_legs(setup, scoped, qty, allow_missing=False):

@@ -449,30 +449,29 @@ class Item16FillSeedingTests(unittest.TestCase):
                                      "tradeQty": 0.01}})
         return s, fb
 
-    def test_partial_recorded_and_exit_managed(self):
+    def test_partial_is_in_trade_and_exit_managed(self):
         s, fb = self.partial_setup()
         with tempfile.TemporaryDirectory() as tmp:
             ctx = ctx_for(s, fb, NOW, path=write_setup(tmp, s))
             status = placement.check_order_fill(
                 ctx, s, "ord-1", "limit",
                 ter.checker_out("no_trigger", 47100.0))
-            self.assertEqual(status, "watching")
+            self.assertEqual(status, "in_trade")
+            self.assertIn("cancel_order", fb.names())
             self.assertEqual(s["filled_qty"], 0.01)
             self.assertEqual(s["position_id"], "pos-1")
             self.assertIn("1h", s["watermarks"])
-            # Exit fires while the remainder rests: remainder
-            # cancelled, partial closed.
+            # The normal in-trade exit closes what filled.
             out = ter.checker_out("no_trigger", 45900.0)
             out["exit_hit"] = True
             out["exit_close"] = 45900.0
             ctx.checker_cache[ctx.setup_paths[s["id"]]] = out
             fb.close_fill = (45900.0, -1.0)
-            status = position_mgr.manage_partial(ctx, s)
+            status = position_mgr.manage(ctx, s)
             self.assertEqual(status, "closed_exit")
-            self.assertIn("cancel_order", fb.names())
             self.assertIn("close_market", fb.names())
 
-    def test_partial_no_exit_hit_stays_watching(self):
+    def test_partial_no_exit_hit_stays_in_trade(self):
         s, fb = self.partial_setup()
         with tempfile.TemporaryDirectory() as tmp:
             ctx = ctx_for(s, fb, NOW, path=write_setup(tmp, s))
@@ -482,8 +481,8 @@ class Item16FillSeedingTests(unittest.TestCase):
             out = ter.checker_out("no_trigger", 47100.0)
             out["exit_hit"] = False
             ctx.checker_cache[ctx.setup_paths[s["id"]]] = out
-            status = position_mgr.manage_partial(ctx, s)
-            self.assertEqual(status, "watching")
+            status = position_mgr.manage(ctx, s)
+            self.assertEqual(status, "in_trade")
             self.assertNotIn("close_market", fb.names())
 
 

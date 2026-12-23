@@ -1,5 +1,5 @@
 """TPT_REPO + TPT_HOME: the one resolver for code/user paths
-(ADR-0025, ADR-0031).
+(ADR-0025, ADR-0041).
 
 User files (setup files, run state, the outbox database, journal
 mirror, chart files, and non-secret config) live OUTSIDE the repo,
@@ -7,7 +7,7 @@ under one home directory, so `git clean -fdx` in the repo can never
 remove them and a fresh clone never mixes code with trade state.
 
 TPT_REPO names the code clone for processes that do not live in
-it (a hosted chart webapp invoking the CLIs, ADR-0031):
+it (a hosted chart webapp invoking the CLIs, ADR-0041):
   1. the TPT_REPO environment variable, when set and non-empty
      (`~` expands; a relative value resolves against the cwd).
      It must validate as a TPT clone (marker files present);
@@ -55,7 +55,7 @@ REPO_ENV_VAR = "TPT_REPO"
 
 # Marker files a directory must hold to count as a TPT clone.
 # Deliberately code/entry points a hosted process invokes, not
-# user files: TPT_REPO is code, TPT_HOME is data (ADR-0031).
+# user files: TPT_REPO is code, TPT_HOME is data (ADR-0041).
 REPO_MARKERS = ("README.md", "skill.md",
                 os.path.join("lib", "paths.py"),
                 os.path.join("execution", "bootstrap.py"),
@@ -94,14 +94,14 @@ def validate_repo(path, source=REPO_ENV_VAR):
     if not os.path.isdir(resolved):
         raise TptRepoError(
             "%s %s is not a directory: point %s at the TPT clone "
-            "(code), with user files under TPT_HOME (ADR-0031)"
+            "(code), with user files under TPT_HOME (ADR-0041)"
             % (source, resolved, REPO_ENV_VAR))
     missing = [m for m in REPO_MARKERS
                if not os.path.isfile(os.path.join(resolved, m))]
     if missing:
         raise TptRepoError(
             "%s %s is not a TPT clone (missing %s): point %s at "
-            "the clone root, not a parent/subdirectory (ADR-0031)"
+            "the clone root, not a parent/subdirectory (ADR-0041)"
             % (source, resolved, ", ".join(missing), REPO_ENV_VAR))
     return resolved
 
@@ -121,7 +121,7 @@ def tpt_repo(env=None, require=False):
         raise TptRepoError(
             "%s is unset: this process must be told where the TPT "
             "clone is; set %s=<clone> and TPT_HOME=<user files> "
-            "(ADR-0031)" % (REPO_ENV_VAR, REPO_ENV_VAR))
+            "(ADR-0041)" % (REPO_ENV_VAR, REPO_ENV_VAR))
     return _derived_repo_root()
 
 

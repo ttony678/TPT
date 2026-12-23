@@ -317,7 +317,8 @@ class Item10BlindLifecycleTests(unittest.TestCase):
         handoff, read = self.run_monitor(
             {"a-blind-fill": s}, checker_mock, broker)
         self.assertEqual(read("a-blind-fill")["status"], "in_trade")
-        self.assertIn("**LIVE:** BTC long", handoff["report"])
+        # Detected fill while blind lists in ERROR (ADR-0036).
+        self.assertIn("**ERROR:** BTC long", handoff["report"])
 
     def test_blind_trigger_not_evaluated(self):
         s = self.base_setup("a-blind-trigger")

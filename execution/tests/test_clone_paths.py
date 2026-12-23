@@ -1,4 +1,4 @@
-"""TPT_REPO + TPT_HOME path derivation (ADR-0025, ADR-0031).
+"""TPT_REPO + TPT_HOME path derivation (ADR-0025, ADR-0041).
 
 User files live outside the repo under one home, resolved by
 lib/paths.py: env TPT_HOME wins, else ~/tpt_user_files. Code paths

@@ -105,15 +105,40 @@ class TestFirstTriggeringCandidate(unittest.TestCase):
         self.assertEqual(o, utc(2026, 12, 9, 18))
         self.assertEqual(c, 46500.0)
 
-    def test_past_target_on_first_candidate_wins(self):
+    def test_past_target_on_first_candidate_falls_through(self):
+        # Dec 22, 2026 ETH: prior/creation bar past the target,
+        # newest trigger close inside it -> trigger on the newest.
         cands = [(utc(2026, 12, 9, 16), 51000.0),
                  (utc(2026, 12, 9, 18), 48000.0)]
         status, o, c, _level = BITUNIX.first_triggering_candidate(
             cands, "long", 50000,
             BITUNIX.level_lib.FixedPriceLevel(47000.0),
             [{"open_utc": o, "close": c} for o, c in cands])
+        self.assertEqual(status, "trigger")
+        self.assertEqual(o, utc(2026, 12, 9, 18))
+        self.assertEqual(c, 48000.0)
+
+    def test_past_target_on_newest_candidate_wins(self):
+        # Creation bar triggers inside the target, newest close past
+        # it: mental winner, past_target on the newest.
+        cands = [(utc(2026, 12, 9, 16), 48000.0),
+                 (utc(2026, 12, 9, 18), 51000.0)]
+        status, o, c, _level = BITUNIX.first_triggering_candidate(
+            cands, "long", 50000,
+            BITUNIX.level_lib.FixedPriceLevel(47000.0),
+            [{"open_utc": o, "close": c} for o, c in cands])
         self.assertEqual(status, "past_target")
-        self.assertEqual(o, utc(2026, 12, 9, 16))
+        self.assertEqual(o, utc(2026, 12, 9, 18))
+
+    def test_short_prior_past_target_falls_through(self):
+        cands = [(utc(2026, 12, 9, 16), 43000.0),
+                 (utc(2026, 12, 9, 18), 46000.0)]
+        status, o, c, _level = BITUNIX.first_triggering_candidate(
+            cands, "short", 44000,
+            BITUNIX.level_lib.FixedPriceLevel(47000.0),
+            [{"open_utc": o, "close": c} for o, c in cands])
+        self.assertEqual(status, "trigger")
+        self.assertEqual(c, 46000.0)
 
 
 class TestValidate(unittest.TestCase):
@@ -203,6 +228,68 @@ class TestEvaluateEntry(unittest.TestCase):
         self.assertEqual(out["status"], "trigger")
         self.assertEqual(out["closed_bar_utc"], "2026-12-09 16:00")
         self.assertEqual(out["close"], 48000.0)
+
+    def test_prior_bar_past_target_trigger_close_inside_enters(self):
+        # Dec 22, 2026 ETH incident: created 23:54 PT Dec 21, prior
+        # 4h close 1508.42 was past the 1480.45 target, but the
+        # trigger 4h close 1453.01 over 1448.02 and current 1453.35
+        # were inside it. Past-target is judged on the trigger
+        # (newest) close / current, never the prior bar: trigger.
+        cfg = BITUNIX.validate(base_setup(
+            symbol="ETHUSDT", timeframe="4h", trigger_price=1448.02,
+            target=1480.45, created="2026-12-21T23:54:36-08:00"))
+        bars = [
+            {"open_utc": utc(2026, 12, 22, 4), "open": 1508.42,
+             "high": 1508.54, "low": 1446.56, "close": 1453.01},
+            {"open_utc": utc(2026, 12, 22, 0), "open": 1490.0,
+             "high": 1510.0, "low": 1485.0, "close": 1508.42},
+            {"open_utc": utc(2026, 12, 21, 20), "open": 1470.0,
+             "high": 1495.0, "low": 1465.0, "close": 1490.0},
+        ]
+        out, _ctx = BITUNIX.evaluate_entry(
+            cfg, bars, 1453.35, utc(2026, 12, 22, 8, 22))
+        self.assertEqual(out["status"], "trigger")
+        self.assertEqual(out["close"], 1453.01)
+        self.assertEqual(out["closed_bar_utc"], "2026-12-22 04:00")
+
+    def test_newest_close_past_target_is_mental_winner(self):
+        # Same shape, but the trigger (newest) close itself is past
+        # the target: past_target, no trade, even though the prior
+        # bar is the one that first crossed it.
+        cfg = BITUNIX.validate(base_setup(
+            symbol="ETHUSDT", timeframe="4h", trigger_price=1448.02,
+            target=1480.45, created="2026-12-21T23:54:36-08:00"))
+        bars = [
+            {"open_utc": utc(2026, 12, 22, 4), "open": 1508.42,
+             "high": 1510.0, "low": 1485.0, "close": 1490.0},
+            {"open_utc": utc(2026, 12, 22, 0), "open": 1490.0,
+             "high": 1510.0, "low": 1485.0, "close": 1508.42},
+            {"open_utc": utc(2026, 12, 21, 20), "open": 1470.0,
+             "high": 1495.0, "low": 1465.0, "close": 1490.0},
+        ]
+        out, _ctx = BITUNIX.evaluate_entry(
+            cfg, bars, 1490.0, utc(2026, 12, 22, 8, 22))
+        self.assertEqual(out["status"], "past_target")
+        self.assertEqual(out["close"], 1490.0)
+
+    def test_prior_past_target_newest_no_trigger_stays_watching(self):
+        # Prior bar past the target, newest close back below the
+        # trigger: no_trigger (watching), never terminal past_target.
+        cfg = BITUNIX.validate(base_setup(
+            symbol="ETHUSDT", timeframe="4h", trigger_price=1448.02,
+            target=1480.45, created="2026-12-21T23:54:36-08:00"))
+        bars = [
+            {"open_utc": utc(2026, 12, 22, 4), "open": 1508.42,
+             "high": 1508.54, "low": 1430.0, "close": 1440.0},
+            {"open_utc": utc(2026, 12, 22, 0), "open": 1490.0,
+             "high": 1510.0, "low": 1485.0, "close": 1508.42},
+            {"open_utc": utc(2026, 12, 21, 20), "open": 1470.0,
+             "high": 1495.0, "low": 1465.0, "close": 1490.0},
+        ]
+        out, _ctx = BITUNIX.evaluate_entry(
+            cfg, bars, 1440.0, utc(2026, 12, 22, 8, 22))
+        self.assertEqual(out["status"], "no_trigger")
+        self.assertEqual(out["close"], 1440.0)
 
     def test_market_entry_no_trigger(self):
         cfg = BITUNIX.validate(base_setup())

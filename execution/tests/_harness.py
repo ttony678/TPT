@@ -69,6 +69,11 @@ def load_monitor():
         return sys.modules["monitor"]
     sys.path.insert(0, EXECUTION_DIR)
     import monitor
+    # Stale-probe retries (Dec 22, 2026) sleep 2/4/8/16/32s in
+    # production; tests never wait out the real backoff. Health
+    # tests patch _retry_sleep explicitly to record the delays.
+    import health
+    health._retry_sleep = lambda seconds: None
     return monitor
 
 
@@ -170,6 +175,8 @@ def health_checker_out(timeframe, closed_bar_utc, now_price=100.0, **kw):
     out = {
         "status": "no_trigger",
         "now_price": now_price,
+        "now_price_asof": dt.datetime.now(dt.timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"),
         "close": now_price,
         "timeframe": timeframe,
         "closed_bar_utc": closed_bar_utc,
@@ -217,7 +224,8 @@ class RecordingSigner:
             return {"code": 0, "data": {}}
         if "get_order_detail" in path:
             status = "CANCELED" if self.cancelled else "NEW_"
-            return {"code": 0, "data": {"status": status}}
+            return {"code": 0, "data": {"status": status,
+                                         "tradeQty": "0"}}
         if "cancel_orders" in path:
             self.cancelled = True
             return {"code": 0, "data": {}}
@@ -344,7 +352,12 @@ class FakeBroker:
         if ctx.dry_run:
             ctx.would(setup["id"], "cancel order %s (%s)" % (order_id, reason))
             return None
-        self.order_details[order_id] = {"status": "CANCELED"}
+        # The row keeps its fill, as the venue's does: only the status
+        # changes. No fill on record reads as an explicit zero.
+        filled = "filled" if self.venue == "ibkr" else "tradeQty"
+        self.order_details[order_id] = {
+            filled: "0", **self.order_details.get(order_id, {}),
+            "status": "CANCELED"}
         return True
 
     def cancel_tpsl(self, ctx, setup):
@@ -354,6 +367,12 @@ class FakeBroker:
         self.calls.append(("close_market", position_id, qty))
         if ctx.dry_run:
             return "dry-run-close"
+        # The closed position leaves the venue, as a real close does;
+        # the monitor re-reads positions after a close (ADR-0037).
+        self.positions_list = [
+            p for p in self.positions_list
+            if not (isinstance(p, dict) and position_id is not None
+                    and str(p.get("positionId")) == str(position_id))]
         return "fake-close"
 
     def positions(self, symbol=None, ctx=None):

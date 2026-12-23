@@ -20,7 +20,7 @@ the pull and verified again after; anything else refuses loudly
 instead of deploying onto a branch or over local edits.
 
 Generic enough for a mirror deployment: the clone is TPT_REPO
-when set (validated, ADR-0031), else derived from this file's
+when set (validated, ADR-0041), else derived from this file's
 location; no host, chat, or account specifics.
 
 Usage:

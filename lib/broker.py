@@ -82,6 +82,40 @@ def venue_error_code(err):
     return int(m.group(1)) if m else None
 
 
+class OrderUnknownError(RuntimeError):
+    """The venue cannot say yet whether an order exists (ADR-0035).
+    Code 20007 is documented as "Order not found, please try it
+    later": the order may exist and only be slow to appear."""
+    code = 20007
+
+
+# The one reading of a venue order status (ADR-0032). Anything not
+# listed is "unknown" and the caller stops: it is never read as
+# resting (the order may be gone) or gone (it may still fill).
+_ORDER_STATES = {
+    "bitunix": {"new_": "resting", "part_filled": "partial",
+                "filled": "filled", "canceled": "gone",
+                "cancelled": "gone", "rejected": "gone"},
+    "ibkr": {"submitted": "resting", "presubmitted": "resting",
+             "partiallyfilled": "partial", "filled": "filled",
+             "cancelled": "gone", "canceled": "gone",
+             "cancelled.": "gone", "rejected": "gone"},
+}
+
+
+def order_state(detail, venue):
+    """resting | partial | filled | gone | unknown, from an order
+    detail. `partial` still rests on the exchange; `gone` may carry
+    a partial fill (read the filled quantity)."""
+    if not isinstance(detail, dict):
+        return "unknown"
+    status = detail.get("status")
+    if not status and venue == "ibkr":
+        status = detail.get("order_status")
+    return _ORDER_STATES.get(venue, {}).get(
+        str(status or "").lower(), "unknown")
+
+
 class Position(dict):
     """A unified position, returned by Broker.positions() and
     Broker.find_position_for_entry().
@@ -257,6 +291,11 @@ class Broker:
 
 # --- Bitunix -----------------------------------------------------------------
 
+# A position's ctime was within 260ms of its order's fill live
+# (Dec 13, 2026); this leaves room for a fill in several pieces.
+FILL_TO_OPEN_SECONDS = 10
+
+
 class BitunixBroker(Broker):
     """Bitunix futures: signer-based (SSH to hobby-vm), HEDGE mode, closes
     bind to positionId, TP/SL via tpPrice/slPrice fields on the entry
@@ -364,7 +403,9 @@ class BitunixBroker(Broker):
         a row without the queried clientId, more than one
         distinct order for the clientId, or a query error that
         does not read as not-found raises RuntimeError, and the
-        caller flags NEEDS AGENT and places nothing."""
+        caller flags NEEDS AGENT and places nothing. Code 20007
+        ("not found, try later") is one of those: it raises
+        OrderUnknownError, never None (ADR-0035)."""
         d = self.signer("GET", "/api/v1/futures/trade/get_pending_orders",
                         params={"symbol": symbol, "clientId": client_id})
         data = d.get("data") if isinstance(d, dict) else None
@@ -403,7 +444,13 @@ class BitunixBroker(Broker):
                 "GET", "/api/v1/futures/trade/get_order_detail",
                 params={"clientId": client_id})
         except RuntimeError as e:
+            if getattr(e, "not_from_venue", False):
+                raise
             text = str(e).lower()
+            if venue_error_code(e) == OrderUnknownError.code:
+                raise OrderUnknownError(
+                    "the venue cannot say yet whether the order with "
+                    "clientId %s exists: %s" % (client_id, str(e)[:200]))
             if venue_error_code(e) == 404 or any(
                     marker in text for marker in (
                         "not found", "no order", "does not exist",
@@ -506,6 +553,34 @@ class BitunixBroker(Broker):
         return lst
 
     # --- position matching ---
+    def closed_position_for_fill(self, setup, qty, filled_at, since=None):
+        """The history row of the position an entry order opened, when
+        it closed before any run saw it open (ADR-0035). There is no
+        positionId to go by, so all of these must hold: symbol, side,
+        largest quantity equal to the fill, and opened within
+        FILL_TO_OPEN_SECONDS of it. `since` starts the window earlier,
+        for a cancelled limit that filled at an unknown time up to
+        `filled_at` (ADR-0038). A missing or unreadable field never
+        matches. None on zero or several matches: never guess."""
+        want = (("BUY", "LONG") if self.ops.direction_of(setup) == "long"
+                else ("SELL", "SHORT"))
+        first = (since or filled_at).timestamp()
+        found = {}
+        for row in self.history_positions(setup["symbol"]):
+            try:
+                held = float(row["maxQty"])
+                opened = float(row["ctime"]) / 1000.0
+            except (KeyError, TypeError, ValueError):
+                continue
+            if row.get("positionId") \
+                    and row.get("symbol") == setup["symbol"] \
+                    and str(row.get("side") or "").upper() in want \
+                    and abs(held - qty) <= 1e-9 \
+                    and first - FILL_TO_OPEN_SECONDS <= opened \
+                    <= filled_at.timestamp() + FILL_TO_OPEN_SECONDS:
+                found[str(row["positionId"])] = row
+        return next(iter(found.values())) if len(found) == 1 else None
+
     def position_matches(self, setup, p, qty=None):
         """True if position p matches this setup: symbol + side +
         qty + positionId, all present (Batch F item 19). Side-only
@@ -632,8 +707,8 @@ class BitunixBroker(Broker):
 
     def place_limit(self, ctx, setup, price, qty=None, client_id=None):
         """Limit entry (§5) at `price` (REQUIRED; no default), effect GTC,
-        TP/SL attached via tpPrice/slPrice. `qty` overrides the setup size
-        (a line-limit move re-places the unfilled remainder only; Item 3);
+        TP/SL attached via tpPrice/slPrice. `qty` overrides the setup
+        size (no caller does since ADR-0038 ended remainder orders);
         None means the full setup size. A client_id (Batch D
         write-ahead intent) rides as clientId."""
         self.ops.require_positive_limit_price(price)
@@ -668,9 +743,9 @@ class BitunixBroker(Broker):
         return "dry-run-close" if oid is None else oid
 
     def cancel_order(self, ctx, setup, order_id, reason):
-        """Cancel (§5) and verify by re-reading the order detail (status
-        must be CANCELED). Returns True on a verified cancel; None in
-        dry-run (nothing was sent)."""
+        """Cancel (§5) and verify by re-reading the order detail (it
+        must read gone, order_state). Returns True on a verified
+        cancel; None in dry-run (nothing was sent)."""
         desc = "cancel order %s (%s)" % (order_id, reason)
         if ctx.dry_run:
             ctx.would(setup["id"], desc)
@@ -679,7 +754,7 @@ class BitunixBroker(Broker):
                     data={"symbol": setup["symbol"],
                           "orderList": [{"orderId": str(order_id)}]})
         detail = self.order_detail(order_id)
-        if (detail.get("status") or "") != "CANCELED":
+        if order_state(detail, self.venue) != "gone":
             raise RuntimeError("cancel did not take: order %s status %s"
                                % (order_id, detail.get("status")))
         return True
@@ -790,7 +865,7 @@ class BitunixBroker(Broker):
         fill = None
         try:
             detail = self.order_detail(close_order_id)
-            if ((detail.get("status") or "") == "FILLED"
+            if (order_state(detail, self.venue) == "filled"
                     and detail.get("avgPrice") is not None):
                 fill = float(detail["avgPrice"])
         except (RuntimeError, ValueError, TypeError):
@@ -1422,8 +1497,7 @@ class IBKRBroker(Broker):
         self.gateway("DELETE", "/iserver/account/%s/order/%s"
                      % (self.account_id(ctx), order_id))
         st = self.order_detail(order_id)
-        status = (st.get("status") or st.get("order_status") or "").lower()
-        if status not in ("cancelled", "canceled", "cancelled."):
+        if order_state(st, self.venue) != "gone":
             raise RuntimeError("cancel did not take: order %s status %s"
                                % (order_id, st.get("status")))
         return True
@@ -1479,7 +1553,7 @@ class IBKRBroker(Broker):
                 last = str(e)
                 self.sleep(1)
                 continue
-            if (st.get("status") or "").lower() == "filled":
+            if order_state(st, self.venue) == "filled":
                 avg = st.get("average_price")
                 if avg is not None:
                     try:

@@ -290,12 +290,14 @@ class IbkrNoTargetTests(unittest.TestCase):
         self.assertEqual(out["status"], "trigger")
 
     def test_16_price_with_target_creation_bar_past_target(self):
-        # Path 1 with a target: the creation bar closes above the
-        # trigger AND at/beyond the target -> past_target.
+        # Dec 22, 2026 ETH incident: past-target is judged on the
+        # newest (trigger) close / current, never the creation/prior
+        # bar. Creation bar beyond the target, newest close back
+        # below the trigger -> no_trigger (watching), not terminal.
         out = run_ibkr(
             ibkr_price_setup("long", 7250, 7260, IBKR_CREATED_MIDDLE),
             7245.0, middle_close=7265.0)
-        self.assertEqual(out["status"], "past_target")
+        self.assertEqual(out["status"], "no_trigger")
 
     def test_17_price_no_target_creation_bar_falls_through_to_newest(self):
         # Path 1 does not trigger (creation bar closes below the

@@ -34,8 +34,8 @@ def run_checker(setup_path, anchor_check=False, checker_mock=None):
     dict. Raises InstrumentError (fail closed, before any subprocess)
     for a setup no instrument resolves for (unknown venue, unsupported
     bar_source, non-CME IBKR symbol), and SetupError on a non-zero
-    exit, empty output, or unparseable output. The checker is the
-    source of truth for trigger/exit evaluation; this script does not
+    exit (except an anchor refusal, returned as is), empty output, or
+    unparseable output. The checker is the source of truth for trigger/exit evaluation; this script does not
     re-implement its math. When the run carries a checker mock
     (testing only; callers pass ctx.checker_mock), returns the canned
     output for this setup id instead; the instrument still resolves
@@ -77,9 +77,13 @@ def run_checker(setup_path, anchor_check=False, checker_mock=None):
     out = (p.stdout or "").strip()
     if p.returncode != 0:
         # The checker prints {"status": "error", "reason": ...} on failure.
+        # An anchor refusal exits 1 too, but it is an answer, not a
+        # failure (ADR-0035).
         reason = out[:300] if out else ("exit %d, no output" % p.returncode)
         try:
             d = json.loads(out)
+            if anchor_check and d.get("status") == "anchor_refused":
+                return d
             reason = d.get("reason") or d.get("message") or reason
         except (ValueError, AttributeError):
             pass
@@ -107,20 +111,49 @@ def run_checker_cached(ctx, setup_id):
 
 def newest_closed_bar(checker_out):
     """The newest closed bar's open time from a checker output, as an aware
-    UTC datetime, or None if the output carries none."""
-    for key in ("closed_bar_utc",):
-        v = checker_out.get(key)
+    UTC datetime, or None if the output carries none.
+
+    Candle contract (ADR-0031): `newest_closed_bar` is the identity,
+    full stop. It wins over every legacy field, and the EVALUATED bar
+    (`evaluated_bar`, legacy `closed_bar_utc`) is never read as the
+    newest: it is the creation bar when that candidate triggered
+    first and can be hours older than the newest fetched bar.
+    Reading the eval bar as the newest made the health probe blind a
+    fresh feed (Dec 22, 2026 00:17 PT: probe newest closed read
+    00:00 UTC, 257 min old, after retries, though synthesis had the
+    04:00 bar). Legacy outputs without the contract fields fall back
+    to the bar identity (`bar.open_utc`, else `bars[0]`, else
+    `closed_bar_utc`) exactly as before."""
+    if not isinstance(checker_out, dict):
+        return None
+    newest = checker_out.get("newest_closed_bar")
+    if isinstance(newest, dict) and newest.get("open_utc"):
+        try:
+            return parse_iso(newest["open_utc"])
+        except ValueError:
+            return None
+    if "evaluated_bar" in checker_out:
+        # Contract output with no newest closed bar (e.g. a
+        # market/limit setup with nothing evaluated): there is no
+        # newest identity to report; never substitute the evaluated
+        # bar or its legacy alias.
+        return None
+    bar = checker_out.get("bar") or {}
+    candidates = [bar.get("open_utc")]
+    bars = checker_out.get("bars") or []
+    if bars and isinstance(bars[0], dict):
+        candidates.append(bars[0].get("open_utc"))
+    for v in candidates:
         if v:
             try:
-                d = dt.datetime.strptime(v, "%Y-%m-%d %H:%M")
-                return d.replace(tzinfo=dt.timezone.utc)
+                return parse_iso(v)
             except ValueError:
                 pass
-    bar = checker_out.get("bar") or {}
-    v = bar.get("open_utc")
+    v = checker_out.get("closed_bar_utc")
     if v:
         try:
-            return parse_iso(v)
+            d = dt.datetime.strptime(v, "%Y-%m-%d %H:%M")
+            return d.replace(tzinfo=dt.timezone.utc)
         except ValueError:
             pass
     return None

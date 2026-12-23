@@ -53,6 +53,15 @@ Bar identity: the output carries a `bar` object (timeframe, open_utc,
 window_local in PT, label, grid, source_bars, expected_bars, complete)
 so a grid mismatch is visible at a glance.
 
+Candle contract (ADR-0031): every bar in the output is named by role:
+`evaluated_bar`, `newest_closed_bar`, `recent_closed_bars` (newest 3
+closed, oldest first; a forming/incomplete 4h bucket never enters
+it), `exit_newest_bar`, `exit_hit_bar` (first missed exit bar that
+hit, else null), and `now_price` with `now_price_asof`. Legacy
+`closed_bar_utc`/`close` (evaluated), `bar`/`bars`, and
+`exit_bar_utc`/`exit_close` are derived from the roles and keep
+their historical shapes; consumers read roles, never positions.
+
 Watermark: the setup file may carry `watermarks` (per timeframe, the
 open_utc of the last bar evaluated). The checker compares the newest
 closed bar's open to the stored watermark and reports `new` or `same`
@@ -90,29 +99,17 @@ import os
 import sys
 from zoneinfo import ZoneInfo
 
-
-def _instrument_lib_dir():
-    """The shared lib/ dir holding instrument.py, derived from this
-    file's own location (never a hard-coded absolute path). Live
-    layout (clone): <root>/ibkr -> <root>/lib."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    workspace = os.path.dirname(os.path.dirname(os.path.dirname(here)))
-    for cand in (os.path.join(workspace, "goals",
-                              "monitor",
-                              "lib"),
-                 os.path.join(os.path.dirname(here), "lib")):
-        if os.path.exists(os.path.join(cand, "instrument.py")):
-            return cand
-    raise ImportError("instrument.py not found relative to %s" % here)
-
-
-sys.path.insert(0, _instrument_lib_dir())
+# The repo's own lib/, always (never a copy outside the repo).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), "lib"))
 import instrument  # noqa: E402  (shared Instrument abstraction, Dec 10)
 import level as level_lib  # noqa: E402  (shared Level abstraction)
 from checker_common import (  # noqa: E402,F401  (shared checker helpers)
     CATEGORIES, IMAGE_ROLES, PT, REVIEW_DIRECTIONS, REVIEW_EXITS,
-    _reject_json_constant, _short_time, checked_direction, err,
-    extract_anchors, format_report_window, load_setup_file, pt_window,
+    _reject_json_constant, _short_time, bar_ref, candle_fields,
+    checked_direction, err,
+    extract_anchors, format_report_window, iso_z, load_setup_file,
+    pt_window,
     trigger_already_evaluated, validate_category_review,
     validate_images, watermark_status)
 
@@ -601,7 +598,8 @@ def anchor_check(setup):
     is a line, the exit line (`setup["exit"]["line"]`) on the EXIT
     timeframe, which may differ from the trigger timeframe. Each
     anchor result carries a `line` label ("entry" or "exit"). Prints
-    the result JSON; exit 0 on ok, 1 on refusal."""
+    the result JSON; exit 0 on ok, 1 on refusal, and 1 with status
+    "error" when the anchor bars could not be read (ADR-0035)."""
     symbol = setup.get("symbol")
     setup_id = setup.get("id")
     if not isinstance(symbol, str) or not symbol:
@@ -694,19 +692,19 @@ def anchor_check(setup):
     try:
         conid, _mult = resolve_front_month(symbol)
     except Exception as e:
-        out = {"status": "anchor_refused", "setup": setup_id,
+        out = {"status": "error", "setup": setup_id,
                "reason": "cannot resolve front-month conid for %s: %s" % (symbol, e)}
         print(json.dumps(out))
         return 1
     try:
         bars_1h, _now = fetch_1h_bars(conid, period="10d")
     except Exception as e:
-        out = {"status": "anchor_refused", "setup": setup_id,
+        out = {"status": "error", "setup": setup_id,
                "reason": "ibkr gateway history unreachable: %s" % e}
         print(json.dumps(out))
         return 1
     if not bars_1h:
-        out = {"status": "anchor_refused", "setup": setup_id,
+        out = {"status": "error", "setup": setup_id,
                "reason": "no closed 1h bars in gateway history"}
         print(json.dumps(out))
         return 1
@@ -716,12 +714,12 @@ def anchor_check(setup):
         try:
             bars_30m, _np30 = fetch_30m_bars(conid, period="5d")
         except Exception as e:
-            out = {"status": "anchor_refused", "setup": setup_id,
+            out = {"status": "error", "setup": setup_id,
                    "reason": "ibkr gateway 30m history unreachable: %s" % e}
             print(json.dumps(out))
             return 1
         if not bars_30m:
-            out = {"status": "anchor_refused", "setup": setup_id,
+            out = {"status": "error", "setup": setup_id,
                    "reason": "no closed 30m bars in gateway history"}
             print(json.dumps(out))
             return 1
@@ -730,12 +728,12 @@ def anchor_check(setup):
         try:
             bars_1d, _np1d, _fb1d = fetch_1d_bars(conid, period="2y")
         except Exception as e:
-            out = {"status": "anchor_refused", "setup": setup_id,
+            out = {"status": "error", "setup": setup_id,
                    "reason": "ibkr gateway 1d history unreachable: %s" % e}
             print(json.dumps(out))
             return 1
         if not bars_1d:
-            out = {"status": "anchor_refused", "setup": setup_id,
+            out = {"status": "error", "setup": setup_id,
                    "reason": "no closed 1d bars in gateway history"}
             print(json.dumps(out))
             return 1
@@ -836,6 +834,31 @@ def anchor_check(setup):
         out["reason"] = "%s line: one or more anchors do not match an exact OHLC value on their bar to the cent" % " and ".join(failed_lines)
     print(json.dumps(out))
     return 0 if not refused else 1
+
+
+def _apply_candle_contract(out, timeframe, evaluated, newest,
+                           recent_bars):
+    """Stamp the candle-contract role fields (ADR-0031) onto `out`.
+    `evaluated`/`newest` are (open_utc, close) pairs or None;
+    `recent_bars` is the legacy recent list (oldest first); the
+    contract recent list keeps only bars at or before the newest
+    closed bar, so a forming/incomplete 4h bucket in the legacy list
+    never masquerades as closed. now_price/now_price_asof are
+    already on `out` (set at fetch time)."""
+    recent = []
+    if newest is not None:
+        for b in recent_bars or []:
+            open_utc = dt.datetime.fromisoformat(
+                b["open_utc"].replace("Z", "+00:00"))
+            if open_utc <= newest[0]:
+                recent.append((open_utc, b["close"]))
+        recent = recent[-3:]
+    fields = candle_fields(timeframe, evaluated, newest, recent,
+                           out.get("now_price"), None)
+    # candle_fields stamps asof from a datetime; here it was captured
+    # at fetch time and is already on out. Keep it.
+    fields["now_price_asof"] = out.get("now_price_asof")
+    out.update(fields)
 
 
 def main():
@@ -939,6 +962,9 @@ def main():
     out = {
         "setup": setup.get("id"),
         "now_price": now_price,
+        # When now_price was read (the 1h history fetch just above);
+        # null exactly when now_price is null (ADR-0031).
+        "now_price_asof": iso_z(now) if now_price is not None else None,
         "data_source": "ibkr_gateway",
         "conid": conid,
         "multiplier": multiplier,
@@ -1129,6 +1155,21 @@ def main():
         out["watermark"] = {
             "trigger": watermark_status(setup, timeframe, last_closed_start),
         }
+        # Candle contract: evaluated is the bar judged above; newest
+        # closed differs only on the gated settlement path, where the
+        # evaluated bar is the forming daily bar and the newest
+        # CLOSED bar is the last session-ended daily bar.
+        _newest_pair = (last_closed_start, close)
+        if timeframe == "1d" and locals().get(
+                "evaluated_on_settlement"):
+            _nb = bars_1d[-1]
+            _newest_pair = (
+                dt.datetime.fromtimestamp(_nb["open_ts"],
+                                          tz=dt.timezone.utc),
+                _nb["close"])
+        _apply_candle_contract(out, timeframe,
+                               (last_closed_start, close),
+                               _newest_pair, recent_bars)
         if direction == "short":
             if target is not None and close < line_value and close <= target:
                 status = "past_target"
@@ -1275,9 +1316,30 @@ def main():
                            if target is not None and _c_close > _c_level and _c_close >= target
                            else "trigger" if _c_close > _c_level
                            else "no_trigger")
-                if _st != "no_trigger":
+                # Past-target is judged only on the newest (trigger)
+                # close, never the creation/prior bar (Dec 22, 2026
+                # ETH incident): a creation bar beyond the target
+                # falls through to the newest bar below, and the
+                # placement guard closes only a genuinely
+                # past-target current price.
+                _n_level = price_level.value_at(
+                    {"open_utc": last_closed_start, "close": close},
+                    trigger_bars)
+                _newest_past = target is not None and (
+                    (direction == "short" and close < _n_level
+                     and close <= target)
+                    or (direction != "short" and close > _n_level
+                        and close >= target))
+                if _st == "trigger" and not _newest_past:
                     eval_open, eval_close = _c_open, _c_close
                     trigger_close_dt = _c_open + dt.timedelta(hours=1)
+        _newest_pair = (last_closed_start, close)
+        if timeframe == "1d" and evaluated_on_settlement:
+            _nb = bars_1d[-1]
+            _newest_pair = (
+                dt.datetime.fromtimestamp(_nb["open_ts"],
+                                          tz=dt.timezone.utc),
+                _nb["close"])
         close = eval_close
         level_value = price_level.value_at(
             {"open_utc": eval_open, "close": close}, trigger_bars)
@@ -1291,6 +1353,10 @@ def main():
         out["watermark"] = {
             "trigger": watermark_status(setup, timeframe, last_closed_start),
         }
+        # Candle contract: evaluated may be the creation bar; newest
+        # closed is always the last closed bar fetched.
+        _apply_candle_contract(out, timeframe, (eval_open, eval_close),
+                               _newest_pair, recent_bars)
         if direction == "short":
             if target is not None and close < level_value and close <= target:
                 status = "past_target"
@@ -1324,6 +1390,7 @@ def main():
         out["note"] = ("limit-price entry; no trigger to evaluate"
                        if limit_price is not None
                        else "no line; market-entry setup")
+        _apply_candle_contract(out, timeframe, None, None, [])
 
     # --- Exit evaluation (price level or line, on the exit timeframe) ---
     # `exit` has EITHER a `price` (existing) OR a `line` (new). Never both.
@@ -1555,7 +1622,19 @@ def main():
             lv = exit_level.value_at(b, level_bars)
             return b["close"] > lv if direction == "short" else b["close"] < lv
 
-        out["exit_hit"] = any(exit_hit_bar(b) for b in missed)
+        _hit = next((b for b in missed if exit_hit_bar(b)), None)
+        out["exit_hit"] = _hit is not None
+        # Candle contract (ADR-0031): exit_newest_bar is the newest
+        # closed exit bar (watermark identity; legacy exit_close is
+        # its close); exit_hit_bar is the first missed bar that hit.
+        out["exit_newest_bar"] = bar_ref(exit_tf, newest_open,
+                                         out["exit_close"])
+        out["exit_hit_bar"] = (
+            bar_ref(exit_tf,
+                    dt.datetime.fromisoformat(
+                        _hit["open_utc"].replace("Z", "+00:00")),
+                    _hit["close"])
+            if _hit is not None else None)
         if exit_cfg.get("price") is not None:
             out["exit_price"] = exit_level.value_at(
                 {"open_utc": last_closed_open, "close": out["exit_close"]},

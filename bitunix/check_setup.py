@@ -62,6 +62,20 @@ window_local in PT, label, grid, source_bars, expected_bars, complete)
 so a grid mismatch is visible at a glance. Spot returns closed bars
 only, so the newest closed bar is always complete (source 1 of 1).
 
+Candle contract (ADR-0031): every bar in the output is named by role:
+`evaluated_bar` (the bar the trigger verdict is about; the creation
+bar when it triggered first), `newest_closed_bar` (newest closed bar
+fetched, the health/watermark identity), `recent_closed_bars`
+(newest 3 closed, oldest first), `exit_newest_bar`, `exit_hit_bar`
+(first missed exit bar that hit, else null), and `now_price` with
+`now_price_asof` (when it was read; null exactly when now_price is
+null). Legacy `closed_bar_utc`/`close` (evaluated), `bar`/`bars`,
+and `exit_bar_utc`/`exit_close` are derived from the role fields and
+keep their historical shapes; consumers read roles, never positions.
+Fetched bars pass instrument.normalize_crypto_bars (closed-only,
+sorted newest-first, identical duplicates deduped, conflicting
+duplicates/off-grid opens refused) before evaluation.
+
 Watermark: the setup file may carry `watermarks` (per timeframe, the
 open_utc of the last bar evaluated). The checker compares the newest
 closed bar's open to the stored watermark and reports `new` or `same`
@@ -125,29 +139,16 @@ import os
 import sys
 import urllib.request
 
-
-def _instrument_lib_dir():
-    """The shared lib/ dir holding instrument.py, derived from this
-    file's own location (never a hard-coded absolute path). Live
-    layout (clone): <root>/bitunix -> <root>/lib."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    workspace = os.path.dirname(os.path.dirname(os.path.dirname(here)))
-    for cand in (os.path.join(workspace, "goals",
-                              "monitor",
-                              "lib"),
-                 os.path.join(os.path.dirname(here), "lib")):
-        if os.path.exists(os.path.join(cand, "instrument.py")):
-            return cand
-    raise ImportError("instrument.py not found relative to %s" % here)
-
-
-sys.path.insert(0, _instrument_lib_dir())
+# The repo's own lib/, always (never a copy outside the repo).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), "lib"))
 import instrument  # noqa: E402  (shared Instrument abstraction, Dec 10)
 import level as level_lib  # noqa: E402  (shared Level abstraction)
 from checker_common import (  # noqa: E402,F401  (shared checker helpers)
     CATEGORIES, ENTRY_TYPE_FIELDS, IMAGE_ROLES, PT, REVIEW_DIRECTIONS,
-    REVIEW_EXITS, _reject_json_constant, _short_time, checked_direction,
-    err, extract_anchors, format_report_window, load_setup_file,
+    REVIEW_EXITS, _reject_json_constant, _short_time, bar_ref,
+    candle_fields, checked_direction,
+    err, extract_anchors, format_report_window, iso_z, load_setup_file,
     present_entry_types, pt_window, trigger_already_evaluated,
     validate_category_review, validate_images,
     validate_single_entry_type, watermark_status)
@@ -415,7 +416,8 @@ def anchor_check(setup):
     is a line, the exit line (`setup["exit"]["line"]`) on the EXIT
     timeframe, which may differ from the trigger timeframe. Each
     anchor result carries a `line` label ("entry" or "exit"). Prints
-    the result JSON; exit 0 on ok, 1 on refusal."""
+    the result JSON; exit 0 on ok, 1 on refusal, and 1 with status
+    "error" when the anchor bars could not be read (ADR-0035)."""
     symbol = setup.get("symbol")
     setup_id = setup.get("id")
     if not isinstance(symbol, str) or not symbol:
@@ -535,7 +537,10 @@ def anchor_check(setup):
                 bars = fetch_bars(symbol, tf, bar_source, limit=5,
                                   end_time_s=end_s)
             except Exception as e:
-                return [], True, ("bitunix %s unreachable: %s" % (bar_source, e))
+                # No answer is not a refusal: a refusal uses the
+                # trigger up, an error retries it (ADR-0035).
+                err("bitunix %s unreachable: %s" % (bar_source, e),
+                    setup=setup_id)
             bar = None
             for b in bars:
                 if b["open_utc"] == a_time:
@@ -706,25 +711,33 @@ def validate(setup):
     return cfg
 
 
-def base_output(config, status, eval_open, eval_close, now_price, bars):
-    """The ~10 keys every entry output dict carries: status, setup,
-    price_source, timeframe, closed_bar_utc, close, now_price, bar,
-    bars (the newest 3), and the trigger watermark. The entry branches
-    add only their own keys (line_limit_price; trigger_price/gap/
-    target; line/gap/forming_bar_line). `eval_open`/`eval_close` are
-    the evaluated bar (the creation bar when it triggered, else the
-    newest bar); the bar identity and watermark always use the newest
-    bar."""
+def base_output(config, status, eval_open, eval_close, now_price, bars,
+                now_price_asof=None):
+    """The keys every entry output dict carries: status, setup,
+    price_source, timeframe, the candle-contract role fields
+    (evaluated_bar, newest_closed_bar, recent_closed_bars oldest-first
+    closed-only, now_price + now_price_asof), the legacy fields
+    derived from them (closed_bar_utc/close = evaluated bar, bar =
+    newest identity, bars = newest 3 newest-first), and the trigger
+    watermark. The entry branches add only their own keys
+    (line_limit_price; trigger_price/gap/target; line/gap/
+    forming_bar_line). `eval_open`/`eval_close` are the evaluated bar
+    (the creation bar when it triggered, else the newest bar); the
+    newest/recent roles and the watermark always use the newest
+    closed bars. `bars` is closed-only newest-first (the caller ran
+    _closed_contiguous_bars)."""
     last = bars[0]
     last_closed_start = last["open_utc"]
-    return {
+    recent = [(b["open_utc"], b["close"])
+              for b in reversed(bars[:3])]
+    out = {
         "status": status,
         "setup": config.setup_id,
         "price_source": config.price_source,
         "timeframe": config.timeframe,
+        # Legacy, derived from the roles below.
         "closed_bar_utc": eval_open.strftime("%Y-%m-%d %H:%M"),
         "close": eval_close,
-        "now_price": now_price,
         "bar": bar_identity(last, config.timeframe, config.tf_secs),
         "bars": [{"open_utc": b["open_utc"].strftime("%Y-%m-%dT%H:%M:%SZ"),
                   "close": b["close"]} for b in bars[:3]],
@@ -733,6 +746,11 @@ def base_output(config, status, eval_open, eval_close, now_price, bars):
                                         last_closed_start),
         },
     }
+    out.update(candle_fields(
+        config.timeframe, (eval_open, eval_close),
+        (last_closed_start, last["close"]), recent,
+        now_price, now_price_asof))
+    return out
 
 
 def classify_close(direction, close, level, target):
@@ -763,17 +781,32 @@ def classify_close(direction, close, level, target):
 def first_triggering_candidate(candidates, direction, target, level,
                                bars=()):
     """Walk the candidate bars in order (creation-time bar first, then
-    the newest); the first that triggers (or is past-target) wins.
+    the newest); the first that triggers wins. Past-target is judged
+    only on the newest (trigger) close: a creation/prior bar already
+    beyond the target does not close the setup when price has come
+    back inside it (Dec 22, 2026 ETH: prior 4h close 1508.42 past the
+    1480.45 target archived a setup whose trigger close was 1453.01
+    and current 1453.35). A creation bar past the target falls
+    through to the newest bar; the placement guard still closes the
+    setup when the current price is genuinely past the target.
     `level` is the level source; `bars` is the fetched series, oldest
     first, for a source that needs bar history. Returns (status,
     eval_open, eval_close, level_value). When nothing triggers, the
     newest bar wins (the previous behavior: the output refers to the
     newest bar)."""
+    # The newest close past the target is a mental winner even when
+    # the creation bar triggered inside it; check it first.
+    newest_open, newest_close = candidates[-1]
+    newest_level = level.value_at(
+        {"open_utc": newest_open, "close": newest_close}, bars)
+    if classify_close(direction, newest_close, newest_level,
+                      target) == "past_target":
+        return "past_target", newest_open, newest_close, newest_level
     for cand_open, cand_close in candidates:
         level_value = level.value_at(
             {"open_utc": cand_open, "close": cand_close}, bars)
         status = classify_close(direction, cand_close, level_value, target)
-        if status != "no_trigger":
+        if status == "trigger":
             return status, cand_open, cand_close, level_value
     eval_open, eval_close = candidates[-1]
     return ("no_trigger", eval_open, eval_close,
@@ -782,12 +815,14 @@ def first_triggering_candidate(candidates, direction, target, level,
 
 
 def _closed_contiguous_bars(bars, tf_secs, setup_id, now=None):
-    """Closed bars only, contiguous and newest-first (Batch G
-    item 22). Line math counts bars, so a gap, duplicate, or
-    out-of-order bar treated as consecutive silently shifts the
-    line; that is a checker error (NEEDS AGENT), never an
+    """Closed bars only, contiguous, on-grid, newest-first (Batch G
+    item 22; grid check ADR-0031). Line math counts bars, so a gap,
+    duplicate, or out-of-order bar treated as consecutive silently
+    shifts the line; that is a checker error (NEEDS AGENT), never an
     evaluation. A forming newest bar (its close is still in the
-    future) is dropped, never evaluated as closed."""
+    future) is dropped, never evaluated as closed. (Fetched series
+    are already normalized by instrument.normalize_crypto_bars; this
+    is the checker-side guard for any other bar source.)"""
     bars = list(bars)
     if now is not None:
         while bars and bars[0]["open_utc"] + dt.timedelta(
@@ -795,6 +830,19 @@ def _closed_contiguous_bars(bars, tf_secs, setup_id, now=None):
             bars.pop(0)
     if not bars:
         raise CheckerError("no closed bars returned", setup_id)
+    # Grid check (ADR-0031): contiguous-but-shifted bars (00:07,
+    # 04:07, ...) pass the step check below yet sit off the UTC
+    # grid every line/watermark assumes. Refuse, never evaluate.
+    tf_name = next((name for name, (_i, secs) in INTERVALS.items()
+                    if secs == tf_secs), None)
+    if tf_name is not None:
+        for b in bars:
+            if not instrument._crypto_grid_open(b["open_utc"], tf_name):
+                raise CheckerError(
+                    "bar open %s is off the %s UTC grid; refusing "
+                    "to evaluate a shifted series"
+                    % (b["open_utc"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       tf_name), setup_id)
     for newer, older in zip(bars, bars[1:]):
         step = (newer["open_utc"] - older["open_utc"]).total_seconds()
         if step != tf_secs:
@@ -808,7 +856,8 @@ def _closed_contiguous_bars(bars, tf_secs, setup_id, now=None):
     return bars
 
 
-def evaluate_entry(config, bars, now_price, now):
+def evaluate_entry(config, bars, now_price, now,
+                   now_price_asof=None):
     """Evaluate the entry on the trigger bars (newest first). Returns
     (out, entry_ctx): `out` is the entry part of the checker output
     (status, close, line/gap or trigger_price/gap or line_limit_price,
@@ -897,7 +946,8 @@ def evaluate_entry(config, bars, now_price, now):
             line_value * (1.0 + sign * buffer_pct / 100.0),
             precision)
         out = base_output(config, "no_trigger", last_closed_start, close,
-                          now_price, bars)
+                          now_price, bars,
+                          now_price_asof=now_price_asof or now)
         out["note"] = "line-limit entry; no trigger to evaluate"
         out["line_limit_price"] = ll_price
         out["line_limit_line_value"] = line_value
@@ -936,7 +986,8 @@ def evaluate_entry(config, bars, now_price, now):
                 if config.limit_price is not None
                 else "no line; market-entry setup")
         out = base_output(config, "no_trigger", last_closed_start, close,
-                          now_price, bars)
+                          now_price, bars,
+                          now_price_asof=now_price_asof or now)
         out["note"] = note
         return out, entry_ctx
 
@@ -967,7 +1018,8 @@ def evaluate_entry(config, bars, now_price, now):
         entry_ctx["trigger_close_dt"] = _GRID.bar_close(
             eval_open, config.timeframe)
         out = base_output(config, status, eval_open, eval_close,
-                          now_price, bars)
+                          now_price, bars,
+                          now_price_asof=now_price_asof or now)
         out["trigger_price"] = config.trigger_price
         out["gap"] = gap
         out["target"] = config.target
@@ -1011,7 +1063,8 @@ def evaluate_entry(config, bars, now_price, now):
     entry_ctx["trigger_close_dt"] = _GRID.bar_close(
         eval_open, config.timeframe)
     out = base_output(config, status, eval_open, eval_close,
-                      now_price, bars)
+                      now_price, bars,
+                      now_price_asof=now_price_asof or now)
     out["line"] = round(line_value, 1)
     out["gap"] = round(gap, 1)
     out["target"] = config.target
@@ -1051,8 +1104,9 @@ def _parse_exit_watermark(stored, setup_id):
 def evaluate_exit(config, bars, last_closed_start, close, now=None):
     """Evaluate the exit (price level or line, on the exit timeframe).
     Returns (exit_fields, exit_close_dt): `exit_fields` is the exit
-    part of the checker output (exit_timeframe, exit_bar_utc,
-    exit_close, exit_price/exit_line, exit_hit, missed_bars, plus a
+    part of the checker output (exit_timeframe, the contract roles
+    exit_newest_bar / exit_hit_bar, legacy exit_bar_utc / exit_close,
+    exit_price/exit_line, exit_hit, missed_bars, plus a
     "watermark" dict with only the exit entry, which main() merges
     into the trigger watermark); `exit_close_dt` is the exit bar's
     close instant for the report Bar line, or None when there is no
@@ -1168,6 +1222,21 @@ def evaluate_exit(config, bars, last_closed_start, close, now=None):
 
     hit = next((b for b in missed if exit_hit_bar(b)), None)
     fields["exit_hit"] = hit is not None
+    # Candle contract (ADR-0031): newest and hit are distinct roles.
+    # exit_newest_bar is always the newest closed exit bar (the
+    # watermark identity); exit_hit_bar is the first missed bar that
+    # hit, or None. Legacy exit_bar_utc/exit_close keep their
+    # historical meaning below (hit bar for a price exit, newest bar
+    # for a line exit); new consumers read the roles.
+    fields["exit_newest_bar"] = bar_ref(config.exit_tf, exit_bar,
+                                        exit_close)
+    if hit is not None:
+        hit_open = dt.datetime.fromisoformat(
+            hit["open_utc"].replace("Z", "+00:00"))
+        fields["exit_hit_bar"] = bar_ref(config.exit_tf, hit_open,
+                                         hit["close"])
+    else:
+        fields["exit_hit_bar"] = None
     if exit_cfg.get("price") is not None:
         fields["exit_price"] = exit_level.value_at(
             {"open_utc": exit_bar, "close": exit_close},
@@ -1238,16 +1307,20 @@ def main():
         # exit still evaluate on closed bars. Placement re-reads
         # the current price before placing.
         now_price = None
+        now_price_asof = None
         now_price_error = None
         try:
             now_price = last_price_for_source(config.symbol,
                                               config.bar_source)
+            now_price_asof = _utcnow()
         except Exception as e:
             now_price_error = (
                 "bitunix %s last_price unreachable: %s"
                 % (config.bar_source, e))
         now = _utcnow()
-        out, entry_ctx = evaluate_entry(config, bars, now_price, now)
+        out, entry_ctx = evaluate_entry(
+            config, bars, now_price, now,
+            now_price_asof=now_price_asof)
         if now_price_error is not None:
             out["now_price_error"] = now_price_error
         exit_fields, exit_close_dt = evaluate_exit(

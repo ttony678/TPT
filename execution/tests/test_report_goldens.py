@@ -157,6 +157,11 @@ BLOCK_CASES = {
     "block_error": (
         _skip(reason="Entry failed (attempt 1 of 3): boom, retrying next run"),
         "error"),
+    # Feed-down ERROR (ADR-0036): position terms, no Current.
+    "block_error_feed_down": (
+        _live(feed_down=True, now_price=None, unrealized=None,
+              reason="Feed down, exit not checked; retrying every "
+                     "5m until the next poll"), "error"),
 }
 
 
@@ -280,7 +285,9 @@ def ib(sid, **kw):
 
 
 def co(status, now_price, **kw):
-    o = {"status": status, "now_price": now_price, "close": now_price,
+    o = {"status": status, "now_price": now_price,
+         "now_price_asof": dt.datetime.now(dt.timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"), "close": now_price,
          "timeframe": "30m",
          "watermark": {"trigger": {"newest_open_utc": "2026-12-11T01:30:00Z"},
                        "exit": {"newest_open_utc": "2026-12-11T01:30:00Z"}},

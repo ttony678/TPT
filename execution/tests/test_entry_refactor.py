@@ -126,7 +126,12 @@ def ll_setup(**overrides):
 
 
 def checker_out(status, now_price, line_limit_price=None):
-    out = {"status": status, "now_price": now_price, "close": now_price,
+    # Candle contract (ADR-0031): now_price carries a fresh asof;
+    # the placement guard refuses a missing/stale one.
+    out = {"status": status, "now_price": now_price,
+           "now_price_asof": dt.datetime.now(dt.timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"),
+           "close": now_price,
            "watermark": {
                "trigger": {"stored": None,
                            "newest_open_utc": "2026-12-09T08:00:00Z"},
@@ -628,8 +633,12 @@ class IdempotencyGuardTest(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(setup, f)
             ctx.setup_paths = {setup["id"]: path}
-            return placement.run_entry_guards(
-                ctx, setup, checker_out("no_trigger", 48000.0))
+            # The guards take the wanted order since ADR-0040, and leave
+            # the price they judged on it.
+            want = placement.Wanted(setup, "limit", 48000.0)
+            status = placement.run_entry_guards(
+                ctx, setup, checker_out("no_trigger", 48000.0), want)
+            return status, want.current
 
     def test_position_id_match_returns_in_trade(self):
         setup = limit_setup(position_id="pos-1")
