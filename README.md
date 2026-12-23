@@ -26,7 +26,7 @@ This README is the map. It is written so that any LLM assistant (Muse, Grok, Cla
 - [Safety invariants and kill switch](#safety-invariants-and-kill-switch)
 - [What is deterministic, what is the assistant](#what-is-deterministic-what-is-the-assistant)
 - [Repo layout](#repo-layout)
-- [TPT_HOME: where user files live](#tpt_home-where-user-files-live)
+- [TPT_REPO + TPT_HOME: where code and user files live](#tpt_home-where-user-files-live)
 - [Bootstrap: a fresh copy](#bootstrap-a-fresh-copy)
 - [Mirroring this system](#mirroring-this-system-for-a-friends-assistant)
 - [Secrets inventory](#secrets-inventory)
@@ -615,7 +615,7 @@ The roles the assistant plays, kept separate: the Trade Assistant chat writes se
   - `execution/tests/` — the unit tests, plus whole-trade tests (`test_e2e_*.py`) that run the real code against a fake Bitunix (`_tradeworld.py`, ADR-0035).
   - `execution/crons/` — the schedule definitions (monitor every 30 min, decorate reminder, ssh-config guard).
   - `data/setups/<venue>/examples/` — the only committed runtime-shaped files: example setups showing one setup per entry type. Everything else user-shaped lives under TPT_HOME (below), never in the repo.
-  - `lib/paths.py` — the one TPT_HOME resolver every user-file path goes through.
+  - `lib/paths.py` — the one resolver every code/user-file path goes through: `TPT_REPO` (clone, ADR-0041) and `TPT_HOME` (user files, ADR-0025).
   - `lib/setup_mirror.py` — Chart Manage mirror freshness: canonical active-setup hash, refresh marker, handoff/CLI verdicts (ADR-0028).
   - `lib/setup_overlay.py` — active setup -> chart overlay geometry (entry/TP/SL/exit, no size/P&L), the one extractor both mirror formatters call (ADR-0029).
   - `execution/tpt_home.py` — `doctor` (read-only: resolved home, missing pieces, unmigrated legacy data) and `migrate` (copy + verify from the legacy repo `data/` layout; never deletes the source).
@@ -653,6 +653,8 @@ Current state (Dec 20, 2026): this repo is the source of truth for code and the 
 
 ## TPT_HOME: where user files live
 
+Code and user files resolve through one resolver, `lib/paths.py`: `TPT_REPO` names the clone (ADR-0041) and `TPT_HOME` names user files (ADR-0025); credentials live outside both. `TPT_REPO` set must validate as a TPT clone root (marker files present) or resolution fails loud naming what is missing, never guessing a nearby path; unset, it derives from the running code's location, so in-clone crons and CLIs need no new env. A hosted/external process (the chart webapp invoking the CLIs) must set `TPT_REPO` explicitly and resolve with `paths.tpt_repo(require=True)`: missing fails loud at startup. Bootstrap/chart doctors report both resolved paths and their sources, and an explicit `TPT_REPO` naming a different clone than the one running doctor is a problem.
+
 All user files resolve through one home, `lib/paths.py` (ADR-0025): the `TPT_HOME` environment variable when set, else the generic default `~/tpt_user_files`. A deployment that wants a different location sets `TPT_HOME` in the environment of every cron and interactive shell; the path is never hardcoded. Layout:
 
 ```text
@@ -674,13 +676,14 @@ Non-secret config only: exchange keys, webhook URLs, and bot tokens stay in secu
 Another Muse setting up its own copy starts at [`BOOTSTRAP.md`](BOOTSTRAP.md) and the whole-system CLI (ADR-0027):
 
 ```bash
+export TPT_REPO=$PWD               # this clone (code, ADR-0041)
 export TPT_HOME=~/tpt_user_files   # or the deployment's home
 python3 execution/bootstrap.py init      # full layout, directories only
 python3 execution/bootstrap.py doctor    # read-only aggregate health
 python3 execution/bootstrap.py ai-brief  # markdown setup brief for an AI
 ```
 
-`init` creates the `$TPT_HOME` layout and nothing else: no setup, config, or chart user JSON (absent config is valid; an empty chart file would block a Space seed), idempotent, and it refuses a `TPT_HOME` inside the clone. `doctor` aggregates `execution/tpt_home.py doctor` and `chart/bootstrap.py doctor` plus the Python floor (>= 3.10, stdlib only, nothing to install), separating problems from warnings for unconfigured optional pieces (unset `TPT_HOME` env, absent publisher credential names, missing SSH signer-host alias). `ai-brief` generates the end-to-end setup instructions another AI follows (clone/read order, TPT_HOME rules, credential boundaries by env var name only, core-first chart and Space creation with the separate-host/filesystem platform fact (same paths are shadow copies; symlinks never reach VM files; explicit hash/conflict-checked export/import bridge) and mirror-bridge caveats, cron/monitor caveats, first-trade safety) with a doctor snapshot embedded and no secret values, chat/account IDs, or hostnames. Bootstrap creates no accounts, keys, aliases, or schedules and never enables the monitor; those stay explicit owner steps.
+`init` creates the `$TPT_HOME` layout and nothing else: no setup, config, or chart user JSON (absent config is valid; an empty chart file would block a Space seed), idempotent, and it refuses a `TPT_HOME` inside the clone. `doctor` aggregates `execution/tpt_home.py doctor` and `chart/bootstrap.py doctor` plus the Python floor (>= 3.10, stdlib only, nothing to install), separating problems from warnings for unconfigured optional pieces (unset `TPT_REPO`/`TPT_HOME` env, absent publisher credential names, missing SSH signer-host alias). `ai-brief` generates the end-to-end setup instructions another AI follows (clone/read order, TPT_HOME rules, credential boundaries by env var name only, core-first chart and Space creation with the separate-host/filesystem platform fact (same paths are shadow copies; symlinks never reach VM files; explicit hash/conflict-checked export/import bridge) and mirror-bridge caveats, cron/monitor caveats, first-trade safety) with a doctor snapshot embedded and no secret values, chat/account IDs, or hostnames. Bootstrap creates no accounts, keys, aliases, or schedules and never enables the monitor; those stay explicit owner steps.
 
 ## Mirroring this system (for a friend's assistant)
 

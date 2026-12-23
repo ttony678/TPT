@@ -1,11 +1,24 @@
-"""TPT_HOME: the one resolver for every user-file path (ADR-0025).
+"""TPT_REPO + TPT_HOME: the one resolver for code/user paths
+(ADR-0025, ADR-0041).
 
 User files (setup files, run state, the outbox database, journal
 mirror, chart files, and non-secret config) live OUTSIDE the repo,
 under one home directory, so `git clean -fdx` in the repo can never
 remove them and a fresh clone never mixes code with trade state.
 
-Resolution, in order:
+TPT_REPO names the code clone for processes that do not live in
+it (a hosted chart webapp invoking the CLIs, ADR-0041):
+  1. the TPT_REPO environment variable, when set and non-empty
+     (`~` expands; a relative value resolves against the cwd).
+     It must validate as a TPT clone (marker files present);
+     an explicit but invalid value fails loud, never guesses.
+  2. unset: derived from this file's location (the clone the
+     running code lives in), so existing crons/CLIs that run
+     from the clone need no new env. Callers that require an
+     explicit clone (hosted/external processes) pass
+     require=True: missing TPT_REPO then fails loud too.
+
+TPT_HOME resolution, in order:
   1. the TPT_HOME environment variable, when set and non-empty
      (`~` expands; a relative value resolves against the cwd);
   2. the generic default `~/tpt_user_files`.
@@ -37,6 +50,21 @@ copy it; no runtime path resolves into the repo anymore.
 import os
 
 ENV_VAR = "TPT_HOME"
+HOME_ENV_VAR = ENV_VAR
+REPO_ENV_VAR = "TPT_REPO"
+
+# Marker files a directory must hold to count as a TPT clone.
+# Deliberately code/entry points a hosted process invokes, not
+# user files: TPT_REPO is code, TPT_HOME is data (ADR-0041).
+REPO_MARKERS = ("README.md", "skill.md",
+                os.path.join("lib", "paths.py"),
+                os.path.join("execution", "bootstrap.py"),
+                os.path.join("execution", "monitor.py"),
+                os.path.join("chart", "core", "analysis_chart.py"))
+
+
+class TptRepoError(RuntimeError):
+    """TPT_REPO missing (when required) or not a TPT clone."""
 DEFAULT_HOME = "~/tpt_user_files"
 
 # Subdirectories of TPT_HOME, in layout order.
@@ -55,10 +83,61 @@ LOCK_FILENAMES = ("monitor.lock", "monitor-dry.lock",
                   ".journal.sync.lock")
 
 
-def repo_root():
-    """The repo (code) root: lib/ lives at the repo root. Code paths
-    only; no user file resolves under here."""
+def _derived_repo_root():
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def validate_repo(path, source=REPO_ENV_VAR):
+    """Absolute path if `path` is a TPT clone, else TptRepoError
+    naming what is wrong. Never guesses a nearby clone."""
+    resolved = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isdir(resolved):
+        raise TptRepoError(
+            "%s %s is not a directory: point %s at the TPT clone "
+            "(code), with user files under TPT_HOME (ADR-0041)"
+            % (source, resolved, REPO_ENV_VAR))
+    missing = [m for m in REPO_MARKERS
+               if not os.path.isfile(os.path.join(resolved, m))]
+    if missing:
+        raise TptRepoError(
+            "%s %s is not a TPT clone (missing %s): point %s at "
+            "the clone root, not a parent/subdirectory (ADR-0041)"
+            % (source, resolved, ", ".join(missing), REPO_ENV_VAR))
+    return resolved
+
+
+def tpt_repo(env=None, require=False):
+    """The resolved TPT_REPO clone root (absolute, ~ expanded).
+
+    Explicit env wins and must validate as a clone. Unset derives
+    from this file's location (existing in-clone callers unchanged),
+    unless require=True (hosted/external processes that must not
+    guess): then missing/empty TPT_REPO raises TptRepoError."""
+    environ = os.environ if env is None else env
+    raw = (environ.get(REPO_ENV_VAR) or "").strip()
+    if raw:
+        return validate_repo(raw)
+    if require:
+        raise TptRepoError(
+            "%s is unset: this process must be told where the TPT "
+            "clone is; set %s=<clone> and TPT_HOME=<user files> "
+            "(ADR-0041)" % (REPO_ENV_VAR, REPO_ENV_VAR))
+    return _derived_repo_root()
+
+
+def repo_source(env=None):
+    """Where tpt_repo() gets its answer, for doctor reports."""
+    environ = os.environ if env is None else env
+    if (environ.get(REPO_ENV_VAR) or "").strip():
+        return "env TPT_REPO"
+    return "derived from lib/paths.py location (TPT_REPO unset)"
+
+
+def repo_root(env=None, require=False):
+    """The repo (code) root: TPT_REPO when set (validated), else
+    derived (lib/ lives at the repo root). Code paths only; no
+    user file resolves under here."""
+    return tpt_repo(env=env, require=require)
 
 
 def tpt_home(env=None):

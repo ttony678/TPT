@@ -120,6 +120,28 @@ export function exactIdx(epochs: number[], epoch: number): number {
   return epochs[i] === epoch ? i : -1;
 }
 
+// Switch-speed warming (Tony Dec 21 2026): after a chart
+// settles, the Space prefetches the other timeframes for the
+// same symbol (global indicator selection, so one warmed
+// payload per TF serves every later switch) nearest-first,
+// sequentially at idle, so a TF switch is a client-cache hit
+// instead of a server round trip. Pure order helper; the
+// scheduling/cancellation lives in App.tsx.
+export function tfPrefetchOrder<T extends string>(
+  current: T,
+  all: readonly T[],
+): T[] {
+  const idx = all.indexOf(current);
+  if (idx < 0) return [...all];
+  return all
+    .filter((t) => t !== current)
+    .sort(
+      (a, b) =>
+        Math.abs(all.indexOf(a) - idx) - Math.abs(all.indexOf(b) - idx) ||
+        all.indexOf(a) - all.indexOf(b),
+    );
+}
+
 // Lazy indicators (Tony Dec 20 2026): midpoint dots compute
 // only while selected, cached per symbol/timeframe/closed-bar
 // key (core dataset barKey). Toggle off/on or a symbol/TF
@@ -162,5 +184,152 @@ export class MidDotsCache {
 
   get size(): number {
     return this.entries.size;
+  }
+}
+
+// No loading text (Tony Dec 21 2026): fade is sufficient
+// and clean. Switch and cold start show no Loading text,
+// banner, or overlay; the switch fade below is the only
+// transition signal (cold start simply paints when data
+// lands). Only a failed first load gets a surface: the
+// error panel, when nothing is painted. Errors over a
+// painted chart and stale-cache/upstream serves keep
+// their banner in App.tsx. History prepend is silent.
+export type ChartErrorSurface = "none" | "error-panel";
+
+export function chartErrorSurface(args: {
+  shown: "none" | "matching" | "mismatched";
+  error: boolean;
+}): ChartErrorSurface {
+  return args.shown === "none" && args.error ? "error-panel" : "none";
+}
+
+// Switch fade (Tony Dec 21 2026): instant cache-hit
+// ticker/TF switches swapped the whole chart in one frame
+// and felt jarring. The chart layers dim on pick and fade
+// back when the matching payload paints; no data is
+// delayed and no loading text ever shows. Tuned same day after BTC->LTC cached felt
+// instant: 0.55 dim cleared in the same paint it was set
+// (cache hit resolves before a dimmed frame can show), so
+// the fade was imperceptible. Now the new chart paints
+// immediately dimmed to 0.40, the dim holds at least
+// 150ms from the pick (~9 frames at 60fps, switchFade-
+// ClearDelayMs), then opacity eases back over 260ms.
+// Data paint is never held, only the opacity clear. A
+// slow load fades the old chart out over 110ms and
+// clears immediately once resolved past the
+// hold. Cold start (nothing painted), re-picking the
+// shown view, and prefers-reduced-motion never dim. Core
+// render() carries the same dim/hold/fade-in constants
+// for its synchronous TF switch (transition delay holds
+// the dim; no fade-out phase: every TF is preloaded).
+export const SWITCH_FADE_DIM_OPACITY = 0.4;
+export const SWITCH_FADE_OUT_MS = 110;
+export const SWITCH_FADE_HOLD_MS = 150;
+export const SWITCH_FADE_IN_MS = 260;
+
+export function switchFadeDimOnPick(args: {
+  paintedKey: string | null;
+  nextKey: string;
+  reducedMotion: boolean;
+}): boolean {
+  return (
+    !args.reducedMotion &&
+    args.paintedKey !== null &&
+    args.paintedKey !== args.nextKey
+  );
+}
+
+// The dim clears exactly when the switch resolves: the
+// matching payload paints (fade in over the new chart) or
+// the load fails (old chart back to full strength under
+// the error banner). A mismatched payload still fetching
+// stays dimmed; history prepend and same-view refresh
+// never set the dim in the first place.
+export function switchFadeClear(args: {
+  shown: "none" | "matching" | "mismatched";
+  error: boolean;
+}): boolean {
+  return args.shown === "matching" || args.error;
+}
+
+// Minimum dimmed duration: how long to wait before
+// clearing the dim once the switch resolves. Null means
+// not resolved yet (stay dimmed); 0 means clear now (the
+// hold already elapsed during a slow load); a positive
+// value is the remaining hold for a cache hit that
+// resolved before a dimmed frame could be perceived.
+export function switchFadeClearDelayMs(args: {
+  dimStartedAt: number;
+  now: number;
+  shown: "none" | "matching" | "mismatched";
+  error: boolean;
+}): number | null {
+  if (!switchFadeClear({ shown: args.shown, error: args.error }))
+    return null;
+  return Math.max(0, SWITCH_FADE_HOLD_MS - (args.now - args.dimStartedAt));
+}
+
+export function switchFadeStyle(dimmed: boolean): {
+  opacity: number;
+  transitionProperty: string;
+  transitionDuration: string;
+  transitionTimingFunction: string;
+} {
+  return {
+    opacity: dimmed ? SWITCH_FADE_DIM_OPACITY : 1,
+    transitionProperty: "opacity",
+    transitionDuration: `${dimmed ? SWITCH_FADE_OUT_MS : SWITCH_FADE_IN_MS}ms`,
+    transitionTimingFunction: "ease-out",
+  };
+}
+
+// Last-view save (Dec 21 2026 bug: closed on BTC 1d,
+// reopened on LTC 1d). The 700ms latest-wins debounce meant
+// a quick close could kill the app before the save request
+// even started; the hide flush only began it then. Saves now
+// start immediately on pick, serialized so rapid flipping
+// cannot land out of order: one in flight, only the latest
+// queued pick follows it. flush() on hide starts a queued
+// pick if the in-flight slot is somehow free.
+export class LastViewSaver<V> {
+  private inFlight: V | null = null;
+  private pending: V | null = null;
+
+  constructor(
+    private send: (view: V) => Promise<unknown>,
+    private onError: () => void = () => {},
+  ) {}
+
+  queue(view: V): void {
+    if (this.inFlight !== null) {
+      this.pending = view;
+      return;
+    }
+    this.start(view);
+  }
+
+  flush(): void {
+    if (this.inFlight === null && this.pending !== null) {
+      const next = this.pending;
+      this.pending = null;
+      this.start(next);
+    }
+  }
+
+  private start(view: V): void {
+    this.inFlight = view;
+    let result: Promise<unknown>;
+    try {
+      result = this.send(view);
+    } catch {
+      result = Promise.reject(new Error("save failed"));
+    }
+    result
+      .catch(() => this.onError())
+      .finally(() => {
+        this.inFlight = null;
+        this.flush();
+      });
   }
 }

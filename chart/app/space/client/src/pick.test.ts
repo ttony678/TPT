@@ -10,6 +10,7 @@ import {
   pickMoveTransition,
   pickUpTransition,
   snapLevel,
+  tpSlPickLabel,
   validPickPoint,
   type PickG,
 } from "./pick";
@@ -203,3 +204,45 @@ describe("point filter + snap", () => {
   });
 });
 
+describe("TP/SL left label percent (Tony Dec 21 2026)", () => {
+  test("TP/SL + percent from entry, snap letter when snapped", () => {
+    // Long: TP above entry +, SL below entry -.
+    expect(tpSlPickLabel("tp", 102.906, 100, "long", "H", true)).toBe(
+      "TP +2.9% H",
+    );
+    expect(tpSlPickLabel("sl", 98.76, 100, "long", "", true)).toBe(
+      "SL -1.2%",
+    );
+    // Short flips: TP below entry +, SL above entry -.
+    expect(tpSlPickLabel("tp", 97.1, 100, "short", "M", true)).toBe(
+      "TP +2.9% M",
+    );
+    expect(tpSlPickLabel("sl", 101.24, 100, "short", "O", true)).toBe(
+      "SL -1.2% O",
+    );
+    // Every snap letter rides along; junk never paints.
+    for (const letter of ["O", "H", "L", "C", "M"])
+      expect(tpSlPickLabel("tp", 110, 100, "long", letter, true)).toBe(
+        `TP +10% ${letter}`,
+      );
+    expect(tpSlPickLabel("tp", 110, 100, "long", "X", true)).toBe("TP +10%");
+  });
+
+  test("one decimal max, zero unsigned", () => {
+    expect(tpSlPickLabel("tp", 103, 100, "long", "", true)).toBe("TP +3%");
+    expect(tpSlPickLabel("tp", 103.04, 100, "long", "", true)).toBe("TP +3%");
+    expect(tpSlPickLabel("tp", 103.06, 100, "long", "", true)).toBe(
+      "TP +3.1%",
+    );
+    expect(tpSlPickLabel("sl", 100, 100, "long", "", true)).toBe("SL 0%");
+    expect(tpSlPickLabel("sl", 99.96, 100, "long", "", true)).toBe("SL 0%");
+  });
+
+  test("unchosen centered cursor and missing entry invent nothing", () => {
+    expect(tpSlPickLabel("tp", 110, 100, "long", "", false)).toBe("TP");
+    expect(tpSlPickLabel("sl", 90, null, "long", "L", true)).toBe("SL L");
+    expect(tpSlPickLabel("tp", 110, 0, "long", "", true)).toBe("TP");
+    // Direction unpicked: raw signed move from entry.
+    expect(tpSlPickLabel("tp", 110, 100, "", "", true)).toBe("TP +10%");
+  });
+});

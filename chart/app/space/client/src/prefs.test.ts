@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  applyTouchedToggles,
   DEFAULT_TOGGLES,
   mergeToggles,
   selectedIndicatorGroups,
@@ -13,7 +14,7 @@ describe("mergeToggles", () => {
   });
 
   test("saved flips win, untouched keys keep defaults", () => {
-    const merged = mergeToggles({ activeTrends: false, brokenTrends: true });
+    const merged = mergeToggles({ activeTrends: false, brokenTrends: true, trendsDefaultOffV1: true });
     expect(merged.activeTrends).toBe(false);
     expect(merged.brokenTrends).toBe(true);
     expect(merged.midpoints).toBe(DEFAULT_TOGGLES.midpoints);
@@ -35,13 +36,51 @@ describe("mergeToggles", () => {
   });
 });
 
+describe("applyTouchedToggles", () => {
+  test("pre-restore flip rides over saved global set, others survive", () => {
+    const saved = mergeToggles({
+      opens: true,
+      fvg: false,
+      fvgInvalidated: false,
+      midpoints: false,
+      trendsDefaultOffV1: true,
+    });
+    const merged = applyTouchedToggles(saved, { opens: false });
+    expect(merged.opens).toBe(false);
+    expect(merged.fvg).toBe(false);
+    expect(merged.midpoints).toBe(false);
+    expect(selectedIndicatorGroups(merged)).toEqual([]);
+  });
+});
+
 describe("selectedIndicatorGroups (lazy indicators)", () => {
-  test("defaults select every server group", () => {
+  test("defaults select cheap groups only, trends off", () => {
+    expect(DEFAULT_TOGGLES.activeTrends).toBe(false);
+    expect(DEFAULT_TOGGLES.invalidatedTrends).toBe(false);
     expect(selectedIndicatorGroups(DEFAULT_TOGGLES)).toEqual([
       "fvg",
-      "trends",
       "opens",
     ]);
+  });
+
+  test("pre-change saved prefs reset trends off once", () => {
+    const merged = mergeToggles({
+      activeTrends: true,
+      brokenTrends: true,
+      invalidatedTrends: true,
+      fvg: false,
+    });
+    expect(merged.activeTrends).toBe(false);
+    expect(merged.brokenTrends).toBe(false);
+    expect(merged.invalidatedTrends).toBe(false);
+    expect(merged.fvg).toBe(false);
+    expect(merged.trendsDefaultOffV1).toBe(true);
+    // Marker saved: an explicit trends-on choice persists.
+    const explicit = mergeToggles({
+      activeTrends: true,
+      trendsDefaultOffV1: true,
+    });
+    expect(explicit.activeTrends).toBe(true);
   });
 
   test("all trend sub-toggles off drops the trends group", () => {

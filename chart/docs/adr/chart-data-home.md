@@ -83,3 +83,56 @@ inside the Space host and never reach VM user files. Bridges must
 export/import explicitly with hashes and conflict handling until a
 shared mount or hosted server exists. Setting the same `TPT_HOME`
 string in a Space does not share files.
+
+Drawing durability write-through (Dec 21 2026 bug:
+createDrawing kept returning id 29, listDrawings BTC showed
+only id 28, horizontals never persisted): the host shadow
+drawings.json is not durable across invokes; absent file
+reseeds from the Space DB snapshot, nextId recomputes
+max(db id)+1, created row vanishes with the shadow file.
+Fix: every drawing mutation (create/update/delete/clear)
+writes through to the durable Space DB, listDrawings merges
+DB rows the file lost, and core _drawings() repairs a stale
+nextId ahead of max(id) so allocation never reuses an id.
+File store remains core working copy + mirror export source.
+
+Last-view durability write-through (Dec 21 2026 bug: Tony
+closed on BTC 1d and reopened on LTC 1d): same shadow hazard
+as drawings, plus a client race. saveLastView wrote only the
+shadow prefs.json, so a vanished shadow reseeded the stale DB
+row (LTC) on reopen; and the client's 700ms save debounce let
+a quick close kill the app before the save request started.
+Fix: client saves start immediately on pick, serialized
+latest-wins (LastViewSaver, perf.ts); server writes the
+durable Space DB row first, then the shadow file, and reads
+trust the DB row and repair a stale file copy from it
+(server/src/lastview.ts, exact close/reopen tests both
+layers). Indicator prefs and setups still share the shadow
+hazard and are not write-through yet.
+
+Durable state, DB only truth (Tony Dec 21 2026, "one truth,
+no shadow races"): the drawings + last-view write-throughs
+generalize to every chart state kind. Space DB is the only
+truth for drawings, chart setup copies, indicator prefs, and
+last view; host shadow files are working copy + mirror/export
+only, never read back as truth over the DB.
+- Save: DB first (indicator prefs, last view), or ack only
+  after the DB write lands when core allocates/derives first
+  (drawings, setups); file second, file failure repaired on
+  next read. Client saves start immediately, serialized
+  latest-wins (last view + indicator prefs, LastViewSaver).
+- Read: DB wins, stale/reseeded file repaired from DB.
+  File-only legacy values/rows (pre-write-through) backfill
+  the DB once on read/list, then DB is truth.
+- List: union by id, DB row wins a clash. Deletes remove DB
+  rows too, including drawing-delete setup cascades and
+  closeLiveTrade, so a reseeded file cannot resurrect them.
+- importChartFiles replaces DB state to match the imported
+  mirror, else DB-truth reads would repair the import away.
+- Favorites are not state: core FAVORITES is a constant;
+  nothing persists until favorites become editable, at which
+  point they follow these same rules.
+- Rules + shadow-reset tests: server/src/durable.ts,
+  durable.test.ts (prefs flip, legacy backfill, setup clash,
+  drawing delete/create across reseed). End state unchanged:
+  hosted chart deletes the shadow/bridge entirely.

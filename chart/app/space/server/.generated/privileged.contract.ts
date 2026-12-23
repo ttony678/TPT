@@ -15,6 +15,12 @@ export const privileged = definePrivilegedContracts({
       indicators: z
         .array(z.enum(["fvg", "trends", "opens"]))
         .optional(),
+      // Chunked history prepend (Tony Dec 21 2026): before =
+      // oldest loaded bar epoch; core fetches the older
+      // chunk (Bitunix endTime), merges with rows, and
+      // computes only the selected groups over the merged
+      // set. Absent with rows = toggle-on/recompute only.
+      before: z.number().int().positive().optional(),
       rows: z
         .array(
           z.object({
@@ -79,7 +85,18 @@ export const privileged = definePrivilegedContracts({
 ), favorites: z.array(z.string()),
     // Catalog quotePrecision for this symbol (spot wins), so
     // tiny prices never render as 0.00. Core-owned.
-    precision: z.number().int().min(0).max(12) }),
+    precision: z.number().int().min(0).max(12),
+    history: z
+      .object({
+        added: z.number().int().nonnegative(),
+        before: z.number().int().positive(),
+        oldestEpoch: z.number().int().positive(),
+        loaded: z.number().int().nonnegative(),
+        exhausted: z.boolean(),
+        capped: z.boolean(),
+      })
+      .nullable()
+      .optional() }),
     timeoutMs: 35000,
   },
   // 1s live tick (Tony Dec 20 2026): core live_tick() is last

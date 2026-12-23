@@ -207,12 +207,25 @@ def price_precision(symbol,price=None,cat=None):
     return derive_precision(price)
 def fmt_price(price,precision):
     return f"{price:.{precision}f}"
-def candles(symbol, tf, limit):
+def candle_epoch(row):
+    t=row['time']
+    if isinstance(t,str):
+        return int(__import__('datetime').datetime.fromisoformat(t).replace(
+            tzinfo=__import__('datetime').timezone.utc).timestamp())
+    return int(t)
+def candles(symbol, tf, limit, end_time=None, allow_empty=False):
+    # Bitunix spot history paginates backward with endTime
+    # (seconds, open interval): the bar opening at endTime is
+    # excluded, so endTime=oldest loaded epoch returns the
+    # chunk immediately before it (chunked prepend, Dec 21).
     u=(f"https://openapi.bitunix.com/api/spot/v1/market/kline/history"
        f"?symbol={symbol}&interval={INTERVALS[tf]}&limit={limit}")
+    if end_time is not None:
+        u+=f"&endTime={int(end_time)}"
     req=urllib.request.Request(u,headers={'User-Agent':'Mozilla/5.0'})
     d=json.load(urllib.request.urlopen(req,timeout=15))
     if not d.get('data'):
+        if allow_empty: return []
         raise ValueError(f'no candles for {symbol} on Bitunix spot yet')
     rows=[]
     for r in reversed(d['data']):
@@ -259,7 +272,14 @@ def with_live(symbol,tf,rows):
     if isinstance(last,str):
         last=int(datetime.datetime.fromisoformat(last).replace(tzinfo=datetime.timezone.utc).timestamp())
     if start<=last: return rows
-    sub=[r for r in candles(symbol,'30m',100) if r['time']>=start]
+    # Switch speed (Dec 21 2026): only the 30m bars since the
+    # period opened aggregate into the live candle (30m:1,
+    # 1h:2, 4h:8, 1d:48), so fetch elapsed+2 instead of a
+    # fixed 100. Capped at the old 100: a late-week 1w live
+    # candle still aggregates the last 100 sub-bars exactly
+    # as before (chunked weekly fetch is a separate call).
+    limit=min(100,int((now-start)//1800)+2)
+    sub=[r for r in candles(symbol,'30m',limit) if r['time']>=start]
     if not sub:
         # Forming 30m bar absent from history first 30m of period.
         # Synthesize from last closed close until sub bars arrive.
@@ -374,8 +394,22 @@ def closed_count(tf,rows):
     return cnt
 LINE_COLORS={t:rgba('line_'+t) for t in ('30m','1h','4h','1d','1w')}
 def open_levels(rows):
-    """Horizontal rays at opens of large-bodied/engulfing
-    candles still defended (no later close through open)."""
+    """Ticks at opens of large-bodied/engulfing candles still
+    defended (no later closed close through the open; the
+    live last bar never undefends). Identity is `start`
+    epoch: `idx` is only the index in this row set and goes
+    stale across history prepend / base refetch merges, so
+    painters resolve by start, never by a carried idx.
+    All defended opens over the loaded rows return (no
+    latest-12 cap): with chunked history prepend a cap made
+    older opens vanish/flap as chunks landed. Suffix min/max
+    of closed closes keeps this O(n) at the history cap."""
+    n=len(rows)
+    if n<2: return []
+    suf_min=[float('inf')]*(n+1);suf_max=[float('-inf')]*(n+1)
+    for j in range(n-2,-1,-1):
+        c=rows[j]['close']
+        suf_min[j]=min(c,suf_min[j+1]);suf_max[j]=max(c,suf_max[j+1])
     out=[]
     for i,r in enumerate(rows[:-1]):
         body=abs(r['close']/r['open']-1)
@@ -383,9 +417,10 @@ def open_levels(rows):
             or (r['close']<r['open'] and r['close']<rows[i-1]['open'] and r['open']>=rows[i-1]['close']))
         if body<0.025 and not engulf: continue
         bull=r['close']>=r['open']
-        if any((bull and x['close']<r['open']) or (not bull and x['close']>r['open']) for x in rows[i+1:-1]): continue
+        if bull and suf_min[i+1]<r['open']: continue
+        if not bull and suf_max[i+1]>r['open']: continue
         out.append({"start":r['time'],"idx":i,"price":r['open'],"bull":bull})
-    return out[-12:]
+    return out
 # Lazy indicators (Tony Dec 20 2026): only selected groups
 # compute. Server groups are fvg/trends/opens; midpoints are
 # client-computed from the same bars (core JS + Space perf.ts)
@@ -394,15 +429,31 @@ def open_levels(rows):
 # broken/invalidated trends are paint subsets of trends), so
 # selecting any sub-toggle selects the group once.
 INDICATOR_GROUPS=('fvg','trends','opens')
+# Trends off by default (Tony Dec 21 2026): trendlines are
+# the expensive group and deep-history prepend makes that
+# cost recur per chunk, so the default selection is the
+# cheap groups; trends compute only when explicitly on.
+DEFAULT_INDICATOR_GROUPS=('fvg','opens')
+# Chunked history prepend (Tony Dec 21 2026): initial load
+# stays 180 bars; panning near the left edge fetches older
+# 180-bar chunks up to a hard cap, then stops. Trend
+# candidates compute over the latest window only (their
+# pair scan is quadratic; 540 bars ~167ms synthetic vs
+# seconds at the cap), debounced client-side per chunk.
+HISTORY_CHUNK_BARS=180
+HISTORY_MAX_BARS=1980
+HISTORY_EDGE_BARS=30
+TREND_COMPUTE_WINDOW=540
 TOGGLE_GROUPS={'fvg':'fvg','fvgInvalidated':'fvg',
     'activeTrends':'trends','brokenTrends':'trends',
     'invalidatedTrends':'trends','opens':'opens'}
 def normalize_indicators(indicators):
     """Selected server indicator groups, canonical order.
-    None = all (legacy callers); a dict is a toggle set; an
+    None = defaults (fvg+opens, trends off); a dict is a
+    toggle set; an
     iterable names groups. Unknown names fail loud, never
     silently compute everything or nothing."""
-    if indicators is None: return INDICATOR_GROUPS
+    if indicators is None: return DEFAULT_INDICATOR_GROUPS
     if isinstance(indicators,dict):
         return tuple(g for g in INDICATOR_GROUPS if any(
             indicators.get(t) for t,grp in TOGGLE_GROUPS.items()
@@ -468,9 +519,11 @@ def dataset(tf,rows,indicators=None,symbol='',cache=None):
     selected=normalize_indicators(indicators)
     closed=closed_count(tf,rows)
     key=bar_key(tf,rows,closed)
+    trend_rows=rows[-TREND_COMPUTE_WINDOW:]
+    trend_closed=max(0,closed-(len(rows)-len(trend_rows)))
     compute={
         'fvg':lambda:fvgs(rows,closed),
-        'trends':lambda:trendlines(rows,closed),
+        'trends':lambda:trendlines(trend_rows,trend_closed),
         'opens':lambda:open_levels(rows),
     }
     values={}
@@ -506,6 +559,45 @@ def chart_payload(symbol,tf,limit,indicators=None,cache=None):
     return {'dataset':dataset(tf,rows,indicators,symbol,cache),'theme':THEME,
             'favorites':FAVORITES,
             'precision':price_precision(symbol,rows[-1]['close'])}
+def merge_history_rows(existing,older,max_rows=HISTORY_MAX_BARS):
+    """Prepend an older chunk: dedupe by bar epoch (the
+    already-loaded row wins, so the live/revised bar never
+    regresses), sort ascending, cap at max_rows keeping the
+    newest bars. Returns (rows, added) where added is the
+    net new bar count the client shifts its range by."""
+    by_epoch={}
+    for row in older: by_epoch[candle_epoch(row)]=row
+    for row in existing: by_epoch[candle_epoch(row)]=row
+    rows=[by_epoch[e] for e in sorted(by_epoch)]
+    if len(rows)>max_rows: rows=rows[-max_rows:]
+    return rows,max(0,len(rows)-len(existing))
+def history_payload(symbol,tf,before,existing_rows,indicators=None,
+                    limit=HISTORY_CHUNK_BARS,cache=None):
+    """One older-history chunk for the Space: fetch bars
+    opening before `before` (oldest loaded epoch), merge
+    with the loaded rows, and compute only the selected
+    indicator groups over the merged set (no seam). At the
+    cap or with no older bars this returns the loaded set
+    labeled capped/exhausted instead of fetching."""
+    if not existing_rows:
+        raise ValueError('history prepend needs loaded rows')
+    before=int(before)
+    loaded=len(existing_rows)
+    capped=loaded>=HISTORY_MAX_BARS
+    older=[]
+    if not capped:
+        take=max(1,min(int(limit),HISTORY_MAX_BARS-loaded))
+        older=candles(symbol,tf,take,end_time=before,
+                      allow_empty=True)
+    rows,added=merge_history_rows(existing_rows,older)
+    return {'dataset':dataset(tf,rows,indicators,symbol,cache),
+            'theme':THEME,'favorites':FAVORITES,
+            'precision':price_precision(symbol,rows[-1]['close']),
+            'history':{'added':added,'before':before,
+                'oldestEpoch':candle_epoch(rows[0]),
+                'loaded':len(rows),
+                'exhausted':added==0 and not capped,
+                'capped':capped or len(rows)>=HISTORY_MAX_BARS}}
 
 def tpt_overlay_payload(symbol,setups_root=None):
     """Automatic TPT setup overlay for a static core render.
@@ -560,7 +652,8 @@ def render(symbol,tf,rows,datasets=None,catalog_entries=None,precision=None,tpt_
         precision=derive_precision(rows[-1]['close'] if rows else None)
     if datasets is None: datasets={tf:rows}
     # Lazy indicators: a static render computes only the
-    # selected server groups (default all, the core defaults).
+    # selected server groups (default fvg+opens; trends
+    # off by default, Tony Dec 21 2026).
     # Unselected server toggles render disabled, never a silent
     # empty paint; midpoints stay toggleable because the bars
     # are embedded and dots compute lazily in JS on selection.
@@ -579,7 +672,7 @@ def render(symbol,tf,rows,datasets=None,catalog_entries=None,precision=None,tpt_
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>{symbol} {tf} analysis chart</title><script>{lib}</script>
 <style>body{{margin:0;background:{THEME['background']['hex']};color:{THEME['text']['hex']};font-family:system-ui}}
-#bar{{padding:10px 14px;font-size:14px;background:#0b0e14;border-bottom:1px solid #1e222d}}#chart{{height:calc(100vh - 96px);position:relative;z-index:2;cursor:crosshair;margin-left:48px;touch-action:none;-webkit-touch-callout:none;user-select:none;-webkit-user-select:none}}#tools{{position:absolute;left:0;top:124px;width:48px;display:flex;flex-direction:column;gap:6px;padding:8px 6px;z-index:10}}#tools button{{margin:0;padding:8px 0;display:flex;justify-content:center}}#tools button.active,.tfBtn.active{{background:rgba(0,230,118,.15);color:#00e676;box-shadow:inset 0 0 0 1px rgba(0,230,118,.5)}}#ctxMenu{{position:fixed;z-index:99;background:#131722;border:1px solid #2a2e39;border-radius:12px;padding:4px;display:none;box-shadow:0 12px 32px rgba(0,0,0,.55)}}#ctxMenu button{{margin:0;display:block;width:100%;text-align:left}}#ctxMakeSetup,#ctxDelete{{width:auto;padding:8px;justify-content:center}}
+#bar{{padding:10px 14px;font-size:14px;background:#0b0e14;border-bottom:1px solid #1e222d}}@media (prefers-reduced-motion: reduce){{#chart{{transition:none!important}}}}#chart{{height:calc(100vh - 96px);position:relative;z-index:2;cursor:crosshair;margin-left:48px;touch-action:none;-webkit-touch-callout:none;user-select:none;-webkit-user-select:none}}#tools{{position:absolute;left:0;top:124px;width:48px;display:flex;flex-direction:column;gap:6px;padding:8px 6px;z-index:10}}#tools button{{margin:0;padding:8px 0;display:flex;justify-content:center}}#tools button.active,.tfBtn.active{{background:rgba(0,230,118,.15);color:#00e676;box-shadow:inset 0 0 0 1px rgba(0,230,118,.5)}}#ctxMenu{{position:fixed;z-index:99;background:#131722;border:1px solid #2a2e39;border-radius:12px;padding:4px;display:none;box-shadow:0 12px 32px rgba(0,0,0,.55)}}#ctxMenu button{{margin:0;display:block;width:100%;text-align:left}}#ctxMakeSetup,#ctxDelete{{width:auto;padding:8px;justify-content:center}}#ctxResetView{{padding:8px 10px;white-space:nowrap}}#toCurrentBtn{{display:none;position:absolute;right:86px;bottom:34px;z-index:8;margin:0;width:44px;height:32px;padding:0;border:1px solid #363a45;border-radius:999px;background:rgba(30,34,45,.95);color:#d1d4dc;line-height:0;box-shadow:0 4px 14px rgba(0,0,0,.5);align-items:center;justify-content:center}}#toCurrentBtn:hover{{background:#2a2e39}}body.m #toCurrentBtn{{height:40px}}
 body.m{{height:100dvh;overflow:hidden;overscroll-behavior:none}}
 body.m #ohlc{{box-sizing:border-box;position:fixed;top:0;left:0;right:0;height:22px;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;z-index:20;padding:4px 8px}}
 body.m #ohlc{{background:#0b0e14;border-bottom:1px solid #1e222d}}body.m #chart{{position:fixed;top:22px;left:0;right:0;margin-left:0;height:auto;bottom:calc(57px + env(safe-area-inset-bottom))}}
@@ -609,10 +702,13 @@ body.m #aimBar{{bottom:calc(68px + env(safe-area-inset-bottom))}}
    ticks on its own 500ms clock without repainting;
    paintAxisLabels positions/colors it in the axis stack.
    Axis tightening (Tony Dec 20 2026 screenshot): no hyphen
-   tick at the box's left edge, padding-left 4px (was 11px
-   for the tick), axis minimumWidth 80 (was 84); the weekly
-   "6d 23:59:59" countdown still fits at the 12px font. */
-#lastPriceLabel{{display:none;position:absolute;z-index:6;pointer-events:none;overflow:hidden;box-sizing:border-box;border-radius:0 2px 2px 0;padding-left:4px;font-family:-apple-system,BlinkMacSystemFont,'Trebuchet MS',Roboto,Ubuntu,sans-serif;font-size:12px;line-height:17px;font-variant-numeric:tabular-nums}}
+   tick, axis minimumWidth 78 (was 80, then 84). Library
+   label geometry (Tony Dec 21 2026 screenshots, ported
+   from the Space axislabels.ts): box on the axis boundary
+   like the library TP/entry labels, text at axis+10
+   (padding-left 10px), width hugs the longer line; a
+   weekly "6d 23:59:59" shrinks a font step to fit. */
+#lastPriceLabel{{display:none;position:absolute;z-index:6;pointer-events:none;overflow:hidden;box-sizing:border-box;border-radius:0 2px 2px 0;padding-left:10px;font-family:-apple-system,BlinkMacSystemFont,'Trebuchet MS',Roboto,Ubuntu,sans-serif;font-size:12px;line-height:17px;font-variant-numeric:tabular-nums}}
 #lastPriceLabel span{{display:block}}
 </style></head>
 <body><div id="bar"><input id="tickerSearch" value="{symbol}" readonly
@@ -623,9 +719,9 @@ style="background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:6px;
 <label><input type="checkbox" id="openToggle"{toggle_attrs('opens',True)}> Opens</label>
 <label><input type="checkbox" id="fvgToggle"{toggle_attrs('fvg',True)}> FVG</label>
 <label><input type="checkbox" id="fvgInvToggle"{toggle_attrs('fvg',True)}> FVG 🚫</label>
-<label><input type="checkbox" id="lineToggle"{toggle_attrs('trends',True)}> Trends</label>
+<label><input type="checkbox" id="lineToggle"{toggle_attrs('trends',False)}> Trends</label>
 <label><input type="checkbox" id="brokenToggle"{toggle_attrs('trends',False)}> Trends 💥</label>
-<label><input type="checkbox" id="invToggle"{toggle_attrs('trends',True)}> Trends 🚫</label>
+<label><input type="checkbox" id="invToggle"{toggle_attrs('trends',False)}> Trends 🚫</label>
 <label><input type="checkbox" id="positionsToggle" checked> Positions</label>
 <label><input type="checkbox" id="pnlToggle"> P&amp;L / qty</label>
 </div></div><div id="tools">
@@ -633,7 +729,7 @@ style="background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:6px;
 <button id="toolUndo" title="Undo drawing" aria-label="Undo drawing" disabled><svg width="20" height="18" viewBox="0 0 24 24"><path d="M9 14L4 9l5-5M4 9h9a7 7 0 0 1 0 14h-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
 <button id="toolRedo" title="Redo drawing" aria-label="Redo drawing" disabled><svg width="20" height="18" viewBox="0 0 24 24"><path d="M15 14l5-5-5-5M20 9h-9a7 7 0 0 0 0 14h3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
 <button id="toolT" title="Trend Ray"><svg width="26" height="18" viewBox="0 0 26 18"><circle cx="4" cy="14" r="3" fill="currentColor"/><circle cx="15" cy="7" r="3" fill="currentColor"/><line x1="4" y1="14" x2="24" y2="2" stroke="currentColor" stroke-width="2"/></svg></button>
-</div><div id="ctxMenu"><button id="ctxRemoveAll"></button><button id="ctxMakeSetup" title="Make setup" aria-label="Make setup"><svg width="18" height="18" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/></svg></button><button id="ctxDelete" title="Delete"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6" fill="none" stroke="currentColor" stroke-width="2"/></svg></button></div><div id="tickerPane" style="display:none;position:fixed;inset:0;z-index:100;background:rgba(0,0,0,.6)">
+</div><div id="ctxMenu"><button id="ctxResetView">Reset View</button><button id="ctxRemoveAll"></button><button id="ctxMakeSetup" title="Make setup" aria-label="Make setup"><svg width="18" height="18" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/></svg></button><button id="ctxDelete" title="Delete"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6" fill="none" stroke="currentColor" stroke-width="2"/></svg></button></div><div id="tickerPane" style="display:none;position:fixed;inset:0;z-index:100;background:rgba(0,0,0,.6)">
 <div style="width:min(520px,90vw);margin:12vh auto;background:#131722;border-radius:12px;padding:18px">
 <input id="tickerInput" placeholder="Search all Bitunix tickers" aria-label="Search tickers" style="width:100%;box-sizing:border-box;background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:8px;padding:10px">
 <div id="favHead" style="margin:14px 0 6px;opacity:.7">Favorites</div>
@@ -658,9 +754,9 @@ style="background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:6px;
 <label style="display:block;margin:10px 0">Or pick an expiry date
 <input id="suExpiry" type="datetime-local" aria-label="Expiry date" style="display:block;width:100%;box-sizing:border-box;margin-top:4px;padding:10px;font-size:16px;background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:8px;color-scheme:dark"></label>
 <div id="suExpiryHint" style="opacity:.65;font-size:12px;margin:6px 0"></div></div>
-<label style="display:block;margin:10px 0">TP (optional, blank = no TP)
+<label style="display:block;margin:10px 0">TP (optional, blank = no TP) <span id="suTpPct" style="color:#00e676;font-weight:700"></span>
 <input id="suTp" inputmode="decimal" placeholder="No TP" style="display:block;width:100%;box-sizing:border-box;margin-top:4px;padding:10px;font-size:16px;background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:8px"></label>
-<label style="display:block;margin:10px 0">SL (optional, blank = no SL)
+<label style="display:block;margin:10px 0">SL (optional, blank = no SL) <span id="suSlPct" style="color:#ff5252;font-weight:700"></span>
 <input id="suSl" inputmode="decimal" placeholder="No SL" style="display:block;width:100%;box-sizing:border-box;margin-top:4px;padding:10px;font-size:16px;background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:8px"></label>
 <label style="display:block;margin:10px 0">Entry price (fill, blank = watching)
 <input id="suEntry" inputmode="decimal" placeholder="Blank = not in position" style="display:block;width:100%;box-sizing:border-box;margin-top:4px;padding:10px;font-size:16px;background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:8px"></label>
@@ -694,7 +790,7 @@ style="background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:6px;
 <button id="suCancel" style="flex:1;margin:0;padding:8px 12px">Cancel</button>
 <button id="suCopy" style="flex:1;margin:0;padding:8px 12px">Copy</button></div>
 <div id="suDone" style="opacity:.75;font-size:13px;margin-top:8px"></div></div>
-</div></div><div id="exitPickBar" role="dialog" aria-label="Pick exit ray"><span id="exitPickLabel" style="font-size:14px">Tap exit ray</span><button id="exitPickCancel" title="Cancel" aria-label="Cancel exit pick"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button><button id="exitPickConfirm" title="Confirm exit ray" aria-label="Confirm exit ray" style="display:none"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5" fill="none" stroke="#05070a" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div><div id="chart"><div id="lastPriceLabel" role="timer" aria-label="Current price and time until the candle closes"><span id="lastPriceText"></span><span id="candleCountdown"></span></div></div>
+</div></div><div id="exitPickBar" role="dialog" aria-label="Pick exit ray"><span id="exitPickLabel" style="font-size:14px">Tap exit ray</span><button id="exitPickCancel" title="Cancel" aria-label="Cancel exit pick"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button><button id="exitPickConfirm" title="Confirm exit ray" aria-label="Confirm exit ray" style="display:none"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5" fill="none" stroke="#05070a" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div><div id="chart"><button id="toCurrentBtn" title="Go to current bars" aria-label="Go to current bars"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5l7 7-7 7M13 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button><div id="lastPriceLabel" role="timer" aria-label="Current price and time until the candle closes"><span id="lastPriceText"></span><span id="candleCountdown"></span></div></div>
 <div id="aimBar" role="dialog" aria-label="Draw ray"><span id="aimLabel"></span><button id="aimCancel" title="Cancel" aria-label="Cancel drawing"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button></div>
 <script>
 const FAVORITES={json.dumps(FAVORITES)};
@@ -833,11 +929,34 @@ return lo;}}
 const chart=LightweightCharts.createChart(document.getElementById('chart'),
 {{layout:{{background:{{color:'transparent'}},textColor:'{THEME['text']['hex']}'}},
 grid:{{vertLines:{{color:'{THEME['grid']['hex']}'}},horzLines:{{visible:false}}}},
-rightPriceScale:{{mode:LightweightCharts.PriceScaleMode.Logarithmic,minimumWidth:80,scaleMargins:{{top:0.05,bottom:0.05}}}},crosshair:{{horzLine:{{visible:false,labelVisible:false}},vertLine:{{visible:false,labelVisible:false}}}},handleScroll:{{mouseWheel:false,pressedMouseMove:true,horzTouchDrag:true,vertTouchDrag:true}},handleScale:{{mouseWheel:false,pinch:true,axisPressedMouseMove:true,axisDoubleClickReset:true}}}});
+rightPriceScale:{{mode:LightweightCharts.PriceScaleMode.Logarithmic,minimumWidth:78,scaleMargins:{{top:0.05,bottom:0.05}}}},crosshair:{{horzLine:{{visible:false,labelVisible:false}},vertLine:{{visible:false,labelVisible:false}}}},handleScroll:{{mouseWheel:false,pressedMouseMove:true,horzTouchDrag:true,vertTouchDrag:true}},handleScale:{{mouseWheel:false,pinch:true,axisPressedMouseMove:true,axisDoubleClickReset:true}}}});
 const candles=chart.addCandlestickSeries({{upColor:'{THEME['candle_bull']['hex']}',downColor:'{THEME['candle_bear']['hex']}',
 wickUpColor:'{THEME['candle_bull']['hex']}',wickDownColor:'{THEME['candle_bear']['hex']}',borderVisible:false,lastValueVisible:false,
 priceFormat:{{type:'price',precision:PRECISION,minMove:Math.pow(10,-PRECISION)}}}});
 candles.setData(data);
+// Return to current / Reset View (Tony Dec 21 2026): current
+// bars end at latest + 2-bar right offset. >> bottom-right
+// shows only when scrolled back, preserves zoom/bar count.
+// Right-click Reset View also restores default count:
+// mobile 60, desktop 180 (initial load; never fitContent
+// over prepended history). Space port: history.ts helpers.
+const CURRENT_RIGHT_OFFSET_BARS=2;
+function defaultVisibleBars(){{return Math.min(data.length,MOBILE?60:180);}}
+function isScrolledBack(range){{return !!range&&data.length>0&&range.to<data.length+CURRENT_RIGHT_OFFSET_BARS-0.5;}}
+function currentBarsRange(){{const range=chart.timeScale().getVisibleLogicalRange();
+const width=range?Math.max(4,Math.min(500,range.to-range.from)):defaultVisibleBars()+CURRENT_RIGHT_OFFSET_BARS;
+const to=data.length+CURRENT_RIGHT_OFFSET_BARS;return{{from:to-width,to:to}};}}
+function resetViewRange(){{const to=data.length+CURRENT_RIGHT_OFFSET_BARS;
+return{{from:to-(defaultVisibleBars()+CURRENT_RIGHT_OFFSET_BARS),to:to}};}}
+function updateToCurrentBtn(range){{const btn=document.getElementById('toCurrentBtn');if(!btn)return;
+const r=range||chart.timeScale().getVisibleLogicalRange();
+btn.style.display=isScrolledBack(r)&&!exitPick&&!drawAim?'flex':'none';}}
+function goToCurrentBars(){{chart.timeScale().setVisibleLogicalRange(currentBarsRange());updateToCurrentBtn();drawMids();}}
+function resetView(){{chart.timeScale().setVisibleLogicalRange(resetViewRange());
+document.getElementById('ctxMenu').style.display='none';updateToCurrentBtn();drawMids();}}
+document.getElementById('toCurrentBtn').addEventListener('pointerdown',e=>e.stopPropagation());
+document.getElementById('toCurrentBtn').onclick=goToCurrentBars;
+chart.timeScale().subscribeVisibleLogicalRangeChange(updateToCurrentBtn);
 const fvgCanvas=document.createElement('canvas');
 fvgCanvas.style.cssText='position:absolute;left:0;pointer-events:none;z-index:1;background:{THEME['background']['hex']}';
 document.body.appendChild(fvgCanvas);
@@ -845,7 +964,7 @@ const overlay=document.createElement('canvas');
 overlay.style.cssText='position:absolute;left:0;pointer-events:none;z-index:5';
 document.body.appendChild(overlay);
 let lastClick=0,lastPlaceKey='',drawings=[],selected=-1,dragAnchor=null,dragBefore=null,rayDrag=null;
-let drawAim=null,drawG={{k:'idle'}},undoStack=[],redoStack=[];
+let drawAim=null,drawG={{k:'idle'}},undoStack=[],redoStack=[],candidateIdx=-1;
 const priceLines=new Map();let libLabels=[],axisLabels=[];let hoverIdx=null;let snapPrice=null,snapLabel='',cursorY=null,cursorX=null,ctrlDown=false;
 // Static chart drawings persist per symbol in localStorage (Tony
 // Dec 18); Chart Space persists server-side instead. Anchors carry
@@ -886,7 +1005,7 @@ const lg=chart.timeScale().coordinateToLogical(cursorX);
 if(lg!==null){{hoverIdx=Math.max(0,Math.min(data.length-1,Math.round(lg)));showOhlc(data[hoverIdx]);}}
 if(k>=1){{sticky=glide.target;glide=null;hoverIdx=sticky.idx;showOhlc(data[sticky.idx]);}}
 drawMids();if(glide)requestAnimationFrame(glideStep);}}
-function chartBaseline(){{chart.applyOptions({{handleScroll:{{mouseWheel:false,pressedMouseMove:!drawAim,horzTouchDrag:!drawAim,vertTouchDrag:!drawAim}},handleScale:{{mouseWheel:false,pinch:true,axisPressedMouseMove:true,axisDoubleClickReset:true}}}});}}let on=true,fvgOn={str('fvg' in selected).lower()},fvgInvOn={str('fvg' in selected).lower()},lineOn={str('trends' in selected).lower()},brokenOn=false,invOn={str('trends' in selected).lower()},openOn={str('opens' in selected).lower()},positionsOn=true,pnlOn=false;
+function chartBaseline(){{chart.applyOptions({{handleScroll:{{mouseWheel:false,pressedMouseMove:!drawAim,horzTouchDrag:!drawAim,vertTouchDrag:!drawAim}},handleScale:{{mouseWheel:false,pinch:true,axisPressedMouseMove:true,axisDoubleClickReset:true}}}});}}let on=true,fvgOn={str('fvg' in selected).lower()},fvgInvOn={str('fvg' in selected).lower()},lineOn=false,brokenOn=false,invOn=false,openOn={str('opens' in selected).lower()},positionsOn=true,pnlOn=false;
 let savedDrawingsJson='',savedSetupsJson='';
 function saveDrawings(){{try{{const dj=JSON.stringify(drawings),sj=JSON.stringify(setups);
 if(dj!==savedDrawingsJson){{localStorage.setItem('drawings:'+'{symbol}',dj);savedDrawingsJson=dj;}}
@@ -912,6 +1031,8 @@ return[x1,y1,rx,yEdge===null?y2:yEdge];}}
 let badgeRects=[];const barFmt={{}};
 function setupBadge(ctx,text,x,y,color){{ctx.font='bold 11px system-ui';
 const w=ctx.measureText(text).width+14;const bx=Math.max(4,Math.min(x-w,OW-(window.__axisW||65)-w-2));
+drawSetupBadge(ctx,text,bx,y,w,color);}}
+function drawSetupBadge(ctx,text,bx,y,w,color){{
 let by=Math.max(2,Math.min(y-9,(PH||OH)-20));
 // Stack badges that would overlap (LIVE over EXIT) instead of covering.
 for(let guard=0;guard<6;guard++){{const hit=badgeRects.find(r=>bx<r.x+r.w&&bx+w>r.x&&by<r.y+18&&by+18>r.y);
@@ -920,6 +1041,17 @@ badgeRects.push({{x:bx,y:by,w:w}});
 ctx.fillStyle=color;ctx.beginPath();
 if(ctx.roundRect)ctx.roundRect(bx,by,w,18,9);else ctx.rect(bx,by,w,18);
 ctx.fill();ctx.fillStyle='#05070a';ctx.fillText(text,bx+7,by+13);}}
+// Exit badge at the exit line's initial anchor (Tony Dec 21
+// 2026), centered on it; when the anchor is out of view the
+// badge clamps to the visible edge and its y follows the
+// line at the clamped center, extrapolated from the two
+// painted points. Horizontal exits keep their y.
+function exitBadge(ctx,text,pts,color){{ctx.font='bold 11px system-ui';
+const w=ctx.measureText(text).width+14;
+const bx=Math.max(4,Math.min(pts[0]-w/2,OW-(window.__axisW||65)-w-2));
+const cx=bx+w/2,dx=pts[2]-pts[0];
+const y=dx?pts[1]+(cx-pts[0])*(pts[3]-pts[1])/dx:pts[1];
+drawSetupBadge(ctx,text,bx,y,w,color);}}
 // Axis labels stack + library price lines (Tony Dec 20 2026,
 // synced from the Chart Space, axislabels.ts): no axis price
 // may overlap another; labels stack flush in price order and
@@ -1044,9 +1176,10 @@ kept=kept.filter(l=>l.key!==victim.key);}}}}
 // Sync the price-line set diff-only (create/remove on
 // membership, applyOptions only on price/color change) and
 // paint the collected painted labels stacked around the kept
-// library boxes, copying the library label geometry (box 1px
-// into the axis, width text+16, rounded right corners, text
-// at axis+11, 5px tick in the text color).
+// library boxes, copying the library label geometry (box on
+// the axis boundary, width widest line+16, rounded right
+// corners, text at axis+10, 5px tick in the text color;
+// Space axislabels.ts AXIS_LABEL_* constants).
 function paintAxisLabels(ctx,paneH,axisW,clipPane){{
 const lastBar=data[data.length-1];
 const lastY=lastBar?candles.priceToCoordinate(lastBar.close):null;
@@ -1083,11 +1216,11 @@ const font=()=>fs+"px -apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto,
 ctx.font=font();
 const widest=()=>Math.max(ctx.measureText(l.text).width,
 l.subtext?ctx.measureText(l.subtext).width:0);
-while(fs>8&&widest()+(l.dom?5:17)>axisW){{fs-=1;ctx.font=font();}}
-const axisX=OW-axisW;
+while(fs>8&&widest()+16>axisW){{fs-=1;ctx.font=font();}}
+const chartW=Math.floor(OW);const axisX=chartW-(chartW%2)-axisW;
 if(l.dom){{const box=document.getElementById('lastPriceLabel');
-if(box){{box.style.display='block';box.style.left=(axisX+1)+'px';
-box.style.top=(cy-l.height/2)+'px';box.style.width=Math.max(0,axisW-1)+'px';
+if(box){{box.style.display='block';box.style.left=axisX+'px';
+box.style.top=(cy-l.height/2)+'px';box.style.width=Math.max(0,Math.min(axisW,Math.ceil(widest())+16))+'px';
 box.style.height=l.height+'px';box.style.backgroundColor=l.bg;
 box.style.color=l.fg;box.style.fontSize=fs+'px';}}
 const pt=document.getElementById('lastPriceText');if(pt)pt.textContent=l.text;
@@ -1096,12 +1229,12 @@ return;}}
 const boxW=Math.ceil(ctx.measureText(l.text).width)+16;
 const top=cy-l.height/2;
 ctx.fillStyle=l.bg;ctx.beginPath();
-if(ctx.roundRect)ctx.roundRect(axisX+1,top,boxW,l.height,[0,2,2,0]);
-else ctx.rect(axisX+1,top,boxW,l.height);
+if(ctx.roundRect)ctx.roundRect(axisX,top,boxW,l.height,[0,2,2,0]);
+else ctx.rect(axisX,top,boxW,l.height);
 ctx.fill();
-ctx.fillStyle=l.fg;ctx.fillRect(axisX+1,cy-0.5,5,1);
+ctx.fillStyle=l.fg;ctx.fillRect(axisX,cy-0.5,5,1);
 ctx.textAlign='left';ctx.textBaseline='middle';
-ctx.fillText(l.text,axisX+11,cy);
+ctx.fillText(l.text,axisX+10,cy);
 ctx.textBaseline='alphabetic';}});
 clipPane();}}
 
@@ -1179,26 +1312,23 @@ if(y>=0&&y<=PH)libLabels.push({{key:label.toLowerCase()+':tpt:'+row.id,
 price:price,y:y,bg:labelBg,fg:'#05070a'}});
 else if(live)axisLabels.push({{price:price,y:y,height:17,bg:labelBg,
 fg:'#05070a',text:String(Number(price.toPrecision(8)))}});}}
-// Exit: solid amber line/price + condensed C-/C+ badge
-// (Tony Dec 20 2026: yellow ray barely visible, then longer
-// dashes still muddy over the duplicate computed/hand line;
-// theme setup_exit solid 2.5px over a dark casing, badge
-// matches; the Space suppresses the coincident duplicate).
+// Exit: solid gunmetal line/price + condensed C-/C+ badge
+// (Tony Dec 21 2026 pick over gold/silver swatches;
+// theme setup_exit #7d8797 solid 2.5px, no dark casing/halo,
+// badge background matches with dark text; only computed
+// duplicates may suppress, hand drawings never do).
 const exitPts=tptLinePoints(ov.exitLine);
-if(exitPts){{for(const [col,wid] of [['rgba(5,7,10,0.85)',5],
-['{THEME['setup_exit']['hex']}',2.5]]){{ctx.strokeStyle=col;
-ctx.lineWidth=wid;ctx.setLineDash([]);ctx.beginPath();
+if(exitPts){{ctx.strokeStyle='{THEME['setup_exit']['hex']}';
+ctx.lineWidth=2.5;ctx.setLineDash([]);ctx.beginPath();
 ctx.moveTo(exitPts[0],exitPts[1]);
-ctx.lineTo(exitPts[2],exitPts[3]);ctx.stroke();}}ctx.setLineDash([]);
-setupBadge(ctx,'Exit '+(ov.direction==='long'?'C-':'C+')+
-(ov.exitTimeframe?' '+ov.exitTimeframe:''),exitPts[2],exitPts[3],
+ctx.lineTo(exitPts[2],exitPts[3]);ctx.stroke();ctx.setLineDash([]);
+exitBadge(ctx,'Exit '+(ov.direction==='long'?'C-':'C+')+
+(ov.exitTimeframe?' '+ov.exitTimeframe:''),exitPts,
 '{THEME['setup_exit']['hex']}');}}
-else if(ov.exitPrice){{tptHLine(ctx,ov.exitPrice,0,
-'rgba(5,7,10,0.85)',5,[]);
-const y=tptHLine(ctx,ov.exitPrice,0,
+else if(ov.exitPrice){{const y=tptHLine(ctx,ov.exitPrice,0,
 '{THEME['setup_exit']['hex']}',2.5,[]);
-if(y!==null)setupBadge(ctx,'Exit '+(ov.direction==='long'?'C-':'C+')+
-' '+Number(ov.exitPrice.toPrecision(8)),rx,y,
+if(y!==null)exitBadge(ctx,'Exit '+(ov.direction==='long'?'C-':'C+')+
+' '+Number(ov.exitPrice.toPrecision(8)),[0,y,rx,y],
 '{THEME['setup_exit']['hex']}');}}
 // Watching/retry badge distinguishes it from live at a glance;
 // live needs none (solid direction ray). No P&L/qty, ever.
@@ -1252,21 +1382,19 @@ if(y>=0&&y<=PH)libLabels.push({{key:label.toLowerCase()+':'+su.id,price:price,y:
 else if(live)axisLabels.push({{price:price,y:y,height:17,bg:labelBg,fg:'#05070a',text:String(Number(price.toPrecision(8)))}});}}
 const exitD=su.exitDrawingId?byId.get(su.exitDrawingId):null;
 if(exitD){{const ep=linePoints(exitD);
-if(ep){{for(const [col,wid] of [['rgba(5,7,10,0.85)',5],
-['{THEME['setup_exit']['hex']}',2.5]]){{ctx.strokeStyle=col;
-ctx.lineWidth=wid;ctx.setLineDash([]);ctx.beginPath();
-ctx.moveTo(ep[0],ep[1]);ctx.lineTo(ep[2],ep[3]);ctx.stroke();}}
+if(ep){{ctx.strokeStyle='{THEME['setup_exit']['hex']}';
+ctx.lineWidth=2.5;ctx.setLineDash([]);ctx.beginPath();
+ctx.moveTo(ep[0],ep[1]);ctx.lineTo(ep[2],ep[3]);ctx.stroke();
 ctx.setLineDash([]);
-setupBadge(ctx,'Exit '+(su.direction==='long'?'C-':'C+'),ep[2],ep[3],
+exitBadge(ctx,'Exit '+(su.direction==='long'?'C-':'C+'),ep,
 '{THEME['setup_exit']['hex']}');}}}}
 else if(su.exitPrice){{const y=candles.priceToCoordinate(su.exitPrice);
 if(y!==null){{const rx=OW-(window.__axisW||65);
-for(const [col,wid] of [['rgba(5,7,10,0.85)',5],
-['{THEME['setup_exit']['hex']}',2.5]]){{ctx.strokeStyle=col;
-ctx.lineWidth=wid;ctx.setLineDash([]);ctx.beginPath();
-ctx.moveTo(startX,y);ctx.lineTo(rx,y);ctx.stroke();}}
+ctx.strokeStyle='{THEME['setup_exit']['hex']}';
+ctx.lineWidth=2.5;ctx.setLineDash([]);ctx.beginPath();
+ctx.moveTo(startX,y);ctx.lineTo(rx,y);ctx.stroke();
 ctx.setLineDash([]);
-setupBadge(ctx,'Exit '+(su.direction==='long'?'C-':'C+')+' '+Number(su.exitPrice.toPrecision(8)),rx,y,'{THEME['setup_exit']['hex']}');}}}}
+exitBadge(ctx,'Exit '+(su.direction==='long'?'C-':'C+')+' '+Number(su.exitPrice.toPrecision(8)),[startX,y,rx,y],'{THEME['setup_exit']['hex']}');}}}}
 // No LIVE badge (Tony Dec 20 2026): the green/red entry ray
 // itself means live. Watching/expired keep their badge; the
 // explicit P&L / qty toggle shows its numbers alone.
@@ -1341,18 +1469,22 @@ const yEdge=candles.priceToCoordinate(L.y2*Math.exp(L.slope*barsBeyond));
 ctx.lineTo(rightEdge,yEdge===null?y2:yEdge);ctx.stroke();
 }}}}
 
-if(openOn&&!exitPick)for(const o of openLevels){{const x1=chart.timeScale().logicalToCoordinate(o.idx);
+if(openOn&&!exitPick)for(const o of openLevels){{const x1=chart.timeScale().timeToCoordinate(o.start);
 const y=candles.priceToCoordinate(o.price);if(x1===null||y===null)continue;
 ctx.strokeStyle=o.bull?'{rgba('open_bull')}':'{rgba('open_bear')}';
 ctx.setLineDash([]);ctx.lineWidth=1;ctx.beginPath();
 ctx.lineWidth=4;ctx.moveTo(x1-spacing*0.395,y);ctx.lineTo(x1+spacing*0.395,y);ctx.stroke();}}
 const suByDrawing=new Map(setups.map(x=>[x.drawingId,x]));
+// Selection is an index, candidate resolves to ONE instance
+// (newest id match): id equality lights every duplicate-id
+// drawing's anchors on one click (Tony Dec 21 2026).
+let candIdx=(exitPick&&candidateIdx>=0&&drawings[candidateIdx]&&drawings[candidateIdx].id===exitPick.candidateId)?candidateIdx:-1;if(candIdx<0&&exitPick&&exitPick.candidateId)for(let i=drawings.length-1;i>=0;i--)if(drawings[i].id===exitPick.candidateId){{candIdx=i;break;}}
 for(let di=0;di<drawings.length;di++){{const d=drawings[di];
 const suForLine=suByDrawing.get(d.id);
 // Pick mode: eligible rays glow amber (exit color), the setup's
 // own ray mutes (not pickable), candidate/hover burn brighter,
 // other rays dim while drawing a fresh exit ray.
-const isCand=exitPick&&exitPick.candidateId===d.id;
+const isCand=di===candIdx;
 const isSetupLine=exitPick&&exitPick.setupId===d.id;
 const eligible=exitPick&&exitPick.kind==='existing'&&!isSetupLine;
 ctx.shadowColor=isCand||eligible?'rgba(255,183,77,0.8)':'transparent';
@@ -1382,7 +1514,7 @@ if(y!==null&&y>=0&&y<=PH&&!entryDup)
 libLabels.push({{key:'ray:'+d.id,price:d.a.price,y:y,bg:'#ffffff',fg:'#000000'}});}}
 // Anchor is just a solid dot, no inner color (Tony Dec 20
 // 2026): blue selected, amber exit candidate, radius 3.
-if(isCand||(di===selected&&!exitPick)){{for(const a of (d.type==='h'?[d.a]:[d.a,d.b])){{
+if(isCand||(di===selected&&!exitPick&&!drawAim)){{for(const a of (d.type==='h'?[d.a]:[d.a,d.b])){{
 const ax=chart.timeScale().logicalToCoordinate(a.idx),ay=candles.priceToCoordinate(a.price);
 if(ax!==null&&ay!==null){{ctx.beginPath();ctx.arc(ax,ay,3,0,7);
 ctx.fillStyle=isCand?'#ffb74d':'#2962ff';ctx.fill();}}}}}}}}
@@ -1508,18 +1640,21 @@ if(best&&bd<(touch?24:14)){{snapLabel=best[0];snapPrice=best[1];}}}}}}
 function resizeChart(){{const el=document.getElementById('chart');
 if(MOBILE||exitPick)chart.resize(el.clientWidth,el.clientHeight);
 else chart.resize(innerWidth-48,innerHeight-96);}}
-// Center-seeded ray drawing (Tony Dec 20 2026, synced from
-// the Chart Space drawaim.ts): arm Horizontal/Trend Ray, the
+// Ray drawing (synced from the Chart Space drawaim.ts).
+// Mobile (Tony Dec 20 2026): arm Horizontal/Trend Ray, the
 // aim cursor seeds in the pane center snapped OHLC+M, tap+drag
 // past 10px moves it relative in data space (raw price +
 // fractional logical re-projected + pointer delta, never jumps
 // to the finger) and release leaves it, a still tap confirms
 // the anchor at the cursor (tap point never applied, hold time
 // irrelevant, pointercancel never confirms); trend reseeds
-// center for anchor 2. X pill / tool toggle / Escape cancels;
-// pinch zooms with the cursor kept and its tail never
-// confirms; mouse click confirms, click+drag moves, hover is
-// a no-op. Exit-ray Draw aims the same way, amber, and the
+// center for anchor 2; pinch zooms with the cursor kept and
+// its tail never confirms. Desktop (Tony Dec 21 2026): no
+// center seed, the cursor IS the anchor: hover moves it
+// absolute, click places it, click+hold+move drags the placed
+// anchor absolute, release confirms; anchor 2 repeats. X pill
+// / tool toggle / Escape cancels both. Exit-ray Draw aims the
+// same way, amber, and the
 // context-bar check still confirms the drawn candidate.
 // Isolation is the design: own cursor + gesture owner
 // (drawAim/drawG), handlers route first and return, and
@@ -1549,18 +1684,27 @@ return{{idx:idx,logical:logical,
 time:typeof r.time==='number'?r.time:Date.parse(r.time)/1000,
 price:raw,snapLabel:snapLabel,snapPrice:snapPrice}};}}
 function seedAimCursor(){{
-if(!drawAim||!data.length)return;
+if(!drawAim)return;
+if(!MOBILE){{drawAim.cursor=null;return;}}
+if(!data.length)return;
 const axisW=window.__axisW||65;
 let timeH=0;try{{timeH=chart.timeScale().height()||0;}}catch(_){{}}
 drawAim.cursor=aimSnapAt(Math.max(0,OW-axisW)/2,Math.max(0,OH-timeH)/2,MOBILE);}}
+function aimCursorAtEvent(e){{
+const rect=chartEl2.getBoundingClientRect();
+const x=e.clientX-rect.left,y=e.clientY-rect.top;
+const axisW=window.__axisW||65;
+let timeH=0;try{{timeH=chart.timeScale().height()||0;}}catch(_){{}}
+if(x<0||y<0||x>OW-axisW||y>OH-timeH)return null;
+return aimSnapAt(x,y,e.pointerType==='touch');}}
 function syncAimBar(){{
 const bar=document.getElementById('aimBar');
 if(!drawAim||exitPick){{bar.style.display='none';return;}}
 bar.style.display='flex';
 document.getElementById('aimLabel').textContent=
-drawAim.kind==='h'?'Horizontal Ray · tap confirms':
-(drawAim.stage===2?'Trend Ray anchor 2 · tap confirms':
-'Trend Ray anchor 1 · tap confirms');}}
+drawAim.kind==='h'?(MOBILE?'Horizontal Ray · tap confirms':'Horizontal Ray · click places'):
+(drawAim.stage===2?(MOBILE?'Trend Ray anchor 2 · tap confirms':'Trend Ray anchor 2 · click places'):
+(MOBILE?'Trend Ray anchor 1 · tap confirms':'Trend Ray anchor 1 · click places'));}}
 function startDrawAim(kind){{
 drawAim={{kind:kind,stage:1,cursor:null,first:null}};
 drawG={{k:'idle'}};
@@ -1591,7 +1735,7 @@ const nd=drawAim.kind==='h'?
 if(!exitPick)pushUndo();
 drawings.push(nd);
 selected=drawings.length-1;
-if(exitPick)exitPick.candidateId=nd.id;
+if(exitPick){{exitPick.candidateId=nd.id;candidateIdx=drawings.length-1;}}
 endDrawAim();
 if(exitPick)syncExitPickBar();
 drawMids();}}
@@ -1636,6 +1780,12 @@ chart.applyOptions({{handleScroll:false,handleScale:false}});
 beginAimPinch();return;}}
 if(drawG.k!=='idle')return;
 if(!touch&&e.button!==0)return;
+if(!MOBILE){{drawG={{k:'desktop',id:e.pointerId}};
+if(drawAim)drawAim.cursor=aimCursorAtEvent(e);
+e.preventDefault();e.stopPropagation();
+chart.applyOptions({{handleScroll:false,handleScale:false}});
+try{{chartEl2.setPointerCapture(e.pointerId);}}catch(_){{}}
+drawMids();return;}}
 drawG={{k:'pending',id:e.pointerId,x0:e.clientX,y0:e.clientY}};
 e.preventDefault();e.stopPropagation();
 chart.applyOptions({{handleScroll:false,handleScale:false}});
@@ -1646,6 +1796,10 @@ ctrlDown=e.ctrlKey;
 if(touch&&pointers.has(e.pointerId))
 pointers.set(e.pointerId,{{x:e.clientX,y:e.clientY}});
 if(drawG.k==='pinch'){{if(touch)aimPinchMove(e);return;}}
+if(!MOBILE){{if(drawG.k==='idle'||(drawG.k==='desktop'&&e.pointerId===drawG.id)){{
+if(drawAim)drawAim.cursor=aimCursorAtEvent(e);
+if(drawG.k==='desktop')e.preventDefault();
+drawMids();}}return;}}
 if(drawG.k==='pending'&&e.pointerId===drawG.id){{
 if(Math.hypot(e.clientX-drawG.x0,e.clientY-drawG.y0)<=10)return;
 drawG={{k:'drag',id:drawG.id,ox:e.clientX,oy:e.clientY,
@@ -1671,6 +1825,10 @@ axisPointers.delete(e.pointerId);startAxisWatch();
 if(drawG.k==='pinch'){{
 if(pointers.size===0){{drawG={{k:'idle'}};pinching=false;aimPinch=null;chartBaseline();}}
 drawMids();return;}}
+if(drawG.k==='desktop'&&e.pointerId===drawG.id){{
+drawG={{k:'idle'}};
+if(e.type!=='pointercancel')confirmAimAnchor();
+if(drawAim)chartBaseline();drawMids();return;}}
 if(drawG.k==='pending'&&e.pointerId===drawG.id){{
 drawG={{k:'idle'}};
 if(e.type!=='pointercancel')confirmAimAnchor();
@@ -1684,6 +1842,10 @@ drawG={{k:'idle'}};chartBaseline();drawMids();}}}}
 // Ctrl+Shift+Z / Ctrl+Y redo every drawing op (create,
 // delete, clear, anchor/ray move). Snapshot stack: drawings
 // + setups + selection, localStorage persists on paint.
+// One press = exactly one snapshot (Tony Dec 21 2026: undo
+// seemed to remove ALL drawings): held-key auto-repeat is
+// ignored in the keydown below, or each repeat pops the next
+// snapshot and walks the stack back to empty.
 function undoSnapshot(){{
 return{{drawings:JSON.parse(JSON.stringify(drawings)),
 setups:JSON.parse(JSON.stringify(setups)),selected:selected}};}}
@@ -1704,10 +1866,12 @@ syncUndoButtons();drawMids();}}
 function undoDrawings(){{
 if(!undoStack.length||drawAim||exitPick)return;
 redoStack.push(undoSnapshot());
+if(redoStack.length>50)redoStack.shift();
 applyUndoSnapshot(undoStack.pop());}}
 function redoDrawings(){{
 if(!redoStack.length||drawAim||exitPick)return;
 undoStack.push(undoSnapshot());
+if(undoStack.length>50)undoStack.shift();
 applyUndoSnapshot(redoStack.pop());}}
 function deleteSelectedDrawing(){{
 if(selected<0||drawAim||exitPick)return;
@@ -1738,7 +1902,10 @@ const ly=candles.priceToCoordinate(pr);
 if(ly!==null&&Math.abs(ly-py)<bd){{bd=Math.abs(ly-py);best=pr;}}}}
 return best!==null&&bd<(touch?24:14)?best:price;}}
 function applyRayDrag(e){{
-const d=drawings.find(x=>x.id===rayDrag.id);
+// Instance-exact (audit Dec 21 2026): drag the selected
+// instance by index, never an id twin; bail if it moved.
+const d=drawings[rayDrag.idx]&&drawings[rayDrag.idx].id===rayDrag.id?
+drawings[rayDrag.idx]:null;
 if(!d)return;
 const rect=chartEl2.getBoundingClientRect();
 const x=e.clientX-rect.left,y=e.clientY-rect.top;
@@ -1779,7 +1946,7 @@ drawings[selected].id===exitPick.candidateId))return false;
 const hit=hitDrawing(anchorAt(e,touch),touch);
 if(hit!==selected)return false;
 const d=drawings[selected];
-rayDrag={{id:d.id,pointerId:e.pointerId,x0:e.clientX,y0:e.clientY,
+rayDrag={{id:d.id,idx:selected,pointerId:e.pointerId,x0:e.clientX,y0:e.clientY,
 at:Date.now(),touch:touch,moved:false,snap:undoSnapshot(),
 before:JSON.parse(JSON.stringify({{a:d.a,b:d.b||null}}))}};
 e.preventDefault();e.stopPropagation();
@@ -1787,10 +1954,10 @@ chart.applyOptions({{handleScroll:false,handleScale:false}});
 try{{chartEl2.setPointerCapture(e.pointerId);}}catch(_){{}}
 return true;}}
 function restoreDragBefore(){{
-if(rayDrag){{const d=drawings.find(x=>x.id===rayDrag.id);
+if(rayDrag){{const d=drawings[rayDrag.idx]&&drawings[rayDrag.idx].id===rayDrag.id?drawings[rayDrag.idx]:null;
 if(d){{d.a=rayDrag.before.a;if(rayDrag.before.b)d.b=rayDrag.before.b;}}
 rayDrag=null;}}
-if(dragAnchor&&dragBefore){{const d=drawings.find(x=>x.id===dragBefore.drawingId);
+if(dragAnchor&&dragBefore){{const d=drawings[dragBefore.idx]&&drawings[dragBefore.idx].id===dragBefore.drawingId?drawings[dragBefore.idx]:null;
 if(d){{d.a=dragBefore.before.a;if(dragBefore.before.b)d.b=dragBefore.before.b;}}
 dragAnchor=null;dragBefore=null;}}}}
 
@@ -1799,8 +1966,9 @@ const cand=!!exitPick.candidateId;
 const eligible=drawings.some(d=>d.id!==exitPick.setupId);
 document.getElementById('exitPickLabel').textContent=cand?'Confirm exit ray':
 exitPick.kind==='existing'?(eligible?'Tap exit ray':'No other rays to pick'):
-exitPick.kind==='draw_h'?'Drag, tap confirms exit ray':
-(drawAim&&drawAim.stage===2?'Drag, tap confirms anchor 2':'Drag, tap confirms anchor 1');
+exitPick.kind==='draw_h'?(MOBILE?'Drag, tap confirms exit ray':'Click places exit ray, hold+move adjusts'):
+(drawAim&&drawAim.stage===2?(MOBILE?'Drag, tap confirms anchor 2':'Click places anchor 2, hold+move adjusts'):
+(MOBILE?'Drag, tap confirms anchor 1':'Click places anchor 1, hold+move adjusts'));
 document.getElementById('exitPickConfirm').style.display=cand?'inline-flex':'none';}}
 function startExitPick(kind){{if(exitPick||!setupDrawing)return;
 const priorExit=document.getElementById('suExit').value;
@@ -1808,18 +1976,18 @@ const priorLine=document.getElementById('suExitLine').value;
 document.getElementById('suExit').value=kind;
 exitPick={{kind:kind,setupId:setupDrawing.id,priorExit:priorExit,priorLine:priorLine,undoSnap:undoSnapshot(),
 candidateId:(kind==='existing'&&priorLine&&priorLine!==setupDrawing.id&&
-drawings.some(d=>d.id===priorLine))?priorLine:null}};
+drawings.some(d=>d.id===priorLine))?priorLine:null}};candidateIdx=exitPick.candidateId?drawings.findIndex(d=>d.id===exitPick.candidateId):-1;
 pickHoverId=null;sticky=null;glide=null;cursorX=cursorY=snapPrice=null;
 document.getElementById('ctxMenu').style.display='none';
 // Pane collapses (hidden, not rebuilt): form values + scroll stay.
 document.getElementById('setupPane').style.display='none';
 document.body.classList.add('pickExit');
 document.getElementById('exitPickBar').style.display='flex';
-// Draw options arm center-seeded aiming; existing just taps.
+// Draw options arm aiming (mobile center / desktop cursor); existing just taps.
 if(kind==='draw_t'||kind==='draw_h')startDrawAim(kind==='draw_t'?'t':'h');
 else endDrawAim();
 resizeChart();seedAimCursor();syncExitPickBar();drawMids();}}
-function endExitPick(){{exitPick=null;pickHoverId=null;
+function endExitPick(){{exitPick=null;candidateIdx=-1;pickHoverId=null;
 document.body.classList.remove('pickExit');
 document.getElementById('exitPickBar').style.display='none';
 document.getElementById('setupPane').style.display='block';
@@ -1850,7 +2018,7 @@ const key=Math.round(e.clientX)+','+Math.round(e.clientY);
 if(now-lastClick<350&&key===lastPlaceKey)return;lastClick=now;lastPlaceKey=key;
 const a=anchorAt(e,touch);
 if(exitPick&&exitPick.kind==='existing'){{const hit=hitDrawing(a,touch);
-exitPick.candidateId=(hit>=0&&drawings[hit].id!==exitPick.setupId)?drawings[hit].id:null;
+candidateIdx=(hit>=0&&drawings[hit].id!==exitPick.setupId)?hit:-1;exitPick.candidateId=candidateIdx>=0?drawings[candidateIdx].id:null;
 syncExitPickBar();drawMids();return;}}
 if(exitPick&&exitPick.candidateId)return; // drawn: check or X next
 selected=hitDrawing(a,touch);
@@ -1859,6 +2027,7 @@ if(selected>=0){{m.style.display='block';
 document.getElementById('ctxDelete').style.display='inline-flex';
 document.getElementById('ctxMakeSetup').style.display='inline-flex';
 document.getElementById('ctxRemoveAll').style.display='none';
+document.getElementById('ctxResetView').style.display='none';
 m.style.left=e.clientX+'px';m.style.top=Math.max(8,e.clientY-56)+'px';}}
 else m.style.display='none';
 drawMids();}}
@@ -1884,7 +2053,7 @@ if(selected>=0&&(!exitPick||(exitPick.candidateId&&drawings[selected]&&drawings[
 const anchors=d.type==='h'?[['a',d.a]]:[['a',d.a],['b',d.b]];
 for(const [k,an] of anchors){{const ax=chart.timeScale().logicalToCoordinate(an.idx),ay=candles.priceToCoordinate(an.price);
 if(ax!==null&&ay!==null&&Math.hypot(ax-a.x,ay-a.y)<(touch?22:10)){{dragAnchor=k;
-dragBefore={{drawingId:d.id,pointerId:e.pointerId,snap:undoSnapshot(),before:JSON.parse(JSON.stringify({{a:d.a,b:d.b||null}}))}};
+dragBefore={{drawingId:d.id,idx:selected,pointerId:e.pointerId,snap:undoSnapshot(),before:JSON.parse(JSON.stringify({{a:d.a,b:d.b||null}}))}};
 e.preventDefault();e.stopPropagation();
 chart.applyOptions({{handleScroll:false,handleScale:false}});
 try{{chartEl2.setPointerCapture(e.pointerId);}}catch(_){{}}return;}}}}}}
@@ -1942,14 +2111,14 @@ if(pointers.size===0)touchActive=false;}}
 if(lpTimer){{clearTimeout(lpTimer);lpTimer=null;}}
 if(inspecting&&touch){{inspecting=false;chartBaseline();downInfo=null;drawMids();return;}}
 if(rayDrag&&e.pointerId===rayDrag.pointerId){{const rd=rayDrag;rayDrag=null;
-const d=drawings.find(x=>x.id===rd.id);
+const d=drawings[rd.idx]&&drawings[rd.idx].id===rd.id?drawings[rd.idx]:null;
 if(rd.moved&&d&&JSON.stringify({{a:d.a,b:d.b||null}})!==JSON.stringify(rd.before))
 pushUndoSnapshot(rd.snap);
 else if(!rd.moved&&touch&&e.type==='pointerup'&&Date.now()-rd.at<450)
 selectAt(e,true);
 chartBaseline();downInfo=null;drawMids();return;}}
 if(dragAnchor&&dragBefore&&e.pointerId===dragBefore.pointerId){{
-const d=drawings.find(x=>x.id===dragBefore.drawingId);
+const d=drawings[dragBefore.idx]&&drawings[dragBefore.idx].id===dragBefore.drawingId?drawings[dragBefore.idx]:null;
 if(d&&JSON.stringify({{a:d.a,b:d.b||null}})!==JSON.stringify(dragBefore.before))
 pushUndoSnapshot(dragBefore.snap);
 dragAnchor=null;dragBefore=null;chartBaseline();downInfo=null;drawMids();return;}}
@@ -1970,9 +2139,11 @@ document.getElementById('ctxRemoveAll').textContent='Remove '+drawings.length+' 
 document.getElementById('ctxDelete').style.display=hit>=0?'inline-flex':'none';
 document.getElementById('ctxMakeSetup').style.display=hit>=0?'inline-flex':'none';
 document.getElementById('ctxRemoveAll').style.display=hit>=0?'none':'block';
+document.getElementById('ctxResetView').style.display='block';
 m.style.left=e.clientX+'px';m.style.top=e.clientY+'px';}});
 document.getElementById('ctxRemoveAll').onclick=()=>removeAllDrawings();
 document.getElementById('ctxDelete').onclick=()=>deleteSelectedDrawing();
+document.getElementById('ctxResetView').onclick=resetView;
 // Make setup (Tony Dec 18): right-click/tap a drawing -> form ->
 // copyable spec for Trade Assistant confirmation. Never creates a
 // trade or setup itself; category/direction never default silently.
@@ -2039,7 +2210,43 @@ document.getElementById('suExpiry').value=toLocalInput(exp);
 document.getElementById('suExpiryHint').textContent=
 (mw?'max_wait '+mw:'Default for '+tf+': max_wait '+fmtMaxWait(maxWaitDays('',tf)))+
 ' from created, expires '+fmtExpiry(exp)+'. Watching only; live setups do not expire.';}}
-function syncSetupSubfields(){{const exit=document.getElementById('suExit').value;
+// TP/SL percent label (Tony Dec 21 2026): canonical shape
+// "TP +2.9% H" / "SL -1.2%" / "TP" while TP/SL is moved on
+// chart (Space pick left label ports this verbatim as
+// pick.ts tpSlPickLabel; core has no TP/SL pick yet, so here
+// it paints the percent beside the TP/SL form fields as they
+// are typed). Percent is direction-adjusted from the entry
+// reference (fill when live, else the entry line priced at
+// the latest bar, line-limit buffer applied), one decimal
+// max (+3% not +3.0%, zero unsigned). Snap letter (OHLC+M)
+// only when snapped; percent only once a price is chosen
+// (the centered blank cursor invents no percentage).
+function fmtPctFromEntry(price,entryRef,direction){{if(!(price>0)||!(entryRef>0))return null;
+let pct=(price/entryRef-1)*100;if(direction==='short')pct=-pct;
+const rounded=Math.round(pct*10)/10;if(rounded===0)return '0%';
+const text=Number.isInteger(rounded)?String(Math.abs(rounded)):Math.abs(rounded).toFixed(1);
+return (rounded>0?'+':'-')+text+'%';}}
+function tpSlPickLabel(field,price,entryRef,direction,snapLabel,chosen){{
+const parts=[field.toUpperCase()];
+if(chosen){{const pct=fmtPctFromEntry(price,entryRef,direction);if(pct)parts.push(pct);}}
+if(/^[OHLCM]$/.test(snapLabel||''))parts.push(snapLabel);
+return parts.join(' ');}}
+function setupEntryRef(){{const fill=Number(document.getElementById('suEntry').value);
+if(document.getElementById('suEntry').value.trim()!==''&&fill>0)return fill;
+const d=setupDrawing;if(!d||!data.length)return null;
+let linePrice=d.a.price;
+if(d.type!=='h'&&d.b){{const slope=(Math.log(d.b.price)-Math.log(d.a.price))/(d.b.idx-d.a.idx||1);
+linePrice=d.a.price*Math.exp(slope*(data.length-1-d.a.idx));}}
+const buffer=document.getElementById('suTrigger').value==='line_limit'
+?(document.getElementById('suDirection').value==='short'?0.997:1.003):1;
+return linePrice>0?linePrice*buffer:null;}}
+function syncTpSlPct(){{const ref=setupEntryRef();
+const dir=document.getElementById('suDirection').value;
+for(const [field,input,span] of [['tp','suTp','suTpPct'],['sl','suSl','suSlPct']]){{
+const raw=document.getElementById(input).value.trim();
+const pct=raw!==''?fmtPctFromEntry(Number(raw),ref,dir):null;
+document.getElementById(span).textContent=pct||'';}}}}
+function syncSetupSubfields(){{syncTpSlPct();const exit=document.getElementById('suExit').value;
 // Confirmed exit ray summary; tapping the option again re-picks.
 const exitD=drawings.find(x=>x.id===document.getElementById('suExitLine').value);
 const showExitRay=(exit==='existing'||exit==='draw_t'||exit==='draw_h')&&exitD;
@@ -2222,9 +2429,9 @@ else if(e.key==='Escape'&&sticky)dismissSticky();
 else if(!inField&&!paneOpen&&(e.key==='Delete'||e.key==='Backspace')&&selected>=0){{
 e.preventDefault();deleteSelectedDrawing();}}
 else if(!inField&&!paneOpen&&(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){{
-e.preventDefault();if(e.shiftKey)redoDrawings();else undoDrawings();}}
+e.preventDefault();if(!e.repeat){{if(e.shiftKey)redoDrawings();else undoDrawings();}}}}
 else if(!inField&&!paneOpen&&(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='y'){{
-e.preventDefault();redoDrawings();}}}});
+e.preventDefault();if(!e.repeat)redoDrawings();}}}});
 addEventListener('keyup',e=>{{if(e.key==='Control')ctrlDown=false;}});
 document.getElementById('chart').addEventListener('wheel',e=>{{
 e.preventDefault();e.stopPropagation();const r=chart.timeScale().getVisibleLogicalRange();if(!r||!data.length)return;
@@ -2267,7 +2474,31 @@ document.getElementById('brokenToggle').onchange=e=>{{brokenOn=e.target.checked;
 document.getElementById('invToggle').onchange=e=>{{invOn=e.target.checked;drawMids();}};
 document.getElementById('positionsToggle').onchange=e=>{{positionsOn=e.target.checked;drawMids();}};
 document.getElementById('pnlToggle').onchange=e=>{{pnlOn=e.target.checked;drawMids();}};
-function loadTf(t){{endDrawAim();rayDrag=null;dragAnchor=null;dragBefore=null;
+// No loading text (Tony Dec 21 2026): fade is sufficient
+// and clean. Switch and cold start show no Loading text,
+// banner, or overlay; the switch fade below is the only
+// transition signal. Error, stale-cache, and upstream
+// notices still show in the Space port (error panel when
+// nothing is painted, banner over a painted chart);
+// history prepend stays silent. Static render preloads
+// every TF, so its switch is synchronous.
+// Switch fade (Tony Dec 21 2026): the instant swap felt
+// jarring, so a TF switch dims the chart and eases back
+// to full opacity; data is never delayed (static render
+// preloads every TF, the swap stays synchronous) and
+// prefers-reduced-motion skips the dim entirely. Tuned
+// same day after BTC->LTC cached felt instant: the first
+// 0.55/160ms fade cleared in the same paint it dimmed,
+// so no frame ever showed the dim. Now the new chart
+// paints immediately at 0.40, holds dimmed 150ms
+// (transition delay, ~9 frames at 60fps), then fades in
+// over 260ms; data paint is never held, only opacity.
+// The Space port (perf.ts switchFade*) uses the same
+// dim/hold/fade-in, plus a 110ms fade-out while a slow
+// load is in flight over the previous chart.
+const SWITCH_FADE_DIM_OPACITY=0.4,SWITCH_FADE_HOLD_MS=150,SWITCH_FADE_IN_MS=260;
+function switchFadeIn(){{if(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches)return;chartEl2.style.transition='none';chartEl2.style.opacity=String(SWITCH_FADE_DIM_OPACITY);void chartEl2.offsetWidth;requestAnimationFrame(()=>{{chartEl2.style.transition='opacity '+SWITCH_FADE_IN_MS+'ms ease-out '+SWITCH_FADE_HOLD_MS+'ms';chartEl2.style.opacity='1';}});}}
+function loadTf(t){{if(t!==curTf)switchFadeIn();endDrawAim();rayDrag=null;dragAnchor=null;dragBefore=null;
 const prevRange=chart.timeScale().getVisibleLogicalRange(),prevN=data.length;
 curTf=t;const d=DATASETS[t];data=d.data;precomputeDataset();remapDrawings();fvgBoxes=d.fvg;
 trendLines=d.lines;openLevels=d.opens;LINE_COLOR=d.color;candles.setData(data);
@@ -2279,9 +2510,7 @@ const to=data.length+(prevRange.to-prevN);
 chart.timeScale().setVisibleLogicalRange({{from:to-w,to:to}});}}
 else initialRange();drawMids();}}
 document.querySelectorAll('.tfBtn').forEach(b=>{{b.classList.toggle('active',b.dataset.tf===curTf);b.onclick=()=>loadTf(b.dataset.tf);}});
-function initialRange(){{if(MOBILE){{const n=data.length;
-chart.timeScale().setVisibleLogicalRange({{from:n-60,to:n+2}});}}
-else chart.timeScale().fitContent();}}
+function initialRange(){{chart.timeScale().setVisibleLogicalRange(resetViewRange());updateToCurrentBtn();}}
 initialRange();
 chartEl2.ondblclick=()=>startAxisWatch();
 new ResizeObserver(()=>{{resizeChart();drawMids();}}).observe(document.body);

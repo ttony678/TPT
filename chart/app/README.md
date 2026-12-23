@@ -114,8 +114,11 @@ nothing.
    toggles, ray tools with undo/redo, make-setup pane, ellipsis
    Manage pane, phone bottom bar with no horizontal scroll.
    Functional checks: search a ticker, switch timeframe,
-   flip Trends off/on (lazy indicators: off computes nothing,
-   on computes just that group from cached bars), draw
+   flip Trends off/on (lazy indicators: trends off by
+   default, off computes nothing, on computes just that
+   group from cached bars), pan left past the loaded edge
+   (older 180-bar chunks prepend without a view jump, up
+   to 1980 bars), draw
    and drag both ray types, undo/redo, open make-setup and
    Manage, confirm the live tick updates and pull-to-refresh
    does not fire. Run the wrapper unit tests

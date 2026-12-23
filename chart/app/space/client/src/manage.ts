@@ -249,9 +249,9 @@ export function linePriceAtEpoch(
 // line IS the uptrend, so the computed trend candidate and
 // any hand ray drawn on the same anchors paint the same
 // geometry under it and the dashes read muddy over the
-// duplicate. When an exit line paints, a coincident computed
-// candidate / hand ray is suppressed and the exit line alone
-// carries the geometry (solid amber, App.tsx). Coincidence is
+// duplicate. When an exit line paints, only a coincident
+// computed candidate is suppressed; hand drawings are never
+// suppressed (Tony Dec 21 2026). Coincidence is
 // price agreement at both ends of the other line, log scale:
 // within 0.3% at each end is the same line redrawn (anchor
 // rounding, bar-index vs epoch mapping), anything wider is a
@@ -285,32 +285,17 @@ export function computedLineCoincidesWithExit(
   );
 }
 
-// Hand trend ray (epoch anchors) vs a painted exit line:
-// price both at the ray's two anchor epochs.
-export function rayCoincidesWithExit(
-  ray: TptOverlayLine,
-  exitLine: TptOverlayLine,
-): boolean {
-  if (ray.a.time === ray.b.time) return false;
-  return (
-    pricesCoincide(linePriceAtEpoch(exitLine, ray.a.time), ray.a.price) &&
-    pricesCoincide(linePriceAtEpoch(exitLine, ray.b.time), ray.b.price)
-  );
-}
-
-// Horizontal hand ray vs a painted exit price.
-export function priceCoincidesWithExit(
-  price: number,
-  exitPrice: number,
-): boolean {
-  return pricesCoincide(price, exitPrice);
-}
-
 // TP distance from the entry reference, signed, one decimal
-// (+2.9%). Null stays null: no invented percentage.
+// max (+2.9%, +3% not +3.0%, zero unsigned; Tony Dec 21
+// 2026). Null stays null: no invented percentage.
 export function fmtTpPct(pct: number | null): string | null {
   if (pct === null || !Number.isFinite(pct)) return null;
-  return `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
+  const rounded = Math.round(pct * 10) / 10;
+  if (rounded === 0) return "0%";
+  const text = Number.isInteger(rounded)
+    ? String(Math.abs(rounded))
+    : Math.abs(rounded).toFixed(1);
+  return `${rounded > 0 ? "+" : "-"}${text}%`;
 }
 
 // Short PT date for created/expiry meta ("Jan 2", year added

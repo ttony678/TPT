@@ -65,3 +65,4 @@ Keep records short and concrete. Engineering reasoning only: no hostnames, accou
 | [0038](0038-first-partial-fill-is-the-whole-trade.md) | The first partial fill is the whole trade | 2026-12-22 | accepted |
 | [0039](0039-one-lost-order-settlement.md) | One function settles a lost order | 2026-12-22 | accepted |
 | [0040](0040-one-path-for-every-entry-order.md) | One path for every entry order; the guards that differ are a table | 2026-12-22 | accepted |
+| [0041](0041-tpt-repo-env.md) | TPT_REPO names the clone; TPT_HOME names user files | 2026-12-21 | accepted |

@@ -17,6 +17,8 @@ import { asc, eq } from "drizzle-orm";
 import { privileged } from "@space/privileged";
 import * as schema from "./schema";
 import { friendlyUpstreamError } from "./upstream-error";
+import { getDurableLastView, saveDurableLastView } from "./lastview";
+import { getDurable, mergeDurableRows, saveDurable } from "./durable";
 
 // "!" allowed for futures favorites like MES1! (core FAVORITES).
 const symbolSchema = z
@@ -27,6 +29,7 @@ const symbolSchema = z
 const tfSchema = z.enum(["30m", "1h", "4h", "1d", "1w"]);
 // v3 commit: 180 bars. Core CLI default stays 90 (backlog item 9 unpicked).
 const LIMIT = 180;
+const HISTORY_CHUNK = 180;
 
 const candleSchema = z.object({
   time: z.union([z.string(), z.number()]),
@@ -81,6 +84,14 @@ const themeSchema = z.record(
   z.string(),
   z.object({ hex: z.string(), opacity: z.number() }),
 );
+const historySchema = z.object({
+  added: z.number().int().nonnegative(),
+  before: z.number().int().positive(),
+  oldestEpoch: z.number().int().positive(),
+  loaded: z.number().int().nonnegative(),
+  exhausted: z.boolean(),
+  capped: z.boolean(),
+});
 const drawingSchema = z.object({
   id: z.number(),
   symbol: z.string(),
@@ -104,6 +115,10 @@ const togglesSchema = z.object({
   invalidatedTrends: z.boolean(),
   positions: z.boolean(),
   pnlQty: z.boolean(),
+  // One-time trends-off default migration marker (Dec 21
+  // 2026): absent on pre-change saves, whose trend toggles
+  // reset off once; set on the next flip save.
+  trendsDefaultOffV1: z.boolean().optional(),
 });
 // One Bitunix catalog entry (core search_catalog): futures OPEN
 // merged with spot open; futures-only entries load into the
@@ -300,8 +315,10 @@ function toDrawing(row: DrawingRow) {
 // One-time migration seed (Dec 20 2026 unwind): snapshot of the
 // Space DB tables, sent with store ops until cutover is verified.
 // Core chart_store.py applies it per absent file only (ids
-// preserved), then ignores it; the DB is never written again and
-// serves reads only as a fallback when the files are unreachable.
+// preserved), then ignores it; the DB serves reads as a fallback
+// when the files are unreachable. Exceptions: drawings and
+// last_view write through to the DB on every mutation (Dec 21
+// 2026 durability bugs, shadow files are not durable).
 // Remove this snapshot + fallback once prod counts are verified.
 async function seedSnapshot(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
@@ -383,99 +400,303 @@ async function store<T>(
   return result as T;
 }
 
+// Drawing durability write-through (Dec 21 2026 bug:
+// createDrawing kept returning id 29, listDrawings showed only
+// id 28, horizontals never persisted). The privileged host
+// filesystem is a shadow tree and is not guaranteed durable
+// across invokes: when drawings.json is absent, core reseeds
+// it from the Space DB snapshot above, so nextId recomputes
+// as max(db id)+1 every time and the created row vanishes
+// with the shadow file. The Space DB is the durable store, so
+// every drawing mutation also writes through to it; the next
+// seed then carries the row and nextId advances. File store
+// stays the core-owned working copy + mirror export source.
+type DrawingShape = z.infer<typeof drawingSchema>;
+async function writeThroughDrawing(ctx: Ctx, d: DrawingShape) {
+  const now = new Date();
+  await ctx
+    .db<typeof schema>()
+    .insert(schema.drawings)
+    .values({
+      id: d.id,
+      symbol: d.symbol,
+      type: d.type,
+      aTime: d.aTime,
+      aPrice: d.aPrice,
+      bTime: d.bTime,
+      bPrice: d.bPrice,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .onConflictDoUpdate({
+      target: schema.drawings.id,
+      set: {
+        symbol: d.symbol,
+        type: d.type,
+        aTime: d.aTime,
+        aPrice: d.aPrice,
+        bTime: d.bTime,
+        bPrice: d.bPrice,
+        updatedAt: now,
+      },
+    });
+}
+
+
+// Last-view durability write-through (Dec 21 2026 bug: closed
+// on BTC 1d, reopened on LTC 1d). Same shadow hazard as
+// drawings: saveLastView wrote only shadow prefs.json, so a
+// vanished shadow reseeded the stale DB row (LTC) on reopen.
+// The DB row is written first and wins reads; the file copy
+// is repaired from it. Logic + exact repro in ./lastview.ts.
+async function writeThroughLastView(
+  ctx: Ctx,
+  view: { symbol: string; tf: z.infer<typeof tfSchema> },
+) {
+  const now = new Date();
+  await ctx
+    .db<typeof schema>()
+    .insert(schema.lastView)
+    .values({ id: 1, symbol: view.symbol, tf: view.tf, updatedAt: now })
+    .onConflictDoUpdate({
+      target: schema.lastView.id,
+      set: { symbol: view.symbol, tf: view.tf, updatedAt: now },
+    });
+}
+
+async function readDbLastView(ctx: Ctx) {
+  const [row] = await ctx
+    .db<typeof schema>()
+    .select()
+    .from(schema.lastView)
+    .where(eq(schema.lastView.id, 1))
+    .limit(1);
+  return row ? { symbol: row.symbol, tf: row.tf } : null;
+}
+
+// Durable state for every chart kind (Tony Dec 21 2026:
+// "one truth, no shadow races"; rules in ./durable.ts).
+// Indicator prefs + setup copies join drawings/last view:
+// DB is truth, shadow files are working copy + mirror
+// export only, mutations ack only after the DB write.
+type TogglesShape = z.infer<typeof togglesSchema>;
+async function writeThroughIndicatorPrefs(ctx: Ctx, toggles: TogglesShape) {
+  const now = new Date();
+  await ctx
+    .db<typeof schema>()
+    .insert(schema.indicatorPrefs)
+    .values({ id: 1, toggles: JSON.stringify(toggles), updatedAt: now })
+    .onConflictDoUpdate({
+      target: schema.indicatorPrefs.id,
+      set: { toggles: JSON.stringify(toggles), updatedAt: now },
+    });
+}
+
+async function readDbIndicatorPrefs(
+  ctx: Ctx,
+): Promise<Partial<TogglesShape> | null> {
+  const [row] = await ctx
+    .db<typeof schema>()
+    .select()
+    .from(schema.indicatorPrefs)
+    .where(eq(schema.indicatorPrefs.id, 1))
+    .limit(1);
+  if (!row) return null;
+  try {
+    const parsed = togglesSchema.partial().safeParse(JSON.parse(row.toggles));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+type SetupShape = z.infer<typeof setupSchema>;
+async function writeThroughSetup(ctx: Ctx, setup: SetupShape) {
+  const now = new Date();
+  const created = new Date(setup.createdAt * 1000);
+  const values = {
+    id: setup.id,
+    symbol: setup.symbol,
+    drawingId: setup.drawingId,
+    direction: setup.direction,
+    trigger: setup.trigger,
+    tf: setup.tf,
+    lineTf: setup.lineTf,
+    tp: setup.tp,
+    sl: setup.sl,
+    instrument: setup.instrument,
+    size: setup.size,
+    margin: setup.margin,
+    leverage: setup.leverage,
+    category: setup.category,
+    status: setup.status,
+    entryPrice: setup.entryPrice,
+    entryTime: setup.entryTime,
+    exitDrawingId: setup.exitDrawingId,
+    exitPrice: setup.exitPrice,
+    maxWait: setup.maxWait,
+    createdAt: created,
+    updatedAt: now,
+  };
+  const { id: _id, createdAt: _created, ...update } = values;
+  await ctx
+    .db<typeof schema>()
+    .insert(schema.setups)
+    .values(values)
+    .onConflictDoUpdate({ target: schema.setups.id, set: update });
+}
+
+// Drawing delete/clear cascades in the DB too, or a reseeded
+// shadow file resurrects the setup copy / exit reference.
+async function deleteDbSetupsForDrawing(ctx: Ctx, drawingId: number) {
+  const db = ctx.db<typeof schema>();
+  await db
+    .delete(schema.setups)
+    .where(eq(schema.setups.drawingId, drawingId));
+  await db
+    .update(schema.setups)
+    .set({ exitDrawingId: null, updatedAt: new Date() })
+    .where(eq(schema.setups.exitDrawingId, drawingId));
+}
+
+
+// Whole-store import replacement: parse the imported mirror
+// files (core already validated + wrote them) and replace
+// the durable DB state to match, ids preserved.
+async function replaceDbFromImport(
+  ctx: Ctx,
+  files: Record<"drawings.json" | "setups.json" | "prefs.json", string>,
+) {
+  const drawingsFile = JSON.parse(files["drawings.json"]) as {
+    drawings?: unknown[];
+  };
+  const setupsFile = JSON.parse(files["setups.json"]) as {
+    setups?: Record<string, unknown>[];
+  };
+  const prefsFile = JSON.parse(files["prefs.json"]) as {
+    lastView?: { symbol: string; tf: z.infer<typeof tfSchema> } | null;
+    indicators?: TogglesShape | null;
+  };
+  const db = ctx.db<typeof schema>();
+  await db.delete(schema.setups);
+  await db.delete(schema.drawings);
+  for (const raw of drawingsFile.drawings ?? []) {
+    const parsed = drawingSchema.safeParse(raw);
+    if (parsed.success) await writeThroughDrawing(ctx, parsed.data);
+  }
+  for (const raw of setupsFile.setups ?? []) {
+    // File rows carry createdAt ISO; public shape is epoch s.
+    const createdAt =
+      typeof raw.createdAt === "string"
+        ? Date.parse(raw.createdAt) / 1000
+        : raw.createdAt;
+    const parsed = setupSchema.safeParse({ ...raw, createdAt });
+    if (parsed.success) await writeThroughSetup(ctx, parsed.data);
+  }
+  if (prefsFile.lastView) {
+    await writeThroughLastView(ctx, prefsFile.lastView);
+  } else {
+    await db.delete(schema.lastView);
+  }
+  if (prefsFile.indicators) {
+    await writeThroughIndicatorPrefs(ctx, prefsFile.indicators);
+  } else {
+    await db.delete(schema.indicatorPrefs);
+  }
+}
+
 export const Actions = {
   getLastView: defineAction({
     description:
-      "Returns the last ticker and timeframe Tony was on from $TPT_HOME/chart/prefs.json, restored on open instead of resetting to ETH 1d (defaults ETHUSDT 1d before the first save).",
+      "Returns the last ticker and timeframe Tony was on, restored on open instead of resetting to ETH 1d (defaults ETHUSDT 1d before the first save). The durable Space DB row wins over the shadow prefs.json copy, which is repaired from it.",
     privileged: [privileged.chartStore],
     request: z.object({}),
     response: z.object({ symbol: z.string(), tf: tfSchema }),
     async handler(ctx) {
-      try {
-        return await store<{ symbol: string; tf: z.infer<typeof tfSchema> }>(
-          ctx,
-          "getLastView",
-          {},
-        );
-      } catch {
-        // Read-only Space DB fallback until cutover is verified.
-        const [row] = await ctx
-          .db<typeof schema>()
-          .select()
-          .from(schema.lastView)
-          .where(eq(schema.lastView.id, 1))
-          .limit(1);
-        return row
-          ? { symbol: row.symbol, tf: row.tf }
-          : { symbol: "ETHUSDT", tf: "1d" as const };
-      }
+      // Durable DB row wins; a stale/reseeded shadow prefs
+      // copy is repaired from it, never the other way round.
+      return getDurableLastView({
+        readDb: () => readDbLastView(ctx),
+        readFile: () =>
+          store<{ symbol: string; tf: z.infer<typeof tfSchema> }>(
+            ctx,
+            "getLastView",
+            {},
+          ),
+        repairFile: (view) => store(ctx, "saveLastView", view),
+        fallback: { symbol: "ETHUSDT", tf: "1d" as const },
+      });
     },
   }),
 
   saveLastView: defineAction({
     description:
-      "Saves the ticker and timeframe Tony just switched to in $TPT_HOME/chart/prefs.json, so the chart reopens where he left it.",
+      "Saves the ticker and timeframe Tony just switched to, durable Space DB first then $TPT_HOME/chart/prefs.json, so the chart reopens where he left it even if the shadow file vanishes.",
     privileged: [privileged.chartStore],
     request: z.object({ symbol: symbolSchema, tf: tfSchema }),
     response: z.object({ symbol: z.string(), tf: tfSchema }),
     async handler(ctx, args) {
       // No push: another open chart keeps its view, never yanked.
-      return store<{ symbol: string; tf: z.infer<typeof tfSchema> }>(
-        ctx,
-        "saveLastView",
-        args,
-      );
+      // DB first (durable), shadow prefs file second.
+      return saveDurableLastView(args, {
+        writeDb: (view) => writeThroughLastView(ctx, view),
+        writeFile: (view) => store(ctx, "saveLastView", view),
+      });
     },
   }),
 
   getIndicatorPrefs: defineAction({
     description:
-      "Returns Tony's saved indicator toggle set (Midpoints/Opens/FVG/Trends/Positions/P&L) from $TPT_HOME/chart/prefs.json, restored on open; null before the first flip, meaning core defaults.",
+      "Returns Tony's saved indicator toggle set (Midpoints/Opens/FVG/Trends/Positions/P&L), restored on open; null before the first flip, meaning core defaults. The durable Space DB row wins over the shadow prefs.json copy, which is repaired from it.",
     privileged: [privileged.chartStore],
     request: z.object({}),
     response: z.object({ toggles: togglesSchema.partial().nullable() }),
     async handler(ctx) {
-      try {
-        const { toggles } = await store<{
-          toggles: Record<string, unknown> | null;
-        }>(ctx, "getIndicatorPrefs", {});
-        if (!toggles) return { toggles: null };
-        const parsed = togglesSchema.partial().safeParse(toggles);
-        return { toggles: parsed.success ? parsed.data : null };
-      } catch {
-        const [row] = await ctx
-          .db<typeof schema>()
-          .select()
-          .from(schema.indicatorPrefs)
-          .where(eq(schema.indicatorPrefs.id, 1))
-          .limit(1);
-        if (!row) return { toggles: null };
-        try {
-          const parsed = togglesSchema
-            .partial()
-            .safeParse(JSON.parse(row.toggles));
-          return { toggles: parsed.success ? parsed.data : null };
-        } catch {
-          return { toggles: null };
-        }
-      }
+      const toggles = await getDurable<Partial<TogglesShape> | null>({
+        readDb: () => readDbIndicatorPrefs(ctx),
+        readFile: async () => {
+          const got = await store<{
+            toggles: Record<string, unknown> | null;
+          }>(ctx, "getIndicatorPrefs", {});
+          if (!got.toggles) return null;
+          const parsed = togglesSchema.partial().safeParse(got.toggles);
+          return parsed.success ? parsed.data : null;
+        },
+        repairFile: (t) =>
+          t ? store(ctx, "saveIndicatorPrefs", t) : Promise.resolve(),
+        // Legacy file-only set backfills the DB once; a
+        // partial legacy set is stored as-is (client merges
+        // defaults), never padded here.
+        backfillDb: (t) =>
+          t
+            ? writeThroughIndicatorPrefs(ctx, t as TogglesShape)
+            : Promise.resolve(),
+        equals: (a, b) => {
+          const canon = (v: unknown) =>
+            JSON.stringify(v, Object.keys(v ?? {}).sort());
+          return canon(a) === canon(b);
+        },
+        fallback: null,
+      });
+      return { toggles };
     },
   }),
 
   saveIndicatorPrefs: defineAction({
     description:
-      "Saves the full indicator toggle set Tony just flipped to in $TPT_HOME/chart/prefs.json, so it restores on the next open instead of resetting to defaults.",
+      "Saves the full indicator toggle set Tony just flipped to, durable Space DB first then $TPT_HOME/chart/prefs.json, so it restores on the next open even if the shadow file vanishes.",
     privileged: [privileged.chartStore],
     request: togglesSchema,
     response: z.object({ toggles: togglesSchema }),
     async handler(ctx, args) {
       // No push, like saveLastView: another open chart keeps
       // its toggles until reopened, never yanked mid-view.
-      return store<{ toggles: z.infer<typeof togglesSchema> }>(
-        ctx,
-        "saveIndicatorPrefs",
-        args,
-      );
+      // Client saves serialize latest-wins (App.tsx).
+      const toggles = await saveDurable(args, {
+        writeDb: (t) => writeThroughIndicatorPrefs(ctx, t),
+        writeFile: (t) => store(ctx, "saveIndicatorPrefs", t),
+      });
+      return { toggles };
     },
   }),
 
@@ -488,7 +709,7 @@ export const Actions = {
       tf: tfSchema,
       force: z.boolean().optional(),
       // Selected server indicator groups; only these compute.
-      // Absent = all (legacy callers).
+      // Absent = defaults (fvg+opens; trends off).
       indicators: z
         .array(z.enum(["fvg", "trends", "opens"]))
         .optional(),
@@ -546,7 +767,7 @@ export const Actions = {
       type Group = (typeof ALL_GROUPS)[number];
       const selected: Group[] = args.indicators
         ? ALL_GROUPS.filter((g) => args.indicators?.includes(g))
-        : [...ALL_GROUPS];
+        : ["fvg", "opens"];
       type Dataset = z.infer<typeof datasetSchema>;
       const computedOf = (ds: Dataset): Group[] =>
         ds.computedIndicators
@@ -741,6 +962,77 @@ export const Actions = {
           friendlyUpstreamError(
             e,
             `Couldn't load ${args.symbol} ${args.tf}.`,
+          ),
+        );
+      }
+    },
+  }),
+
+  getChartHistory: defineAction({
+    description:
+      "Chunked history prepend (Tony Dec 21 2026): fetches the older 180-bar chunk before the oldest loaded bar via core history_payload (Bitunix endTime), merges/dedupes with the loaded rows, computes only the selected indicator groups over the merged set (trends over the latest core window, debounced client-side), and returns the merged dataset plus added/exhausted/capped metadata. before=null recomputes the loaded rows only (toggle/bar-close with history loaded, no fetch).",
+    privileged: [privileged.coreChart],
+    request: z.object({
+      symbol: symbolSchema,
+      tf: tfSchema,
+      before: z.number().int().positive().nullable(),
+      indicators: z.array(z.enum(["fvg", "trends", "opens"])),
+      rows: z.array(candleSchema).min(1).max(2200),
+    }),
+    response: z.object({
+      symbol: z.string(),
+      tf: tfSchema,
+      dataset: datasetSchema,
+      theme: themeSchema,
+      favorites: z.array(z.string()),
+      precision: z.number().int().min(0).max(12),
+      asOf: z.string(),
+      stale: z.boolean(),
+      error: z.string().nullable(),
+      history: historySchema,
+    }),
+    async handler(ctx, args) {
+      try {
+        const result = await ctx.executePrivileged(
+          privileged.coreChart,
+          {
+            symbol: args.symbol,
+            tf: args.tf,
+            limit: HISTORY_CHUNK,
+            indicators: args.indicators,
+            rows: args.rows,
+            ...(args.before ? { before: args.before } : {}),
+          },
+        );
+        const oldest = args.rows[0];
+        const oldestEpoch =
+          typeof oldest?.time === "number"
+            ? oldest.time
+            : Math.floor(Date.parse(String(oldest?.time)) / 1000);
+        return {
+          symbol: args.symbol,
+          tf: args.tf,
+          dataset: result.dataset,
+          theme: result.theme,
+          favorites: result.favorites,
+          precision: result.precision,
+          asOf: new Date().toISOString(),
+          stale: false,
+          error: null,
+          history: result.history ?? {
+            added: 0,
+            before: args.before ?? oldestEpoch,
+            oldestEpoch,
+            loaded: result.dataset.data.length,
+            exhausted: false,
+            capped: result.dataset.data.length >= 1980,
+          },
+        };
+      } catch (e) {
+        throw new Error(
+          friendlyUpstreamError(
+            e,
+            `Couldn't load older ${args.symbol} ${args.tf} history.`,
           ),
         );
       }
@@ -1103,6 +1395,10 @@ export const Actions = {
         drawings: number;
         setups: number;
       }>(ctx, "importFiles", args);
+      // DB is truth, so an import replaces it too; otherwise
+      // the next read would repair the imported files back
+      // to the pre-import DB state.
+      await replaceDbFromImport(ctx, args.files);
       // Whole-store replacement: every symbol's drawings/setups
       // and prefs may have changed. Rare, agent-driven.
       ctx.invalidateQueries();
@@ -1159,20 +1455,24 @@ export const Actions = {
     request: z.object({ symbol: symbolSchema }),
     response: z.object({ drawings: z.array(drawingSchema) }),
     async handler(ctx, args) {
+      const rows = await ctx
+        .db<typeof schema>()
+        .select()
+        .from(schema.drawings)
+        .where(eq(schema.drawings.symbol, args.symbol))
+        .orderBy(asc(schema.drawings.id));
+      const dbDrawings = rows.map(toDrawing);
       try {
-        return await store<{ drawings: z.infer<typeof drawingSchema>[] }>(
-          ctx,
-          "listDrawings",
-          args,
-        );
+        const { drawings } = await store<{
+          drawings: z.infer<typeof drawingSchema>[];
+        }>(ctx, "listDrawings", args);
+        // DB is truth: union by id, DB row wins a clash,
+        // file-only legacy rows backfill the DB once.
+        const { rows, fileOnly } = mergeDurableRows(drawings, dbDrawings);
+        for (const d of fileOnly) await writeThroughDrawing(ctx, d);
+        return { drawings: rows };
       } catch {
-        const rows = await ctx
-          .db<typeof schema>()
-          .select()
-          .from(schema.drawings)
-          .where(eq(schema.drawings.symbol, args.symbol))
-          .orderBy(asc(schema.drawings.id));
-        return { drawings: rows.map(toDrawing) };
+        return { drawings: dbDrawings };
       }
     },
   }),
@@ -1192,10 +1492,71 @@ export const Actions = {
       const result = await store<{
         drawing: z.infer<typeof drawingSchema>;
       }>(ctx, "createDrawing", args);
+      await writeThroughDrawing(ctx, result.drawing);
       // Push, targeted (Dec 20 2026): every open chart refetches
       // only this symbol's drawings, never the full chart query.
       ctx.invalidateQueries({ queryKey: ["drawings", args.symbol] });
       return result;
+    },
+  }),
+
+  // Agent markup (Dec 21 2026): Tony asked for BTC horizontal
+  // levels marked up in one go. One call, sequential creates
+  // (unique ids via the write-through above), exact-price
+  // horizontals already on the symbol are kept, never
+  // duplicated, so a retry is safe.
+  createHorizontalLevels: defineAction({
+    description:
+      "Saves horizontal rays at the given prices for a symbol in one call, anchored at aTime, skipping exact-price horizontals that already exist so retries never duplicate a level.",
+    privileged: [privileged.chartStore],
+    request: z.object({
+      symbol: symbolSchema,
+      aTime: z.number().finite().positive(),
+      prices: z.array(z.number().finite().positive()).min(1).max(20),
+    }),
+    response: z.object({
+      drawings: z.array(drawingSchema),
+      created: z.number().int().nonnegative(),
+    }),
+    async handler(ctx, args) {
+      const rows = await ctx
+        .db<typeof schema>()
+        .select()
+        .from(schema.drawings)
+        .where(eq(schema.drawings.symbol, args.symbol))
+        .orderBy(asc(schema.drawings.id));
+      const existing = new Set(
+        rows.filter((r) => r.type === "h").map((r) => r.aPrice),
+      );
+      try {
+        const { drawings } = await store<{
+          drawings: z.infer<typeof drawingSchema>[];
+        }>(ctx, "listDrawings", { symbol: args.symbol });
+        for (const d of drawings) {
+          if (d.type === "h") existing.add(d.aPrice);
+        }
+      } catch {
+        // DB set above still dedupes the durable rows.
+      }
+      const made: DrawingShape[] = [];
+      for (const price of args.prices) {
+        if (existing.has(price)) continue;
+        const result = await store<{ drawing: DrawingShape }>(
+          ctx,
+          "createDrawing",
+          {
+            symbol: args.symbol,
+            type: "h",
+            a: { time: args.aTime, price },
+            b: null,
+          },
+        );
+        await writeThroughDrawing(ctx, result.drawing);
+        existing.add(price);
+        made.push(result.drawing);
+      }
+      ctx.invalidateQueries({ queryKey: ["drawings", args.symbol] });
+      return { drawings: made, created: made.length };
     },
   }),
 
@@ -1213,6 +1574,7 @@ export const Actions = {
       const result = await store<{
         drawing: z.infer<typeof drawingSchema>;
       }>(ctx, "updateDrawing", args);
+      await writeThroughDrawing(ctx, result.drawing);
       ctx.invalidateQueries({
         queryKey: ["drawings", result.drawing.symbol],
       });
@@ -1232,6 +1594,12 @@ export const Actions = {
         remaining: number;
         symbol: string | null;
       }>(ctx, "deleteDrawing", args);
+      // Durable delete too, or the next reseed resurrects it.
+      await ctx
+        .db<typeof schema>()
+        .delete(schema.drawings)
+        .where(eq(schema.drawings.id, args.id));
+      await deleteDbSetupsForDrawing(ctx, args.id);
       // Deleting a line can cascade to its setup / clear an exit.
       if (result.symbol) {
         ctx.invalidateQueries({
@@ -1257,6 +1625,13 @@ export const Actions = {
         "clearDrawings",
         args,
       );
+      const db = ctx.db<typeof schema>();
+      await db
+        .delete(schema.drawings)
+        .where(eq(schema.drawings.symbol, args.symbol));
+      await db
+        .delete(schema.setups)
+        .where(eq(schema.setups.symbol, args.symbol));
       ctx.invalidateQueries({
         queryKeys: [
           ["drawings", args.symbol],
@@ -1269,25 +1644,31 @@ export const Actions = {
 
   listSetups: defineAction({
     description:
-      "Lists saved watching/live chart setup copies for a symbol from $TPT_HOME/chart/setups.json, each tied to its drawing so reanchoring the line updates the setup overlay.",
+      "Lists saved watching/live chart setup copies for a symbol, each tied to its drawing so reanchoring the line updates the setup overlay. Durable Space DB rows win over the shadow setups.json copy.",
     privileged: [privileged.chartStore],
     request: z.object({ symbol: symbolSchema }),
     response: z.object({ setups: z.array(setupSchema) }),
     async handler(ctx, args) {
+      const rows = await ctx
+        .db<typeof schema>()
+        .select()
+        .from(schema.setups)
+        .where(eq(schema.setups.symbol, args.symbol))
+        .orderBy(asc(schema.setups.id));
+      const dbSetups = rows.map(toSetup);
       try {
-        return await store<{ setups: z.infer<typeof setupSchema>[] }>(
+        const { setups } = await store<{ setups: SetupShape[] }>(
           ctx,
           "listSetups",
           args,
         );
+        const merged = mergeDurableRows(setups, dbSetups);
+        for (const setup of merged.fileOnly) {
+          await writeThroughSetup(ctx, setup);
+        }
+        return { setups: merged.rows };
       } catch {
-        const rows = await ctx
-          .db<typeof schema>()
-          .select()
-          .from(schema.setups)
-          .where(eq(schema.setups.symbol, args.symbol))
-          .orderBy(asc(schema.setups.id));
-        return { setups: rows.map(toSetup) };
+        return { setups: dbSetups };
       }
     },
   }),
@@ -1328,11 +1709,13 @@ export const Actions = {
     }),
     response: z.object({ setup: setupSchema }),
     async handler(ctx, args) {
-      const result = await store<{ setup: z.infer<typeof setupSchema> }>(
+      const result = await store<{ setup: SetupShape }>(
         ctx,
         "saveSetup",
         args,
       );
+      // Ack only after the durable DB write lands.
+      await writeThroughSetup(ctx, result.setup);
       ctx.invalidateQueries({ queryKey: ["setups", args.symbol] });
       return result;
     },
@@ -1377,11 +1760,33 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const result = await store<{
-        setup: z.infer<typeof setupSchema>;
+        setup: SetupShape;
         placed: boolean;
         entryDrawingId: number;
         exitDrawingId: number | null;
       }>(ctx, "importLiveTrade", args);
+      await writeThroughSetup(ctx, result.setup);
+      // Entry/exit rays core created or reused write through
+      // too, or a shadow reset drops the overlay geometry.
+      try {
+        const { drawings } = await store<{ drawings: DrawingShape[] }>(
+          ctx,
+          "listDrawings",
+          { symbol: args.symbol },
+        );
+        for (const d of drawings) {
+          if (
+            d.id === result.entryDrawingId ||
+            d.id === result.exitDrawingId
+          ) {
+            await writeThroughDrawing(ctx, d);
+          }
+        }
+      } catch {
+        // Setup row is durable; rays reseed from it only via
+        // drawingId, so a failed ray write-through surfaces
+        // on the next listDrawings backfill instead.
+      }
       ctx.invalidateQueries({
         queryKeys: [
           ["drawings", args.symbol],
@@ -1413,6 +1818,17 @@ export const Actions = {
         entryDrawingId: number | null;
         exitDrawingId: number | null;
       }>(ctx, "closeLiveTrade", args);
+      const db = ctx.db<typeof schema>();
+      if (result.setupId !== null) {
+        await db
+          .delete(schema.setups)
+          .where(eq(schema.setups.id, result.setupId));
+      }
+      if (result.entryDrawingId !== null) {
+        await db
+          .delete(schema.drawings)
+          .where(eq(schema.drawings.id, result.entryDrawingId));
+      }
       ctx.invalidateQueries({
         queryKeys: [
           ["drawings", args.symbol],
@@ -1435,6 +1851,10 @@ export const Actions = {
         "deleteSetup",
         args,
       );
+      await ctx
+        .db<typeof schema>()
+        .delete(schema.setups)
+        .where(eq(schema.setups.id, args.id));
       if (result.symbol) {
         ctx.invalidateQueries({ queryKey: ["setups", result.symbol] });
       }

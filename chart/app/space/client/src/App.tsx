@@ -6,7 +6,7 @@
 // Do not fork logic here: land changes in core first, then re-sync
 // rendering. See SYNC.md. Wrapper-only: symbol/timeframe selection,
 // server-persisted drawings, touch placement.
-// PORTED_FROM: render() sha256 7890fa22f1ecd211e3110277da8af904c6b5287817acece1b90ab20fb517b035
+// PORTED_FROM: render() sha256 e1844e32f46e05bc8977e3c389597dc9a599e8d52090e36acff42aa35d990659
 // (sha256 of the render() source segment in core analysis_chart.py,
 // checked by scripts/sync-core.sh; update only after porting/reviewing
 // the render diff. Dec 18 2026: midpoint dots plain chosen color,
@@ -256,8 +256,13 @@
 // the cursor (tap point never applied, hold time irrelevant),
 // trend reseeds center for anchor 2, X pill / tool toggle /
 // Escape cancels, pinch zooms with the cursor kept and its
-// tail never confirms, mouse click confirms / click+drag
-// moves. Exit-ray Draw aims the same way; the context-bar
+// tail never confirms. Desktop cursor-is-anchor (Tony Dec
+// 21 2026, supersedes the mouse half above; mobile
+// unchanged): arming does not seed center, hover is the
+// anchor absolute (snapped, null off-pane), click places,
+// click+hold+move drags absolute, release confirms, anchor
+// 2 repeats, Escape cancels. Exit-ray Draw aims the same
+// way; the context-bar
 // check still confirms the drawn candidate. Isolation is
 // the design: own state machine (drawaim.ts, unit-tested
 // sequences), own cursor + gesture owner (S.drawAim /
@@ -293,7 +298,10 @@
 // blue anchor dots mark selection, Delete/Backspace deletes
 // (already here, now core too), Ctrl/Cmd+Z undo +
 // Ctrl+Shift+Z/Ctrl+Y redo and undo/redo tool buttons for
-// create/delete/clear/move (undo.ts; delete restores its
+// create/delete/clear/move (undo.ts; one press = exactly one
+// op: held-key repeats ignored, server mutation awaited
+// before the busy guard clears / drawings invalidate, one
+// drawing instance removed per op; delete restores its
 // setup + exit refs, recreated rays remap ids across both
 // stacks, restored setups keep createdAt/expiry).
 // UI polish (Dec 20 2026, Tony: "Ask Claude to do a UI
@@ -332,10 +340,10 @@
 // dashed exit ray read muddy over the duplicate computed
 // trend / hand ray on the same anchors, so the exit line is
 // now solid amber 2.5px over a thin dark casing and a
-// coincident computed candidate or hand ray under a painted
-// exit line/price is suppressed (manage.ts coincidence,
-// selection/pick still show the ray). The screenshot's
-// Bitunix 403 dead-ended full-screen over the painted chart
+// coincident computed candidate under a painted exit
+// line/price is suppressed (manage.ts coincidence). Hand
+// drawings are never suppressed (Tony Dec 21 2026).
+// The screenshot's Bitunix 403 dead-ended full-screen over the painted chart
 // with the raw urllib exception: upstream errors are plain
 // words server-side (upstream-error.ts), a failed load or
 // stale-cache serve keeps the chart up under a non-blocking
@@ -355,9 +363,14 @@
 // dotted price line stays) and ours paints as a DOM label
 // stacked with the other axis labels (axislabels.ts, 34px
 // box, price order, clear of entry/TP/SL/ray library
-// labels); rightPriceScale minimumWidth 80 widens the axis
-// so "6d 23:59:59" fits at the 12px axis font on every TF
-// (no width jump switching TF). Own 500ms clock updates the
+// labels); rightPriceScale minimumWidth 78 widens the axis
+// on every TF (no width jump switching TF). Box geometry
+// matches the library labels (axislabels.ts): box on the
+// axis boundary, text at axis+10, width hugs the longer
+// line (Tony Dec 21 2026 screenshot: current text left of
+// TP/entry, empty space right of the countdown); a weekly
+// "6d 23:59:59" shrinks a font step to fit the axis
+// instead of widening it. Own 500ms clock updates the
 // countdown text alone; paint() positions the box and sets
 // price/color. Space-first; core render() port + template
 // re-package landed after (this stamp); the live Space
@@ -372,7 +385,7 @@
 // WATCHING/RETRY badge; live = solid direction entry ray
 // across the pane + blue axis entry price, no LIVE badge,
 // TP/SL longer dashes, Positions toggle hides live only; TP
-// green / SL red axis prices; exit amber line/price + Exit
+// green / SL red axis prices; exit gunmetal line/price + Exit
 // C-/C+ badge. Anchors paint by epoch, extrapolating outside
 // the loaded window. The mirror query runs on chart load and
 // polls every 30s; a stale/unknown mirror paints a red STALE
@@ -649,6 +662,7 @@ import {
   pickMoveTransition,
   pickUpTransition,
   snapLevel,
+  tpSlPickLabel,
   type PickG,
 } from "./pick";
 import {
@@ -675,7 +689,15 @@ import {
   startDebugGesture,
   type DebugGesture,
 } from "./debuglog";
-import { planLibraryLabels, stackAxisLabels } from "./axislabels";
+import {
+  axisLabelBoxWidth,
+  axisBoundaryX,
+  AXIS_LABEL_BOX_EXTRA,
+  AXIS_LABEL_LEFT,
+  AXIS_LABEL_TEXT_LEFT,
+  planLibraryLabels,
+  stackAxisLabels,
+} from "./axislabels";
 import {
   anchorsEqual,
   snapRayPrice,
@@ -683,9 +705,22 @@ import {
   type RayAnchors,
 } from "./raydrag";
 import {
-  dropCreateOp,
+  adjustSelectedIdx,
+  dropDrawingOps,
+  findInstanceIndex,
+  reselectDrawingIndex,
+  resolveDrawingIndex,
+  nextTempDrawingId,
+  popOp,
   pushOp,
   remapStackIds,
+  exactDrawingIndex,
+  lastDrawingIndexById,
+  removeDrawingAt,
+  removeOneDrawing,
+  restoreFailedOp,
+  resolveTempIdentity,
+  undoRedoAction,
   type UndoOp,
 } from "./undo";
 import {
@@ -698,6 +733,7 @@ import {
   type DrawG,
   type DrawKind,
 } from "./drawaim";
+import { mergeServerDrawings } from "./drawmerge";
 import { DEBUG_LOG_ENABLED } from "./config";
 import { touchMoveCanScroll, type ScrollBox } from "./pullrefresh";
 import {
@@ -710,13 +746,34 @@ import {
   tickDelayMs,
 } from "./live";
 import {
+  chartErrorSurface,
   exactIdx,
+  LastViewSaver,
   fractionalIdx,
   MidDotsCache,
   nearestIdx,
+  switchFadeClearDelayMs,
+  switchFadeDimOnPick,
+  switchFadeStyle,
+  tfPrefetchOrder,
   type MidDot,
 } from "./perf";
 import {
+  currentBarsRange,
+  HISTORY_MAX_BARS,
+  HISTORY_TREND_DEBOUNCE_MS,
+  historyCacheKey,
+  historyEpoch,
+  isScrolledBack,
+  mergeHistoryRows,
+  netHistoryShift,
+  resetViewRange,
+  resolveOpenIndexes,
+  shiftRangeByAdded,
+  shouldLoadHistory,
+} from "./history";
+import {
+  applyTouchedToggles,
   DEFAULT_TOGGLES,
   mergeToggles,
   selectedIndicatorGroups,
@@ -734,8 +791,6 @@ import {
   mirrorFreshness,
   mirrorFreshnessLabel,
   overlaySetupsForTicker,
-  priceCoincidesWithExit,
-  rayCoincidesWithExit,
   setupsForTicker,
   statusLabel,
   type TptOverlayLine,
@@ -750,6 +805,7 @@ const DEBUG_LOG_ACTIVE = resolveDebugLogEnabled(
 );
 
 type ChartPayload = ApiResponse<typeof api, "getChart">;
+type HistoryPayload = ApiResponse<typeof api, "getChartHistory">;
 type Dataset = ChartPayload["dataset"];
 type Candle = Dataset["data"][number];
 type Theme = ChartPayload["theme"];
@@ -794,7 +850,7 @@ const FALLBACK_THEME: Theme = {
   open_bear: { hex: "#FF8A65", opacity: 1 },
   line_broken_bull: { hex: "#00e676", opacity: 0.5 },
   line_broken_bear: { hex: "#ff5252", opacity: 0.5 },
-  setup_exit: { hex: "#ffc400", opacity: 1 },
+  setup_exit: { hex: "#7d8797", opacity: 1 },
   setup_live_line: { hex: "#d1d4dc", opacity: 0.65 },
 };
 
@@ -958,6 +1014,13 @@ interface Store {
   precision: number;
   toggles: Toggles;
   drawings: LocalDrawing[];
+  // Drawings edited/created locally whose exact anchors no
+  // server row has confirmed yet (id -> symbol): the merge
+  // effect must never undo them with a stale cached snapshot
+  // when a chart refetch lands (drawmerge.ts, Tony Dec 21
+  // 2026 ETH video). Cleared on confirmation, save error,
+  // delete, or clear.
+  dirtyDrawings: Map<number, string>;
   setups: Setup[];
   // Loaded symbol/timeframe, for filtering the imported TPT
   // overlay to this ticker and pricing its lines by epoch.
@@ -979,7 +1042,18 @@ interface Store {
   // existing price), so there is no parallel copy to diverge.
   // Cursor price = sticky.snapPrice ?? sticky.price, snap
   // label = sticky.snapLabel, anchor = sticky.logical.
-  pricePick: { field: "tp" | "sl"; setupId: number } | null;
+  pricePick: {
+    field: "tp" | "sl";
+    setupId: number;
+    // Entry reference + direction captured at pick start for
+    // the left label percent (core tpSlPickLabel): fill when
+    // live, else entry line at the latest bar (buffer applied
+    // for line-limit). chosen = seeded/moved/typed price; the
+    // centered blank cursor shows no percent.
+    entryRef: number | null;
+    direction: string;
+    chosen: boolean;
+  } | null;
   // Pick gesture owner (pick.ts): the single state machine
   // pickDown/pickMove/pickUp drive; generic handlers return
   // before touching shared glide/inspect state while picking.
@@ -991,6 +1065,12 @@ interface Store {
   lastClient: { x: number; y: number } | null;
   pickHoverId: number | null;
   selectedId: number | null;
+  // Index identity of the selection (core parity): duplicate
+  // server ids (h + t) make id-only selection paint the
+  // newest match, not the clicked ray. selectedId stays for
+  // server/setup ops; paint/grab/drag resolve by index.
+  selectedIdx: number | null;
+  candidateIdx: number | null;
   // Center-seeded drawing aim (drawaim.ts): kind + stage +
   // its OWN cursor (never S.sticky) + trend anchor 1 while
   // aiming anchor 2. Null = not drawing. React mode/pending
@@ -1006,13 +1086,14 @@ interface Store {
   // from S.pickG: drawing and TP/SL pick never share an
   // owner flag, so neither can strand the other's gesture.
   drawG: DrawG;
-  drag: { id: number; key: "a" | "b" } | null;
+  drag: { id: number; idx: number; key: "a" | "b" } | null;
   // Anchor-drag origin anchors, for the undo move op.
-  dragBefore: { id: number; pointerId: number; before: RayAnchors } | null;
+  dragBefore: { id: number; idx: number; pointerId: number; before: RayAnchors } | null;
   // Ray-body drag (raydrag.ts): selected ray grabbed by its
   // body, relative from the drag-start anchors.
   rayDrag: {
     id: number;
+    idx: number;
     pointerId: number;
     x0: number;
     y0: number;
@@ -1065,6 +1146,7 @@ interface Store {
   dataEpochs: number[];
   fvgIdx: { start: number; end: number }[];
   trendIdx: { x1: number; x2: number }[];
+  openIdx: number[];
 }
 
 export function App() {
@@ -1084,6 +1166,37 @@ export function App() {
   }, [favFilter]);
   const tickerInputRef = useRef<HTMLInputElement | null>(null);
   const [tf, setTf] = useState<Timeframe>("1d");
+  // Switch fade (Tony Dec 21 2026): instant cache-hit
+  // switches felt jarring, and the first fade cleared in
+  // the same paint it dimmed so BTC->LTC cached felt
+  // instant. Picking a different symbol/TF over a painted
+  // chart dims the chart layers (perf.ts switchFade*);
+  // the new data paints immediately dimmed, the dim holds
+  // at least SWITCH_FADE_HOLD_MS from the pick, then
+  // eases back to full opacity. No data is delayed and
+  // the loading banner keeps its 100ms delay, so cache
+  // hits stay instant with no flash.
+  const [switchDimmed, setSwitchDimmed] = useState(false);
+  const switchDimStartedAtRef = useRef(0);
+  const paintedKeyRef = useRef<string | null>(null);
+  function beginSwitchFade(nextSymbol: string, nextTf: string) {
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (
+      switchFadeDimOnPick({
+        paintedKey: paintedKeyRef.current,
+        nextKey: `${nextSymbol}:${nextTf}`,
+        reducedMotion,
+      })
+    ) {
+      // Restart the hold on every real pick, even while
+      // already dimmed (rapid flipping keeps the dim).
+      switchDimStartedAtRef.current = Date.now();
+      setSwitchDimmed(true);
+    }
+  }
   // Last ticker/timeframe (Tony Dec 19 2026): restored from the
   // server on open instead of resetting to ETH 1d; chart queries
   // wait for it so the saved view loads first, no ETH flash.
@@ -1097,11 +1210,16 @@ export function App() {
   // before the restore lands wins (togglesTouchedRef).
   const [prefsReady, setPrefsReady] = useState(false);
   const togglesTouchedRef = useRef(false);
+  const touchedTogglesRef = useRef<Partial<Toggles>>({});
+  const prefsSaverRef = useRef<LastViewSaver<Toggles> | null>(null);
   const prefsAppliedRef = useRef(false);
   const [mode, setModeState] = useState<"h" | "t" | null>(null);
   const [pending, setPending] = useState(false);
   const [ohlc, setOhlc] = useState<Candle | null>(null);
-  const [menu, setMenu] = useState<{ x: number; y: number; hitId: number | null } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; hitId: number | null; viaContext?: boolean } | null>(null);
+  // >> return-to-current (Tony Dec 21 2026): visible only
+  // when scrolled back from the current bars.
+  const [scrolledBack, setScrolledBack] = useState(false);
   // Make setup form (core setupPane): snapshot of the drawing plus
   // the line timeframe it was opened on; fields never pre-pick
   // direction or category.
@@ -1194,6 +1312,9 @@ export function App() {
   // Drawn candidate cancelled before its save returned: delete
   // the server row when the create lands so it cannot reappear.
   const cancelledTempRef = useRef<Set<number>>(new Set());
+  // Last temp drawing id issued; nextTempDrawingId keeps ids
+  // unique even for two rays confirmed in the same ms.
+  const lastTempIdRef = useRef(0);
   const [suSpec, setSuSpec] = useState("");
   const [suDone, setSuDone] = useState("");
   const [drawingCount, setDrawingCount] = useState(0);
@@ -1316,6 +1437,30 @@ export function App() {
   } | null>(null);
   const lastTouchAtRef = useRef(0);
   const prevKeyRef = useRef<{ symbol: string; tf: string } | null>(null);
+  // Chunked history prepend (Dec 21 2026): older rows loaded
+  // by left-edge pans for the current symbol+TF, preserved
+  // across toggle/bar-close base refetches (dataset effect
+  // re-merges + recomputes selected groups), reset on
+  // symbol/TF switch. Chunk results cache per
+  // symbol/tf/before/selection/bar; drawings keep identity
+  // (anchor times remap, selectedIdx untouched).
+  const historyRef = useRef<{
+    key: string;
+    olderRows: Candle[];
+    exhausted: boolean;
+    capped: boolean;
+  } | null>(null);
+  const historyLoadingRef = useRef(false);
+  const historyTimerRef = useRef<number | null>(null);
+  const historyRecomputeTimerRef = useRef<number | null>(null);
+  const historyCacheRef = useRef(new Map<string, HistoryPayload>());
+  const historyTokenRef = useRef(0);
+  const historySelectionRef = useRef("");
+  const historyRecomputeKeyRef = useRef("");
+  const historyFailedRef = useRef<{ key: string; at: number } | null>(null);
+  const scheduleHistoryRef = useRef<
+    (range: { from: number; to: number } | null) => void
+  >(() => {});
   function showOhlc(r: Candle | null) {
     // Dedupe: pointermove/crosshair fire per pixel; re-rendering the
     // readout only when the hovered candle changes keeps redraw lean.
@@ -1338,6 +1483,7 @@ export function App() {
     precision: 2,
     toggles: DEFAULT_TOGGLES,
     drawings: [],
+    dirtyDrawings: new Map(),
     setups: [],
     symbol: "ETHUSDT",
     tf: "1d",
@@ -1351,6 +1497,8 @@ export function App() {
     lastClient: null,
     pickHoverId: null,
     selectedId: null,
+    selectedIdx: null,
+    candidateIdx: null,
     drawAim: null,
     drawG: { k: "idle" },
     drag: null,
@@ -1381,6 +1529,7 @@ export function App() {
     dataEpochs: [],
     fvgIdx: [],
     trendIdx: [],
+    openIdx: [],
   });
   const S = storeRef.current;
 
@@ -1781,42 +1930,101 @@ export function App() {
       setViewReady(true);
     }
   }, [lastViewQuery.data, lastViewQuery.isError, viewReady]);
-  const saveLastViewMut = useMutation({
-    mutationFn: (v: { symbol: string; tf: Timeframe }) => api.saveLastView(v),
-    onSuccess: (v) => queryClient.setQueryData(["lastView"], v),
-    onError: () => setNotice("Couldn't save last ticker/timeframe."),
-  });
+  // Last-view save (Dec 21 2026 bug: closed on BTC 1d,
+  // reopened on LTC 1d): the old 700ms debounce let a quick
+  // close kill the app before the save even started, and the
+  // server wrote only the non-durable shadow prefs file.
+  // Saves start immediately on pick, serialized latest-wins
+  // (LastViewSaver in perf.ts) so rapid flipping cannot land
+  // out of order; the server writes through to the durable
+  // Space DB first (server/src/lastview.ts). Hide flush is a
+  // backstop for a queued pick, not the primary save.
+  const lastViewSaverRef = useRef<LastViewSaver<{
+    symbol: string;
+    tf: Timeframe;
+  }> | null>(null);
+  if (lastViewSaverRef.current === null) {
+    lastViewSaverRef.current = new LastViewSaver(
+      (v) =>
+        api
+          .saveLastView(v)
+          .then((saved) => queryClient.setQueryData(["lastView"], saved)),
+      () => setNotice("Couldn't save last ticker/timeframe."),
+    );
+  }
+  const flushSaveLastView = () => lastViewSaverRef.current?.flush();
+  const queueSaveLastView = (v: { symbol: string; tf: Timeframe }) =>
+    lastViewSaverRef.current?.queue(v);
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === "hidden") flushSaveLastView();
+    };
+    document.addEventListener("visibilitychange", onHide);
+    window.addEventListener("pagehide", flushSaveLastView);
+    return () => {
+      document.removeEventListener("visibilitychange", onHide);
+      window.removeEventListener("pagehide", flushSaveLastView);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const indicatorPrefsQuery = useQuery({
     queryKey: ["indicatorPrefs"],
     queryFn: () => api.getIndicatorPrefs({}),
     staleTime: Infinity,
   });
+  // Global toggle saves start immediately, serialized
+  // latest-wins (same saver as last view): parallel full-set
+  // saves could land out of order and resurrect an older
+  // Opens choice on the next open/device; rapid flips queue
+  // only the newest set behind the in-flight save.
+  if (prefsSaverRef.current === null) {
+    prefsSaverRef.current = new LastViewSaver<Toggles>(
+      (next) =>
+        api
+          .saveIndicatorPrefs(next)
+          .then((v) => queryClient.setQueryData(["indicatorPrefs"], v)),
+      () => setNotice("Couldn't save indicator choices."),
+    );
+  }
+  function queueSaveIndicatorPrefs(next: Toggles) {
+    prefsSaverRef.current?.queue(next);
+  }
   useEffect(() => {
     if (prefsAppliedRef.current) return;
     if (indicatorPrefsQuery.data) {
       prefsAppliedRef.current = true;
-      if (!togglesTouchedRef.current) {
-        setToggles(mergeToggles(indicatorPrefsQuery.data.toggles));
-      }
+      const restored = applyTouchedToggles(
+        mergeToggles(indicatorPrefsQuery.data.toggles),
+        touchedTogglesRef.current,
+      );
+      setToggles(restored);
       setPrefsReady(true);
+      if (togglesTouchedRef.current) queueSaveIndicatorPrefs(restored);
     } else if (indicatorPrefsQuery.isError) {
       // Restore failed: fall through on core defaults rather
       // than blocking the chart; flips still save.
       prefsAppliedRef.current = true;
       setPrefsReady(true);
+      if (togglesTouchedRef.current)
+        queueSaveIndicatorPrefs(
+          applyTouchedToggles(DEFAULT_TOGGLES, touchedTogglesRef.current),
+        );
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [indicatorPrefsQuery.data, indicatorPrefsQuery.isError]);
-  const saveIndicatorPrefsMut = useMutation({
-    mutationFn: (v: Toggles) => api.saveIndicatorPrefs(v),
-    onSuccess: (v) => queryClient.setQueryData(["indicatorPrefs"], v),
-    onError: () => setNotice("Couldn't save indicator choices."),
-  });
   function flipToggle(key: keyof Toggles, checked: boolean) {
     togglesTouchedRef.current = true;
+    touchedTogglesRef.current = {
+      ...touchedTogglesRef.current,
+      [key]: checked,
+    };
     const next = { ...toggles, [key]: checked };
     setToggles(next);
-    saveIndicatorPrefsMut.mutate(next);
+    // Before restore lands, saving this defaults-based set
+    // would overwrite the saved global set; the restore
+    // effect merges touched keys over it and saves that.
+    if (prefsReady) queueSaveIndicatorPrefs(next);
   }
 
   // 1s candles, minimal data (Tony Dec 20 2026): the full
@@ -1841,8 +2049,22 @@ export function App() {
   // is a stripped cache hit. Midpoints never hit the server.
   const indicatorGroups = selectedIndicatorGroups(toggles);
   const indicatorKey = indicatorGroups.join(",");
+  historySelectionRef.current = indicatorKey;
+  // One options factory for the live query and switch
+  // prefetches, so a warmed payload lands under the exact key
+  // (symbol + TF + global indicator selection) the switch
+  // will read. Indicators are global, never per ticker/TF,
+  // so warming a TF once serves it until its bar closes.
+  const chartOptions = (sym: string, t: Timeframe) => ({
+    queryKey: ["chart", sym, t, indicatorKey] as const,
+    queryFn: () =>
+      api.getChart({ symbol: sym, tf: t, force: false, indicators: indicatorGroups }),
+    staleTime: () => msUntilNextPeriod(t, Date.now()),
+    gcTime: 30 * 60_000,
+    retry: false as const,
+  });
   const chartQuery = useQuery({
-    queryKey: ["chart", symbol, tf, indicatorKey],
+    ...chartOptions(symbol, tf),
     queryFn: () => {
       const force = forceChartRef.current;
       forceChartRef.current = false;
@@ -1854,8 +2076,6 @@ export function App() {
       });
     },
     enabled: viewReady && prefsReady,
-    staleTime: () => msUntilNextPeriod(tf, Date.now()),
-    gcTime: 30 * 60_000,
     // A refused fetch (Bitunix 403, Dec 20 2026 screenshot)
     // never dead-ends: no TanStack retry burst, the banner
     // below keeps the painted/stale chart up, and the query
@@ -1863,7 +2083,6 @@ export function App() {
     // (chartRetryDelayMs, fetchFailureCount resets on
     // success). A stale-cache serve is a success, so it keeps
     // the flat 30s poll.
-    retry: false,
     refetchInterval: (query) =>
       query.state.status === "error"
         ? chartRetryDelayMs(query.state.fetchFailureCount)
@@ -1876,6 +2095,268 @@ export function App() {
     forceChartRef.current = true;
     void chartQuery.refetch();
   };
+  // Left-edge history load: one chunk at a time, cached,
+  // range shifts by the added count in the dataset effect
+  // so the view never jumps. Trends selected debounces the
+  // load until the pan settles (core trend window compute);
+  // trends off (default) loads immediately.
+  const applyHistoryPayload = (result: HistoryPayload) => {
+    const key = `${result.symbol}:${result.tf}`;
+    const prev = historyRef.current?.key === key ? historyRef.current : null;
+    const older = result.dataset.data.filter(
+      (r) => historyEpoch(r) < result.history.before,
+    );
+    const mergedOlder = mergeHistoryRows(prev?.olderRows ?? [], older);
+    historyRef.current = {
+      key,
+      olderRows: mergedOlder.rows,
+      exhausted: result.history.exhausted,
+      capped: result.history.capped,
+    };
+    const { history: _history, ...payload } = result;
+    queryClient.setQueryData(
+      ["chart", result.symbol, result.tf, indicatorKey],
+      payload,
+    );
+    debugLog(
+      "history-prepend",
+      `${result.symbol} ${result.tf} added=${result.history.added} loaded=${result.history.loaded} exhausted=${result.history.exhausted ? 1 : 0} capped=${result.history.capped ? 1 : 0}`,
+    );
+  };
+  const loadOlderHistory = async () => {
+    const payload = chartQuery.data;
+    if (
+      historyLoadingRef.current ||
+      !payload ||
+      payload.symbol !== symbol ||
+      payload.tf !== tf ||
+      S.symbol !== symbol ||
+      S.tf !== tf ||
+      S.data.length === 0 ||
+      S.data.length >= HISTORY_MAX_BARS
+    )
+      return;
+    const key = `${symbol}:${tf}`;
+    const hist = historyRef.current;
+    if (hist?.key === key && (hist.exhausted || hist.capped)) return;
+    const before = candleEpoch(S.data[0] as Candle);
+    const cacheKey = historyCacheKey({
+      symbol,
+      tf,
+      before,
+      indicatorKey,
+      barKey: S.barKey,
+      loaded: S.data.length,
+    });
+    const cached = historyCacheRef.current.get(cacheKey);
+    if (cached) {
+      applyHistoryPayload(cached);
+      return;
+    }
+    const failed = historyFailedRef.current;
+    if (failed?.key === cacheKey && Date.now() - failed.at < 15_000) return;
+    const token = ++historyTokenRef.current;
+    const requestedSelection = indicatorKey;
+    historyLoadingRef.current = true;
+    try {
+      const result = await api.getChartHistory({
+        symbol,
+        tf,
+        before,
+        indicators: indicatorGroups,
+        rows: S.data.map((c) => ({ ...c })),
+      });
+      if (
+        token !== historyTokenRef.current ||
+        requestedSelection !== historySelectionRef.current
+      )
+        return;
+      historyCacheRef.current.set(cacheKey, result);
+      while (historyCacheRef.current.size > 12) {
+        const oldestKey = historyCacheRef.current.keys().next().value;
+        if (oldestKey === undefined) break;
+        historyCacheRef.current.delete(oldestKey);
+      }
+      applyHistoryPayload(result);
+    } catch (e) {
+      if (
+        token !== historyTokenRef.current ||
+        requestedSelection !== historySelectionRef.current
+      )
+        return;
+      historyFailedRef.current = { key: cacheKey, at: Date.now() };
+      setNotice(
+        `Couldn't load older history. ${e instanceof Error ? e.message : ""}`.trim(),
+      );
+    } finally {
+      if (token === historyTokenRef.current)
+        historyLoadingRef.current = false;
+    }
+  };
+  scheduleHistoryRef.current = (range) => {
+    const payload = chartQuery.data;
+    if (!payload || payload.symbol !== symbol || payload.tf !== tf) return;
+    const hist = historyRef.current;
+    if (
+      !shouldLoadHistory({
+        rangeFrom: range?.from ?? null,
+        loaded: S.data.length,
+        loading: historyLoadingRef.current,
+        exhausted: Boolean(
+          hist?.key === `${symbol}:${tf}` &&
+            (hist.exhausted || hist.capped),
+        ),
+      })
+    )
+      return;
+    if (indicatorGroups.includes("trends")) {
+      if (historyTimerRef.current !== null)
+        window.clearTimeout(historyTimerRef.current);
+      historyTimerRef.current = window.setTimeout(() => {
+        historyTimerRef.current = null;
+        const current = S.chart?.timeScale().getVisibleLogicalRange();
+        if (current && current.from < 30) void loadOlderHistory();
+      }, HISTORY_TREND_DEBOUNCE_MS);
+      return;
+    }
+    void loadOlderHistory();
+  };
+  // Base refetch (toggle/bar close) with history loaded:
+  // dataset effect re-merges older rows immediately (no
+  // jump), then this recomputes only the selected groups
+  // over the merged rows in core, debounced for trends.
+  const recomputeHistoryRows = (rows: Candle[], base: ChartPayload) => {
+    const key = `${base.symbol}:${base.tf}:${indicatorKey}:${base.dataset.barKey ?? ""}:${rows.length}:${rows[0] ? candleEpoch(rows[0]) : 0}`;
+    if (historyRecomputeKeyRef.current === key) return;
+    historyRecomputeKeyRef.current = key;
+    const requestedSelection = indicatorKey;
+    const run = async () => {
+      if (requestedSelection !== historySelectionRef.current) {
+        if (historyRecomputeKeyRef.current === key)
+          historyRecomputeKeyRef.current = "";
+        return;
+      }
+      try {
+        const result = await api.getChartHistory({
+          symbol: base.symbol,
+          tf: base.tf,
+          before: null,
+          indicators: indicatorGroups,
+          rows: rows.map((c) => ({ ...c })),
+        });
+        if (
+          S.symbol !== base.symbol ||
+          S.tf !== base.tf ||
+          requestedSelection !== historySelectionRef.current
+        ) {
+          if (historyRecomputeKeyRef.current === key)
+            historyRecomputeKeyRef.current = "";
+          return;
+        }
+        const { history: _history, ...payload } = result;
+        queryClient.setQueryData(
+          ["chart", base.symbol, base.tf, indicatorKey],
+          payload,
+        );
+      } catch {
+        historyRecomputeKeyRef.current = "";
+        setNotice("Couldn't recompute indicators over loaded history.");
+      }
+    };
+    if (indicatorGroups.includes("trends")) {
+      if (historyRecomputeTimerRef.current !== null)
+        window.clearTimeout(historyRecomputeTimerRef.current);
+      historyRecomputeTimerRef.current = window.setTimeout(
+        () => void run(),
+        HISTORY_TREND_DEBOUNCE_MS,
+      );
+    } else {
+      void run();
+    }
+  };
+  useEffect(() => {
+    historyTokenRef.current++;
+    historyLoadingRef.current = false;
+    historyRef.current = null;
+    historyRecomputeKeyRef.current = "";
+    if (historyTimerRef.current !== null)
+      window.clearTimeout(historyTimerRef.current);
+    if (historyRecomputeTimerRef.current !== null)
+      window.clearTimeout(historyRecomputeTimerRef.current);
+  }, [symbol, tf]);
+  // Toggle during a chunk/recompute: the in-flight result was
+  // computed for the old selection and must never land under
+  // the new key (Opens vanished until the next pan/refetch).
+  // Loaded older rows survive; the new base dataset re-merges
+  // and recomputes, and a left-edge view re-requests its chunk
+  // under the new selection.
+  useEffect(() => {
+    historyTokenRef.current++;
+    historyLoadingRef.current = false;
+    historyRecomputeKeyRef.current = "";
+    if (historyTimerRef.current !== null)
+      window.clearTimeout(historyTimerRef.current);
+    if (historyRecomputeTimerRef.current !== null)
+      window.clearTimeout(historyRecomputeTimerRef.current);
+    const range = S.chart?.timeScale().getVisibleLogicalRange();
+    if (range && range.from < 30) scheduleHistoryRef.current(range);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [indicatorKey]);
+  // Switch speed (Dec 21 2026): intent prefetch on TF/ticker
+  // pointerdown/hover/focus starts the fetch before the click
+  // lands; idle warming below prefetches the other TFs for
+  // the current symbol so the switch itself is a cache hit.
+  // Prefetch never forces: a period-current server cache or
+  // a fresh client entry makes it a no-op, and the global
+  // indicator selection is part of the key.
+  const prefetchChart = (sym: string, t: Timeframe) => {
+    if (!viewReady || !prefsReady) return;
+    if (sym === symbol && t === tf) return;
+    void queryClient.prefetchQuery(chartOptions(sym, t));
+  };
+  const chartSettledAt = chartQuery.dataUpdatedAt;
+  const chartStale = chartQuery.data?.stale ?? false;
+  useEffect(() => {
+    if (!viewReady || !prefsReady || !pageVisible || chartStale) return;
+    const data = chartQuery.data;
+    if (!data || data.symbol !== symbol || data.tf !== tf) return;
+    let cancelled = false;
+    let timer: number | null = null;
+    const order = tfPrefetchOrder(tf, TIMEFRAMES);
+    const step = async (i: number) => {
+      if (cancelled || i >= order.length) return;
+      const t = order[i] as Timeframe;
+      await queryClient.prefetchQuery(chartOptions(symbol, t));
+      // Upstream refusing (403): stop warming instead of
+      // queueing more refused fetches behind the banner.
+      const state = queryClient.getQueryState([
+        "chart",
+        symbol,
+        t,
+        indicatorKey,
+      ]);
+      if (cancelled || state?.status === "error") return;
+      timer = window.setTimeout(() => void step(i + 1), 250);
+    };
+    // Let the painted chart and the 1s tick settle first;
+    // warming is background work, never ahead of the switch
+    // Tony is looking at. Sequential, one fetch at a time.
+    timer = window.setTimeout(() => void step(0), 1500);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    viewReady,
+    prefsReady,
+    pageVisible,
+    symbol,
+    tf,
+    indicatorKey,
+    chartSettledAt,
+    chartStale,
+  ]);
   const reconcileBoundaryRef = useRef<number | null>(null);
   const rolloverRef = useRef<number | null>(null);
   const liveQuery = useQuery({
@@ -1918,15 +2399,23 @@ export function App() {
     staleTime: 60_000,
     placeholderData: (prev) => prev,
   });
+  // Per-symbol drawings/setups: 30s staleTime so ticker round
+  // trips paint from cache without a server spawn each flip;
+  // own mutations invalidate immediately, cross-device edits
+  // land within the window.
   const drawingsQuery = useQuery({
     queryKey: ["drawings", symbol],
     queryFn: () => api.listDrawings({ symbol }),
     enabled: viewReady && prefsReady,
+    staleTime: 30_000,
+    gcTime: 30 * 60_000,
   });
   const setupsQuery = useQuery({
     queryKey: ["setups", symbol],
     queryFn: () => api.listSetups({ symbol }),
     enabled: viewReady && prefsReady,
+    staleTime: 30_000,
+    gcTime: 30 * 60_000,
   });
   useEffect(() => {
     if (setupsQuery.data) {
@@ -2159,9 +2648,21 @@ export function App() {
       // local drawing, so assigning local.id rewrites d.id too
       // and every temp-id comparison after it would miss.
       const tempId = d.id;
+      // The create op was recorded at draw time under tempId;
+      // save success only resolves its identity to the server
+      // id, in place, so undo order stays draw order even
+      // when saves land out of order (Dec 21 two-ray bug).
+      const resolved = resolveTempIdentity(
+        undoStackRef.current,
+        redoStackRef.current,
+        tempId,
+        drawing.id,
+      );
+      undoStackRef.current = resolved.undoStack;
+      redoStackRef.current = resolved.redoStack;
       if (cancelledTempRef.current.delete(tempId)) {
         // Cancelled while saving: remove the server row too.
-        S.drawings = S.drawings.filter((x) => x.id !== tempId);
+        S.drawings = removeOneDrawing(S.drawings, tempId);
         deleteMut.mutate(drawing.id);
         syncCount();
         draw();
@@ -2169,6 +2670,23 @@ export function App() {
       }
       const local = S.drawings.find((x) => x.id === tempId);
       if (local) local.id = drawing.id;
+      // Anchor dragged while the save was in flight: the
+      // server row carries the drawn anchors, local carries
+      // the moved ones (move op already recorded under the
+      // temp id, remapped above). Persist the move now or a
+      // reload silently un-moves the ray.
+      if (
+        local &&
+        (local.a.time !== drawing.aTime ||
+          local.a.price !== drawing.aPrice ||
+          (local.b?.time ?? null) !== drawing.bTime ||
+          (local.b?.price ?? null) !== drawing.bPrice)
+      )
+        updateMut.mutate({ ...local });
+      // Dirty until a listDrawings row confirms it, so a
+      // stale cached snapshot cannot drop the new drawing
+      // on the next chart refetch (drawmerge.ts).
+      S.dirtyDrawings.set(drawing.id, symbol);
       if (S.selectedId === tempId) S.selectedId = drawing.id;
       // Drawn exit candidate / confirmed exit ray: temp id
       // becomes the server id wherever it was recorded.
@@ -2179,16 +2697,18 @@ export function App() {
           : prev,
       );
       setSuExitLine((prev) => (prev === String(tempId) ? String(drawing.id) : prev));
-      // Undoable create (exit candidate included; discarding
-      // it on X drops the op in cancelExitPick).
-      if (local) recordUndo({ kind: "create", drawing: cloneDrawing(local) });
       syncCount();
       invalidateDrawings();
       draw();
     },
     onError: (e, d) => {
-      S.drawings = S.drawings.filter((x) => x.id !== d.id);
-      if (S.selectedId === d.id) S.selectedId = null;
+      // Save failed: the ray is gone, its draw-time create op
+      // (and any in-flight anchor move) leaves the undo stack
+      // so undo cannot target a ghost.
+      undoStackRef.current = dropDrawingOps(undoStackRef.current, d.id);
+      syncUndoCounts();
+      S.drawings = removeOneDrawing(S.drawings, d.id);
+      if (S.selectedId === d.id) selectDrawingIndex(null);
       const pick = exitPickRef.current;
       if (pick && pick.candidateId === d.id) {
         // Drawn exit ray failed to save: clear candidate and
@@ -2210,16 +2730,31 @@ export function App() {
         a: { time: d.a.time, price: d.a.price },
         b: d.b ? { time: d.b.time, price: d.b.price } : null,
       }),
+    // Dirty from drag end until a server row confirms the
+    // new anchors: enabling Trends refetches the chart and
+    // re-merges drawings, and a stale cached snapshot must
+    // not undo the edit (drawmerge.ts, Tony Dec 21 2026).
+    onMutate: (d) => {
+      S.dirtyDrawings.set(d.id, symbol);
+    },
     // Drag end: refetch so a drawing pushed by Muse/another
     // client mid-drag (merge skipped while S.drag) lands now.
     onSuccess: invalidateDrawings,
-    onError: (e) => {
+    onError: (e, d) => {
+      // Save failed: server truth wins again, revert is
+      // honest and the notice says why.
+      S.dirtyDrawings.delete(d.id);
       setNotice(`Couldn't save moved anchor. ${e instanceof Error ? e.message : ""}`);
       invalidateDrawings();
     },
   });
   const deleteMut = useMutation({
     mutationFn: (id: number) => api.deleteDrawing({ id }),
+    // A deleted drawing must not resurrect via the dirty
+    // guard when its server row disappears.
+    onMutate: (id) => {
+      S.dirtyDrawings.delete(id);
+    },
     onSuccess: invalidateDrawings,
     onError: (e) => {
       setNotice(`Couldn't delete drawing. ${e instanceof Error ? e.message : ""}`);
@@ -2228,6 +2763,10 @@ export function App() {
   });
   const clearMut = useMutation({
     mutationFn: () => api.clearDrawings({ symbol }),
+    onMutate: () => {
+      for (const [id, sym] of S.dirtyDrawings)
+        if (sym === symbol) S.dirtyDrawings.delete(id);
+    },
     onSuccess: invalidateDrawings,
     onError: (e) => {
       setNotice(`Couldn't remove drawings. ${e instanceof Error ? e.message : ""}`);
@@ -2290,9 +2829,11 @@ export function App() {
     });
   }
 
-  // ---- center-seeded drawing aim (drawaim.ts) ----
-  // Tool buttons arm/disarm aiming. Arming seeds the aim
-  // cursor in the pane center and touches NO normal-cursor
+  // ---- drawing aim (drawaim.ts) ----
+  // Tool buttons arm/disarm aiming. Mobile arming seeds the
+  // aim cursor in the pane center; desktop arming leaves it
+  // null until hover (cursor is the anchor, Tony Dec 21).
+  // Either touches NO normal-cursor
   // or pick state: a sticky cursor up before arming is
   // preserved untouched and returns when drawing ends, and
   // the TP/SL pick machine never sees an aim gesture.
@@ -2341,16 +2882,23 @@ export function App() {
     draw();
   }
 
-  // Seed (or reseed for trend anchor 2) the aim cursor in
-  // the pane center, snapped exactly like a drag move would
-  // leave it there, so an immediate tap confirms the same
-  // anchor the cursor shows. No data yet (still loading):
-  // cursor stays null and the dataset effect seeds it when
-  // bars land; taps before then confirm nothing.
+  // Mobile: seed (or reseed for trend anchor 2) the aim
+  // cursor in the pane center, snapped exactly like a drag
+  // move would leave it there, so an immediate tap confirms
+  // the same anchor the cursor shows. Desktop: no seed, the
+  // cursor stays null until hover places it at the pointer.
+  // No data yet (still loading): cursor stays null and the
+  // dataset effect seeds it when bars land (mobile); taps /
+  // clicks before then confirm nothing.
   function seedAimCursor() {
     const aim = S.drawAim;
     const chartEl = chartElRef.current;
-    if (!aim || !chartEl || S.data.length === 0) return;
+    if (!aim) return;
+    if (!isMobileRef.current) {
+      aim.cursor = null;
+      return;
+    }
+    if (!chartEl || S.data.length === 0) return;
     const paneW = Math.max(0, chartEl.clientWidth - S.axisW);
     const paneH = Math.max(0, chartEl.clientHeight - paneTimeH());
     aim.cursor = aimSnapAt(paneW / 2, paneH / 2, isMobileRef.current);
@@ -2403,8 +2951,28 @@ export function App() {
     };
   }
 
-  // Still tap confirmed an anchor at the aim cursor. Trend
-  // anchor 1 stores and reseeds center for anchor 2; the
+  // Desktop cursor-is-anchor: aim cursor at the pointer,
+  // snapped like any aim move; null outside the pane (price /
+  // time axis, off-chart) so no anchor paints there.
+  function aimCursorAtEvent(e: PointerEvent): AimCursor | null {
+    const chartEl = chartElRef.current;
+    if (!chartEl) return null;
+    const rect = chartEl.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    if (
+      x < 0 ||
+      y < 0 ||
+      x > chartEl.clientWidth - S.axisW ||
+      y > chartEl.clientHeight - paneTimeH()
+    )
+      return null;
+    return aimSnapAt(x, y, e.pointerType === "touch");
+  }
+
+  // Confirmed an anchor at the aim cursor (mobile still tap,
+  // desktop click release). Trend anchor 1 stores and
+  // reseeds (mobile center / desktop hover) for anchor 2; the
   // final anchor creates the drawing (temp id, server save
   // via createMut, exit candidate recorded when this aim is
   // an exit-ray Draw) and ends aiming.
@@ -2426,15 +2994,23 @@ export function App() {
       draw();
       return;
     }
-    const now = Date.now();
+    const tempId = nextTempDrawingId(Date.now(), lastTempIdRef.current);
+    lastTempIdRef.current = tempId;
     const d: LocalDrawing =
       aim.kind === "h"
-        ? { id: -now, type: "h", a: anchor }
-        : { id: -now, type: "t", a: aim.first ?? anchor, b: anchor };
+        ? { id: tempId, type: "h", a: anchor }
+        : { id: tempId, type: "t", a: aim.first ?? anchor, b: anchor };
     S.drawings.push(d);
-    S.selectedId = d.id;
+    selectDrawingIndex(S.drawings.length - 1);
+    // Record the create NOW, in draw order, under the temp
+    // id (exit candidate included; discarding it on X drops
+    // the op in cancelExitPick). Recording on save success
+    // made undo pop the oldest ray when the newest save was
+    // still in flight (Dec 21). Success remaps temp->server.
+    recordUndo({ kind: "create", drawing: cloneDrawing(d) });
     syncCount();
     if (S.exitPick) {
+      S.candidateIdx = S.drawings.length - 1;
       S.exitPick.candidateId = d.id;
       setExitPick((prev) => (prev ? { ...prev, candidateId: d.id } : prev));
     }
@@ -2464,6 +3040,7 @@ export function App() {
       x: e.clientX,
       y: e.clientY,
       pointers: pointersRef.current.size,
+      desktop: !isMobileRef.current,
     });
     S.drawG = t.g;
     if (t.effect === "ignore") {
@@ -2485,8 +3062,13 @@ export function App() {
       S.pinching = true;
       beginPinch();
     }
-    // "pending": down alone never moves the centered cursor
-    // and never confirms; release decides tap vs drag.
+    if (t.effect === "place" && S.drawAim) {
+      // Desktop click places the anchor at the pointer; hold
+      // + move drags it, release confirms (drawUp).
+      S.drawAim.cursor = aimCursorAtEvent(e);
+    }
+    // Mobile "pending": down alone never moves the centered
+    // cursor and never confirms; release decides tap vs drag.
     debugLog("draw-down", `${debugEventDetail(e)} effect=${t.effect}`);
     draw();
   }
@@ -2506,6 +3088,7 @@ export function App() {
       y: e.clientY,
       startPrice: aim?.cursor?.price ?? 0,
       startLogical: aim?.cursor?.logical ?? 0,
+      desktop: !isMobileRef.current,
     });
     S.drawG = t.g;
     if (t.effect === "ignore") {
@@ -2517,8 +3100,16 @@ export function App() {
       debugLog("draw-move-pinch", debugEventDetail(e));
       return;
     }
+    if (t.effect === "absolute") {
+      // Desktop hover / held drag: cursor follows the pointer
+      // absolute (null off-pane). No preventDefault on hover.
+      if (aim) aim.cursor = aimCursorAtEvent(e);
+      if (t.g.k === "desktop") e.preventDefault();
+      scheduleDraw();
+      return;
+    }
     e.preventDefault();
-    // Relative drag only: data-space origin re-projected
+    // Mobile relative drag only: data-space origin re-projected
     // every move + pointer delta, so refetch autoscale /
     // resize cannot jump it and the cursor never jumps to
     // the finger. Raw (unsnapped) start price: no dead zone
@@ -2561,9 +3152,10 @@ export function App() {
       S.pinching = false;
       applyBaseline();
     } else if (t.effect === "confirm") {
-      // Still tap: anchor at the cursor. Confirming the
-      // final anchor ends aiming (baseline restored there);
-      // trend anchor 1 reseeds and keeps the aim lock.
+      // Mobile still tap / desktop click release: anchor at
+      // the cursor. Confirming the final anchor ends aiming
+      // (baseline restored there); trend anchor 1 reseeds
+      // (mobile center / desktop hover) and keeps the lock.
       confirmAimAnchor();
       if (S.drawAim) applyBaseline();
     } else if (t.effect === "keep" || t.effect === "noop") {
@@ -2641,10 +3233,12 @@ export function App() {
       candleBear: hex(theme, "candle_bear"),
       // Exit line (Tony Dec 20 2026: yellow barely visible,
       // then longer dashes still muddy over the duplicate
-      // computed/hand line): theme setup_exit bright amber,
-      // painted solid 2.5px over a thin dark casing with the
-      // duplicate suppressed (above); live setup line alpha
-      // 0.65.
+      // computed/hand line): theme setup_exit gunmetal #7d8797
+      // (Tony Dec 21 2026 pick over gold/silver),
+      // painted solid 2.5px, no dark casing/halo (Tony Dec 21
+      // 2026: "remove the black outline on the line"), with
+      // the duplicate suppressed (above); live setup line
+      // alpha 0.65.
       setupExit: hex(theme, "setup_exit"),
       setupLiveLine: rgba(theme, "setup_live_line"),
     };
@@ -2780,22 +3374,17 @@ export function App() {
     fctx.restore();
     }
 
-    // Painted exit geometry, resolved before the computed
-    // trends and hand rays paint (Tony Dec 20 2026): the exit
-    // line is the same uptrend the computed candidate and the
-    // hand ray already draw, and stacking all three read
-    // muddy. A coincident computed candidate / hand ray under
-    // a painted exit line or price is suppressed below; the
-    // solid amber exit line alone carries the geometry.
-    // Pick/price-pick (limited) paints no exit overlay, so
-    // nothing suppresses there, and a selected ray still
-    // shows so it can be edited.
+    // Painted exit geometry, resolved before computed trends
+    // paint (Tony Dec 20 2026): a coincident computed
+    // candidate under a painted exit line or price is
+    // suppressed below. Hand drawings are never suppressed
+    // (Tony Dec 21 2026: enabling Trends must not undo a hand
+    // trend that overlaps an exit/computed line).
     const imported = limited
       ? []
       : overlaySetupsForTicker(S.tptSetups, S.symbol);
     const paintedExitLines: TptOverlayLine[] = [];
     const paintedExitPrices: number[] = [];
-    const suppressedDrawingIds = new Set<number>();
     if (!limited) {
       for (const row of imported) {
         const ov = row.overlay;
@@ -2812,7 +3401,6 @@ export function App() {
           ? drawingByIdEarly.get(su.exitDrawingId)
           : undefined;
         if (exitD) {
-          suppressedDrawingIds.add(exitD.id);
           if (exitD.type === "t" && exitD.b) {
             paintedExitLines.push({
               a: { time: exitD.a.time, price: exitD.a.price },
@@ -2874,8 +3462,12 @@ export function App() {
 
     // Defended opens
     if (t.opens && !limited) {
-      for (const o of ds.opens) {
-        const x1 = chart.timeScale().logicalToCoordinate(o.idx as Logical);
+      for (let oi = 0; oi < ds.opens.length; oi++) {
+        const o = ds.opens[oi];
+        if (!o) continue;
+        const idx = S.openIdx[oi] ?? -1;
+        if (idx < 0) continue;
+        const x1 = chart.timeScale().logicalToCoordinate(idx as Logical);
         const y = candles.priceToCoordinate(o.price);
         if (x1 === null || y === null) continue;
         ctx.strokeStyle = o.bull ? C.openBull : C.openBear;
@@ -2889,37 +3481,31 @@ export function App() {
 
     // Hand drawings
     const suByDrawing = new Map(S.setups.map((x) => [x.drawingId, x]));
-    for (const d of S.drawings) {
-      const selected = d.id === S.selectedId;
+    // Selection/candidate are index identity: id equality
+    // alone lights the newest duplicate-id drawing's anchors
+    // even when the older one was clicked (Tony Dec 21 2026:
+    // click trend, horizontal anchors stayed).
+    const selectedIdx = resolveDrawingIndex(
+      S.drawings,
+      S.selectedId,
+      S.selectedIdx,
+    );
+    const candidateIdx = resolveDrawingIndex(
+      S.drawings,
+      pick?.candidateId ?? null,
+      S.candidateIdx,
+    );
+    for (let di = 0; di < S.drawings.length; di++) {
+      const d = S.drawings[di]!;
+      const selected = di === selectedIdx;
       const suForLine = suByDrawing.get(d.id);
-      // Duplicate of a painted exit line/price (the local
-      // setup's own exit ray, or a hand ray on the imported
-      // exit's anchors): suppressed so the solid amber exit
-      // line reads clean, unless selected for editing. Pick
-      // mode is limited, so eligible rays never suppress.
-      if (!limited && !selected) {
-        const b = d.type === "t" ? d.b : undefined;
-        const underExit =
-          suppressedDrawingIds.has(d.id) ||
-          (b
-            ? paintedExitLines.some((exitLine) =>
-                rayCoincidesWithExit(
-                  {
-                    a: { time: d.a.time, price: d.a.price },
-                    b: { time: b.time, price: b.price },
-                  },
-                  exitLine,
-                ),
-              )
-            : paintedExitPrices.some((exitPrice) =>
-                priceCoincidesWithExit(d.a.price, exitPrice),
-              ));
-        if (underExit) continue;
-      }
+      // Hand drawings always paint, even coincident with a
+      // painted exit or computed trend. Suppression is only
+      // for computed candidates (above).
       // Pick mode (core): eligible rays glow amber, setup ray
       // mutes (not pickable), candidate/hover brighter, other
       // rays dim while drawing a fresh exit ray.
-      const isCand = pick?.candidateId === d.id;
+      const isCand = di === candidateIdx;
       const isSetupLine = pick?.setupId === d.id;
       const eligible = pick?.kind === "existing" && !isSetupLine;
       ctx.shadowColor = isCand || eligible ? "rgba(255,183,77,0.8)" : "transparent";
@@ -3018,7 +3604,7 @@ export function App() {
           });
         }
       }
-      if (isCand || (selected && !limited)) {
+      if (isCand || (selected && !limited && !S.drawAim)) {
         for (const a of d.type === "h" || !d.b ? [d.a] : [d.a, d.b]) {
           const ax = chart.timeScale().logicalToCoordinate(a.idx as Logical);
           const ay = candles.priceToCoordinate(a.price);
@@ -3068,6 +3654,15 @@ export function App() {
         ctx.font = "bold 11px system-ui";
         const bw = ctx.measureText(text).width + 14;
         const bx = Math.max(4, Math.min(x - bw, rx - bw - 2));
+        drawBadge(text, bx, y, bw, color);
+      };
+      const drawBadge = (
+        text: string,
+        bx: number,
+        y: number,
+        bw: number,
+        color: string,
+      ) => {
         let by = Math.max(2, Math.min(y - 9, paneH - 20));
         // Stack badges that would overlap (WATCHING over EXIT).
         for (let guard = 0; guard < 6; guard++) {
@@ -3086,32 +3681,45 @@ export function App() {
         ctx.fillStyle = "#05070a";
         ctx.fillText(text, bx + 7, by + 13);
       };
+      // Exit badge at the exit line's initial anchor (Tony
+      // Dec 21 2026), centered on it; when the anchor is out
+      // of view the badge clamps to the visible edge and its
+      // y follows the line at the clamped center.
+      const exitBadge = (
+        text: string,
+        pts: [number, number, number, number],
+        color: string,
+      ) => {
+        ctx.font = "bold 11px system-ui";
+        const bw = ctx.measureText(text).width + 14;
+        const bx = Math.max(4, Math.min(pts[0] - bw / 2, rx - bw - 2));
+        const cx = bx + bw / 2;
+        const dx = pts[2] - pts[0];
+        const y = dx ? pts[1] + ((cx - pts[0]) * (pts[3] - pts[1])) / dx : pts[1];
+        drawBadge(text, bx, y, bw, color);
+      };
       const drawingById = new Map(S.drawings.map((x) => [x.id, x]));
-      // Exit line style (Tony Dec 20 2026): solid amber over
-      // a thin dark casing, no dashes. Dashes over the
-      // duplicate computed/hand line read muddy even lengthened;
-      // with the duplicate suppressed, one solid line is the
-      // distinct read: diagonal amber = exit, horizontal
-      // green/red = entry, dashed horizontal = TP/SL, thin
-      // gray = computed trend, white = hand ray.
+      // Exit line style (Tony Dec 20-21 2026): solid gunmetal,
+      // no dashes and no dark casing/halo (Tony Dec 21 2026:
+      // "remove the black outline on the line"). Dashes over
+      // the duplicate computed/hand line read muddy even
+      // lengthened; with computed duplicates suppressed, one
+      // solid line is the distinct read: diagonal gunmetal =
+      // exit, horizontal green/red = entry, dashed horizontal
+      // = TP/SL, thin gray = computed trend, white = hand ray.
       const strokeExitLine = (
         x1: number,
         y1: number,
         x2: number,
         y2: number,
       ) => {
-        for (const [col, wid] of [
-          ["rgba(5,7,10,0.6)", 5],
-          [C.setupExit, 2.5],
-        ] as [string, number][]) {
-          ctx.strokeStyle = col;
-          ctx.lineWidth = wid;
-          ctx.setLineDash([]);
-          ctx.beginPath();
-          ctx.moveTo(x1, y1);
-          ctx.lineTo(x2, y2);
-          ctx.stroke();
-        }
+        ctx.strokeStyle = C.setupExit;
+        ctx.lineWidth = 2.5;
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
       };
       // Imported TPT setups for this ticker (ADR-0029,
       // resolved above for exit-duplicate suppression): the
@@ -3288,10 +3896,9 @@ export function App() {
             // Condensed exit badge (Tony Dec 20 2026): C- =
             // close under the line (long exit), C+ = close
             // over it (short exit).
-            badge(
+            exitBadge(
               `Exit ${su.direction === "long" ? "C-" : "C+"}`,
-              ep[2],
-              ep[3],
+              ep,
               C.setupExit,
             );
           }
@@ -3299,10 +3906,9 @@ export function App() {
           const y = candles.priceToCoordinate(su.exitPrice);
           if (y !== null) {
             strokeExitLine(startX, y, rx, y);
-            badge(
+            exitBadge(
               `Exit ${su.direction === "long" ? "C-" : "C+"} ${Number(su.exitPrice.toPrecision(8))}`,
-              rx,
-              y,
+              [startX, y, rx, y],
               C.setupExit,
             );
           }
@@ -3503,10 +4109,9 @@ export function App() {
           const ep = overlayLinePoints(ov.exitLine);
           if (ep) {
             strokeExitLine(ep[0], ep[1], ep[2], ep[3]);
-            badge(
+            exitBadge(
               `Exit ${ov.direction === "long" ? "C-" : "C+"}`,
-              ep[2],
-              ep[3],
+              ep,
               C.setupExit,
             );
           }
@@ -3514,10 +4119,9 @@ export function App() {
           const y = candles.priceToCoordinate(ov.exitPrice);
           if (y !== null) {
             strokeExitLine(startX, y, rx, y);
-            badge(
+            exitBadge(
               `Exit ${ov.direction === "long" ? "C-" : "C+"} ${Number(ov.exitPrice.toPrecision(8))}`,
-              rx,
-              y,
+              [startX, y, rx, y],
               C.setupExit,
             );
           }
@@ -3538,13 +4142,14 @@ export function App() {
     }
     // TP/SL cursor: dotted line in the field color (TP green
     // profit, SL red loser), always up while picking (centered
-    // blank until moved/typed). Left label is TP/SL + snap
-    // letter only; the price numeral lives on the right axis
-    // label (Tony, Dec 19 2026: keep the price axis label).
+    // blank until moved/typed). Left label is TP/SL + percent
+    // from entry (one decimal max) + snap letter when snapped
+    // (Tony Dec 21 2026, core tpSlPickLabel); the price
+    // numeral lives on the right axis label (Tony, Dec 19
+    // 2026: keep the price axis label).
     if (pp) {
       const rx = w - axisW;
       const color = pp.field === "tp" ? "#00e676" : "#ff5252";
-      const name = pp.field.toUpperCase();
       const priceLine = (
         price: number,
         label: string,
@@ -3563,7 +4168,14 @@ export function App() {
         ctx.stroke();
         ctx.setLineDash([]);
         ctx.font = "bold 11px system-ui";
-        const lt = label ? `${name} ${label}` : name;
+        const lt = tpSlPickLabel(
+          pp.field,
+          price,
+          pp.entryRef,
+          pp.direction,
+          label,
+          pp.chosen,
+        );
         ctx.fillStyle = "rgba(5,7,10,0.8)";
         ctx.fillRect(5, y - 18, ctx.measureText(lt).width + 6, 15);
         ctx.fillStyle = color;
@@ -3572,7 +4184,7 @@ export function App() {
         // sl lines?"): a library price line, price only like
         // the saved TP/SL labels (TP green, SL bearish-red,
         // black text both); the left label above still
-        // reads TP/SL + snap letter.
+        // reads TP/SL + percent + snap letter.
         // The diff sync below moves it with applyOptions as
         // the drag changes the price. Off-pane (snap level
         // outside the visible range) it falls back to the
@@ -3988,16 +4600,20 @@ export function App() {
       ctx.restore();
       axisLabels.forEach((l, i) => {
         const cy = centers[i] ?? l.y;
-        // Library label geometry (PriceAxisViewRenderer, 12px
-        // axis font): the shading hugs the text instead of
-        // filling the axis (Tony Dec 20 2026: "padding or
-        // margin is off and shading extends further"). Box
-        // starts 1px into the axis (separator border), width
-        // = text + 16 (tick 5 + inner padding 5 + outer
-        // padding 5 + border 1), right corners rounded r2,
-        // text at axis+11, a 5px tick in the text color at
-        // the box's left edge center. Font family is the
-        // library default so the text matches the axis.
+        // Library label geometry (axislabels.ts constants,
+        // PriceAxisViewRenderer at the 12px axis font): the
+        // shading hugs the text instead of filling the axis
+        // (Tony Dec 20 2026: "padding or margin is off and
+        // shading extends further"; Dec 21 screenshot, the
+        // current-price box too: text left of TP/entry, box
+        // to the axis edge). Box starts exactly on the axis
+        // boundary like the library labels (Dec 21 follow-up
+        // screenshot: the axis+1 inset left it right of
+        // TP/entry), width = widest line + 16, right corners
+        // rounded r2, text at axis+10, painted labels keep
+        // the 5px tick in the text color at the box's left edge
+        // center. Font family is the library default so the
+        // text matches the axis.
         let fs = l.fontSize ?? (l.bold ? 11 : 12);
         const font = () =>
           `${l.bold ? "bold " : ""}${fs}px -apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif`;
@@ -4013,23 +4629,33 @@ export function App() {
             ctx.measureText(l.text).width,
             l.subtext ? ctx.measureText(l.subtext).width : 0,
           );
-        while (fs > 8 && widest() + (l.dom ? 5 : 17) > axisW) {
+        while (
+          fs > 8 &&
+          widest() + AXIS_LABEL_BOX_EXTRA + AXIS_LABEL_LEFT > axisW
+        ) {
           fs -= 1;
           ctx.font = font();
         }
-        const axisX = w - axisW;
+        // Axis boundary in container coords: the library
+        // floors its chart width to even, so on odd-width
+        // screens its axis (and TP/entry label left edges)
+        // sit 1px left of w - axisW (axislabels.ts).
+        const axisX = axisBoundaryX(w, axisW);
         if (l.dom) {
-          // Current-price box (TV screenshot): fills the axis
-          // width edge to edge like TV, price over countdown,
-          // no hyphen tick (axis tightening). Position/color/price set
-          // here; countdown text also set here and then kept
-          // current by its own clock between paints.
+          // Current-price box: same geometry as the library
+          // TP/entry labels (Tony Dec 21 2026 screenshot:
+          // left-align with the other price labels, trim the
+          // empty right), price over countdown, no hyphen
+          // tick. Box hugs the longer line; text inset is
+          // the element's padding-left. Position/color/price
+          // set here; countdown text also set here and then
+          // kept current by its own clock between paints.
           const el = lastPriceLabelRef.current;
           if (el) {
             el.style.display = "block";
-            el.style.left = `${axisX + 1}px`;
+            el.style.left = `${axisX + AXIS_LABEL_LEFT}px`;
             el.style.top = `${cy - l.height / 2}px`;
-            el.style.width = `${Math.max(0, axisW - 1)}px`;
+            el.style.width = `${axisLabelBoxWidth(widest(), axisW)}px`;
             el.style.height = `${l.height}px`;
             el.style.backgroundColor = l.bg;
             el.style.color = l.fg;
@@ -4041,19 +4667,26 @@ export function App() {
             countdownTextRef.current.textContent = l.subtext;
           return;
         }
-        const boxW = Math.ceil(ctx.measureText(l.text).width) + 16;
+        const boxW =
+          Math.ceil(ctx.measureText(l.text).width) + AXIS_LABEL_BOX_EXTRA;
         const top = cy - l.height / 2;
         ctx.fillStyle = l.bg;
         ctx.beginPath();
         if (typeof ctx.roundRect === "function")
-          ctx.roundRect(axisX + 1, top, boxW, l.height, [0, 2, 2, 0]);
-        else ctx.rect(axisX + 1, top, boxW, l.height);
+          ctx.roundRect(
+            axisX + AXIS_LABEL_LEFT,
+            top,
+            boxW,
+            l.height,
+            [0, 2, 2, 0],
+          );
+        else ctx.rect(axisX + AXIS_LABEL_LEFT, top, boxW, l.height);
         ctx.fill();
         ctx.fillStyle = l.fg;
-        ctx.fillRect(axisX + 1, cy - 0.5, 5, 1);
+        ctx.fillRect(axisX + AXIS_LABEL_LEFT, cy - 0.5, 5, 1);
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
-        ctx.fillText(l.text, axisX + 11, cy);
+        ctx.fillText(l.text, axisX + AXIS_LABEL_TEXT_LEFT, cy);
         ctx.textBaseline = "alphabetic";
       });
       clipPane();
@@ -4132,6 +4765,34 @@ export function App() {
     draw();
   }
 
+  // Return to current / Reset View (Tony Dec 21 2026, core
+  // first): >> preserves zoom/bar count and shifts to the
+  // current bars (latest + 2 right offset); Reset View also
+  // restores the default count (mobile 60, desktop 180).
+  function goToCurrentBars() {
+    if (!S.chart || S.data.length === 0) return;
+    S.chart
+      .timeScale()
+      .setVisibleLogicalRange(
+        currentBarsRange(
+          S.chart.timeScale().getVisibleLogicalRange(),
+          S.data.length,
+          isMobileRef.current,
+        ),
+      );
+    scheduleDraw();
+  }
+  function resetView() {
+    if (!S.chart || S.data.length === 0) return;
+    S.chart
+      .timeScale()
+      .setVisibleLogicalRange(
+        resetViewRange(isMobileRef.current, S.data.length),
+      );
+    setMenu(null);
+    scheduleDraw();
+  }
+
   // True fractional logical <-> x (cursor.ts): the library's
   // coordinateToLogical is ceil(floatIndex) and its
   // logicalToCoordinate is 0 for non-integers, so interpolate
@@ -4202,10 +4863,10 @@ export function App() {
     };
   }
 
-  function hitDrawing(x: number, y: number, touch = false): LocalDrawing | null {
+  function hitDrawingIndex(x: number, y: number, touch = false): number {
     const chart = S.chart;
     const candles = S.series;
-    if (!chart || !candles) return null;
+    if (!chart || !candles) return -1;
     for (let di = S.drawings.length - 1; di >= 0; di--) {
       const d = S.drawings[di];
       if (!d) continue;
@@ -4222,9 +4883,15 @@ export function App() {
           dist = Math.abs(y1 + ((y2 - y1) * (x - x1)) / (x2 - x1) - y);
         }
       }
-      if (dist < (touch ? 20 : 8)) return d;
+      if (dist < (touch ? 20 : 8)) return di;
     }
-    return null;
+    return -1;
+  }
+  // Select one drawing INSTANCE by index (null clears).
+  function selectDrawingIndex(di: number | null) {
+    S.selectedIdx = di;
+    S.selectedId = di === null ? null : (S.drawings[di]?.id ?? null);
+    if (S.selectedId === null) S.selectedIdx = null;
   }
 
   function remapIdx(d: LocalDrawing) {
@@ -4251,14 +4918,13 @@ export function App() {
         mode: PriceScaleMode.Logarithmic,
         // Wider axis for the two-line current-price label
         // (Tony Dec 20 2026: countdown inside the price axis
-        // "even if it takes more chart real estate"; axis
-        // tightening same day, screenshot: hyphen tick gone,
-        // label padding 11px -> 4px): 80px fits the weekly
-        // "6d 23:59:59" countdown at the 12px axis font plus
-        // the tightened padding, on every timeframe so the
-        // pane never jumps width switching TF. Long prices
-        // still widen it past the minimum.
-        minimumWidth: 80,
+        // "even if it takes more chart real estate"): 78px
+        // on every timeframe so the pane never jumps width
+        // switching TF; the box hugs its longer line at the
+        // library label geometry (Dec 21 screenshot), and a
+        // weekly countdown shrinks a font step to fit. Long
+        // prices still widen the axis past the minimum.
+        minimumWidth: 78,
         // Tighter default vertical margins (Tony Dec 19 2026):
         // library default top 20% / bottom 10% wastes pane
         // height; 5%/5% makes candles taller, wicks still clear
@@ -4320,7 +4986,9 @@ export function App() {
           `from=${fmtDebugNum(range.from, 2)} to=${fmtDebugNum(range.to, 2)} width=${fmtDebugNum(range.to - range.from, 2)}`,
           120,
         );
+      setScrolledBack(isScrolledBack(range, S.data.length));
       scheduleDraw();
+      scheduleHistoryRef.current(range);
       // Pinch cap, same bounds as wheel zoom: 4..500 bars wide
       // (deep zoom Dec 20 2026, 4 candles on screen).
       if (!range || clamping) return;
@@ -4545,10 +5213,37 @@ export function App() {
     S.precision = payload.precision;
     S.symbol = payload.symbol;
     S.tf = payload.tf;
+    // History prepend: a chunk payload already contains
+    // merged rows; a base refetch (toggle/bar close) gets
+    // older rows re-merged so loaded history never collapses
+    // back to 180, then recomputes selected groups over the
+    // merged set. Range/hover shift only by net new bars in
+    // the pane (chunk 180->360 shifts 180; toggle re-merge
+    // 360->360 shifts 0). Opens/FVG/trend anchors resolve by
+    // epoch below, never by a payload idx from another row
+    // set (double-shifted Opens ticks, Tony Dec 21 2026).
+    let rows = payload.dataset.data;
+    const hist = historyRef.current;
+    if (hist?.key === `${payload.symbol}:${payload.tf}` && hist.olderRows.length > 0) {
+      const merged = mergeHistoryRows(rows, hist.olderRows);
+      if (merged.added > 0) {
+        rows = merged.rows;
+        recomputeHistoryRows(rows, payload);
+      }
+    }
+    const historyShift = netHistoryShift(
+      Boolean(
+        prevKey &&
+          prevKey.symbol === payload.symbol &&
+          prevKey.tf === payload.tf,
+      ),
+      prevN,
+      rows.length,
+    );
     S.dataset = payload.dataset;
     // Copy: the 1s tick mutates the live candle in place and
     // must not write into the query cache payload.
-    S.data = payload.dataset.data.map((c) => ({ ...c }));
+    S.data = rows.map((c) => ({ ...c }));
     // Batch 3 precompute, lazy indicators edition: epochs
     // always (cursor/drawings need them); midpoint dots only
     // while selected (cached per symbol/tf/barKey); FVG/trend
@@ -4561,27 +5256,29 @@ export function App() {
       S.toggles.midpoints,
       payload.symbol,
       payload.tf,
-      S.barKey,
+      `${S.barKey}:hist${S.data.length}:${S.data[0] ? candleEpoch(S.data[0]) : 0}`,
       S.data,
     );
     const computed = payload.dataset.computedIndicators ?? [
       "fvg",
-      "trends",
       "opens",
     ];
     const epochOf = (time: string | number) =>
       typeof time === "number" ? time : Date.parse(time) / 1000;
     S.fvgIdx = computed.includes("fvg")
-      ? payload.dataset.fvg.map((b) => ({
+      ? S.dataset.fvg.map((b) => ({
           start: exactIdx(S.dataEpochs, epochOf(b.start)),
           end: exactIdx(S.dataEpochs, epochOf(b.end)),
         }))
       : [];
     S.trendIdx = computed.includes("trends")
-      ? payload.dataset.lines.map((L) => ({
+      ? S.dataset.lines.map((L) => ({
           x1: exactIdx(S.dataEpochs, epochOf(L.x1)),
           x2: exactIdx(S.dataEpochs, epochOf(L.x2)),
         }))
+      : [];
+    S.openIdx = computed.includes("opens")
+      ? resolveOpenIndexes(S.dataset.opens, S.dataEpochs)
       : [];
     const theme = payload.theme;
     S.chart.applyOptions({
@@ -4611,6 +5308,11 @@ export function App() {
       })),
     );
     for (const d of S.drawings) remapIdx(d);
+    if (historyShift > 0) {
+      if (S.hoverIdx !== null) S.hoverIdx += historyShift;
+      if (!S.sticky && S.glideFrom)
+        S.glideFrom.startLogical += historyShift;
+    }
     if (prevKey && prevKey.symbol !== payload.symbol) {
       S.sticky = null;
     }
@@ -4658,16 +5360,20 @@ export function App() {
         const wdt = Math.max(4, Math.min(500, range.to - range.from));
         const to = S.data.length + (range.to - prevN);
         S.chart.timeScale().setVisibleLogicalRange({ from: to - wdt, to });
-      } else if (isMobileRef.current && S.data.length > 0) {
-        // Core initialRange(): mobile opens on the last 60 bars,
-        // desktop fitContent (first load / symbol change).
-        const n = S.data.length;
-        S.chart.timeScale().setVisibleLogicalRange({ from: n - 60, to: n + 2 });
-      } else {
-        S.chart.timeScale().fitContent();
+      } else if (S.data.length > 0) {
+        // Core initialRange() = Reset View range: mobile last
+        // 60 bars, desktop last 180, latest + 2 right offset
+        // (never fitContent over prepended history).
+        S.chart
+          .timeScale()
+          .setVisibleLogicalRange(
+            resetViewRange(isMobileRef.current, S.data.length),
+          );
       }
     } else if (range) {
-      S.chart.timeScale().setVisibleLogicalRange(range);
+      S.chart
+        .timeScale()
+        .setVisibleLogicalRange(shiftRangeByAdded(range, historyShift));
     }
     prevKeyRef.current = { symbol: payload.symbol, tf: payload.tf };
     debugLog(
@@ -4693,27 +5399,56 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chartQuery.data]);
 
-  // ---- server drawings -> local (preserve unsaved temps + active drag) ----
+  // ---- server drawings -> local (preserve unsaved temps,
+  // active drag, and dirty local edits a stale snapshot
+  // would undo; drawmerge.ts) ----
   useEffect(() => {
     const rows = drawingsQuery.data?.drawings;
     if (!rows || S.drag || S.rayDrag) return;
-    const temps = S.drawings.filter((d) => d.id < 0);
-    const mapped: LocalDrawing[] = rows.map((r: ServerDrawing) => ({
-      id: r.id,
-      type: r.type,
-      a: { idx: 0, price: r.aPrice, time: r.aTime },
-      b:
-        r.bTime !== null && r.bPrice !== null
-          ? { idx: 0, price: r.bPrice, time: r.bTime }
-          : undefined,
-    }));
-    S.drawings = [...mapped, ...temps];
+    const prevDrawings = S.drawings;
+    const prevSelectedIdx = S.selectedIdx;
+    const prevCandidateIdx = S.candidateIdx;
+    const dirty = new Set(
+      [...S.dirtyDrawings]
+        .filter(([, sym]) => sym === symbol)
+        .map(([id]) => id),
+    );
+    const merged = mergeServerDrawings(
+      S.drawings,
+      rows,
+      dirty,
+      (r: ServerDrawing): LocalDrawing => ({
+        id: r.id,
+        type: r.type,
+        a: { idx: 0, price: r.aPrice, time: r.aTime },
+        b:
+          r.bTime !== null && r.bPrice !== null
+            ? { idx: 0, price: r.bPrice, time: r.bTime }
+            : undefined,
+      }),
+    );
+    for (const id of merged.confirmed) S.dirtyDrawings.delete(id);
+    S.drawings = merged.drawings;
     for (const d of S.drawings) remapIdx(d);
+    // Re-find selection/candidate instances across the merge
+    // by type+anchors, never id alone (duplicate h/t ids).
+    const reSel = reselectDrawingIndex(
+      prevDrawings,
+      prevSelectedIdx,
+      S.drawings,
+    );
+    if (reSel >= 0) S.selectedIdx = reSel;
+    const reCand = reselectDrawingIndex(
+      prevDrawings,
+      prevCandidateIdx,
+      S.drawings,
+    );
+    if (reCand >= 0) S.candidateIdx = reCand;
     if (
       S.selectedId !== null &&
       !S.drawings.some((d) => d.id === S.selectedId)
     ) {
-      S.selectedId = null;
+      selectDrawingIndex(null);
     }
     syncCount();
     draw();
@@ -4753,12 +5488,9 @@ export function App() {
     setTfMenuOpen(false);
     setMenu(null);
     if (S.chart && S.data.length > 0) {
-      if (isMobile) {
-        const n = S.data.length;
-        S.chart.timeScale().setVisibleLogicalRange({ from: n - 60, to: n + 2 });
-      } else {
-        S.chart.timeScale().fitContent();
-      }
+      S.chart
+        .timeScale()
+        .setVisibleLogicalRange(resetViewRange(isMobile, S.data.length));
     }
     scheduleDraw();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -4802,7 +5534,7 @@ export function App() {
         S.inspecting = false;
         if (S.sticky) dismissSticky();
         endDrawAim();
-        S.selectedId = null;
+        selectDrawingIndex(null);
         setMenu(null);
         setPaneOpen(false);
         setIndsOpen(false);
@@ -4823,25 +5555,18 @@ export function App() {
       }
       // Drawing undo/redo (core same keys): Ctrl/Cmd+Z,
       // Ctrl+Shift+Z / Ctrl+Y. Setup pane open keeps its
-      // drawing; pick/aim guard inside undoDrawings.
-      if (
-        !inField &&
-        !setupForRef.current &&
+      // drawing; pick/aim guard inside undoDrawings. One
+      // press = one op: held-key auto-repeat (e.repeat) is
+      // swallowed, never another undo (Dec 21: repeats walked
+      // the stack and removed every drawing).
+      const undoAction = undoRedoAction(e);
+      const undoKey =
         (e.ctrlKey || e.metaKey) &&
-        e.key.toLowerCase() === "z"
-      ) {
+        (e.key.toLowerCase() === "z" || e.key.toLowerCase() === "y");
+      if (!inField && !setupForRef.current && undoKey) {
         e.preventDefault();
-        if (e.shiftKey) void redoDrawings();
-        else void undoDrawings();
-      }
-      if (
-        !inField &&
-        !setupForRef.current &&
-        (e.ctrlKey || e.metaKey) &&
-        e.key.toLowerCase() === "y"
-      ) {
-        e.preventDefault();
-        void redoDrawings();
+        if (undoAction === "undo") void undoDrawings();
+        else if (undoAction === "redo") void redoDrawings();
       }
       // TV zoom keys: Ctrl/Cmd+Up zooms in, Ctrl/Cmd+Down
       // out, right-anchored like plain wheel, a tenth of
@@ -4887,15 +5612,19 @@ export function App() {
     if (S.exitPick || S.pricePick || S.drawAim) return; // X/check/tap own it
     const id = S.selectedId;
     if (id === null) return;
-    if (id > 0) {
-      const op = captureDeleteOp(id);
-      if (op) recordUndo(op);
-    }
-    S.drawings = S.drawings.filter((d) => d.id !== id);
+    // Instance-exact (audit Dec 21 2026): snapshot and remove
+    // the SELECTED instance; id-only first/newest matching
+    // split those across a duplicate-id twin.
+    const idx = resolveDrawingIndex(S.drawings, id, S.selectedIdx);
+    const op = captureDeleteOp(id, idx);
+    if (op) recordUndo(op);
+    if (id < 0) cancelledTempRef.current.add(id);
+    S.drawings =
+      idx >= 0 ? removeDrawingAt(S.drawings, idx) : removeOneDrawing(S.drawings, id);
     S.setups = S.setups
       .filter((x) => x.drawingId !== id)
       .map((x) => (x.exitDrawingId === id ? { ...x, exitDrawingId: null } : x));
-    S.selectedId = null;
+    selectDrawingIndex(null);
     setMenu(null);
     syncCount();
     draw();
@@ -4909,11 +5638,14 @@ export function App() {
         kind: "clear",
         drawings: S.drawings.map(cloneDrawing),
         setups: [...S.setups],
+        selectedIdx: S.selectedIdx,
       });
     }
+    for (const d of S.drawings)
+      if (d.id < 0) cancelledTempRef.current.add(d.id);
     S.drawings = [];
     S.setups = [];
-    S.selectedId = null;
+    selectDrawingIndex(null);
     endDrawAim();
     setMenu(null);
     syncCount();
@@ -4922,8 +5654,9 @@ export function App() {
   }
 
   // ---- drawing undo/redo (undo.ts) ----
-  // Ops record at create (server id known), delete, clear,
-  // and anchor/ray move end. Undo/redo apply against the
+  // Ops record at draw (temp id, resolved to server id on
+  // save), delete, clear, and anchor/ray move end, always in
+  // the order Tony acted. Undo/redo apply against the
   // same server actions; recreating a ray assigns a new id
   // and both stacks remap. Restored setups keep createdAt
   // so expiry does not extend.
@@ -4944,16 +5677,35 @@ export function App() {
     redoStackRef.current = [];
     syncUndoCounts();
   }
-  function deleteDrawingLocal(id: number) {
-    S.drawings = S.drawings.filter((d) => d.id !== id);
+  // Awaited by undo/redo: the busy guard and the drawings
+  // invalidate in undoDrawings' finally must not run before
+  // the server delete lands, or a refetch resurrects the ray
+  // and a repeat/rapid press pops the next op meanwhile.
+  async function deleteDrawingLocal(id: number, snap?: LocalDrawing) {
+    // Unsaved ray undone/deleted before its save lands: mark
+    // the temp cancelled so createMut deletes the server row
+    // on success instead of resurrecting the ray. With a
+    // snapshot, remove that instance, not an id twin.
+    if (id < 0) cancelledTempRef.current.add(id);
+    const idx = snap ? findInstanceIndex(S.drawings, snap) : -1;
+    S.drawings =
+      idx >= 0 ? removeDrawingAt(S.drawings, idx) : removeOneDrawing(S.drawings, id);
     S.setups = S.setups
       .filter((x) => x.drawingId !== id)
       .map((x) => (x.exitDrawingId === id ? { ...x, exitDrawingId: null } : x));
-    if (S.selectedId === id) S.selectedId = null;
+    // Keep selection on the same instance across the shift;
+    // clearing only when the selected ray itself went away.
+    if (idx >= 0) {
+      const adj = adjustSelectedIdx(S.selectedIdx, idx);
+      if (adj === null) selectDrawingIndex(null);
+      else S.selectedIdx = adj;
+      const adjCand = adjustSelectedIdx(S.candidateIdx, idx);
+      S.candidateIdx = adjCand;
+    } else if (S.selectedId === id) selectDrawingIndex(null);
     setMenu(null);
     syncCount();
     draw();
-    if (id > 0) deleteMut.mutate(id);
+    if (id > 0) await deleteMut.mutateAsync(id);
   }
   async function recreateDrawing(
     snap: LocalDrawing,
@@ -4967,6 +5719,7 @@ export function App() {
     const local: LocalDrawing = { ...cloneDrawing(snap), id: drawing.id };
     remapIdx(local);
     S.drawings = [...S.drawings, local];
+    S.dirtyDrawings.set(drawing.id, symbol);
     const map = new Map([[snap.id, drawing.id]]);
     undoStackRef.current = remapStackIds(undoStackRef.current, map);
     redoStackRef.current = remapStackIds(redoStackRef.current, map);
@@ -5005,12 +5758,13 @@ export function App() {
       const cur = S.setups.find((x) => x.drawingId === ref.drawingId);
       if (cur) await restoreSetup(cur, cur.drawingId, local.id);
     }
-    S.selectedId = local.id;
+    selectDrawingIndex(S.drawings.indexOf(local));
   }
   function captureDeleteOp(
     id: number,
+    idx?: number,
   ): Extract<UndoOp<LocalDrawing, Setup>, { kind: "delete" }> | null {
-    const d = S.drawings.find((x) => x.id === id);
+    const d = idx !== undefined && S.drawings[idx]?.id === id ? S.drawings[idx] : S.drawings[lastDrawingIndexById(S.drawings, id)];
     if (!d) return null;
     return {
       kind: "delete",
@@ -5028,12 +5782,12 @@ export function App() {
     switch (op.kind) {
       case "create":
         if (dir === "undo") {
-          deleteDrawingLocal(op.drawing.id);
+          await deleteDrawingLocal(op.drawing.id, op.drawing);
           return op;
         }
         {
           const local = await recreateDrawing(op.drawing);
-          S.selectedId = local.id;
+          selectDrawingIndex(S.drawings.indexOf(local));
           return { kind: "create", drawing: cloneDrawing(local) };
         }
       case "delete":
@@ -5045,8 +5799,12 @@ export function App() {
           return live ? { ...op, drawing: cloneDrawing(live) } : op;
         }
         {
-          const fresh = captureDeleteOp(op.drawing.id) ?? op;
-          deleteDrawingLocal(op.drawing.id);
+          const fresh =
+            captureDeleteOp(
+              op.drawing.id,
+              findInstanceIndex(S.drawings, op.drawing),
+            ) ?? op;
+          await deleteDrawingLocal(op.drawing.id, op.drawing);
           return fresh;
         }
       case "clear":
@@ -5068,6 +5826,7 @@ export function App() {
                 : null;
             await restoreSetup(su, drawingId, exitId);
           }
+          if (op.selectedIdx !== null && op.selectedIdx !== undefined && S.drawings.length) selectDrawingIndex(Math.min(op.selectedIdx, S.drawings.length - 1));
           return {
             kind: "clear",
             drawings: op.drawings.map((d) => ({
@@ -5075,6 +5834,7 @@ export function App() {
               id: map.get(d.id) ?? d.id,
             })),
             setups: op.setups,
+            selectedIdx: op.selectedIdx ?? null,
           };
         }
         {
@@ -5082,25 +5842,41 @@ export function App() {
             kind: "clear",
             drawings: S.drawings.map(cloneDrawing),
             setups: [...S.setups],
+            selectedIdx: S.selectedIdx,
           };
+          for (const d of S.drawings)
+            if (d.id < 0) cancelledTempRef.current.add(d.id);
           S.drawings = [];
           S.setups = [];
-          S.selectedId = null;
+          selectDrawingIndex(null);
           setMenu(null);
           syncCount();
           draw();
-          clearMut.mutate();
+          await clearMut.mutateAsync();
           return fresh;
         }
       case "move": {
-        const d = S.drawings.find((x) => x.id === op.id);
+        // Instance-exact: LIFO means the ray still sits at
+        // `after` (undo) / `before` (redo); match those
+        // anchors (branch snapshot when recorded, else the
+        // op anchors) so a duplicate-id twin never moves.
+        const cur = dir === "undo" ? op.after : op.before;
+        const idx = op.drawing
+          ? exactDrawingIndex(S.drawings, { ...op.drawing, ...cur })
+          : findInstanceIndex(S.drawings, {
+              id: op.id,
+              type: cur.b ? "t" : "h",
+              a: cur.a,
+              b: cur.b,
+            });
+        const d = idx >= 0 ? S.drawings[idx] : undefined;
         if (d) {
           const target = dir === "undo" ? op.before : op.after;
           d.a = { ...target.a };
           d.b = target.b ? { ...target.b } : undefined;
           remapIdx(d);
-          S.selectedId = d.id;
-          if (d.id > 0) updateMut.mutate({ ...d });
+          selectDrawingIndex(S.drawings.indexOf(d));
+          if (d.id > 0) await updateMut.mutateAsync({ ...d });
           draw();
         }
         return op;
@@ -5109,16 +5885,18 @@ export function App() {
   }
   async function undoDrawings() {
     if (undoBusyRef.current || S.drawAim || S.exitPick || S.pricePick) return;
-    const op = undoStackRef.current[undoStackRef.current.length - 1];
-    if (!op) return;
+    const popped = popOp(undoStackRef.current);
+    if (!popped) return;
+    const op = popped.op;
     undoBusyRef.current = true;
-    undoStackRef.current = undoStackRef.current.slice(0, -1);
+    undoStackRef.current = popped.rest;
     syncUndoCounts();
     debugLog("undo", `kind=${op.kind}`);
     try {
       const applied = await applyUndoOp(op, "undo");
       redoStackRef.current = pushOp(redoStackRef.current, applied);
     } catch (e) {
+      undoStackRef.current = restoreFailedOp(undoStackRef.current, op);
       setNotice(`Couldn't undo. ${e instanceof Error ? e.message : ""}`);
     } finally {
       undoBusyRef.current = false;
@@ -5131,16 +5909,18 @@ export function App() {
   }
   async function redoDrawings() {
     if (undoBusyRef.current || S.drawAim || S.exitPick || S.pricePick) return;
-    const op = redoStackRef.current[redoStackRef.current.length - 1];
-    if (!op) return;
+    const popped = popOp(redoStackRef.current);
+    if (!popped) return;
+    const op = popped.op;
     undoBusyRef.current = true;
-    redoStackRef.current = redoStackRef.current.slice(0, -1);
+    redoStackRef.current = popped.rest;
     syncUndoCounts();
     debugLog("redo", `kind=${op.kind}`);
     try {
       const applied = await applyUndoOp(op, "redo");
       undoStackRef.current = pushOp(undoStackRef.current, applied);
     } catch (e) {
+      redoStackRef.current = restoreFailedOp(redoStackRef.current, op);
       setNotice(`Couldn't redo. ${e instanceof Error ? e.message : ""}`);
     } finally {
       undoBusyRef.current = false;
@@ -5153,7 +5933,10 @@ export function App() {
   }
 
   function openSetupForm() {
-    const d = S.drawings.find((x) => x.id === S.selectedId);
+    const d =
+      S.drawings[
+        resolveDrawingIndex(S.drawings, S.selectedId, S.selectedIdx)
+      ];
     if (!d) return;
     setMenu(null);
     // Reopening a saved setup edits it (values are the saved setup,
@@ -5263,14 +6046,16 @@ export function App() {
     if (!pickState) return;
     if (pickState.kind !== "existing" && pickState.candidateId !== null) {
       const cid = pickState.candidateId;
-      undoStackRef.current = dropCreateOp(undoStackRef.current, cid);
+      undoStackRef.current = dropDrawingOps(undoStackRef.current, cid);
       syncUndoCounts();
-      S.drawings = S.drawings.filter((d) => d.id !== cid);
+      S.drawings = removeOneDrawing(S.drawings, cid);
       if (cid > 0) deleteMut.mutate(cid);
       else cancelledTempRef.current.add(cid);
       syncCount();
     }
-    S.selectedId = pickState.setupId;
+    selectDrawingIndex(
+      S.drawings.findIndex((x) => x.id === pickState.setupId),
+    );
     setSuExit(pickState.priorExit);
     setSuExitLine(pickState.priorLine);
     endExitPick();
@@ -5282,7 +6067,9 @@ export function App() {
     setSuExitLine(String(pickState.candidateId));
     setSuSpec("");
     setSuDone("");
-    S.selectedId = pickState.setupId;
+    selectDrawingIndex(
+      S.drawings.findIndex((x) => x.id === pickState.setupId),
+    );
     endExitPick();
   }
 
@@ -5348,6 +6135,7 @@ export function App() {
   // unmoved centered cursor never writes the textbox.
   function mirrorPricePick() {
     if (!S.pricePick) return;
+    S.pricePick.chosen = true;
     const cursorPrice = stickyCursorPrice();
     const text =
       cursorPrice !== null
@@ -5387,7 +6175,42 @@ export function App() {
       setupId,
     });
     S.snapOverride = false;
-    S.pricePick = { field, setupId };
+    // Entry reference for the left-label percent: the fill
+    // when live, else the entry line priced at the latest
+    // bar (projected entry now), line-limit buffer applied
+    // inside the line like the resting twin. Direction flips
+    // the sign for shorts (TP reads +, SL reads -).
+    const fill = Number(suEntry);
+    let entryRef: number | null =
+      suEntry.trim() !== "" && fill > 0 ? fill : null;
+    if (entryRef === null) {
+      const d =
+        S.drawings.find((x) => x.id === setupId) ?? setupFor.drawing;
+      const last = S.data[S.data.length - 1];
+      if (d && last) {
+        const linePrice =
+          d.type === "h" || !d.b
+            ? d.a.price
+            : linePriceAtEpoch(
+                { a: d.a, b: d.b },
+                candleEpoch(last),
+              );
+        const buffer =
+          suTrigger === "line_limit"
+            ? suDirection === "short"
+              ? 0.997
+              : 1.003
+            : 1;
+        if (linePrice > 0) entryRef = linePrice * buffer;
+      }
+    }
+    S.pricePick = {
+      field,
+      setupId,
+      entryRef,
+      direction: suDirection,
+      chosen: seeded !== null,
+    };
     S.pickG = { k: "idle" };
     // No finger is on the chart while tapping the pane textbox;
     // dropping tracked touches keeps a stale id from reading as
@@ -5435,7 +6258,9 @@ export function App() {
     if (!pickState) return;
     if (pickState.field === "tp") setSuTp(pickState.prior);
     else setSuSl(pickState.prior);
-    S.selectedId = pickState.setupId;
+    selectDrawingIndex(
+      S.drawings.findIndex((x) => x.id === pickState.setupId),
+    );
     endPricePick();
   }
   function confirmPricePick() {
@@ -5452,7 +6277,9 @@ export function App() {
     else setSuSl(value);
     setSuSpec("");
     setSuDone("");
-    S.selectedId = pickState.setupId;
+    selectDrawingIndex(
+      S.drawings.findIndex((x) => x.id === pickState.setupId),
+    );
     endPricePick();
   }
   // Typing in the context-bar textbox overrides the cursor
@@ -5466,6 +6293,11 @@ export function App() {
     const num = Number(text);
     if (S.pricePick && S.sticky && text.trim() !== "" && num > 0) {
       S.sticky = { ...S.sticky, price: num, snapLabel: "", snapPrice: null };
+      S.pricePick.chosen = true;
+    } else if (S.pricePick && text.trim() === "") {
+      // Cleared textbox: no chosen price, no percent (the
+      // cursor itself stands, per the centered paradigm).
+      S.pricePick.chosen = false;
     }
     S.cursorX = null;
     S.cursorY = null;
@@ -5632,6 +6464,7 @@ export function App() {
         if (hit) S.sticky = hit.sticky;
       }
     }
+    if (S.pricePick) S.pricePick.chosen = true;
     debugLog("pick-move", `${debugEventDetail(e)} effect=${t.effect}`);
     scheduleDraw();
     // Movement is the only chart writer of the textbox.
@@ -6037,10 +6870,17 @@ export function App() {
       return false;
     const a = anchorAt(e.clientX, e.clientY, e.ctrlKey, touch);
     if (!a) return false;
-    const hit = hitDrawing(a.x, a.y, touch);
-    if (!hit || hit.id !== S.selectedId) return false;
+    const hitIdx = hitDrawingIndex(a.x, a.y, touch);
+    const hit = hitIdx >= 0 ? S.drawings[hitIdx] : undefined;
+    if (
+      !hit ||
+      hitIdx !==
+        resolveDrawingIndex(S.drawings, S.selectedId, S.selectedIdx)
+    )
+      return false;
     S.rayDrag = {
       id: hit.id,
+      idx: hitIdx,
       pointerId: e.pointerId,
       x0: e.clientX,
       y0: e.clientY,
@@ -6068,7 +6908,7 @@ export function App() {
     const candles = S.series;
     const chartEl = chartElRef.current;
     if (!rd || !candles || !chartEl || !S.chart) return;
-    const d = S.drawings.find((x) => x.id === rd.id);
+    const d = S.drawings[rd.idx]?.id === rd.id ? S.drawings[rd.idx] : undefined;
     if (!d) return;
     const rect = chartEl.getBoundingClientRect();
     const y = e.clientY - rect.top;
@@ -6112,7 +6952,7 @@ export function App() {
   }
   function restoreDragBefore() {
     if (S.rayDrag) {
-      const d = S.drawings.find((x) => x.id === S.rayDrag?.id);
+      const d = S.rayDrag ? S.drawings[S.rayDrag.idx] : undefined;
       if (d && S.rayDrag) {
         d.a = { ...S.rayDrag.before.a };
         if (S.rayDrag.before.b) d.b = { ...S.rayDrag.before.b };
@@ -6120,7 +6960,7 @@ export function App() {
       S.rayDrag = null;
     }
     if (S.drag && S.dragBefore) {
-      const d = S.drawings.find((x) => x.id === S.dragBefore?.id);
+      const d = S.dragBefore ? S.drawings[S.dragBefore.idx] : undefined;
       if (d) {
         d.a = { ...S.dragBefore.before.a };
         if (S.dragBefore.before.b) d.b = { ...S.dragBefore.before.b };
@@ -6211,7 +7051,12 @@ export function App() {
           S.selectedId === S.exitPick.candidateId))
     ) {
       const a = anchorAt(e.clientX, e.clientY, e.ctrlKey, touch);
-      const d = S.drawings.find((x) => x.id === S.selectedId);
+      const selIdx = resolveDrawingIndex(
+        S.drawings,
+        S.selectedId,
+        S.selectedIdx,
+      );
+      const d = S.drawings[selIdx];
       if (a && d && S.chart && S.series) {
         const anchors: ["a" | "b", Anchor][] =
           d.type === "h" || !d.b ? [["a", d.a]] : [["a", d.a], ["b", d.b]];
@@ -6223,9 +7068,10 @@ export function App() {
             ay !== null &&
             Math.hypot(ax - a.x, ay - a.y) < (touch ? 22 : 10)
           ) {
-            S.drag = { id: d.id, key: k };
+            S.drag = { id: d.id, idx: selIdx, key: k };
             S.dragBefore = {
               id: d.id,
+              idx: selIdx,
               pointerId: e.pointerId,
               before: { a: { ...d.a }, b: d.b ? { ...d.b } : undefined },
             };
@@ -6354,9 +7200,11 @@ export function App() {
     debugLog("place", `${debugEventDetail(e)} anchor=${fmtDebugXY(a.x, a.y)} idx=${a.idx} px=${fmtDebugNum(a.price)}`);
     setNotice("");
     if (S.exitPick?.kind === "existing") {
-      const hit = hitDrawing(a.x, a.y, touch);
+      const hitIdx = hitDrawingIndex(a.x, a.y, touch);
+      const hit = hitIdx >= 0 ? S.drawings[hitIdx] : undefined;
       const candidateId =
         hit && hit.id !== S.exitPick.setupId ? hit.id : null;
+      S.candidateIdx = candidateId === null ? null : hitIdx;
       S.exitPick.candidateId = candidateId;
       setExitPick((prev) => (prev ? { ...prev, candidateId } : prev));
       draw();
@@ -6366,9 +7214,10 @@ export function App() {
     // Possible-edit state: tap/click line selects + Make setup/trash
     // menu, tap/click off dismisses. Remove X text is empty-area
     // right-click only (core), so the menu sits two rows above.
-    const hit = hitDrawing(a.x, a.y, touch);
-    debugLog("tap-select", `hit=${hit ? hit.id : "-"}`);
-    S.selectedId = hit ? hit.id : null;
+    const hitIdx = hitDrawingIndex(a.x, a.y, touch);
+    const hit = hitIdx >= 0 ? S.drawings[hitIdx] : undefined;
+    debugLog("tap-select", `hit=${hit ? hit.id : "-"}@${hitIdx}`);
+    selectDrawingIndex(hit ? hitIdx : null);
     if (hit) {
       setMenu({ x: e.clientX, y: Math.max(8, e.clientY - 56), hitId: hit.id });
     } else {
@@ -6444,7 +7293,7 @@ export function App() {
     if (S.drag) {
       const a = anchorAt(e.clientX, e.clientY, e.ctrlKey, touch);
       if (!a) return;
-      const d = S.drawings.find((x) => x.id === S.drag?.id);
+      const d = S.drag ? S.drawings[S.drag.idx] : undefined;
       if (d) d[S.drag.key] = { idx: a.idx, price: a.price, time: a.time };
       updateCursorAt(e.clientX, e.clientY, touch);
       scheduleDraw();
@@ -6469,9 +7318,11 @@ export function App() {
     }
     const a = updateCursorAt(e.clientX, e.clientY, false);
     if (a && !S.drawAim && chartElRef.current) {
-      const hit = hitDrawing(a.x, a.y, false);
+      const hitIdx = hitDrawingIndex(a.x, a.y, false);
+      const hit = hitIdx >= 0 ? S.drawings[hitIdx] : undefined;
       chartElRef.current.style.cursor = hit
-        ? hit.id === S.selectedId
+        ? hitIdx ===
+          resolveDrawingIndex(S.drawings, S.selectedId, S.selectedIdx)
           ? "move"
           : "pointer"
         : "crosshair";
@@ -6528,16 +7379,19 @@ export function App() {
     if (S.rayDrag && e.pointerId === S.rayDrag.pointerId) {
       const rd = S.rayDrag;
       S.rayDrag = null;
-      const d = S.drawings.find((x) => x.id === rd.id);
+      const d = S.drawings[rd.idx]?.id === rd.id ? S.drawings[rd.idx] : undefined;
       debugLog("ray-drag-end", `${debugEventDetail(e)} moved=${rd.moved ? 1 : 0}`);
       if (rd.moved && d) {
         const after: RayAnchors = {
           a: { ...d.a },
           b: d.b ? { ...d.b } : undefined,
         };
-        if (!anchorsEqual(rd.before, after) && d.id > 0) {
-          recordUndo({ kind: "move", id: d.id, before: rd.before, after });
-          updateMut.mutate({ ...d });
+        if (!anchorsEqual(rd.before, after)) {
+          // Record even mid-save (temp id): undo un-moves the
+          // anchor instead of removing the ray; save success
+          // remaps the op and persists the moved anchors.
+          recordUndo({ kind: "move", id: d.id, before: rd.before, after, drawing: cloneDrawing(d) });
+          if (d.id > 0) updateMut.mutate({ ...d });
         }
       } else if (
         !rd.moved &&
@@ -6554,7 +7408,7 @@ export function App() {
     }
     if (S.drag && (owner || pointersRef.current.size === 0)) {
       debugLog("anchor-drag-end", debugEventDetail(e));
-      const d = S.drawings.find((x) => x.id === S.drag?.id);
+      const d = S.drag ? S.drawings[S.drag.idx] : undefined;
       const before = S.dragBefore?.before;
       S.drag = null;
       S.dragBefore = null;
@@ -6565,9 +7419,9 @@ export function App() {
           a: { ...d.a },
           b: d.b ? { ...d.b } : undefined,
         };
-        if (!anchorsEqual(before, after) && d.id > 0) {
-          recordUndo({ kind: "move", id: d.id, before, after });
-          updateMut.mutate({ ...d });
+        if (!anchorsEqual(before, after)) {
+          recordUndo({ kind: "move", id: d.id, before, after, drawing: cloneDrawing(d) });
+          if (d.id > 0) updateMut.mutate({ ...d });
         }
       }
       draw();
@@ -6626,9 +7480,10 @@ export function App() {
     if (Date.now() - lastTouchAtRef.current < 1000) return;
     const a = anchorAt(e.clientX, e.clientY, e.ctrlKey, false);
     if (!a) return;
-    const hit = hitDrawing(a.x, a.y);
-    if (hit) S.selectedId = hit.id;
-    setMenu({ x: e.clientX, y: e.clientY, hitId: hit ? hit.id : null });
+    const hitIdx = hitDrawingIndex(a.x, a.y);
+    const hit = hitIdx >= 0 ? S.drawings[hitIdx] : undefined;
+    if (hit) selectDrawingIndex(hitIdx);
+    setMenu({ x: e.clientX, y: e.clientY, hitId: hit ? hit.id : null, viaContext: true });
     draw();
   }
 
@@ -6663,6 +7518,14 @@ export function App() {
     const down = (e: PointerEvent) => {
       debugGestureStart(e);
       debugLog("pointerdown", debugEventDetail(e));
+      // Chart UI buttons (>>) own their tap; never a chart gesture.
+      if (
+        e.target instanceof Element &&
+        e.target.closest("[data-chart-ui]")
+      ) {
+        debugLog("pointerdown-chart-ui", debugEventDetail(e));
+        return;
+      }
       handlersRef.current.onPointerDown(e);
       debugLog("pointerdown-done", debugEventDetail(e));
     };
@@ -6916,21 +7779,23 @@ export function App() {
     }
     viewTouchedRef.current = true;
     if (next !== symbol) showOhlc(null);
+    beginSwitchFade(next, tf);
     setSymbol(next);
-    saveLastViewMut.mutate({ symbol: next, tf });
+    queueSaveLastView({ symbol: next, tf });
     setPaneOpen(false);
     setFavFilter("");
     setMenu(null);
     setNotice("");
-    S.selectedId = null;
+    selectDrawingIndex(null);
     S.sticky = null;
   }
   function chooseTf(next: Timeframe) {
     debugLog("choose-tf", `from=${tf} to=${next}`);
     if (next !== tf) endDrawAim();
     viewTouchedRef.current = true;
+    beginSwitchFade(symbol, next);
     setTf(next);
-    saveLastViewMut.mutate({ symbol, tf: next });
+    queueSaveLastView({ symbol, tf: next });
   }
 
   // Placeholder data keeps the previous symbol's payload while the
@@ -6990,6 +7855,48 @@ export function App() {
   // so the banner says so instead of dressing the old chart
   // as the new ticker.
   const shownPayload = chartQuery.data;
+  // No loading text (Tony Dec 21 2026): fade only.
+  // Switch/cold start show no Loading banner/overlay;
+  // only a failed first load (nothing painted) gets the
+  // error panel. Error/stale/upstream banners below stay.
+  const shownState = !shownPayload
+    ? "none"
+    : shownPayload.symbol === symbol && shownPayload.tf === tf
+      ? "matching"
+      : "mismatched";
+  const errorSurface = chartErrorSurface({
+    shown: shownState,
+    error: chartQuery.isError,
+  });
+  // Switch fade bookkeeping: remember what is actually
+  // painted (placeholder payload counts: it is the old
+  // chart on screen), and clear the dim when the switch
+  // resolves, matching payload or error, but never before
+  // the minimum hold from the pick: a cache hit paints
+  // the new chart dimmed immediately and holds it there
+  // for the remaining hold so the transition is actually
+  // seen, then fades in; a slow load already past the
+  // hold clears at once. Data paint is never delayed.
+  paintedKeyRef.current = shownPayload
+    ? `${shownPayload.symbol}:${shownPayload.tf}`
+    : null;
+  useEffect(() => {
+    if (!switchDimmed) return;
+    const delay = switchFadeClearDelayMs({
+      dimStartedAt: switchDimStartedAtRef.current,
+      now: Date.now(),
+      shown: shownState,
+      error: chartQuery.isError,
+    });
+    if (delay === null) return;
+    if (delay === 0) {
+      setSwitchDimmed(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setSwitchDimmed(false), delay);
+    return () => window.clearTimeout(timer);
+  }, [switchDimmed, shownState, chartQuery.isError]);
+  const chartLayerFadeStyle = switchFadeStyle(switchDimmed);
   const chartError = chartQuery.isError
     ? chartQuery.error instanceof Error
       ? chartQuery.error.message
@@ -7015,11 +7922,7 @@ export function App() {
             text: `${payload.error ?? "Bitunix unreachable."} Showing cached ${symbol} ${tf} from ${shownTime}. Retrying automatically.`,
             retry: true,
           }
-        : chartQuery.isFetching &&
-            shownPayload &&
-            (shownPayload.symbol !== symbol || shownPayload.tf !== tf)
-          ? { text: `Loading ${symbol} ${tf}…`, retry: false }
-          : null;
+        : null;
 
   const toggleDefs: [keyof Toggles, string][] = [
     ["midpoints", "Midpoints"],
@@ -7036,11 +7939,17 @@ export function App() {
   const hint =
     notice ||
     (mode === "h"
-      ? "Drag to move the cursor, tap to confirm the Horizontal Ray (snaps to OHLC+M, Shift for free)."
+      ? isMobile
+        ? "Drag to move the cursor, tap to confirm the Horizontal Ray (snaps to OHLC+M, Shift for free)."
+        : "Click to place the Horizontal Ray; hold and move to adjust, release to confirm (snaps to OHLC+M, Shift for free). Escape cancels."
       : mode === "t"
-        ? pending
-          ? "Drag to move the cursor, tap to confirm the second Trend Ray anchor."
-          : "Drag to move the cursor, tap to confirm the first Trend Ray anchor (snaps to OHLC+M, Shift for free)."
+        ? isMobile
+          ? pending
+            ? "Drag to move the cursor, tap to confirm the second Trend Ray anchor."
+            : "Drag to move the cursor, tap to confirm the first Trend Ray anchor (snaps to OHLC+M, Shift for free)."
+          : pending
+            ? "Click to place the second Trend Ray anchor; hold and move to adjust. Escape cancels."
+            : "Click to place the first Trend Ray anchor; hold and move to adjust (snaps to OHLC+M, Shift for free). Escape cancels."
         : "");
 
   // Shared controls: desktop header/left tools, mobile bottom bar
@@ -7097,6 +8006,9 @@ export function App() {
           type="button"
           aria-label={`Timeframe ${t}`}
           aria-pressed={tf === t}
+          onPointerDown={() => prefetchChart(symbol, t)}
+          onMouseEnter={() => prefetchChart(symbol, t)}
+          onFocus={() => prefetchChart(symbol, t)}
           onClick={() => chooseTf(t)}
           className={`h-7 min-h-0 rounded-md px-2.5 text-[13px] leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] ${
             tf === t
@@ -7351,10 +8263,16 @@ export function App() {
           ? "Tap exit ray"
           : "No other rays to pick"
         : exitPick.kind === "draw_h"
-          ? "Drag, tap confirms exit ray"
+          ? isMobile
+            ? "Drag, tap confirms exit ray"
+            : "Click places exit ray, hold+move adjusts"
           : pending
-            ? "Drag, tap confirms anchor 2"
-            : "Drag, tap confirms anchor 1";
+            ? isMobile
+              ? "Drag, tap confirms anchor 2"
+              : "Click places anchor 2, hold+move adjusts"
+            : isMobile
+              ? "Drag, tap confirms anchor 1"
+              : "Click places anchor 1, hold+move adjusts";
   const exitRayDrawing = suExitLine
     ? S.drawings.find((d) => d.id === Number(suExitLine))
     : undefined;
@@ -7457,20 +8375,26 @@ export function App() {
             ref={chartWrapRef}
             className="relative min-w-0 flex-1 touch-none select-none [-webkit-touch-callout:none]"
           >
+            {/* Switch fade dims only the chart layers; the
+                price-axis label, banner, and >> button stay
+                at full strength (perf.ts switchFade*). */}
             <canvas
               ref={fvgCanvasRef}
               className="pointer-events-none absolute inset-0 z-[1] h-full w-full"
+              style={chartLayerFadeStyle}
               aria-hidden="true"
             />
             <div
               ref={chartElRef}
               className="absolute inset-0 z-[2] cursor-crosshair"
+              style={chartLayerFadeStyle}
               role="img"
               aria-label={`${symbol} ${tf} candlestick chart, log scale, with FVGs, midpoint dots, defended opens, and computed trend candidates`}
             />
             <canvas
               ref={overlayRef}
               className="pointer-events-none absolute inset-0 z-[5] h-full w-full"
+              style={chartLayerFadeStyle}
               aria-hidden="true"
             />
             {isMobile && !picking && hint && (
@@ -7483,15 +8407,10 @@ export function App() {
                 {hint}
               </p>
             )}
-            {/* First load only: nothing painted yet. A switch or
-                refresh over a painted chart uses the banner
-                below, never a full-screen dim (Dec 20 2026). */}
-            {!shownPayload && chartQuery.isFetching && (
-              <div className="absolute inset-0 z-[6] flex items-center justify-center bg-[#05070a]/70 text-sm opacity-90">
-                Loading {symbol} {tf}…
-              </div>
-            )}
-            {chartQuery.isError && !shownPayload && (
+            {/* Failed first load only: error panel replaces
+                the (removed) cold overlay; no loading text
+                on switch/cold start, fade only. */}
+            {errorSurface === "error-panel" && (
               <div className="absolute inset-0 z-[6] flex flex-col items-center justify-center gap-3 bg-[#05070a]/85 px-6 text-center">
                 <p className="text-sm">{chartError}</p>
                 <p className="text-[12px] text-[#787b86]">
@@ -7526,6 +8445,21 @@ export function App() {
                 </div>
               </div>
             )}
+            {/* >> return to current bars (Tony Dec 21 2026):
+                bottom-right of the pane, only when scrolled
+                back; preserves zoom, shifts to latest + 2. */}
+            {scrolledBack && !picking && !mode && (
+              <button
+                type="button"
+                data-chart-ui="to-current"
+                aria-label="Go to current bars"
+                title="Go to current bars"
+                onClick={goToCurrentBars}
+                className="absolute bottom-[34px] right-[86px] z-[8] flex h-10 w-11 items-center justify-center rounded-full border border-[#363a45] bg-[#1e222d]/95 text-[#d1d4dc] shadow-[0_4px_14px_rgba(0,0,0,.5)] transition-colors hover:bg-[#2a2e39] active:bg-[#363a45] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] sm:h-8"
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5l7 7-7 7M13 5l7 7-7 7" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" /></svg>
+              </button>
+            )}
             {/* Current-price label inside the price axis (Tony
                 Dec 20 2026, TV screenshot): price over the
                 candle-close countdown in the bull/bear box.
@@ -7537,9 +8471,13 @@ export function App() {
               ref={lastPriceLabelRef}
               role="timer"
               aria-label={`Current price and time until the ${tf} candle closes`}
-              className="pointer-events-none absolute z-[6] overflow-hidden rounded-r-[2px] pl-[4px] tabular-nums"
+              className="pointer-events-none absolute z-[6] box-border overflow-hidden rounded-r-[2px] tabular-nums"
               style={{
                 display: "none",
+                // Text at axis+10 like the library TP/entry
+                // labels (box left on the axis boundary,
+                // set in paint()).
+                paddingLeft: AXIS_LABEL_TEXT_LEFT - AXIS_LABEL_LEFT,
                 fontFamily:
                   "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif",
                 fontSize: 12,
@@ -7684,6 +8622,9 @@ export function App() {
                 type="button"
                 aria-label={`Timeframe ${t}`}
                 aria-pressed={tf === t}
+                onPointerDown={() => prefetchChart(symbol, t)}
+                onMouseEnter={() => prefetchChart(symbol, t)}
+                onFocus={() => prefetchChart(symbol, t)}
                 onClick={() => { chooseTf(t); setTfMenuOpen(false); }}
                 className={`h-11 min-h-0 min-w-12 rounded-lg px-2 text-sm leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] ${
                   tf === t
@@ -8097,6 +9038,9 @@ export function App() {
                   type="button"
                   aria-label={`Show ${r.symbol}`}
                   aria-pressed={symbol === r.symbol}
+                  onPointerDown={() => prefetchChart(r.symbol, tf)}
+                  onMouseEnter={() => prefetchChart(r.symbol, tf)}
+                  onFocus={() => prefetchChart(r.symbol, tf)}
                   onClick={() => chooseSymbol(r.symbol)}
                   className={`flex min-h-11 w-full items-center gap-2 rounded-lg px-3 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] ${
                     symbol === r.symbol
@@ -8519,7 +9463,8 @@ export function App() {
         </div>
       )}
 
-      {/* Drawing aim bar: tap confirms the anchor, X cancels
+      {/* Drawing aim bar: mobile tap / desktop click confirms
+          the anchor, X cancels
           (tool toggle / Escape cancel too). Hidden during
           exit-pick drawing, whose context bar X already
           cancels the whole pick. */}
@@ -8539,10 +9484,16 @@ export function App() {
         >
           <span className="text-sm">
             {mode === "h"
-              ? "Horizontal Ray · tap confirms"
+              ? isMobile
+                ? "Horizontal Ray · tap confirms"
+                : "Horizontal Ray · click places"
               : pending
-                ? "Trend Ray anchor 2 · tap confirms"
-                : "Trend Ray anchor 1 · tap confirms"}
+                ? isMobile
+                  ? "Trend Ray anchor 2 · tap confirms"
+                  : "Trend Ray anchor 2 · click places"
+                : isMobile
+                  ? "Trend Ray anchor 1 · tap confirms"
+                  : "Trend Ray anchor 1 · click places"}
           </span>
           <button
             type="button"
@@ -8670,16 +9621,32 @@ export function App() {
           style={{
             left: Math.min(
               menu.x,
-              window.innerWidth - (menu.hitId !== null ? 92 : 220),
+              window.innerWidth -
+                (menu.viaContext || menu.hitId === null ? 220 : 92),
             ),
-            top: Math.min(menu.y, window.innerHeight - 104),
+            top: Math.min(
+              menu.y,
+              window.innerHeight - (menu.viaContext ? 160 : 104),
+            ),
           }}
           role="menu"
           aria-label="Drawing menu"
         >
           {/* Core: drawing menu Make setup icon + trash icon side by
               side; Remove X drawings text only on empty-area
-              right-click (hitId null). */}
+              right-click (hitId null). Reset View (Tony Dec 21
+              2026) rides every right-click pane menu, never the
+              tap-select menu. */}
+          {menu.viaContext && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={resetView}
+              className="block min-h-11 w-full whitespace-nowrap rounded-lg px-3 text-left text-sm text-[#d1d4dc] transition-colors hover:bg-[#1e222d] active:bg-[#2a2e39]"
+            >
+              Reset View
+            </button>
+          )}
           {menu.hitId !== null ? (
             <div className="flex">
               <button
@@ -8703,7 +9670,7 @@ export function App() {
                 <TrashIcon />
               </button>
             </div>
-          ) : (
+          ) : drawingCount > 0 ? (
             <button
               type="button"
               role="menuitem"
@@ -8712,7 +9679,7 @@ export function App() {
             >
               Remove {drawingCount} drawing{drawingCount === 1 ? "" : "s"}
             </button>
-          )}
+          ) : null}
         </div>
       )}
     </OneScreen>

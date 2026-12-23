@@ -15,7 +15,7 @@ Core contract (`chart/core/analysis_chart.py`):
 
 ```python
 dataset(tf, rows, indicators, symbol, cache)
-  selected = normalize_indicators(indicators)  # None = all
+  selected = normalize_indicators(indicators)  # None = defaults
   for group in INDICATOR_GROUPS:
       values[group] = compute[group]() if group in selected else []
   return {..., computedIndicators: selected, barKey}
@@ -46,8 +46,8 @@ Caching, keyed symbol/timeframe/barKey/group everywhere:
   20, keyed symbol/tf/barKey/midpoints; unselected never
   computes, toggle-on computes from loaded bars.
 - Core static render: `render(indicators=...)` computes only
-  the selected server groups (default all, the core
-  defaults); unselected server toggles render disabled with
+  the selected server groups (default fvg+opens, trends off
+  by default since Dec 21 2026, ADR history-prepend); unselected server toggles render disabled with
   "Not computed in this render", never a silent empty paint.
   Midpoints compute lazily in JS on selection, cached per
   timeframe+barKey.
@@ -64,3 +64,7 @@ Invalidation summary: toggle-on = compute missing group
 only; toggle-off = no compute, stripped/hidden; new closed
 bar = new barKey everywhere, recompute selected only;
 symbol/timeframe switch = separate cache keys.
+
+Opens paint identity is start epoch, not payload idx, across
+lazy toggle-on, history prepend, and base refetch row sets
+(Dec 21 2026 flaky-Opens fix; see history-prepend ADR).

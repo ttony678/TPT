@@ -46,6 +46,51 @@
 // library box. Normally nothing demotes and every label
 // stays a library price line.
 
+// Library label geometry (lightweight-charts 4.2
+// PriceAxisViewRenderer at the 12px axis font): the axis
+// renderer has separatorVisible false, so horzBorder is 0
+// and the box starts exactly on the axis boundary
+// (xInside 0, covering the separator), text at axis+10
+// (tick 5 + inner padding 5), box width text+16
+// (borderSize 1 + tick/inner/outer 5 each), right corners
+// rounded r2. Painted labels and the two-line
+// current-price DOM box share these so their left edges
+// and text align exactly with the library TP/entry labels
+// and the shading hugs the text instead of filling the
+// axis (Tony Dec 21 2026 screenshots: current price text
+// sat left of TP/entry with empty space right of the
+// countdown, then the red box sat a pixel or so right of
+// TP/entry -- the assumed axis+1 box / axis+11 text was
+// 1px too far right, and axisBoundaryX below accounts
+// for the second pixel on odd-width screens).
+export const AXIS_LABEL_LEFT = 0;
+export const AXIS_LABEL_TEXT_LEFT = 10;
+export const AXIS_LABEL_BOX_EXTRA = 16;
+
+// Axis boundary x in container coords, where library
+// label boxes start (add AXIS_LABEL_LEFT for a box's left
+// edge). The library floors its chart width to even
+// (suggestChartSize), so on an odd-width container (393px
+// phone) its axis starts 1px left of containerWidth -
+// axisW; using the raw container width put the
+// current-price box 1px right of the library TP/entry
+// labels there (2px with the old axis+1 inset, Tony
+// Dec 21 2026 screenshot at 3x: red left edge 6 device
+// px right of green/blue).
+export function axisBoundaryX(containerWidth: number, axisW: number): number {
+  const chartW = Math.floor(containerWidth);
+  return chartW - (chartW % 2) - axisW;
+}
+
+// Box width for a label whose widest line measures
+// textWidth, capped inside the axis.
+export function axisLabelBoxWidth(textWidth: number, axisW: number): number {
+  return Math.max(
+    0,
+    Math.min(axisW - AXIS_LABEL_LEFT, Math.ceil(textWidth) + AXIS_LABEL_BOX_EXTRA),
+  );
+}
+
 export interface AxisLabelSpot {
   price: number;
   // Ideal center y: the label's price projected on the axis,

@@ -5,10 +5,18 @@ The fresh-clone entry point for all of TPT, not just the chart
 (chart/bootstrap.py) or the user-files layout
 (execution/tpt_home.py). Another Muse clones the repo, then:
 
+  export TPT_REPO=$PWD                    # this clone (code)
   export TPT_HOME=~/tpt_user_files        # or the deployment's home
   python3 execution/bootstrap.py init      # create the layout, dirs only
   python3 execution/bootstrap.py doctor    # read-only health report
   python3 execution/bootstrap.py ai-brief  # markdown setup brief for an AI
+
+TPT_REPO names the clone for processes outside it (hosted chart
+webapp invoking the CLIs, ADR-0041): explicit values must validate
+as a TPT clone and match the clone running bootstrap, or doctor/
+init fail loud; unset derives from this file (in-clone callers
+unchanged) and doctor warns, because hosted/external processes
+must set it explicitly and never guess.
 
 init creates directories only: the full $TPT_HOME layout
 (setups/<venue>/completed, chart/renders, journal, state/handoffs,
@@ -103,12 +111,36 @@ def layout_dirs(home):
         os.path.join(home, "chart", "renders")]
 
 
-def init(home=None, repo=None):
+def _repo_problems(repo=None, env=None):
+    """(resolved_repo, source, problems): explicit TPT_REPO must
+    validate as a clone and match the clone running bootstrap
+    (or the repo= seam); unset derives, no problem (doctor warns)."""
+    environ = os.environ if env is None else env
+    running = os.path.abspath(repo or ROOT)
+    try:
+        resolved = paths.tpt_repo(env=environ)
+    except paths.TptRepoError as e:
+        return running, paths.repo_source(environ), [str(e)]
+    if (environ.get("TPT_REPO") or "").strip() and resolved != running:
+        return resolved, paths.repo_source(environ), [
+            "TPT_REPO %s does not match the clone running "
+            "bootstrap %s: run bootstrap from $TPT_REPO or fix "
+            "TPT_REPO, so doctor checks the code that will run "
+            "(ADR-0041)" % (resolved, running)]
+    return (resolved if (environ.get("TPT_REPO") or "").strip()
+            else running), paths.repo_source(environ), []
+
+
+def init(home=None, repo=None, env=None):
     """Create the $TPT_HOME layout. Dirs only, idempotent, refuses
     a home inside the clone. Returns a report dict; ok False with
     problems named when it refuses (nothing created)."""
     resolved = resolve_home(home)
-    if _inside_repo(resolved, repo):
+    repo_resolved, _source, repo_problems = _repo_problems(repo, env)
+    if repo_problems:
+        return {"ok": False, "tpt_home": resolved, "created": [],
+                "problems": repo_problems}
+    if _inside_repo(resolved, repo_resolved):
         return {
             "ok": False,
             "tpt_home": resolved,
@@ -187,6 +219,16 @@ def doctor(home=None, repo=None, env=None, ssh_config=None):
                    if (environ.get("TPT_HOME") or "").strip()
                    else "default ~/tpt_user_files")
     problems, warnings = [], []
+    repo_resolved, repo_source, repo_problems = _repo_problems(
+        repo, environ)
+    problems.extend(repo_problems)
+    if not (environ.get("TPT_REPO") or "").strip():
+        warnings.append(
+            "TPT_REPO env is unset in this process; the clone is "
+            "derived from the running code, which is fine in-clone, "
+            "but hosted/external processes (chart webapp invoking "
+            "the CLIs) must set TPT_REPO explicitly and fail loud "
+            "without it, never guess (ADR-0041)")
 
     if sys.version_info[:2] < PYTHON_FLOOR:
         problems.append(
@@ -194,16 +236,17 @@ def doctor(home=None, repo=None, env=None, ssh_config=None):
             "no packages to install; upgrade the interpreter)"
             % (sys.version_info[0], sys.version_info[1],
                PYTHON_FLOOR[0], PYTHON_FLOOR[1]))
-    if _inside_repo(resolved, repo):
+    if _inside_repo(resolved, repo_resolved):
         problems.append(
             "TPT_HOME %s is inside the repo clone: user files "
             "there are one `git clean -fdx` from deletion; point "
             "TPT_HOME outside the clone (ADR-0025)" % resolved)
 
-    _, home_report = tpt_home.doctor(home=resolved, repo=repo)
+    _, home_report = tpt_home.doctor(home=resolved,
+                                     repo=repo_resolved)
     problems.extend(home_report["problems"])
     chart_report = _chart_bootstrap().doctor(
-        home=resolved, repo_root=repo or ROOT)
+        home=resolved, repo_root=repo_resolved)
     for problem in chart_report["problems"]:
         if problem not in problems:
             problems.append(problem)
@@ -222,7 +265,7 @@ def doctor(home=None, repo=None, env=None, ssh_config=None):
         warnings.append(
             "publisher credentials not configured (optional; "
             "names only): " + ", ".join(missing_env))
-    alias = _signer_alias(repo)
+    alias = _signer_alias(repo_resolved)
     if not _ssh_alias_defined(alias, ssh_config):
         # The alias itself is not named: doctor output and the
         # ai-brief carry no deployment hostnames (ADR-0027).
@@ -238,7 +281,9 @@ def doctor(home=None, repo=None, env=None, ssh_config=None):
         "ok": not problems,
         "tpt_home": resolved,
         "tpt_home_source": home_source,
-        "repo": os.path.abspath(repo or ROOT),
+        "repo": repo_resolved,
+        "tpt_repo": repo_resolved,
+        "repo_source": repo_source,
         "python": "%d.%d.%d" % sys.version_info[:3],
         "dependencies": "python >= %d.%d, stdlib only"
                         % PYTHON_FLOOR,
@@ -273,7 +318,7 @@ the repo, or under TPT_HOME.
 
 Snapshot from `execution/bootstrap.py doctor` on this machine:
 
-- Repo (code only): `{repo_dir}`
+- Repo (code only, TPT_REPO): `{repo_dir}` (source: {report["repo_source"]})
 - TPT_HOME (user files): `{home_dir}` (source: {report["tpt_home_source"]})
 - Python: {report["python"]} ({report["dependencies"]})
 - Setups on disk: {json.dumps(report["setups"], sort_keys=True)}
@@ -296,6 +341,7 @@ clone's working tree directly.
 ## 2. Init and doctor
 
 ```bash
+export TPT_REPO={repo_dir}
 export TPT_HOME={home_dir}
 python3 execution/bootstrap.py init
 python3 execution/bootstrap.py doctor
@@ -332,7 +378,21 @@ python3 evals/run_incident_eval.py
 offline. Report goldens are byte-identical unless a format change
 was explicitly approved.)
 
-## 3. TPT_HOME rules
+## 3. TPT_REPO + TPT_HOME rules
+
+`TPT_REPO` is the code clone, `TPT_HOME` is user files, and
+credentials live outside both (ADR-0041). `lib/paths.py` is the
+one resolver for both. A process running inside the clone may
+leave `TPT_REPO` unset (derived from the running code, existing
+crons unchanged), but a hosted/external process (the chart
+webapp invoking `execution/create_setup.py` / `edit_setup.py` /
+`close.py`) must set `TPT_REPO` explicitly: missing fails loud
+(`paths.tpt_repo(require=True)`), and an explicit value that is
+not a TPT clone root fails loud naming the missing markers.
+Never guess a clone path, never point TPT_REPO at TPT_HOME, and
+never point TPT_HOME inside TPT_REPO. Doctor reports both
+resolved paths and their sources; fix any mismatch before
+enabling anything.
 
 All user files live under `$TPT_HOME`, outside the clone
 (ADR-0025): `setups/<venue>/` (+ `completed/`), `chart/`,
@@ -461,7 +521,8 @@ deployment uses America/Los_Angeles):
 
 Caveats that bite:
 
-- Every job's environment sets the same `TPT_HOME`; log
+- Every job's environment sets the same `TPT_REPO` and
+  `TPT_HOME`; log
   redirects go to `$TPT_HOME/state/*.log`. Agent crons do not
   inherit a shell profile.
 - The monitor job reads `monitor-runbook.md` in full every run
@@ -554,7 +615,8 @@ def main(argv=None):
         else:
             print("TPT_HOME: %s (source: %s)"
                   % (report["tpt_home"], report["tpt_home_source"]))
-            print("repo: " + report["repo"])
+            print("repo: %s (source: %s)"
+              % (report["repo"], report["repo_source"]))
             print("python: %s (%s)"
                   % (report["python"], report["dependencies"]))
             print("setups: " + json.dumps(report["setups"],

@@ -175,6 +175,49 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(bootstrap.main(
             ['doctor', '--home', self.home, '--json']), 0)
 
+    def test_doctor_tpt_repo_unset_warns_derived(self):
+        bootstrap.init(self.home)
+        code, report = bootstrap.doctor(
+            home=self.home, env={}, ssh_config=self.ssh_config)
+        self.assertEqual(code, 0, report['problems'])
+        self.assertEqual(report['tpt_repo'], bootstrap.ROOT)
+        self.assertIn('derived', report['repo_source'])
+        self.assertIn('TPT_REPO env is unset',
+                      '\n'.join(report['warnings']))
+
+    def test_doctor_tpt_repo_explicit_matching_clone(self):
+        bootstrap.init(self.home)
+        env = {'TPT_HOME': self.home, 'TPT_REPO': bootstrap.ROOT}
+        code, report = bootstrap.doctor(
+            home=self.home, env=env, ssh_config=self.ssh_config)
+        self.assertEqual(code, 0, report['problems'])
+        self.assertEqual(report['repo_source'], 'env TPT_REPO')
+        self.assertNotIn('TPT_REPO env is unset',
+                         '\n'.join(report['warnings']))
+        brief = bootstrap.ai_brief(
+            home=self.home, env=env, ssh_config=self.ssh_config)
+        self.assertIn('export TPT_REPO=' + bootstrap.ROOT, brief)
+        self.assertIn('TPT_REPO + TPT_HOME rules', brief)
+        self.assertIn('require=True', brief)
+
+    def test_doctor_tpt_repo_invalid_or_mismatched_fails(self):
+        bootstrap.init(self.home)
+        for bad in (os.path.join(self.tmp.name, 'nope'),
+                    self.tmp.name):
+            code, report = bootstrap.doctor(
+                home=self.home,
+                env={'TPT_HOME': self.home, 'TPT_REPO': bad},
+                ssh_config=self.ssh_config)
+            self.assertEqual(code, 1, bad)
+            self.assertTrue(any('TPT_REPO' in p
+                                for p in report['problems']), report)
+        # Init refuses too, creating nothing.
+        other = os.path.join(self.tmp.name, 'other_home')
+        result = bootstrap.init(
+            other, env={'TPT_REPO': self.tmp.name})
+        self.assertFalse(result['ok'])
+        self.assertFalse(os.path.exists(other))
+
 
 if __name__ == '__main__':
     unittest.main()

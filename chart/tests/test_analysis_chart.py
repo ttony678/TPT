@@ -42,7 +42,7 @@ def test_render_invariants(tmp_path=None):
     assert "upColor:'#26a69a'" in h and 'rgba(38,166,154,0.7)' not in h
     assert 'fvgCanvas' in h and 'z-index:1' in h and 'z-index:2' in h
     assert 'chartEl.offsetTop' in h
-    assert 'logicalToCoordinate(o.idx)' in h
+    assert 'timeToCoordinate(o.start)' in h and 'logicalToCoordinate(o.idx)' not in h
     # Midpoint dot must map arithmetic mid price through log scale,
     # not average body pixels (that is the geometric midpoint, drifts on big bodies)
     assert 'priceToCoordinate(dot.mid)' in h and '(yTop+yBot)/2' not in h
@@ -62,8 +62,8 @@ def test_fixture_invariants():
     assert 'priceToCoordinate(dot.mid)' in src
     assert '(yTop+yBot)/2' not in src
     assert 'logicalToCoordinate(dot.i)' in src
-    assert 'logicalToCoordinate(o.idx)' in src
-    assert src.count("addEventListener('pointerdown'")==1
+    assert 'timeToCoordinate(o.start)' in src  # opens epoch identity (Dec 21)
+    assert src.count("chartEl2.addEventListener('pointerdown'")==1  # >> button guard is separate
     assert src.count("addEventListener('wheel'")==1
     assert 'subscribeVisibleLogicalRangeChange(r=>{{drawMids();' in src  # pinch clamp + redraw
     assert 'sufMin' in src  # live candle excluded from suffix: never undefends midpoint
@@ -95,7 +95,7 @@ def test_deep_zoom_four_candles():
     # and TF-switch bar-count restore. No 10-bar floor anywhere.
     src=open(os.path.join(CORE,'analysis_chart.py')).read()
     assert 'w>=4&&w<=500' in src
-    assert src.count('Math.max(4,Math.min(500')==4
+    assert src.count('Math.max(4,Math.min(500')==5  # + >> current-bars width
     assert 'Math.max(10,Math.min(500' not in src
     assert '10..500' not in src
 
@@ -116,7 +116,7 @@ def test_favorites_and_dataset():
     ds=ac.dataset('1d',rows)
     assert set(ds)=={'data','fvg','lines','opens','color',
         'computedIndicators','barKey'} and ds['data'] is rows
-    assert ds['computedIndicators']==['fvg','trends','opens']
+    assert ds['computedIndicators']==['fvg','opens']  # trends off by default
     h=ac.render('ETHUSDT','1d',rows)
     assert 'tickerSearch' in h and 'MES1!' in h and 'Favorites' in h
     # UI polish (Dec 20 2026): mobile bottom bar never scrolls,
@@ -210,13 +210,20 @@ def test_live_candle_first_30m():
     yday=(now-datetime.timedelta(days=1)).date().isoformat()
     closed=[{'time':yday,'open':1400,'high':1550,'low':1400,'close':1516.03}]
     orig=ac.candles
-    ac.candles=lambda s,tf,l:[{'time':start-1800,'open':1518.18,'high':1521.32,'low':1515.54,'close':1516.03}]
+    seen=[]
+    def fake(s,tf,l):
+        seen.append((tf,l))
+        return [{'time':start-1800,'open':1518.18,'high':1521.32,'low':1515.54,'close':1516.03}]
+    ac.candles=fake
     try:
         out=ac.with_live('ETHUSDT','1d',closed)
     finally:
         ac.candles=orig
     assert len(out)==2 and out[-1]['time']==now.date().isoformat()
     assert out[-1]['open']==out[-1]['high']==out[-1]['low']==out[-1]['close']==1516.03
+    # Switch speed: sub-fetch sized to the elapsed period
+    # (1d <= 50 bars), never the old fixed 100.
+    assert seen and seen[0][0]=='30m' and 2<=seen[0][1]<=50
 
 def test_live_tick_minimal():
     # 5s tick (Tony Dec 20 2026): last price only, no bar history;
@@ -490,22 +497,29 @@ def test_tpt_setup_overlay_import():
     assert 'pnlOn' not in imported and 'parts.push' not in imported
     # Exit/live ray contrast (Tony Dec 20 2026: yellow ray barely
     # visible, then longer dashes still muddy over the duplicate
-    # computed/hand line): theme setup_exit bright amber, solid
-    # 2.5px over a dark casing, no exit dashes, badge matches;
+    # computed/hand line): theme setup_exit gunmetal #7d8797
+    # (Tony Dec 21 2026 pick over gold/silver), solid
+    # 2.5px with no dark casing/halo, no exit dashes, badge matches;
     # live setup line 0.65 alpha. Countdown into the price
     # axis (TradingView style, Space-first, core port): the
     # chip is gone; current price over countdown paints as a
     # 34px DOM box in the axis stack, library last-value
-    # label off, axis minimumWidth 80 on every TF (axis
-    # tightening Dec 20 2026: hyphen tick removed, label
-    # padding-left 11px -> 4px, weekly countdown still fits
-    # at 12px; shrink threshold counts the tight padding).
+    # label off, axis minimumWidth 78 on every TF (axis
+    # tightening Dec 20-21 2026: hyphen tick removed; Dec 21
+    # library geometry, box on the even-floored axis boundary,
+    # text at axis+10, width hugs the longer line, weekly
+    # countdown shrinks a font step to fit).
+    # Exit badge at the line's initial anchor (Dec 21 2026),
+    # centered on it; anchor out of view clamps to the visible
+    # edge with y following the line at the clamped center.
     import json as _json
     theme=_json.load(open(os.path.join(CORE,'theme.json')))
-    assert theme['setup_exit']['hex']=='#ffc400'
+    assert theme['setup_exit']['hex']=='#7d8797'
     assert theme['setup_live_line']['opacity']==0.65
     assert src.count("THEME['setup_exit']['hex']")>=6
-    assert "['rgba(5,7,10,0.85)',5]" in src  # casing underlay
+    # Badge background is the same gunmetal, text stays dark.
+    assert "ctx.fillStyle='#05070a';ctx.fillText(text,bx+7,by+13)" in src
+    assert 'rgba(5,7,10,0.85)' not in src  # no casing/halo underlay
     assert 'rgba(255,183,77,0.9)' not in src  # old thin exit stroke gone
     assert 'setLineDash([10,4])' not in src  # exit dashes gone, solid
     assert 'id="lastPriceLabel"' in src
@@ -513,10 +527,16 @@ def test_tpt_setup_overlay_import():
     assert 'id="candleCountdown"' in src
     assert 'function candleCountdownText()' in src
     assert 'setInterval(paintCandleCountdown,500)' in src
-    assert 'minimumWidth:80' in src
+    assert 'minimumWidth:78' in src
     assert 'class="tick"' not in src  # hyphen bar gone
-    assert 'padding-left:4px' in src
-    assert 'widest()+(l.dom?5:17)>axisW' in src
+    assert 'padding-left:10px' in src
+    assert 'widest()+16>axisW' in src
+    assert 'chartW-(chartW%2)-axisW' in src
+    assert 'axisX+10' in src
+    assert 'function exitBadge(ctx,text,pts,color)' in src
+    assert 'pts[0]-w/2' in src  # centered on initial anchor
+    assert 'const cx=bx+w/2' in src  # clamped: y follows line
+    assert src.count("exitBadge(ctx,'Exit")==4
     assert 'lastValueVisible:false' in src
     assert 'height:34' in src and 'dom:true' in src
     assert 'subtext:candleCountdownText()' in src
@@ -647,12 +667,65 @@ def test_perf_batches_1_to_4():
     lines=ac.trendlines(rows,closed=39)
     assert any(l['kind']=='high' and not l['broken'] for l in lines), lines
 
+def test_no_loading_text_fade_only_pinned():
+    src=open(os.path.join(CORE,"analysis_chart.py")).read()
+    # No loading text (Tony Dec 21 2026): fade sufficient
+    # and clean; switch/cold show no Loading text/banner/
+    # overlay, error/stale/upstream notices remain in the
+    # Space port (perf.ts chartErrorSurface + App banner).
+    assert "No loading text" in src
+    assert "TRANSITION_LOADING_DELAY_MS" not in src
+    assert "Loading chart" not in src
+    # Switch fade (Tony Dec 21 2026, instant switch felt
+    # jarring): dim + ease back, data never delayed,
+    # reduced motion skips it. Tuned same day (BTC->LTC
+    # cached felt instant): dim held 150ms via transition
+    # delay, then 260ms fade-in; data paint never held.
+    assert "SWITCH_FADE_DIM_OPACITY=0.4,SWITCH_FADE_HOLD_MS=150,SWITCH_FADE_IN_MS=260" in src
+    assert "SWITCH_FADE_HOLD_MS+'ms'" in src
+    assert "function switchFadeIn()" in src
+    assert "if(t!==curTf)switchFadeIn();" in src
+    assert "prefers-reduced-motion: reduce" in src
+
+def test_to_current_and_reset_view():
+    # Tony Dec 21 2026: >> bottom-right when scrolled back
+    # brings current bars preserving zoom; right-click pane
+    # Reset View = current bars + default count (mobile 60,
+    # desktop 180, latest + 2 right offset). Tap-select menu
+    # never shows Reset View (right-click only).
+    src=open(os.path.join(CORE,"analysis_chart.py")).read()
+    for needle in [
+        'id="toCurrentBtn"',
+        "aria-label=\"Go to current bars\"",
+        '#toCurrentBtn{{display:none;position:absolute;right:86px;bottom:34px;z-index:8;margin:0;width:44px;height:32px;padding:0;border:1px solid #363a45;border-radius:999px;background:rgba(30,34,45,.95)',
+        'M6 5l7 7-7 7M13 5l7 7-7 7',
+        "const CURRENT_RIGHT_OFFSET_BARS=2;",
+        "Math.min(data.length,MOBILE?60:180)",
+        "range.to<data.length+CURRENT_RIGHT_OFFSET_BARS-0.5",
+        "function goToCurrentBars()",
+        "function resetView()",
+        'id="ctxResetView">Reset View</button>',
+        "document.getElementById('ctxResetView').onclick=resetView;",
+        "document.getElementById('ctxResetView').style.display='block';",
+        "document.getElementById('ctxResetView').style.display='none';",
+        "subscribeVisibleLogicalRangeChange(updateToCurrentBtn)",
+        "function initialRange(){{chart.timeScale().setVisibleLogicalRange(resetViewRange());",
+    ]:
+        assert needle in src, needle
+    h=ac.render('ETHUSDT','1d',rows,{'1d':rows,'4h':rows})
+    js=re.findall(r'<script>(.*?)</script>',h,re.S)[-1]
+    open('/tmp/chart-tocurrent.js','w').write(js)
+    subprocess.run(['node','--check','/tmp/chart-tocurrent.js'],check=True)
+
 def test_labels_center_drawing_undo():
     # Tony Dec 20 2026, Space-first then synced into core:
     # (1) axis labels stack, horizontal-ray white/black + entry
     # blue/white + TP green / SL bearish-red black-text library
     # price lines, no ENTRY word/fill dot, no LIVE badge,
-    # Exit C-/C+; (2) center-seeded drawing, blue placement
+    # Exit C-/C+; (2) drawing: mobile center-seeded, desktop
+    # cursor-is-anchor (Tony Dec 21: hover absolute, click
+    # places, hold+move drags, release confirms, Escape
+    # cancels, no desktop center seed), blue placement
     # cursor, solid blue anchor dot r3, selected ray stays
     # white; (3) drawing edit polish: ray-body drag, Delete
     # key, undo/redo for create/delete/clear/move.
@@ -668,10 +741,32 @@ def test_labels_center_drawing_undo():
         'function startDrawAim','function seedAimCursor',
         'function confirmAimAnchor','function drawDown(e)',
         "drawAim.cursor=aimSnapAt(Math.max(0,OW-axisW)/2",
+        'function aimCursorAtEvent(e)',
+        "if(!MOBILE){{drawAim.cursor=null;return;}}",
+        "drawG={{k:'desktop',id:e.pointerId}}",
+        "drawAim.cursor=aimCursorAtEvent(e)",
+        "e.key==='Escape'&&drawAim",
+        "'Horizontal Ray · click places'",
         "ctx.arc(ax,ay,3,0,7)",
         "ctx.fillStyle=isCand?'#ffb74d':'#2962ff'",
+        # One click lights only the selected drawing's anchors:
+        # selection/candidate paint by index, never id equality
+        # (duplicate ids lit every anchor, Tony Dec 21 2026).
+        "if(isCand||(di===selected&&!exitPick&&!drawAim))",
+        "candidateIdx=(hit>=0&&drawings[hit].id!==exitPick.setupId)?hit:-1;",
+        "const isCand=di===candIdx;",
         'function armRayDrag','function applyRayDrag',
+        # Drags instance-exact by index (audit Dec 21 2026):
+        # body/anchor drag never resolves to an id twin.
+        'rayDrag={{id:d.id,idx:selected',
+        'dragBefore={{drawingId:d.id,idx:selected',
         'function undoDrawings','function redoDrawings',
+        # One press = one snapshot (Dec 21 remove-all bug):
+        # held-key repeats never pop another snapshot.
+        'if(!e.repeat){{if(e.shiftKey)redoDrawings();else undoDrawings();}}',
+        'if(!e.repeat)redoDrawings();',
+        'applyUndoSnapshot(undoStack.pop())',
+        'applyUndoSnapshot(redoStack.pop())',
         'function deleteSelectedDrawing','function removeAllDrawings',
         "e.key==='Delete'||e.key==='Backspace'",
         'id="toolUndo"','id="toolRedo"','id="aimBar"',
@@ -680,10 +775,54 @@ def test_labels_center_drawing_undo():
     for gone in ['drawMode','pendingAnchor',"'ENTRY '+","'● LIVE '",
                  "'EXIT '+(su.direction"]:
         assert gone not in src, gone
+    # Desktop release confirms in drawUp, never drawMove
+    # (a misplaced block there is unreachable: !MOBILE returns
+    # first, so click+hold+move would never confirm).
+    move=src.split('function drawMove(e)')[1].split('function drawUp(e)')[0]
+    up=src.split('function drawUp(e)')[1].split('// Drawing edit polish')[0]
+    assert "drawG.k==='desktop'" in up and 'confirmAimAnchor()' in up
+    assert 'confirmAimAnchor()' not in move
+    # Undo/redo dispatch is repeat-guarded in both key
+    # branches; a bare dispatch would reintroduce the
+    # hold-to-clear-the-stack bug.
+    assert src.count('if(!e.repeat)') == 2
+    assert 'e.preventDefault();if(e.shiftKey)redoDrawings()' not in src
+    assert 'e.preventDefault();redoDrawings();' not in src
+    # LIFO identity/order (Dec 21 two-ray bug): core records
+    # the pre-create snapshot at draw time, before the new
+    # ray lands, so two rays stack [before A, before B] and
+    # undo pops before-B (removes newest B, keeps A); redo
+    # pops the snapshot undo pushed (both rays). Unique
+    # random ids keep ray identity distinct same-ms.
+    confirm=src.split('function confirmAimAnchor()')[1].split('let aimPinch')[0]
+    assert confirm.index('if(!exitPick)pushUndo();') < confirm.index('drawings.push(nd);')
+    assert confirm.count("Math.random().toString(36).slice(2,8)") == 2
     h=ac.render('ETHUSDT','1d',rows,{'1d':rows,'4h':rows})
     js=re.findall(r'<script>(.*?)</script>',h,re.S)[-1]
     open('/tmp/chart-labels.js','w').write(js)
     subprocess.run(['node','--check','/tmp/chart-labels.js'],check=True)
 
 if __name__=='__main__':
-    test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_render_invariants();test_fixture_invariants();test_symbols();test_favorites_and_dataset();test_catalog_search_precision();test_shift_wheel_pan();test_deep_zoom_four_candles();test_ctrl_wheel_anchored_zoom();test_live_candle_first_30m();test_drawing_menu_trash_only();test_mobile_tv_gestures();test_sticky_cursor();test_static_drawings_localstorage();test_make_setup();test_setup_overlay();test_tpt_setup_overlay_import();test_exit_pick_on_chart();test_pane_clip_and_margins();test_perf_batches_1_to_4();test_labels_center_drawing_undo();print('all chart tests pass')
+    test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_render_invariants();test_fixture_invariants();test_symbols();test_favorites_and_dataset();test_catalog_search_precision();test_shift_wheel_pan();test_deep_zoom_four_candles();test_ctrl_wheel_anchored_zoom();test_live_candle_first_30m();test_drawing_menu_trash_only();test_mobile_tv_gestures();test_sticky_cursor();test_static_drawings_localstorage();test_make_setup();test_setup_overlay();test_tpt_setup_overlay_import();test_exit_pick_on_chart();test_pane_clip_and_margins();test_perf_batches_1_to_4();test_labels_center_drawing_undo();test_no_loading_text_fade_only_pinned();print('all chart tests pass')
+
+def test_tp_sl_percent_label_pinned():
+    # Tony Dec 21 2026: TP/SL left label while moved reads
+    # "TP +2.9% H" (percent from entry, one decimal max,
+    # snap letter only when snapped). Core render() is the
+    # canonical helper; Space pick.ts ports it. Core has no
+    # TP/SL pick yet, so core paints the percent beside the
+    # form fields; entry ref = fill, else entry line at the
+    # latest bar with the line-limit buffer.
+    src=open(os.path.join(CORE,"analysis_chart.py")).read()
+    for needle in [
+        "function fmtPctFromEntry(price,entryRef,direction)",
+        "function tpSlPickLabel(field,price,entryRef,direction,snapLabel,chosen)",
+        "one decimal",
+        "max (+3% not +3.0%, zero unsigned)",
+        "if(/^[OHLCM]$/.test(snapLabel||''))parts.push(snapLabel);",
+        "function setupEntryRef()",
+        "function syncTpSlPct()",
+        'id="suTpPct"',
+        'id="suSlPct"',
+    ]:
+        assert needle in src, needle

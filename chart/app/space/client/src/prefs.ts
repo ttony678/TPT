@@ -14,6 +14,9 @@ export interface Toggles {
   invalidatedTrends: boolean;
   positions: boolean;
   pnlQty: boolean;
+  // One-time trends-off default migration marker (Dec 21
+  // 2026), saved with the set on the next flip.
+  trendsDefaultOffV1: boolean;
 }
 
 export const DEFAULT_TOGGLES: Toggles = {
@@ -21,11 +24,12 @@ export const DEFAULT_TOGGLES: Toggles = {
   opens: true,
   fvg: true,
   fvgInvalidated: true,
-  activeTrends: true,
+  activeTrends: false, // trends off by default (Dec 21 2026)
   brokenTrends: false,
-  invalidatedTrends: true,
+  invalidatedTrends: false,
   positions: true,
   pnlQty: false, // emotional control: P&L/qty hidden by default
+  trendsDefaultOffV1: true,
 };
 
 // Saved prefs merge over the defaults key by key: a toggle
@@ -40,7 +44,28 @@ export function mergeToggles(
     const value = saved[key];
     if (typeof value === "boolean") merged[key] = value;
   }
+  // Pre-change saves carry no marker and their trend toggles
+  // may only be the old default riding along on an unrelated
+  // flip: reset trends off once. The marker rides the next
+  // flip save, so turning trends back on then persists.
+  if (saved.trendsDefaultOffV1 !== true) {
+    merged.activeTrends = false;
+    merged.brokenTrends = false;
+    merged.invalidatedTrends = false;
+    merged.trendsDefaultOffV1 = true;
+  }
   return merged;
+}
+
+// A flip made before the saved global set restores must not
+// save a defaults-based full set over it (that silently reset
+// every other toggle, Opens included). Touched keys ride over
+// the restored set; the merged set is what saves.
+export function applyTouchedToggles(
+  restored: Toggles,
+  touched: Partial<Toggles>,
+): Toggles {
+  return { ...restored, ...touched };
 }
 
 // Lazy indicators (Tony Dec 20 2026): server-computed groups

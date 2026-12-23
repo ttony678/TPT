@@ -1,10 +1,21 @@
 import { describe, expect, test } from "bun:test";
 import {
+  chartErrorSurface,
+  LastViewSaver,
   computeMidDots,
   exactIdx,
   fractionalIdx,
   MidDotsCache,
   nearestIdx,
+  switchFadeClear,
+  switchFadeClearDelayMs,
+  switchFadeDimOnPick,
+  switchFadeStyle,
+  SWITCH_FADE_DIM_OPACITY,
+  SWITCH_FADE_HOLD_MS,
+  SWITCH_FADE_IN_MS,
+  SWITCH_FADE_OUT_MS,
+  tfPrefetchOrder,
 } from "./perf";
 
 // Old per-paint O(n^2) defended scan, verbatim semantics:
@@ -132,6 +143,20 @@ describe("fractionalIdx (live entry anchoring)", () => {
   });
 });
 
+describe("tfPrefetchOrder (switch warming)", () => {
+  const all = ["30m", "1h", "4h", "1d", "1w"] as const;
+  test("nearest timeframes warm first, current excluded", () => {
+    expect(tfPrefetchOrder("1d", all)).toEqual(["4h", "1w", "1h", "30m"]);
+    expect(tfPrefetchOrder("30m", all)).toEqual(["1h", "4h", "1d", "1w"]);
+    expect(tfPrefetchOrder("4h", all)).toEqual(["1h", "1d", "30m", "1w"]);
+  });
+  test("unknown current warms everything, input untouched", () => {
+    const input = [...all];
+    expect(tfPrefetchOrder("2h" as never, input)).toEqual([...all]);
+    expect(input).toEqual([...all]);
+  });
+});
+
 describe("MidDotsCache (lazy midpoints)", () => {
   test("unselected never computes; toggle on computes once per bar", () => {
     const cache = new MidDotsCache();
@@ -168,5 +193,194 @@ describe("MidDotsCache (lazy midpoints)", () => {
     expect(cache.size).toBe(2);
     cache.ensure(true, "A", "1d", "1", data);
     expect(cache.computations).toBe(4);
+  });
+});
+
+describe("chartErrorSurface (no loading text, fade only)", () => {
+  test("cold start and switch show no loading surface", () => {
+    // Restore/fetch with nothing painted, and a switch
+    // over the previous chart: no overlay, no banner.
+    expect(chartErrorSurface({ shown: "none", error: false })).toBe("none");
+    expect(chartErrorSurface({ shown: "mismatched", error: false })).toBe(
+      "none",
+    );
+    expect(chartErrorSurface({ shown: "matching", error: false })).toBe(
+      "none",
+    );
+  });
+  test("failed first load gets the error panel only", () => {
+    expect(chartErrorSurface({ shown: "none", error: true })).toBe(
+      "error-panel",
+    );
+    // Error over a painted chart: banner in App, no panel.
+    expect(chartErrorSurface({ shown: "mismatched", error: true })).toBe(
+      "none",
+    );
+    expect(chartErrorSurface({ shown: "matching", error: true })).toBe(
+      "none",
+    );
+  });
+});
+
+describe("switch fade (instant switch felt jarring)", () => {
+  test("dims only a real switch over a painted chart", () => {
+    const base = { paintedKey: "LTCUSDT:1d", reducedMotion: false };
+    expect(switchFadeDimOnPick({ ...base, nextKey: "BTCUSDT:1d" })).toBe(
+      true,
+    );
+    expect(switchFadeDimOnPick({ ...base, nextKey: "LTCUSDT:4h" })).toBe(
+      true,
+    );
+    // Re-picking the shown view, cold start (nothing
+    // painted), and reduced motion never dim.
+    expect(switchFadeDimOnPick({ ...base, nextKey: "LTCUSDT:1d" })).toBe(
+      false,
+    );
+    expect(
+      switchFadeDimOnPick({
+        paintedKey: null,
+        nextKey: "BTCUSDT:1d",
+        reducedMotion: false,
+      }),
+    ).toBe(false);
+    expect(
+      switchFadeDimOnPick({
+        ...base,
+        nextKey: "BTCUSDT:1d",
+        reducedMotion: true,
+      }),
+    ).toBe(false);
+  });
+  test("clears on matching payload or error, not mid-fetch", () => {
+    expect(switchFadeClear({ shown: "matching", error: false })).toBe(true);
+    expect(switchFadeClear({ shown: "mismatched", error: true })).toBe(true);
+    expect(switchFadeClear({ shown: "mismatched", error: false })).toBe(
+      false,
+    );
+    expect(switchFadeClear({ shown: "none", error: false })).toBe(false);
+  });
+  test("perceptible cached fade: hold dim, then gentle in", () => {
+    // Tony Dec 21 2026: BTC->LTC cached felt instant at
+    // 0.55/160ms with no hold (dim cleared in the paint
+    // that set it). Stronger dim, minimum hold, longer in.
+    expect(SWITCH_FADE_DIM_OPACITY).toBe(0.4);
+    expect(SWITCH_FADE_OUT_MS).toBe(110);
+    expect(SWITCH_FADE_HOLD_MS).toBe(150);
+    expect(SWITCH_FADE_IN_MS).toBe(260);
+    expect(switchFadeStyle(true).opacity).toBe(0.4);
+    expect(switchFadeStyle(true).transitionDuration).toBe("110ms");
+    expect(switchFadeStyle(false).opacity).toBe(1);
+    expect(switchFadeStyle(false).transitionDuration).toBe("260ms");
+    // The fade never delays data; no loading text shows.
+  });
+  test("frame timing: cache hit holds, slow load clears at once", () => {
+    const t0 = 10_000;
+    // Cache hit resolves in the pick frame: full hold
+    // remains, so dimmed new data shows ~9 frames at
+    // 60fps before the 260ms fade-in starts.
+    expect(
+      switchFadeClearDelayMs({
+        dimStartedAt: t0, now: t0, shown: "matching", error: false,
+      }),
+    ).toBe(150);
+    // Resolved 16ms later (one frame): 134ms hold left.
+    expect(
+      switchFadeClearDelayMs({
+        dimStartedAt: t0, now: t0 + 16, shown: "matching", error: false,
+      }),
+    ).toBe(134);
+    // Exactly at / past the hold: clear immediately.
+    expect(
+      switchFadeClearDelayMs({
+        dimStartedAt: t0, now: t0 + 150, shown: "matching", error: false,
+      }),
+    ).toBe(0);
+    expect(
+      switchFadeClearDelayMs({
+        dimStartedAt: t0, now: t0 + 900, shown: "matching", error: false,
+      }),
+    ).toBe(0);
+    // Error resolves too, same hold; unresolved stays dim.
+    expect(
+      switchFadeClearDelayMs({
+        dimStartedAt: t0, now: t0 + 50, shown: "mismatched", error: true,
+      }),
+    ).toBe(100);
+    expect(
+      switchFadeClearDelayMs({
+        dimStartedAt: t0, now: t0 + 900, shown: "mismatched", error: false,
+      }),
+    ).toBeNull();
+    expect(
+      switchFadeClearDelayMs({
+        dimStartedAt: t0, now: t0, shown: "none", error: false,
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("LastViewSaver (close BTC, reopen BTC)", () => {
+  test("pick starts saving immediately, before any close/hide", async () => {
+    const sent: string[] = [];
+    let release: () => void = () => {};
+    const saver = new LastViewSaver<{ symbol: string; tf: string }>(
+      (v) => {
+        sent.push(v.symbol);
+        return new Promise<void>((r) => {
+          release = r;
+        });
+      },
+    );
+    // Tony picks BTC 1d and closes right away: the save is
+    // already in flight, not waiting out a debounce timer
+    // that the close would kill.
+    saver.queue({ symbol: "BTCUSDT", tf: "1d" });
+    expect(sent).toEqual(["BTCUSDT"]);
+    saver.flush(); // pagehide: nothing extra to start
+    expect(sent).toEqual(["BTCUSDT"]);
+    release();
+    await Promise.resolve();
+  });
+
+  test("rapid flipping serializes latest-wins, never out of order", async () => {
+    const sent: string[] = [];
+    const releases: (() => void)[] = [];
+    const saver = new LastViewSaver<{ symbol: string; tf: string }>((v) => {
+      sent.push(v.symbol);
+      return new Promise<void>((r) => releases.push(r));
+    });
+    saver.queue({ symbol: "LTCUSDT", tf: "1d" });
+    saver.queue({ symbol: "ETHUSDT", tf: "1d" });
+    saver.queue({ symbol: "BTCUSDT", tf: "1d" });
+    // Only the first is in flight; ETH is superseded by BTC
+    // in the queue and never sent after it.
+    expect(sent).toEqual(["LTCUSDT"]);
+    releases.shift()?.();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(sent).toEqual(["LTCUSDT", "BTCUSDT"]);
+    releases.shift()?.();
+    await Promise.resolve();
+  });
+
+  test("a failed save reports and does not wedge the next pick", async () => {
+    const sent: string[] = [];
+    let errors = 0;
+    const saver = new LastViewSaver<{ symbol: string; tf: string }>(
+      async (v) => {
+        sent.push(v.symbol);
+        if (v.symbol === "LTCUSDT") throw new Error("down");
+      },
+      () => {
+        errors++;
+      },
+    );
+    saver.queue({ symbol: "LTCUSDT", tf: "1d" });
+    saver.queue({ symbol: "BTCUSDT", tf: "1d" });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errors).toBe(1);
+    expect(sent).toEqual(["LTCUSDT", "BTCUSDT"]);
   });
 });
