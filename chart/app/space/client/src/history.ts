@@ -147,18 +147,23 @@ export function defaultVisibleBars(
   );
 }
 
-// Scrolled back = the current position (latest bar + right
-// offset) is materially off the right edge. Half a bar of
-// slack keeps the >> button from flickering on tiny pans.
+// >> visibility (Tony Dec 23 2026): the button got in the
+// way while projecting into the future, so it never shows
+// there, however far right the view goes. It only appears
+// scrolling back through history, and only once the view
+// is at least this many bars behind the current position
+// (latest bar + right offset): 15 bars is a quarter of the
+// 60-bar phone screen, so small nudges back stay clean and
+// a deliberate history scroll gets the return shortcut.
+export const RETURN_BUTTON_AFTER_BARS = 15;
+
 export function isScrolledBack(
   range: LogicalRange | null,
   loaded: number,
 ): boolean {
-  return (
-    range !== null &&
-    loaded > 0 &&
-    range.to < loaded + CURRENT_RIGHT_OFFSET_BARS - 0.5
-  );
+  if (range === null || loaded <= 0) return false;
+  const currentTo = loaded + CURRENT_RIGHT_OFFSET_BARS;
+  return range.to <= currentTo - RETURN_BUTTON_AFTER_BARS;
 }
 
 // >> : keep the current zoom/bar count, shift to current.

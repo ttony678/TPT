@@ -27,8 +27,9 @@
 
 export type DrawKind = "h" | "t";
 
-// The aim cursor: data-space anchor (fractional logical +
-// RAW price) plus the snapped level when within threshold.
+// The aim cursor: data-space anchor (snapped integer bar
+// slot, future slots included, + RAW price) plus the
+// snapped level when within threshold.
 // Confirming writes snapPrice ?? price, so a snapped cursor
 // anchors exactly on the OHLC+M level it shows.
 export interface AimCursor {

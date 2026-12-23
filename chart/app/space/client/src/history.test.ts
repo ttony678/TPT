@@ -5,6 +5,7 @@ import {
   HISTORY_MAX_BARS,
   historyCacheKey,
   isScrolledBack,
+  RETURN_BUTTON_AFTER_BARS,
   mergeHistoryRows,
   netHistoryShift,
   nextHistoryLimit,
@@ -78,11 +79,17 @@ describe("chunked history prepend", () => {
     });
   });
 
-  test(">> shows only when scrolled back from current bars", () => {
+  test(">> hidden at current and in the future, shows 15+ bars back", () => {
     // Current position: 180 loaded, range ends at 182 (+2 offset).
+    expect(RETURN_BUTTON_AFTER_BARS).toBe(15);
     expect(isScrolledBack({ from: 120, to: 182 }, 180)).toBe(false);
-    expect(isScrolledBack({ from: 120, to: 181.6 }, 180)).toBe(false);
+    // Small nudge back stays clean; at 15 bars back it shows.
+    expect(isScrolledBack({ from: 106, to: 168 }, 180)).toBe(false);
+    expect(isScrolledBack({ from: 105, to: 167 }, 180)).toBe(true);
     expect(isScrolledBack({ from: 60, to: 122 }, 180)).toBe(true);
+    // Projected into the future: never shows, however far.
+    expect(isScrolledBack({ from: 180, to: 242 }, 180)).toBe(false);
+    expect(isScrolledBack({ from: 620, to: 682 }, 180)).toBe(false);
     expect(isScrolledBack(null, 180)).toBe(false);
     expect(isScrolledBack({ from: 0, to: 10 }, 0)).toBe(false);
   });

@@ -11,6 +11,18 @@
 // jumping to the finger); pinch zooms with the cursor kept,
 // including lifting one finger and putting it back down, and
 // adding a second finger after a long hold.
+//
+// Horizontal snap + future projection (Tony, Dec 23 2026,
+// superseding the Dec 19 free-horizontal glide): like
+// TradingView, every cursor (inspect/sticky, mouse hover,
+// drawing aim, TP/SL pick) snaps horizontally to the CENTER
+// of a bar slot, so its logical is always an integer and its
+// date is that bar's start. Bar slots continue past the live
+// bar for FUTURE_BARS bars: scrolling right projects the
+// trend/rays/FVG into dated future space and the cursor can
+// stand on a future bar (date pill shows its start, OHLC
+// readout blanks, no OHLC+M price snap, there is no candle).
+// Vertical stays free except the existing OHLC+M snap.
 
 // Fractional logical <-> x (Tony Dec 19 2026 video: cursor
 // jumps between bars). lightweight-charts 4.2
@@ -18,11 +30,12 @@
 // logicalToCoordinate returns 0 for non-integers, so the old
 // "fractional logical" anchor was always an integer and the
 // derived cursor x hopped bar-center to bar-center, with
-// hover/snap/OHLC/date biased to the NEXT bar. App.tsx now
-// interpolates from an integer reference bar + bar spacing:
-// these two are exact inverses, so the cursor glides
-// continuously and only the hover bar changes, at bar
-// centers.
+// hover/snap/OHLC/date biased to the NEXT bar. App.tsx
+// interpolates a TRUE fractional logical from an integer
+// reference bar + bar spacing (these two are exact inverses),
+// then snapBarIdx rounds it to the nearest bar center: the
+// Dec 23 horizontal snap, unbiased (changes at bar midpoints,
+// never a full bar early the way round(ceil) did).
 export function logicalAtX(
   x: number,
   refLogical: number,
@@ -43,12 +56,85 @@ export function xAtLogical(
   return refX + (logical - refLogical) * spacing;
 }
 
-// Hover bar for a fractional logical: nearest bar, clamped to
-// the data. Changes only when the cursor crosses a bar
-// center, never a full bar early the way round(ceil) did.
-export function nearestBarIdx(fractional: number, count: number): number {
+// Future bar slots past the live bar (Tony Dec 23 2026
+// projection): 500 = the max visible width, one full
+// zoomed-out screen of dated future. App.tsx feeds these as
+// whitespace points on a separate invisible series (the
+// candle series itself cannot carry them: the 1s tick
+// series.update(live) throws when a later point exists), so
+// the time axis, grid, and library scroll all extend into
+// the future while candle logical indexes stay put.
+export const FUTURE_BARS = 500;
+
+// Snapped bar slot for a fractional logical: nearest bar
+// center, clamped to [first bar, last future bar]. The
+// cursor's logical is always this integer; an idx >= count
+// is a future bar with no candle (epochAtBarIdx dates it).
+export function snapBarIdx(fractional: number, count: number): number {
   if (count <= 0) return 0;
-  return Math.max(0, Math.min(count - 1, Math.round(fractional)));
+  return Math.max(
+    0,
+    Math.min(count - 1 + FUTURE_BARS, Math.round(fractional)),
+  );
+}
+
+// Bar-start epoch for a snapped idx: the loaded candle's own
+// epoch inside the data, extrapolated by timeframe steps
+// past the live bar (future slots) or before the first bar.
+export function epochAtBarIdx(
+  epochs: readonly number[],
+  idx: number,
+  tfSecs: number,
+): number {
+  const n = epochs.length;
+  if (n === 0) return 0;
+  const real = epochs[idx];
+  if (real !== undefined) return real;
+  const last = epochs[n - 1] ?? 0;
+  if (idx >= n) return last + (idx - (n - 1)) * tfSecs;
+  const first = epochs[0] ?? last;
+  return first + idx * tfSecs;
+}
+
+// Snapped idx for an epoch past the live bar (a future
+// drawing anchor / cursor time remapped after a refetch or
+// TF switch), or null when the epoch is inside the loaded
+// data and the caller should nearest-match a real candle.
+export function futureIdxAtEpoch(
+  epochs: readonly number[],
+  epoch: number,
+  tfSecs: number,
+): number | null {
+  const n = epochs.length;
+  const last = epochs[n - 1];
+  if (n === 0 || last === undefined || epoch <= last) return null;
+  return Math.min(
+    n - 1 + FUTURE_BARS,
+    n - 1 + Math.round((epoch - last) / tfSecs),
+  );
+}
+
+// Whitespace times for the future slots, in the live bar's
+// own time format (epoch seconds intraday, ISO date string
+// for 1d/1w, matching core candles()): strictly increasing
+// timeframe steps from the live bar start, so the library
+// tick marks land on real future bar starts.
+export function futureBarTimes(
+  lastTime: number | string,
+  lastEpoch: number,
+  tfSecs: number,
+  count: number = FUTURE_BARS,
+): (number | string)[] {
+  const out: (number | string)[] = [];
+  for (let k = 1; k <= count; k++) {
+    const epoch = lastEpoch + k * tfSecs;
+    out.push(
+      typeof lastTime === "string"
+        ? new Date(epoch * 1000).toISOString().slice(0, 10)
+        : epoch,
+    );
+  }
+  return out;
 }
 
 // Cursor label placement (same video: snap labels overlap
@@ -82,7 +168,7 @@ export interface GlideOrigin {
   x: number;
   y: number;
   // Cursor origin in DATA space (raw unsnapped price +
-  // fractional logical), re-projected to pixels on every move
+  // snapped integer logical), re-projected to pixels on every move
   // by App.tsx, so a 30s refetch autoscale, resize, or zoom
   // mid-glide cannot jump the cursor the way the old captured
   // pixel origin (sx/sy at touch-down) did.

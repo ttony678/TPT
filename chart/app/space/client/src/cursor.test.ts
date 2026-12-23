@@ -8,11 +8,15 @@ import { describe, expect, test } from "bun:test";
 import {
   axisLabelCenterY,
   dateLabelTop,
+  epochAtBarIdx,
+  futureBarTimes,
+  futureIdxAtEpoch,
+  FUTURE_BARS,
   logicalAtX,
   longPressCanPlace,
-  nearestBarIdx,
   relativeGlideChartPoint,
   shouldHealStaleTouch,
+  snapBarIdx,
   snapLabelTop,
   xAtLogical,
   type GlideOrigin,
@@ -149,11 +153,19 @@ describe("fractional logical (library coordinateToLogical is ceil)", () => {
     expect(xAtLogical(43, 42, 180, Number.NaN)).toBe(180);
   });
 
-  test("hover bar changes at bar centers, never a bar early", () => {
-    expect(nearestBarIdx(42.49, 180)).toBe(42);
-    expect(nearestBarIdx(42.5, 180)).toBe(43);
-    expect(nearestBarIdx(-3, 180)).toBe(0);
-    expect(nearestBarIdx(999, 180)).toBe(179);
+  test("snap bar changes at bar midpoints, never a bar early", () => {
+    expect(snapBarIdx(42.49, 180)).toBe(42);
+    expect(snapBarIdx(42.5, 180)).toBe(43);
+    expect(snapBarIdx(-3, 180)).toBe(0);
+    expect(snapBarIdx(0, 0)).toBe(0);
+  });
+
+  test("snap continues into future bar slots, clamped at the last", () => {
+    // 180 loaded bars: live idx 179, future slots 180..679.
+    expect(snapBarIdx(179.4, 180)).toBe(179);
+    expect(snapBarIdx(179.6, 180)).toBe(180);
+    expect(snapBarIdx(220, 180)).toBe(220);
+    expect(snapBarIdx(99999, 180)).toBe(179 + FUTURE_BARS);
   });
 });
 
@@ -180,5 +192,45 @@ describe("cursor label placement", () => {
     expect(axisLabelCenterY(300, 600)).toBe(300);
     expect(axisLabelCenterY(2, 600)).toBe(10);
     expect(axisLabelCenterY(599, 600)).toBe(590);
+  });
+});
+
+describe("future projection bar slots", () => {
+  const epochs = [1000, 4600, 8200]; // 1h bars, live idx 2
+
+  test("epochAtBarIdx: real inside, extrapolated past live", () => {
+    expect(epochAtBarIdx(epochs, 1, 3600)).toBe(4600);
+    expect(epochAtBarIdx(epochs, 2, 3600)).toBe(8200);
+    expect(epochAtBarIdx(epochs, 3, 3600)).toBe(11800);
+    expect(epochAtBarIdx(epochs, 12, 3600)).toBe(8200 + 10 * 3600);
+    expect(epochAtBarIdx([], 3, 3600)).toBe(0);
+  });
+
+  test("futureIdxAtEpoch: future remaps, loaded returns null", () => {
+    expect(futureIdxAtEpoch(epochs, 11800, 3600)).toBe(3);
+    expect(futureIdxAtEpoch(epochs, 8200 + 10 * 3600, 3600)).toBe(12);
+    expect(futureIdxAtEpoch(epochs, 8200, 3600)).toBeNull();
+    expect(futureIdxAtEpoch(epochs, 4600, 3600)).toBeNull();
+    // Past the projection horizon clamps to the last slot.
+    expect(futureIdxAtEpoch(epochs, 8200 + 99999 * 3600, 3600)).toBe(
+      2 + FUTURE_BARS,
+    );
+  });
+
+  test("futureBarTimes: epoch steps intraday, ISO dates daily/weekly", () => {
+    expect(futureBarTimes(8200, 8200, 3600, 3)).toEqual([
+      11800, 15400, 19000,
+    ]);
+    const day = Date.parse("2026-12-23T00:00:00Z") / 1000;
+    expect(futureBarTimes("2026-12-23", day, 86400, 3)).toEqual([
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-26",
+    ]);
+    expect(futureBarTimes("2026-12-24", day + 86400, 604800, 2)).toEqual([
+      "2026-12-31",
+      "2027-01-07",
+    ]);
+    expect(futureBarTimes(8200, 8200, 3600)).toHaveLength(FUTURE_BARS);
   });
 });

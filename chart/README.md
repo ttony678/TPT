@@ -168,6 +168,18 @@ source. A Chart Space is a lightweight wrapper, never a fork:
   toggle/bar-close refetches, symbol/TF switch resets it.
   Trend compute bounds to the latest 540 bars and left-edge
   loads debounce 250ms while trends are selected.
+- Future projection + slot snap (Tony Dec 23 2026;
+  `docs/adr/future-projection.md`): 500 dated future bar
+  slots ride as whitespace on a separate invisible series
+  (never the candle series, whose live `update()` would
+  throw), so axis dates and grid run past the live bar and
+  rays, active trends, setup lines, and unmitigated FVG
+  project to the price axis. Every cursor and anchor
+  stands on a slot center; a future slot shows its bar
+  start in the date pill, blanks OHLC, and never price
+  snaps. Future anchor times remap by extrapolation, never
+  clamping to the live bar. >> shows only 15+ bars back
+  in history, never while projecting.
 - Setup mirror (Manage pane + overlay, ADR-0028): the Space host cannot
   see VM `$TPT_HOME/setups`, so active setup rows cross via the
   explicit bridge `scripts/tpt_setups_rows.py` (VM) ->

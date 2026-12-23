@@ -960,6 +960,36 @@ function nearestIdx(epoch){{let lo=0,hi=dataEpochs.length-1;
 while(lo<hi){{const m=(lo+hi)>>1;if(dataEpochs[m]<epoch)lo=m+1;else hi=m;}}
 if(lo>0&&Math.abs(dataEpochs[lo-1]-epoch)<=Math.abs(dataEpochs[lo]-epoch))return lo-1;
 return lo;}}
+// Bar slots (Tony Dec 23 2026, ADR future-projection; Space
+// cursor.ts is the port): a slot is an integer logical index.
+// 0..data.length-1 are candles, then FUTURE_BARS dated future
+// slots with no candle. Every cursor and anchor stands on a slot
+// center; slots at or past data.length have no OHLC and never
+// price snap. 500 = the max visible width, one full zoomed-out
+// screen of future.
+const FUTURE_BARS=500;
+function tfSecs(){{return TF_SECS[curTf]||86400;}}
+function lastSlot(){{return data.length-1+FUTURE_BARS;}}
+function snapBarIdx(fractional){{if(!data.length)return 0;
+return Math.max(0,Math.min(lastSlot(),Math.round(fractional)));}}
+// Bar-start epoch of a slot: the candle's own epoch, else
+// extrapolated by timeframe steps.
+function epochAtBarIdx(idx){{const n=dataEpochs.length;if(!n)return 0;
+if(idx>=n)return dataEpochs[n-1]+(idx-(n-1))*tfSecs();
+return idx<0?dataEpochs[0]+idx*tfSecs():dataEpochs[idx];}}
+// Slot for a persisted anchor/cursor time: past the live bar it
+// extrapolates (never clamps back to the live bar), inside the
+// data it nearest-matches a candle.
+function idxForTime(epoch){{const n=dataEpochs.length;
+if(!n||epoch<=dataEpochs[n-1])return nearestIdx(epoch);
+return Math.min(lastSlot(),n-1+Math.round((epoch-dataEpochs[n-1])/tfSecs()));}}
+// Future slot times in the live bar's own format (epoch seconds
+// intraday, ISO date for 1d/1w), so tick marks date real bars.
+function futureBarTimes(){{const out=[],n=data.length;if(!n)return out;
+const iso=typeof data[n-1].time==='string';
+for(let k=1;k<=FUTURE_BARS;k++){{const epoch=epochAtBarIdx(n-1+k);
+out.push(iso?new Date(epoch*1000).toISOString().slice(0,10):epoch);}}
+return out;}}
 const chart=LightweightCharts.createChart(document.getElementById('chart'),
 {{layout:{{background:{{color:'transparent'}},textColor:'{THEME['text']['hex']}'}},
 grid:{{vertLines:{{color:'{THEME['grid']['hex']}'}},horzLines:{{visible:false}}}},
@@ -967,16 +997,31 @@ rightPriceScale:{{mode:LightweightCharts.PriceScaleMode.Logarithmic,minimumWidth
 const candles=chart.addCandlestickSeries({{upColor:'{THEME['candle_bull']['hex']}',downColor:'{THEME['candle_bear']['hex']}',
 wickUpColor:'{THEME['candle_bull']['hex']}',wickDownColor:'{THEME['candle_bear']['hex']}',borderVisible:false,lastValueVisible:false,
 priceFormat:{{type:'price',precision:PRECISION,minMove:Math.pow(10,-PRECISION)}}}});
-candles.setData(data);
+// Future slots ride as whitespace on their own invisible line
+// series (overlay price scale: nothing paints, autoscale ignores
+// it), which carries axis dates and grid past the live bar. The
+// library still keeps the last two candles in view, so a view
+// projects at most its own width minus two bars. Never on the candle series: a live series.update() throws
+// once a later point exists on the same series.
+const futureSeries=chart.addLineSeries({{priceScaleId:'future',lastValueVisible:false,
+priceLineVisible:false,crosshairMarkerVisible:false}});
+// Clear future first: a TF switch must never mix ISO-date and
+// epoch times on one time scale. Callers re-apply the range.
+function setBars(){{futureSeries.setData([]);candles.setData(data);
+futureSeries.setData(futureBarTimes().map(time=>({{time:time}})));}}
+setBars();
 // Return to current / Reset View (Tony Dec 21 2026): current
 // bars end at latest + 2-bar right offset. >> bottom-right
-// shows only when scrolled back, preserves zoom/bar count.
+// shows only 15+ bars back in history (Tony Dec 23 2026: a
+// quarter of the 60-bar phone screen, small nudges stay clean),
+// never while projecting into the future; it preserves
+// zoom/bar count.
 // Right-click Reset View also restores default count:
 // mobile 60, desktop 180 (initial load; never fitContent
 // over prepended history). Space port: history.ts helpers.
-const CURRENT_RIGHT_OFFSET_BARS=2;
+const CURRENT_RIGHT_OFFSET_BARS=2,RETURN_BUTTON_AFTER_BARS=15;
 function defaultVisibleBars(){{return Math.min(data.length,MOBILE?60:180);}}
-function isScrolledBack(range){{return !!range&&data.length>0&&range.to<data.length+CURRENT_RIGHT_OFFSET_BARS-0.5;}}
+function isScrolledBack(range){{return !!range&&data.length>0&&range.to<=data.length+CURRENT_RIGHT_OFFSET_BARS-RETURN_BUTTON_AFTER_BARS;}}
 function currentBarsRange(){{const range=chart.timeScale().getVisibleLogicalRange();
 const width=range?Math.max(4,Math.min(500,range.to-range.from)):defaultVisibleBars()+CURRENT_RIGHT_OFFSET_BARS;
 const to=data.length+CURRENT_RIGHT_OFFSET_BARS;return{{from:to-width,to:to}};}}
@@ -1019,24 +1064,24 @@ try{{const saved=JSON.parse(localStorage.getItem('setups:'+'{symbol}')||'[]');if
 for(const d of drawings)if(!d.id)d.id='d'+Date.now()+'-'+Math.random().toString(36).slice(2,8);
 let OW=0,OH=0,PW=0,PH=0,inspecting=false,touchActive=false,pinching=false,lpTimer=null,downInfo=null,lastTouchAt=0,lastOhlcT=null;const pointers=new Map();
 // Sticky cursor (Tony Dec 18): long-press places, release stays
-// at the exact spot (fractional logical + unsnapped price, no
-// release jump); continuing is relative glide only: capture
+// on that bar-slot center at the unsnapped price (Dec 23 2026
+// horizontal snap, future slots included); continuing is relative glide only: capture
 // cursor pos + touch start, move by delta, never snap to finger.
 // Tap elsewhere glides it there, tap on it dismisses only.
 let sticky=null,glide=null,mouseCursor=false,glideDrag=false,glideFrom=null;
-function setSticky(e){{const a=anchorAt(e,true);sticky={{idx:a.idx,logical:chart.timeScale().coordinateToLogical(a.x)??a.idx,time:a.time,price:candles.coordinateToPrice(a.y)??a.price,snapLabel:snapLabel,snapPrice:snapPrice}};}}
+function setSticky(e){{const a=anchorAt(e,true);sticky={{idx:a.idx,logical:a.idx,time:a.time,price:candles.coordinateToPrice(a.y)??a.price,snapLabel:snapLabel,snapPrice:snapPrice}};}}
 function dismissSticky(){{sticky=null;glide=null;cursorX=cursorY=snapPrice=null;hoverIdx=null;lastOhlcT=null;showOhlc(data[data.length-1]);drawMids();}}
 function glideTo(e){{const a=anchorAt(e,true);const r=data[a.idx];let sl='',sp=null;
 if(r&&!ctrlDown){{const levels=[['O',r.open],['H',r.high],['L',r.low],['C',r.close],['M',(r.open+r.close)/2]];let bd=1e9;
 for(const [lab,pr] of levels){{const y=candles.priceToCoordinate(pr);if(y!==null&&Math.abs(y-a.y)<bd){{bd=Math.abs(y-a.y);sl=lab;sp=pr;}}}}
 if(bd>=24){{sl='';sp=null;}}}}
 const sx=cursorX===null?a.x:cursorX,sy=cursorY===null?a.y:cursorY;
-glide={{x0:sx,y0:sy,x1:a.x,y1:a.y,t0:performance.now(),target:{{idx:a.idx,logical:chart.timeScale().coordinateToLogical(a.x)??a.idx,time:a.time,price:candles.coordinateToPrice(a.y)??a.price,snapLabel:sl,snapPrice:sp}}}};
+glide={{x0:sx,y0:sy,x1:xAtLogical(a.idx)??a.x,y1:a.y,t0:performance.now(),target:{{idx:a.idx,logical:a.idx,time:a.time,price:candles.coordinateToPrice(a.y)??a.price,snapLabel:sl,snapPrice:sp}}}};
 requestAnimationFrame(glideStep);}}
 function glideStep(now){{if(!glide)return;const k=Math.min(1,(now-glide.t0)/180),ez=1-Math.pow(1-k,3);
 cursorX=glide.x0+(glide.x1-glide.x0)*ez;cursorY=glide.y0+(glide.y1-glide.y0)*ez;snapPrice=null;
-const lg=chart.timeScale().coordinateToLogical(cursorX);
-if(lg!==null){{hoverIdx=Math.max(0,Math.min(data.length-1,Math.round(lg)));showOhlc(data[hoverIdx]);}}
+const lg=fractionalLogicalAt(cursorX);
+if(lg!==null){{hoverIdx=snapBarIdx(lg);cursorX=xAtLogical(hoverIdx)??cursorX;showOhlc(data[hoverIdx]);}}
 if(k>=1){{sticky=glide.target;glide=null;hoverIdx=sticky.idx;showOhlc(data[sticky.idx]);}}
 drawMids();if(glide)requestAnimationFrame(glideStep);}}
 function chartBaseline(){{chart.applyOptions({{handleScroll:{{mouseWheel:false,pressedMouseMove:!drawAim,horzTouchDrag:!drawAim,vertTouchDrag:!drawAim}},handleScale:{{mouseWheel:false,pinch:true,axisPressedMouseMove:true,axisDoubleClickReset:true}}}});}}let on=true,fvgOn={str('fvg' in selected).lower()},fvgInvOn={str('fvg' in selected).lower()},lineOn=false,brokenOn=false,invOn=false,openOn={str('opens' in selected).lower()},positionsOn=true,pnlOn=false;
@@ -1047,7 +1092,7 @@ if(sj!==savedSetupsJson){{localStorage.setItem('setups:'+'{symbol}',sj);savedSet
 let remappedFor=null;
 function remapDrawings(){{if(remappedFor===data)return;remappedFor=data;
 for(const dr of drawings)for(const an of (dr.type==='h'?[dr.a]:[dr.a,dr.b]))
-if(an&&an.time)an.idx=nearestIdx(an.time);}}
+if(an&&an.time)an.idx=idxForTime(an.time);}}
 
 // Setup overlay helpers: line geometry from the drawing itself, so
 // dragging an anchor (reanchor) moves watching/live/exit overlays.
@@ -1299,6 +1344,14 @@ const sp=x0!==null&&x1!==null?Math.abs(x1-x0):10;
 if(bx!==null)return bx+(logical-base)*sp;
 const lastX=chart.timeScale().logicalToCoordinate(data.length-1);
 return lastX===null?null:lastX+(logical-(data.length-1))*sp;}}
+// True fractional logical under an x (inverse of xAtLogical):
+// the library's coordinateToLogical is ceil(), biased a bar
+// late, so interpolate back from that bar's center.
+function fractionalLogicalAt(x){{const ts=chart.timeScale(),ceil=ts.coordinateToLogical(x);
+if(ceil===null)return null;
+const cx=ts.logicalToCoordinate(ceil),x0=ts.logicalToCoordinate(0),x1=ts.logicalToCoordinate(1);
+if(cx===null||x0===null||x1===null||x1<=x0)return ceil;
+return ceil+(x-cx)/(x1-x0);}}
 function tptLinePoints(line,factor){{if(!line||line.length!==2)return null;
 factor=factor||1;const rx=OW-(window.__axisW||65);
 const x1=xAtLogical(epochToLogical(line[0].time));
@@ -1475,6 +1528,17 @@ axisSentinel=top;
 if(axisPointers.size>0||axisStable<3)axisRaf=requestAnimationFrame(axisWatchStep);}}
 function startAxisWatch(id){{if(id!==undefined)axisPointers.add(id);
 axisStable=0;if(!axisRaf)axisRaf=requestAnimationFrame(axisWatchStep);}}
+// Bar-start label for any slot, real or future: PT with time
+// intraday, UTC date only on 1d/1w.
+function epochLabel(epoch){{const intraday=curTf!=='1d'&&curTf!=='1w',tz=intraday?'America/Los_Angeles':'UTC',parts={{}};
+(barFmt[tz]??=new Intl.DateTimeFormat('en-US',{{timeZone:tz,weekday:'short',day:'2-digit',month:'short',year:'2-digit',hour:'2-digit',minute:'2-digit',hour12:true}})).formatToParts(new Date(epoch*1000)).forEach(x=>parts[x.type]=x.value);
+return parts.weekday+' '+parts.day+' '+parts.month+" '"+parts.year+
+(intraday?' '+parts.hour+(parts.minute==='00'?'':':'+parts.minute)+' '+parts.dayPeriod:'');}}
+function paintDatePill(ctx,x,idx,clipPane){{const label=epochLabel(epochAtBarIdx(idx));
+ctx.font='12px system-ui';const w=ctx.measureText(label).width+16;
+const lx=Math.max(0,Math.min(x-w/2,PW-w));
+ctx.restore();ctx.fillStyle='#2a2e39';ctx.fillRect(lx,OH-24,w,20);
+ctx.fillStyle='#fff';ctx.fillText(label,lx+8,OH-10);clipPane();}}
 function paintMids(){{syncAimBar();remapDrawings();saveDrawings();const ctx=overlay.getContext('2d');
 const chartEl=document.getElementById('chart');
 overlay.style.top=chartEl.offsetTop+'px';fvgCanvas.style.top=chartEl.offsetTop+'px';overlay.style.left=chartEl.offsetLeft+'px';fvgCanvas.style.left=chartEl.offsetLeft+'px';let axisW=65;try{{axisW=chart.priceScale('right').width()||65;}}catch(e){{}} let timeH=0;try{{timeH=chart.timeScale().height()||0;}}catch(e){{}} overlay.style.clipPath='none';fvgCanvas.style.clipPath='inset(0 '+axisW+'px '+timeH+'px 0)';window.__axisW=axisW;
@@ -1503,7 +1567,10 @@ const y1=candles.priceToCoordinate(b.hi),y2=candles.priceToCoordinate(b.lo);
 if(y1===null||y2===null)continue;
 fctx.fillStyle=b.bull?(b.mitigated?'{rgba('fvg_bull_mitigated')}':'{rgba('fvg_bull_live')}')
 :(b.mitigated?'{rgba('fvg_bear_mitigated')}':'{rgba('fvg_bear_live')}');
-fctx.fillRect(x1,y1,Math.max(x2-x1,2)+spacing,y2-y1);}}
+// Unmitigated projects to the price axis (Dec 23 2026);
+// mitigated keeps its fixed end.
+const boxRight=b.mitigated?x2+spacing:PW;
+fctx.fillRect(x1,y1,Math.max(boxRight-x1,2),y2-y1);}}
 
 
 
@@ -1577,12 +1644,13 @@ if(!exitPick)drawSetups(ctx);
 if(drawAim&&drawAim.cursor){{const cur=drawAim.cursor;
 const color=exitPick?'#ffb74d':'#2962ff';
 const faint=exitPick?'rgba(255,183,77,0.55)':'rgba(41,98,255,0.55)';
-const cx=chart.timeScale().logicalToCoordinate(Math.round(cur.logical));
+const cx=chart.timeScale().logicalToCoordinate(cur.logical);
 const price=cur.snapPrice!==null?cur.snapPrice:cur.price;
 const cy=candles.priceToCoordinate(price);
 const rx=OW-(window.__axisW||65);
 if(cx!==null){{ctx.strokeStyle=faint;ctx.setLineDash([4,4]);ctx.lineWidth=1;
-ctx.beginPath();ctx.moveTo(cx,0);ctx.lineTo(cx,PH);ctx.stroke();ctx.setLineDash([]);}}
+ctx.beginPath();ctx.moveTo(cx,0);ctx.lineTo(cx,PH);ctx.stroke();ctx.setLineDash([]);
+paintDatePill(ctx,cx,cur.idx,clipPane);}}
 if(cy!==null){{ctx.strokeStyle=faint;ctx.setLineDash([4,4]);ctx.lineWidth=1;
 ctx.beginPath();ctx.moveTo(0,cy);ctx.lineTo(rx,cy);ctx.stroke();ctx.setLineDash([]);
 axisLabels.push({{price:price,y:cy,height:17,bg:color,
@@ -1612,18 +1680,7 @@ const showCursor=!drawAim&&(!exitPick||exitPick.kind!=='existing');
 if(showCursor&&cursorX!==null){{ctx.strokeStyle='rgba(255,255,255,0.35)';
 ctx.setLineDash([4,4]);ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(cursorX,0);
 ctx.lineTo(cursorX,OH);ctx.stroke();ctx.setLineDash([]);
-if(hoverIdx!==null&&data[hoverIdx]){{const t=data[hoverIdx].time;
-let label;
-const fmt=(d,tz)=>{{const parts={{}};
-(barFmt[tz]??=new Intl.DateTimeFormat('en-US',{{timeZone:tz,weekday:'short',day:'2-digit',month:'short',year:'2-digit',hour:'2-digit',minute:'2-digit',hour12:true}})).formatToParts(d).forEach(x=>parts[x.type]=x.value);
-let base=parts.weekday+' '+parts.day+' '+parts.month+" '"+parts.year;
-if(typeof t==='number'){{base+=' '+parts.hour+(parts.minute==='00'?'':':'+parts.minute)+' '+parts.dayPeriod;}}
-return base;}};
-label=typeof t==='number'?fmt(new Date(t*1000),'America/Los_Angeles'):fmt(new Date(t+'T00:00:00Z'),'UTC');
-ctx.font='12px system-ui';const w=ctx.measureText(label).width+16;
-const lx=Math.max(0,Math.min(cursorX-w/2,PW-w));
-ctx.restore();ctx.fillStyle='#2a2e39';ctx.fillRect(lx,OH-24,w,20);
-ctx.fillStyle='#fff';ctx.fillText(label,lx+8,OH-10);clipPane();}}}}
+if(hoverIdx!==null&&data.length)paintDatePill(ctx,cursorX,hoverIdx,clipPane);}}
 if(showCursor&&snapPrice===null&&cursorY!==null){{ctx.strokeStyle='rgba(255,255,255,0.35)';
 ctx.setLineDash([4,4]);ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(0,cursorY);
 ctx.lineTo(OW-(window.__axisW||65),cursorY);ctx.stroke();ctx.setLineDash([]);
@@ -1656,10 +1713,12 @@ chart.timeScale().subscribeVisibleLogicalRangeChange(r=>{{drawMids();
 if(!r||clamping)return;const w=r.to-r.from;if(w>=4&&w<=500)return;
 const nw=Math.max(4,Math.min(500,w)),c=(r.from+r.to)/2;clamping=true;
 chart.timeScale().setVisibleLogicalRange({{from:c-nw/2,to:c+nw/2}});clamping=false;}});
+// x/y stay the raw pointer point for hit-testing; idx/time are
+// the snapped slot. A pointer in the price axis reads the
+// pane-edge slot, never one hidden behind the axis.
 function anchorAt(e,touch){{const rect=document.getElementById('chart').getBoundingClientRect();
 const x=e.clientX-rect.left,y=e.clientY-rect.top;
-const logical=chart.timeScale().coordinateToLogical(x);
-const idx=Math.max(0,Math.min(data.length-1,Math.round(logical)));
+const idx=snapBarIdx(fractionalLogicalAt(Math.min(x,Math.max(0,OW-(window.__axisW||65))))??0);
 let price=candles.coordinateToPrice(y);
 if(!e.ctrlKey&&data[idx]){{const r=data[idx];
 const levels=[r.open,r.high,r.low,r.close,(r.open+r.close)/2];
@@ -1667,7 +1726,10 @@ let best=null,bd=1e9;
 for(const pr of levels){{const py=candles.priceToCoordinate(pr);
 if(py!==null&&Math.abs(py-y)<bd){{bd=Math.abs(py-y);best=pr;}}}}
 if(best!==null&&bd<(touch?24:14))price=best;}}
-return {{idx:idx,price:price,x:x,y:y,time:data[idx]?(typeof data[idx].time==='number'?data[idx].time:Date.parse(data[idx].time)/1000):null}};}}
+return {{idx:idx,price:price,x:x,y:y,time:data.length?epochAtBarIdx(idx):null}};}}
+// Cursor x for a pointer: its slot center; inside the price
+// axis it stays raw (clipped by the pane).
+function slotX(x,idx){{return x>Math.max(0,OW-(window.__axisW||65))?x:(xAtLogical(idx)??x);}}
 document.getElementById('toolH').onclick=()=>drawAim&&drawAim.kind==='h'?endDrawAim():startDrawAim('h');
 document.getElementById('toolT').onclick=()=>drawAim&&drawAim.kind==='t'?endDrawAim():startDrawAim('t');
 document.getElementById('toolUndo').onclick=()=>undoDrawings();
@@ -1681,8 +1743,8 @@ else{{const x1=chart.timeScale().logicalToCoordinate(d.a.idx),y1=candles.priceTo
 const x2=chart.timeScale().logicalToCoordinate(d.b.idx),y2=candles.priceToCoordinate(d.b.price);
 if(x1!==null&&y1!==null&&x2!==null&&y2!==null&&x2!==x1)dist=Math.abs(y1+(y2-y1)*(a.x-x1)/(x2-x1)-a.y);}}
 if(dist<(touch?20:8))return di;}}return -1;}}
-function updateCursor(e,touch){{const a=anchorAt(e,touch);cursorX=a.x;cursorY=a.y;hoverIdx=a.idx;
-const r=data[a.idx];showOhlc(r);snapPrice=null;
+function updateCursor(e,touch){{const a=anchorAt(e,touch);cursorX=slotX(a.x,a.idx);cursorY=a.y;hoverIdx=a.idx;
+const r=data[a.idx];showOhlc(r);snapPrice=null;snapLabel='';
 if(r&&!ctrlDown){{const levels=[['O',r.open],['H',r.high],['L',r.low],['C',r.close],['M',(r.open+r.close)/2]];
 let best=null,bd=1e9;
 for(const [lab,pr] of levels){{const y=candles.priceToCoordinate(pr);
@@ -1695,7 +1757,7 @@ else chart.resize(innerWidth-48,innerHeight-96);}}
 // Mobile (Tony Dec 20 2026): arm Horizontal/Trend Ray, the
 // aim cursor seeds in the pane center snapped OHLC+M, tap+drag
 // past 10px moves it relative in data space (raw price +
-// fractional logical re-projected + pointer delta, never jumps
+// snapped bar slot re-projected + pointer delta, never jumps
 // to the finger) and release leaves it, a still tap confirms
 // the anchor at the cursor (tap point never applied, hold time
 // irrelevant, pointercancel never confirms); trend reseeds
@@ -1718,21 +1780,20 @@ const axisW=window.__axisW||65;
 let timeH=0;try{{timeH=chart.timeScale().height()||0;}}catch(_){{}}
 const paneW=Math.max(0,OW-axisW),paneH=Math.max(0,OH-timeH);
 x=Math.max(0,Math.min(x,paneW));y=Math.max(0,Math.min(y,paneH));
-const logical=chart.timeScale().coordinateToLogical(x);
-if(logical===null||!data.length)return null;
-const idx=Math.max(0,Math.min(data.length-1,Math.round(logical)));
+const fractional=fractionalLogicalAt(x);
+if(fractional===null||!data.length)return null;
+const idx=snapBarIdx(fractional);
 const raw=candles.coordinateToPrice(y);
 const r=data[idx];
-if(raw===null||!(raw>0)||!r)return null;
+if(raw===null||!(raw>0))return null;
 let snapLabel='',snapPrice=null;
-if(!ctrlDown){{let bd=1e9;
+if(r&&!ctrlDown){{let bd=1e9;
 for(const [lab,pr] of [['O',r.open],['H',r.high],['L',r.low],['C',r.close],['M',(r.open+r.close)/2]]){{
 const ly=candles.priceToCoordinate(pr);
 if(ly!==null&&Math.abs(ly-y)<bd){{bd=Math.abs(ly-y);snapLabel=lab;snapPrice=pr;}}}}
 if(bd>=(touch?24:14)){{snapLabel='';snapPrice=null;}}}}
 showOhlc(r);
-return{{idx:idx,logical:logical,
-time:typeof r.time==='number'?r.time:Date.parse(r.time)/1000,
+return{{idx:idx,logical:idx,time:epochAtBarIdx(idx),
 price:raw,snapLabel:snapLabel,snapPrice:snapPrice}};}}
 function seedAimCursor(){{
 if(!drawAim)return;
@@ -1806,7 +1867,7 @@ const r=chart.timeScale().getVisibleLogicalRange();
 const rect=chartEl2.getBoundingClientRect();
 if(!p0||!p1||!r)return;
 const midX=(p0.x+p1.x)/2;
-const anchor=chart.timeScale().coordinateToLogical(midX-rect.left);
+const anchor=fractionalLogicalAt(midX-rect.left);
 const anch=anchor===null?(r.from+r.to)/2:anchor;
 aimPinch={{ids:ids,dist:Math.max(24,Math.hypot(p1.x-p0.x,p1.y-p0.y)),
 midX:midX,from:r.from,width:r.to-r.from,anchor:anch,
@@ -1865,14 +1926,10 @@ startPrice:drawAim&&drawAim.cursor?drawAim.cursor.price:0,
 startLogical:drawAim&&drawAim.cursor?drawAim.cursor.logical:0}};}}
 if(drawG.k!=='drag'||e.pointerId!==drawG.id)return;
 e.preventDefault();
-const sx=chart.timeScale().logicalToCoordinate(Math.round(drawG.startLogical));
+const sx=chart.timeScale().logicalToCoordinate(drawG.startLogical);
 const sy=candles.priceToCoordinate(drawG.startPrice);
 if(sx===null||sy===null)return;
-const spacing=data.length>1?
-Math.abs(chart.timeScale().logicalToCoordinate(data.length-1)-
-chart.timeScale().logicalToCoordinate(data.length-2))||10:10;
-const frac=(drawG.startLogical-Math.round(drawG.startLogical))*spacing;
-const hit=aimSnapAt(sx+frac+(e.clientX-drawG.ox),sy+(e.clientY-drawG.oy),touch);
+const hit=aimSnapAt(sx+(e.clientX-drawG.ox),sy+(e.clientY-drawG.oy),touch);
 if(hit&&drawAim)drawAim.cursor=hit;
 drawMids();}}
 function drawUp(e){{
@@ -1974,24 +2031,21 @@ const ratio=pNow/pStart;
 const spacing=data.length>1?
 Math.abs(chart.timeScale().logicalToCoordinate(data.length-1)-
 chart.timeScale().logicalToCoordinate(data.length-2))||10:10;
-const logical=chart.timeScale().coordinateToLogical(x);
-const idx=logical===null?d.a.idx:
-Math.max(0,Math.min(data.length-1,Math.round(logical)));
+const fractional=fractionalLogicalAt(x);
+const idx=fractional===null?d.a.idx:snapBarIdx(fractional);
 const free=e.ctrlKey||e.shiftKey;
 if(d.type==='h'){{
 const price=raySnapPrice(rayDrag.before.a.price*ratio,idx,rayDrag.touch,free);
 d.a={{idx:rayDrag.before.a.idx,price:price,time:rayDrag.before.a.time}};
 updateCursor(e,rayDrag.touch);return;}}
 const shift=Math.round((e.clientX-rayDrag.x0)/spacing);
-const clampIdx=i=>Math.max(0,Math.min(data.length-1,i));
-const ai=clampIdx(rayDrag.before.a.idx+shift);
-const bi=clampIdx(rayDrag.before.b.idx+shift);
+const ai=snapBarIdx(rayDrag.before.a.idx+shift);
+const bi=snapBarIdx(rayDrag.before.b.idx+shift);
 let aPrice=rayDrag.before.a.price*ratio;
 const snapped=raySnapPrice(aPrice,idx,rayDrag.touch,free);
 const factor=snapped/aPrice;aPrice=snapped;
-const epoch=i=>typeof data[i].time==='number'?data[i].time:Date.parse(data[i].time)/1000;
-d.a={{idx:ai,price:aPrice,time:epoch(ai)}};
-d.b={{idx:bi,price:rayDrag.before.b.price*ratio*factor,time:epoch(bi)}};
+d.a={{idx:ai,price:aPrice,time:epochAtBarIdx(ai)}};
+d.b={{idx:bi,price:rayDrag.before.b.price*ratio*factor,time:epochAtBarIdx(bi)}};
 updateCursor(e,rayDrag.touch);}}
 // Arm a ray-body drag on the selected drawing (anchor grab
 // already failed): press on the white ray, drag moves the
@@ -2206,7 +2260,10 @@ document.getElementById('ctxResetView').onclick=resetView;
 // copyable spec for Trade Assistant confirmation. Never creates a
 // trade or setup itself; category/direction never default silently.
 let setupDrawing=null;
-function anchorKind(an){{let best=null,bd=1e18;
+function anchorKind(an){{
+// Future anchor: no candle owns its levels, never borrow the live bar's.
+if(data.length&&an.time>dataEpochs[data.length-1])return '?';
+let best=null,bd=1e18;
 for(const r of data){{const t=typeof r.time==='number'?r.time:Date.parse(r.time)/1000;
 const dd=Math.abs(t-an.time);if(dd<bd){{bd=dd;best=r;}}}}
 if(!best)return '?';
@@ -2499,15 +2556,18 @@ if(e.shiftKey){{const pan=w*0.1*((e.deltaY||e.deltaX)>0?-1:1);
 chart.timeScale().setVisibleLogicalRange(clampRange(r.from+pan,r.to+pan));return;}}
 const nw=Math.max(4,Math.min(500,w*(e.deltaY>0?1.1:0.9)));
 if(e.ctrlKey||ctrlDown){{const rect=document.getElementById('chart').getBoundingClientRect();
-const logical=chart.timeScale().coordinateToLogical(e.clientX-rect.left);
-const anchor=logical===null?r.to:Math.max(-0.5,Math.min(data.length-0.5,logical));
+const logical=fractionalLogicalAt(e.clientX-rect.left);
+const anchor=logical===null?r.to:Math.max(-0.5,Math.min(lastSlot()+0.5,logical));
 const frac=(anchor-r.from)/w;const from=anchor-frac*nw;
 chart.timeScale().setVisibleLogicalRange(clampRange(from,from+nw));return;}}
 chart.timeScale().setVisibleLogicalRange({{from:r.to-nw,to:r.to}});}},{{passive:false,capture:true}});
 chart.timeScale().subscribeVisibleTimeRangeChange(drawMids);
 // OHLC readout (Tony Dec 18 2026): no M midpoint value up top;
 // midpoint dots + OHLC/M anchor snap unchanged.
-function showOhlc(r){{if(!r||r.time===lastOhlcT)return;lastOhlcT=r.time;const ch=r.close-r.open;
+// No candle (future slot) blanks the readout, never borrows the
+// live bar's values; nbsp keeps the desktop bar height.
+function showOhlc(r){{if(!r){{lastOhlcT=null;document.getElementById('ohlc').innerHTML='&nbsp;';return;}}
+if(r.time===lastOhlcT)return;lastOhlcT=r.time;const ch=r.close-r.open;
 const pct=(ch/r.open*100).toFixed(2);const sign=ch>=0?'+':'';
 const col=r.close>=r.open?'{THEME['candle_bull']['hex']}':'{THEME['candle_bear']['hex']}';
 const v=x=>'<span style="color:'+col+'">'+x+'</span>';
@@ -2515,10 +2575,15 @@ document.getElementById('ohlc').innerHTML=
 'O'+v(fmtPrice(r.open))+' H'+v(fmtPrice(r.high))+' L'+v(fmtPrice(r.low))+' C'+v(fmtPrice(r.close))+' '+v(sign+fmtPrice(ch)+' ('+sign+pct+'%)');}}
 showOhlc(data[data.length-1]);
 chart.subscribeCrosshairMove(p=>{{if(drawAim)return;if(touchActive||Date.now()-lastTouchAt<800)return;mouseCursor=!!(p&&p.point);if(sticky&&!touchActive&&!(p&&p.point)){{hoverIdx=sticky.idx;lastOhlcT=null;showOhlc(data[sticky.idx]);drawMids();return;}}drawMids();
-const r=p&&p.seriesData?p.seriesData.get(candles):null;
-showOhlc(r||data[data.length-1]);
-snapPrice=null;hoverIdx=p&&p.logical!=null?Math.round(p.logical):null;cursorY=p&&p.point?p.point.y:null;cursorX=p&&p.point?p.point.x:null;
-if(r&&p.point&&!ctrlDown){{const levels=[['O',r.open],['H',r.high],['L',r.low],['C',r.close],['M',(r.open+r.close)/2]];
+// Hover slot from the true fractional logical (p.logical is the
+// library's ceil index), future slots included.
+const pt=p&&p.point?p.point:null;
+const frac=pt?fractionalLogicalAt(Math.min(pt.x,Math.max(0,OW-(window.__axisW||65)))):null;
+snapPrice=null;hoverIdx=frac===null?null:snapBarIdx(frac);
+const r=hoverIdx===null?null:data[hoverIdx];
+showOhlc(pt?r:data[data.length-1]);
+cursorY=pt?pt.y:null;cursorX=pt?(hoverIdx===null?pt.x:slotX(pt.x,hoverIdx)):null;
+if(r&&!ctrlDown){{const levels=[['O',r.open],['H',r.high],['L',r.low],['C',r.close],['M',(r.open+r.close)/2]];
 let best=null,bd=1e9;
 for(const [lab,pr] of levels){{const y=candles.priceToCoordinate(pr);
 if(y!==null&&Math.abs(y-p.point.y)<bd){{bd=Math.abs(y-p.point.y);best=[lab,pr];}}}}
@@ -2559,8 +2624,8 @@ function switchFadeIn(){{if(window.matchMedia&&matchMedia('(prefers-reduced-moti
 function loadTf(t){{if(t!==curTf)switchFadeIn();endDrawAim();rayDrag=null;dragAnchor=null;dragBefore=null;
 const prevRange=chart.timeScale().getVisibleLogicalRange(),prevN=data.length;
 curTf=t;const d=DATASETS[t];data=d.data;precomputeDataset();remapDrawings();fvgBoxes=d.fvg;
-trendLines=d.lines;openLevels=d.opens;LINE_COLOR=d.color;candles.setData(data);
-if(sticky&&sticky.time){{const best=nearestIdx(sticky.time);sticky.idx=best;sticky.logical=best;}}document.querySelectorAll('.tfBtn').forEach(b=>b.classList.toggle('active',b.dataset.tf===t));
+trendLines=d.lines;openLevels=d.opens;LINE_COLOR=d.color;setBars();
+if(sticky&&sticky.time){{const best=idxForTime(sticky.time);sticky.idx=best;sticky.logical=best;}}document.querySelectorAll('.tfBtn').forEach(b=>b.classList.toggle('active',b.dataset.tf===t));
 lastOhlcT=null;showOhlc(sticky?data[sticky.idx]:data[data.length-1]);
 // TF switch preserves visible bar count + right offset (Tony Dec 18)
 if(prevRange&&prevN){{const w=Math.max(4,Math.min(500,prevRange.to-prevRange.from));

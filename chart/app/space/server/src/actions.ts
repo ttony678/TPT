@@ -13,12 +13,14 @@ z,
 type ActionsModule,
 type Ctx,
 } from "@hatch/space-sdk";
-import { asc, eq } from "drizzle-orm";
+import { asc, desc, eq } from "drizzle-orm";
 import { privileged } from "@space/privileged";
 import * as schema from "./schema";
 import { friendlyUpstreamError } from "./upstream-error";
 import { getDurableLastView, saveDurableLastView } from "./lastview";
 import { getDurable, mergeDurableRows, saveDurable } from "./durable";
+import { startupIndicatorGroups } from "./startup";
+import { cachedChartFresh } from "./chartcache";
 
 // "!" allowed for futures favorites like MES1! (core FAVORITES).
 const symbolSchema = z
@@ -229,6 +231,30 @@ const tptSetupSchema = z.object({
   expiresAt: z.string().nullable(),
   note: z.string().nullable(),
   overlay: tptOverlaySchema.nullable().optional(),
+});
+// Shared response shapes: getStartup returns these nested so
+// the client can seed the getChart/listTptSetups query caches
+// verbatim (Dec 22 2026 startup batch).
+const chartResponseSchema = z.object({
+  symbol: z.string(),
+  tf: tfSchema,
+  dataset: datasetSchema,
+  theme: themeSchema,
+  favorites: z.array(z.string()),
+  precision: z.number().int().min(0).max(12),
+  asOf: z.string(),
+  stale: z.boolean(),
+  error: z.string().nullable(),
+});
+const tptSetupsResponseSchema = z.object({
+  setups: z.array(tptSetupSchema),
+  unreadable: z.number(),
+  asOf: z.string(),
+  source: z.enum(["files", "mirror", "none"]),
+  generatedAt: z.string().nullable(),
+  sourceHash: z.string().nullable(),
+  trigger: z.string().nullable(),
+  error: z.string().nullable(),
 });
 // Chart data store status (Dec 20 2026 unwind): where the chart
 // user files live and what they hold, shown in the Manage pane so
@@ -611,6 +637,487 @@ async function replaceDbFromImport(
   }
 }
 
+
+// ---- Startup loaders (Dec 22 2026 double-load fix) ----
+// Cold start used to waterfall: getLastView + getIndicatorPrefs
+// gated the chart query, then getChart / listDrawings /
+// listSetups / listTptSetups landed one by one, each repainting
+// its overlay over the already-painted chart (the "double
+// load" Tony saw, worst on first open in a new period when
+// getChart also refetches candles). getStartup below runs the
+// same loaders server-side in one round trip; the client seeds
+// the existing query caches from it and paints once, overlays
+// included. The individual actions stay for polls/switches.
+async function loadLastView(ctx: Ctx) {
+  // DB row present = answer, no shadow-file read: DB is truth
+  // (Dec 21 2026) and the file copy is repaired on the next
+  // save, so the startup gate no longer spawns chart_store.py
+  // (plus a full seed snapshot) just to confirm the DB. The
+  // durable path below still handles the legacy file-only
+  // value (backfill once) and the no-save-yet default.
+  const dbView = await readDbLastView(ctx).catch(() => null);
+  if (dbView) return dbView;
+  // Durable DB row wins; a stale/reseeded shadow prefs
+  // copy is repaired from it, never the other way round.
+  return getDurableLastView({
+    readDb: () => readDbLastView(ctx),
+    readFile: () =>
+      store<{ symbol: string; tf: z.infer<typeof tfSchema> }>(
+        ctx,
+        "getLastView",
+        {},
+      ),
+    repairFile: (view) => store(ctx, "saveLastView", view),
+    fallback: { symbol: "ETHUSDT", tf: "1d" as const },
+  });
+}
+
+async function loadIndicatorPrefs(ctx: Ctx) {
+  // Same DB-first fast path as loadLastView.
+  const dbToggles = await readDbIndicatorPrefs(ctx).catch(() => null);
+  if (dbToggles) return { toggles: dbToggles };
+  const toggles = await getDurable<Partial<TogglesShape> | null>({
+    readDb: () => readDbIndicatorPrefs(ctx),
+    readFile: async () => {
+      const got = await store<{
+        toggles: Record<string, unknown> | null;
+      }>(ctx, "getIndicatorPrefs", {});
+      if (!got.toggles) return null;
+      const parsed = togglesSchema.partial().safeParse(got.toggles);
+      return parsed.success ? parsed.data : null;
+    },
+    repairFile: (t) =>
+      t ? store(ctx, "saveIndicatorPrefs", t) : Promise.resolve(),
+    // Legacy file-only set backfills the DB once; a
+    // partial legacy set is stored as-is (client merges
+    // defaults), never padded here.
+    backfillDb: (t) =>
+      t
+        ? writeThroughIndicatorPrefs(ctx, t as TogglesShape)
+        : Promise.resolve(),
+    equals: (a, b) => {
+      const canon = (v: unknown) =>
+        JSON.stringify(v, Object.keys(v ?? {}).sort());
+      return canon(a) === canon(b);
+    },
+    fallback: null,
+  });
+  return { toggles };
+}
+
+type ChartArgs = {
+  symbol: string;
+  tf: z.infer<typeof tfSchema>;
+  force?: boolean;
+  indicators?: ("fvg" | "trends" | "opens")[];
+};
+async function loadChart(ctx: Ctx, args: ChartArgs) {
+  const key = `${args.symbol}:${args.tf}`;
+  type CacheRow = { payload: string; asOfMs: number; fresh: boolean };
+  let cached: CacheRow | null = null;
+  try {
+    const { row } = await store<{ row: CacheRow | null }>(
+      ctx,
+      "cacheGet",
+      { key, tf: args.tf },
+    );
+    cached = row;
+  } catch {
+    cached = null;
+  }
+  if (!cached?.fresh) {
+    // Durable DB cache (Dec 22 2026 startup): the file cache
+    // lives on the shadow tree and can vanish between
+    // invokes, which made repeat opens refetch candles from
+    // Bitunix inside the same period. putCache writes every
+    // fetched payload here too; a period-fresh DB row serves
+    // exactly like a file-cache hit (chartcache.ts mirrors
+    // core freshness), an older row stays stale-while-error.
+    try {
+      const [row] = await ctx
+        .db<typeof schema>()
+        .select()
+        .from(schema.chartCache)
+        .where(eq(schema.chartCache.key, key))
+        .limit(1);
+      if (row) {
+        let fresh = false;
+        try {
+          const parsed = JSON.parse(row.payload) as {
+            dataset?: { data?: { time: string | number }[] };
+          };
+          fresh = cachedChartFresh(
+            args.tf,
+            row.asOf.getTime(),
+            parsed.dataset?.data ?? [],
+            Date.now(),
+          );
+        } catch {
+          fresh = false;
+        }
+        if (fresh || !cached) {
+          cached = {
+            payload: row.payload,
+            asOfMs: row.asOf.getTime(),
+            fresh,
+          };
+        }
+      }
+    } catch {
+      // DB cache is an optimization; the file cache / fetch
+      // path below still answers.
+    }
+  }
+  // Lazy indicators: selected groups only. The cache row
+  // (one per symbol+tf, period-current) records which
+  // groups were computed for its barKey; a superset hit
+  // serves stripped to the selection with no core run, a
+  // missing group computes from the cached bars alone
+  // (toggle-on), and a new bar (cache no longer fresh)
+  // refetches candles computing only the selection.
+  const ALL_GROUPS = ["fvg", "trends", "opens"] as const;
+  type Group = (typeof ALL_GROUPS)[number];
+  const selected: Group[] = args.indicators
+    ? ALL_GROUPS.filter((g) => args.indicators?.includes(g))
+    : ["fvg", "opens"];
+  type Dataset = z.infer<typeof datasetSchema>;
+  const computedOf = (ds: Dataset): Group[] =>
+    ds.computedIndicators
+      ? ALL_GROUPS.filter((g) => ds.computedIndicators?.includes(g))
+      : [...ALL_GROUPS]; // pre-lazy payload: all computed
+  const stripTo = (ds: Dataset, groups: Group[]): Dataset => ({
+    ...ds,
+    fvg: groups.includes("fvg") ? ds.fvg : [],
+    lines: groups.includes("trends") ? ds.lines : [],
+    opens: groups.includes("opens") ? ds.opens : [],
+    computedIndicators: groups,
+  });
+  const mergeGroups = (base: Dataset, extra: Dataset): Dataset => {
+    const union = ALL_GROUPS.filter(
+      (g) =>
+        computedOf(base).includes(g) || computedOf(extra).includes(g),
+    );
+    return {
+      ...base,
+      fvg: computedOf(extra).includes("fvg") ? extra.fvg : base.fvg,
+      lines: computedOf(extra).includes("trends")
+        ? extra.lines
+        : base.lines,
+      opens: computedOf(extra).includes("opens")
+        ? extra.opens
+        : base.opens,
+      computedIndicators: union,
+      barKey: base.barKey ?? extra.barKey,
+    };
+  };
+  const parseCached = () => {
+    if (!cached) return null;
+    try {
+      const parsed = JSON.parse(cached.payload) as {
+        dataset?: Dataset;
+        theme?: z.infer<typeof themeSchema>;
+        favorites?: string[];
+        precision?: number;
+      };
+      if (!parsed.dataset || !parsed.theme) return null;
+      const lastClose =
+        parsed.dataset.data[parsed.dataset.data.length - 1]?.close;
+      const precision =
+        typeof parsed.precision === "number"
+          ? parsed.precision
+          : lastClose && lastClose > 0
+            ? Math.max(
+                2,
+                Math.min(10, Math.ceil(-Math.log10(lastClose)) + 3),
+              )
+            : 2;
+      return {
+        dataset: parsed.dataset,
+        theme: parsed.theme,
+        favorites: parsed.favorites ?? [],
+        precision,
+        legacy: typeof parsed.precision !== "number",
+        asOf: new Date(cached.asOfMs).toISOString(),
+      };
+    } catch {
+      return null;
+    }
+  };
+  const putCache = async (payload: {
+    dataset: Dataset;
+    theme: z.infer<typeof themeSchema>;
+    favorites: string[];
+    precision: number;
+  }) => {
+    const text = JSON.stringify(payload);
+    try {
+      await store(ctx, "cachePut", { key, payload: text });
+    } catch {
+      // Cache is regenerable; a failed write never fails the
+      // chart Tony is looking at.
+    }
+    try {
+      // Durable copy (see the DB-cache read above), bounded
+      // like the file cache: 50 rows, oldest-fetch eviction.
+      const db = ctx.db<typeof schema>();
+      const now = new Date();
+      await db
+        .insert(schema.chartCache)
+        .values({ key, payload: text, asOf: now })
+        .onConflictDoUpdate({
+          target: schema.chartCache.key,
+          set: { payload: text, asOf: now },
+        });
+      const rows = await db
+        .select({ key: schema.chartCache.key })
+        .from(schema.chartCache)
+        .orderBy(desc(schema.chartCache.asOf));
+      for (const extra of rows.slice(50)) {
+        await db
+          .delete(schema.chartCache)
+          .where(eq(schema.chartCache.key, extra.key));
+      }
+    } catch {
+      // Same: never fail the chart over a cache write.
+    }
+  };
+  // Period-current cache serves without re-running core;
+  // freshness + contiguity are judged in chart_store.py.
+  if (!args.force && cached?.fresh) {
+    const hit = parseCached();
+    if (hit && !hit.legacy) {
+      const missing = selected.filter(
+        (g) => !computedOf(hit.dataset).includes(g),
+      );
+      if (missing.length === 0) {
+        const { legacy: _legacy, ...rest } = hit;
+        return {
+          symbol: args.symbol,
+          tf: args.tf,
+          ...rest,
+          dataset: stripTo(hit.dataset, selected),
+          stale: false,
+          error: null,
+        };
+      }
+      // Toggle-on inside the period: compute only the
+      // missing group(s) from cached bars, merge, and
+      // cache the union so the next flip is a hit.
+      try {
+        const extra = await ctx.executePrivileged(
+          privileged.coreChart,
+          {
+            symbol: args.symbol,
+            tf: args.tf,
+            limit: LIMIT,
+            indicators: missing,
+            rows: hit.dataset.data,
+          },
+        );
+        if (
+          hit.dataset.barKey &&
+          extra.dataset.barKey !== hit.dataset.barKey
+        ) {
+          throw new Error("bar rolled during toggle-on compute");
+        }
+        const merged = mergeGroups(hit.dataset, extra.dataset);
+        await putCache({
+          dataset: merged,
+          theme: hit.theme,
+          favorites: hit.favorites,
+          precision: hit.precision,
+        });
+        const { legacy: _legacy, ...rest } = hit;
+        return {
+          symbol: args.symbol,
+          tf: args.tf,
+          ...rest,
+          dataset: stripTo(merged, selected),
+          stale: false,
+          error: null,
+        };
+      } catch {
+        // Missing group stays empty under the stale label
+        // below via the full-fetch path; never invented.
+      }
+    }
+  }
+  try {
+    const { dataset, theme, favorites, precision } =
+      await ctx.executePrivileged(privileged.coreChart, {
+        symbol: args.symbol,
+        tf: args.tf,
+        limit: LIMIT,
+        indicators: selected,
+      });
+    const asOf = new Date();
+    // Same closed bar as the cache row: keep already-
+    // computed unselected groups in storage (toggle back
+    // on stays a hit); a new barKey discards them.
+    const hit = parseCached();
+    const stored =
+      hit &&
+      hit.dataset.barKey &&
+      dataset.barKey === hit.dataset.barKey
+        ? mergeGroups(dataset, hit.dataset)
+        : dataset;
+    await putCache({ dataset: stored, theme, favorites, precision });
+    return {
+      symbol: args.symbol,
+      tf: args.tf,
+      dataset: stripTo(dataset, selected),
+      theme,
+      favorites,
+      precision,
+      asOf: asOf.toISOString(),
+      stale: false,
+      error: null,
+    };
+  } catch (e) {
+    const hit = parseCached();
+    if (hit) {
+      const { legacy: _legacy, ...rest } = hit;
+      const available = selected.filter((g) =>
+        computedOf(hit.dataset).includes(g),
+      );
+      return {
+        symbol: args.symbol,
+        tf: args.tf,
+        ...rest,
+        dataset: stripTo(hit.dataset, available),
+        stale: true,
+        // Plain words only (Dec 20 2026 screenshot): the
+        // raw urllib exception never reaches the chart;
+        // the stale cache stays up under a banner.
+        error: friendlyUpstreamError(e),
+      };
+    }
+    throw new Error(
+      friendlyUpstreamError(
+        e,
+        `Couldn't load ${args.symbol} ${args.tf}.`,
+      ),
+    );
+  }
+}
+
+async function loadTptSetups(ctx: Ctx) {
+  try {
+    const { setups, unreadable, generatedAt, sourceHash, trigger } =
+      await ctx.executePrivileged(privileged.tptSetups, {});
+    return {
+      setups,
+      unreadable,
+      asOf: new Date().toISOString(),
+      source: "files" as const,
+      generatedAt,
+      sourceHash,
+      trigger,
+      error: null,
+    };
+  } catch (filesError) {
+    // Host has no $TPT_HOME/setups (shadow home): fall back
+    // to the mirrored contents, formatted by the same
+    // reader. asOf is the import time, never dressed up as
+    // a fresh file read.
+    const [mirror] = await ctx
+      .db<typeof schema>()
+      .select()
+      .from(schema.tptSetupsMirror)
+      .where(eq(schema.tptSetupsMirror.id, 1))
+      .limit(1);
+    if (mirror) {
+      try {
+        const parsed = z
+          .object({
+            setups: z.array(tptSetupSchema),
+            unreadable: z.number(),
+            // Freshness metadata (ADR-0028). Optional so a
+            // mirror imported before the contract still
+            // serves, labeled unknown/STALE by the pane
+            // from the nulls, never dressed up as fresh.
+            generatedAt: z.string().nullable().optional(),
+            sourceHash: z.string().nullable().optional(),
+            trigger: z.string().nullable().optional(),
+          })
+          .parse(JSON.parse(mirror.payload));
+        return {
+          setups: parsed.setups,
+          unreadable: parsed.unreadable,
+          asOf: mirror.importedAt.toISOString(),
+          source: "mirror" as const,
+          generatedAt: parsed.generatedAt ?? null,
+          sourceHash: parsed.sourceHash ?? null,
+          trigger: parsed.trigger ?? null,
+          error: null,
+        };
+      } catch {
+        // Corrupt mirror row: fall through to the files
+        // error below rather than serving half a list.
+      }
+    }
+    const detail =
+      filesError instanceof Error ? filesError.message : String(filesError);
+    return {
+      setups: [],
+      unreadable: 0,
+      asOf: new Date().toISOString(),
+      source: "none" as const,
+      generatedAt: null,
+      sourceHash: null,
+      trigger: null,
+      error: `${detail} No mirrored setups yet; sync TPT setups to bridge them from the VM.`,
+    };
+  }
+}
+
+async function loadDrawings(ctx: Ctx, symbol: string) {
+  const rows = await ctx
+    .db<typeof schema>()
+    .select()
+    .from(schema.drawings)
+    .where(eq(schema.drawings.symbol, symbol))
+    .orderBy(asc(schema.drawings.id));
+  const dbDrawings = rows.map(toDrawing);
+  try {
+    const { drawings } = await store<{
+      drawings: z.infer<typeof drawingSchema>[];
+    }>(ctx, "listDrawings", { symbol });
+    // DB is truth: union by id, DB row wins a clash,
+    // file-only legacy rows backfill the DB once.
+    const { rows, fileOnly } = mergeDurableRows(drawings, dbDrawings);
+    for (const d of fileOnly) await writeThroughDrawing(ctx, d);
+    return { drawings: rows };
+  } catch {
+    return { drawings: dbDrawings };
+  }
+}
+
+async function loadSetups(ctx: Ctx, symbol: string) {
+  const rows = await ctx
+    .db<typeof schema>()
+    .select()
+    .from(schema.setups)
+    .where(eq(schema.setups.symbol, symbol))
+    .orderBy(asc(schema.setups.id));
+  const dbSetups = rows.map(toSetup);
+  try {
+    const { setups } = await store<{ setups: SetupShape[] }>(
+      ctx,
+      "listSetups",
+      { symbol },
+    );
+    const merged = mergeDurableRows(setups, dbSetups);
+    for (const setup of merged.fileOnly) {
+      await writeThroughSetup(ctx, setup);
+    }
+    return { setups: merged.rows };
+  } catch {
+    return { setups: dbSetups };
+  }
+}
+
+
 export const Actions = {
   getLastView: defineAction({
     description:
@@ -619,19 +1126,7 @@ export const Actions = {
     request: z.object({}),
     response: z.object({ symbol: z.string(), tf: tfSchema }),
     async handler(ctx) {
-      // Durable DB row wins; a stale/reseeded shadow prefs
-      // copy is repaired from it, never the other way round.
-      return getDurableLastView({
-        readDb: () => readDbLastView(ctx),
-        readFile: () =>
-          store<{ symbol: string; tf: z.infer<typeof tfSchema> }>(
-            ctx,
-            "getLastView",
-            {},
-          ),
-        repairFile: (view) => store(ctx, "saveLastView", view),
-        fallback: { symbol: "ETHUSDT", tf: "1d" as const },
-      });
+      return loadLastView(ctx);
     },
   }),
 
@@ -658,33 +1153,63 @@ export const Actions = {
     request: z.object({}),
     response: z.object({ toggles: togglesSchema.partial().nullable() }),
     async handler(ctx) {
-      const toggles = await getDurable<Partial<TogglesShape> | null>({
-        readDb: () => readDbIndicatorPrefs(ctx),
-        readFile: async () => {
-          const got = await store<{
-            toggles: Record<string, unknown> | null;
-          }>(ctx, "getIndicatorPrefs", {});
-          if (!got.toggles) return null;
-          const parsed = togglesSchema.partial().safeParse(got.toggles);
-          return parsed.success ? parsed.data : null;
-        },
-        repairFile: (t) =>
-          t ? store(ctx, "saveIndicatorPrefs", t) : Promise.resolve(),
-        // Legacy file-only set backfills the DB once; a
-        // partial legacy set is stored as-is (client merges
-        // defaults), never padded here.
-        backfillDb: (t) =>
-          t
-            ? writeThroughIndicatorPrefs(ctx, t as TogglesShape)
-            : Promise.resolve(),
-        equals: (a, b) => {
-          const canon = (v: unknown) =>
-            JSON.stringify(v, Object.keys(v ?? {}).sort());
-          return canon(a) === canon(b);
-        },
-        fallback: null,
-      });
-      return { toggles };
+      return loadIndicatorPrefs(ctx);
+    },
+  }),
+
+  getStartup: defineAction({
+    description:
+      "One-round-trip cold start: last ticker/timeframe, indicator prefs, that view's chart payload, its drawings and setup copies, and the TPT setup overlay, loaded server-side in parallel so the chart paints once with overlays instead of waterfalling through six actions. A failed piece comes back null and the client falls back to that piece's own action.",
+    privileged: [
+      privileged.coreChart,
+      privileged.chartStore,
+      privileged.tptSetups,
+    ],
+    request: z.object({}),
+    response: z.object({
+      symbol: z.string(),
+      tf: tfSchema,
+      toggles: togglesSchema.partial().nullable(),
+      chart: chartResponseSchema.nullable(),
+      drawings: z
+        .object({ drawings: z.array(drawingSchema) })
+        .nullable(),
+      setups: z.object({ setups: z.array(setupSchema) }).nullable(),
+      tptSetups: tptSetupsResponseSchema.nullable(),
+    }),
+    async handler(ctx) {
+      const [view, prefs] = await Promise.all([
+        loadLastView(ctx),
+        loadIndicatorPrefs(ctx),
+      ]);
+      const indicators = startupIndicatorGroups(prefs.toggles);
+      // allSettled: one failing piece (e.g. Bitunix refusing
+      // with no cache) must not sink the rest of startup; the
+      // client seeds what landed and its per-piece queries
+      // fetch/retry the nulls exactly as before.
+      const [chart, drawings, setups, tptSetups] =
+        await Promise.allSettled([
+          loadChart(ctx, {
+            symbol: view.symbol,
+            tf: view.tf,
+            force: false,
+            indicators,
+          }),
+          loadDrawings(ctx, view.symbol),
+          loadSetups(ctx, view.symbol),
+          loadTptSetups(ctx),
+        ]);
+      const settled = <T,>(r: PromiseSettledResult<T>): T | null =>
+        r.status === "fulfilled" ? r.value : null;
+      return {
+        symbol: view.symbol,
+        tf: view.tf,
+        toggles: prefs.toggles,
+        chart: settled(chart),
+        drawings: settled(drawings),
+        setups: settled(setups),
+        tptSetups: settled(tptSetups),
+      };
     },
   }),
 
@@ -720,257 +1245,9 @@ export const Actions = {
         .array(z.enum(["fvg", "trends", "opens"]))
         .optional(),
     }),
-    response: z.object({
-      symbol: z.string(),
-      tf: tfSchema,
-      dataset: datasetSchema,
-      theme: themeSchema,
-      favorites: z.array(z.string()),
-      precision: z.number().int().min(0).max(12),
-      asOf: z.string(),
-      stale: z.boolean(),
-      error: z.string().nullable(),
-    }),
+    response: chartResponseSchema,
     async handler(ctx, args) {
-      const key = `${args.symbol}:${args.tf}`;
-      type CacheRow = { payload: string; asOfMs: number; fresh: boolean };
-      let cached: CacheRow | null = null;
-      try {
-        const { row } = await store<{ row: CacheRow | null }>(
-          ctx,
-          "cacheGet",
-          { key, tf: args.tf },
-        );
-        cached = row;
-      } catch {
-        cached = null;
-      }
-      if (!cached) {
-        // Pre-cutover DB cache, stale-while-error only: the file
-        // cache refills on the next successful fetch.
-        const [row] = await ctx
-          .db<typeof schema>()
-          .select()
-          .from(schema.chartCache)
-          .where(eq(schema.chartCache.key, key))
-          .limit(1);
-        if (row) {
-          cached = {
-            payload: row.payload,
-            asOfMs: row.asOf.getTime(),
-            fresh: false,
-          };
-        }
-      }
-      // Lazy indicators: selected groups only. The cache row
-      // (one per symbol+tf, period-current) records which
-      // groups were computed for its barKey; a superset hit
-      // serves stripped to the selection with no core run, a
-      // missing group computes from the cached bars alone
-      // (toggle-on), and a new bar (cache no longer fresh)
-      // refetches candles computing only the selection.
-      const ALL_GROUPS = ["fvg", "trends", "opens"] as const;
-      type Group = (typeof ALL_GROUPS)[number];
-      const selected: Group[] = args.indicators
-        ? ALL_GROUPS.filter((g) => args.indicators?.includes(g))
-        : ["fvg", "opens"];
-      type Dataset = z.infer<typeof datasetSchema>;
-      const computedOf = (ds: Dataset): Group[] =>
-        ds.computedIndicators
-          ? ALL_GROUPS.filter((g) => ds.computedIndicators?.includes(g))
-          : [...ALL_GROUPS]; // pre-lazy payload: all computed
-      const stripTo = (ds: Dataset, groups: Group[]): Dataset => ({
-        ...ds,
-        fvg: groups.includes("fvg") ? ds.fvg : [],
-        lines: groups.includes("trends") ? ds.lines : [],
-        opens: groups.includes("opens") ? ds.opens : [],
-        computedIndicators: groups,
-      });
-      const mergeGroups = (base: Dataset, extra: Dataset): Dataset => {
-        const union = ALL_GROUPS.filter(
-          (g) =>
-            computedOf(base).includes(g) || computedOf(extra).includes(g),
-        );
-        return {
-          ...base,
-          fvg: computedOf(extra).includes("fvg") ? extra.fvg : base.fvg,
-          lines: computedOf(extra).includes("trends")
-            ? extra.lines
-            : base.lines,
-          opens: computedOf(extra).includes("opens")
-            ? extra.opens
-            : base.opens,
-          computedIndicators: union,
-          barKey: base.barKey ?? extra.barKey,
-        };
-      };
-      const parseCached = () => {
-        if (!cached) return null;
-        try {
-          const parsed = JSON.parse(cached.payload) as {
-            dataset?: Dataset;
-            theme?: z.infer<typeof themeSchema>;
-            favorites?: string[];
-            precision?: number;
-          };
-          if (!parsed.dataset || !parsed.theme) return null;
-          const lastClose =
-            parsed.dataset.data[parsed.dataset.data.length - 1]?.close;
-          const precision =
-            typeof parsed.precision === "number"
-              ? parsed.precision
-              : lastClose && lastClose > 0
-                ? Math.max(
-                    2,
-                    Math.min(10, Math.ceil(-Math.log10(lastClose)) + 3),
-                  )
-                : 2;
-          return {
-            dataset: parsed.dataset,
-            theme: parsed.theme,
-            favorites: parsed.favorites ?? [],
-            precision,
-            legacy: typeof parsed.precision !== "number",
-            asOf: new Date(cached.asOfMs).toISOString(),
-          };
-        } catch {
-          return null;
-        }
-      };
-      const putCache = async (payload: {
-        dataset: Dataset;
-        theme: z.infer<typeof themeSchema>;
-        favorites: string[];
-        precision: number;
-      }) => {
-        try {
-          await store(ctx, "cachePut", {
-            key,
-            payload: JSON.stringify(payload),
-          });
-        } catch {
-          // Cache is regenerable; a failed write never fails the
-          // chart Tony is looking at.
-        }
-      };
-      // Period-current cache serves without re-running core;
-      // freshness + contiguity are judged in chart_store.py.
-      if (!args.force && cached?.fresh) {
-        const hit = parseCached();
-        if (hit && !hit.legacy) {
-          const missing = selected.filter(
-            (g) => !computedOf(hit.dataset).includes(g),
-          );
-          if (missing.length === 0) {
-            const { legacy: _legacy, ...rest } = hit;
-            return {
-              symbol: args.symbol,
-              tf: args.tf,
-              ...rest,
-              dataset: stripTo(hit.dataset, selected),
-              stale: false,
-              error: null,
-            };
-          }
-          // Toggle-on inside the period: compute only the
-          // missing group(s) from cached bars, merge, and
-          // cache the union so the next flip is a hit.
-          try {
-            const extra = await ctx.executePrivileged(
-              privileged.coreChart,
-              {
-                symbol: args.symbol,
-                tf: args.tf,
-                limit: LIMIT,
-                indicators: missing,
-                rows: hit.dataset.data,
-              },
-            );
-            if (
-              hit.dataset.barKey &&
-              extra.dataset.barKey !== hit.dataset.barKey
-            ) {
-              throw new Error("bar rolled during toggle-on compute");
-            }
-            const merged = mergeGroups(hit.dataset, extra.dataset);
-            await putCache({
-              dataset: merged,
-              theme: hit.theme,
-              favorites: hit.favorites,
-              precision: hit.precision,
-            });
-            const { legacy: _legacy, ...rest } = hit;
-            return {
-              symbol: args.symbol,
-              tf: args.tf,
-              ...rest,
-              dataset: stripTo(merged, selected),
-              stale: false,
-              error: null,
-            };
-          } catch {
-            // Missing group stays empty under the stale label
-            // below via the full-fetch path; never invented.
-          }
-        }
-      }
-      try {
-        const { dataset, theme, favorites, precision } =
-          await ctx.executePrivileged(privileged.coreChart, {
-            symbol: args.symbol,
-            tf: args.tf,
-            limit: LIMIT,
-            indicators: selected,
-          });
-        const asOf = new Date();
-        // Same closed bar as the cache row: keep already-
-        // computed unselected groups in storage (toggle back
-        // on stays a hit); a new barKey discards them.
-        const hit = parseCached();
-        const stored =
-          hit &&
-          hit.dataset.barKey &&
-          dataset.barKey === hit.dataset.barKey
-            ? mergeGroups(dataset, hit.dataset)
-            : dataset;
-        await putCache({ dataset: stored, theme, favorites, precision });
-        return {
-          symbol: args.symbol,
-          tf: args.tf,
-          dataset: stripTo(dataset, selected),
-          theme,
-          favorites,
-          precision,
-          asOf: asOf.toISOString(),
-          stale: false,
-          error: null,
-        };
-      } catch (e) {
-        const hit = parseCached();
-        if (hit) {
-          const { legacy: _legacy, ...rest } = hit;
-          const available = selected.filter((g) =>
-            computedOf(hit.dataset).includes(g),
-          );
-          return {
-            symbol: args.symbol,
-            tf: args.tf,
-            ...rest,
-            dataset: stripTo(hit.dataset, available),
-            stale: true,
-            // Plain words only (Dec 20 2026 screenshot): the
-            // raw urllib exception never reaches the chart;
-            // the stale cache stays up under a banner.
-            error: friendlyUpstreamError(e),
-          };
-        }
-        throw new Error(
-          friendlyUpstreamError(
-            e,
-            `Couldn't load ${args.symbol} ${args.tf}.`,
-          ),
-        );
-      }
+      return loadChart(ctx, args);
     },
   }),
 
@@ -1128,84 +1405,9 @@ export const Actions = {
       "Lists Tony's active TPT setups (watching/retry/live) for the ellipsis management pane and the automatic chart overlay (ADR-0029: each row carries entry/TP/SL/exit geometry, no size or P&L), read-only: straight from the TPT setup files under $TPT_HOME/setups when the host can see them, else from the agent-mirrored setup rows in the Space DB (host and VM filesystems are separate), labeled mirrored with the import time plus generatedAt/sourceHash/trigger freshness metadata (ADR-0028; null on a pre-contract mirror, which the pane and chart label STALE/unknown, never fresh); no files and no mirror returns an empty list with the error so the pane tools still work.",
     privileged: [privileged.tptSetups],
     request: z.object({}),
-    response: z.object({
-      setups: z.array(tptSetupSchema),
-      unreadable: z.number(),
-      asOf: z.string(),
-      source: z.enum(["files", "mirror", "none"]),
-      generatedAt: z.string().nullable(),
-      sourceHash: z.string().nullable(),
-      trigger: z.string().nullable(),
-      error: z.string().nullable(),
-    }),
+    response: tptSetupsResponseSchema,
     async handler(ctx) {
-      try {
-        const { setups, unreadable, generatedAt, sourceHash, trigger } =
-          await ctx.executePrivileged(privileged.tptSetups, {});
-        return {
-          setups,
-          unreadable,
-          asOf: new Date().toISOString(),
-          source: "files" as const,
-          generatedAt,
-          sourceHash,
-          trigger,
-          error: null,
-        };
-      } catch (filesError) {
-        // Host has no $TPT_HOME/setups (shadow home): fall back
-        // to the mirrored contents, formatted by the same
-        // reader. asOf is the import time, never dressed up as
-        // a fresh file read.
-        const [mirror] = await ctx
-          .db<typeof schema>()
-          .select()
-          .from(schema.tptSetupsMirror)
-          .where(eq(schema.tptSetupsMirror.id, 1))
-          .limit(1);
-        if (mirror) {
-          try {
-            const parsed = z
-              .object({
-                setups: z.array(tptSetupSchema),
-                unreadable: z.number(),
-                // Freshness metadata (ADR-0028). Optional so a
-                // mirror imported before the contract still
-                // serves, labeled unknown/STALE by the pane
-                // from the nulls, never dressed up as fresh.
-                generatedAt: z.string().nullable().optional(),
-                sourceHash: z.string().nullable().optional(),
-                trigger: z.string().nullable().optional(),
-              })
-              .parse(JSON.parse(mirror.payload));
-            return {
-              setups: parsed.setups,
-              unreadable: parsed.unreadable,
-              asOf: mirror.importedAt.toISOString(),
-              source: "mirror" as const,
-              generatedAt: parsed.generatedAt ?? null,
-              sourceHash: parsed.sourceHash ?? null,
-              trigger: parsed.trigger ?? null,
-              error: null,
-            };
-          } catch {
-            // Corrupt mirror row: fall through to the files
-            // error below rather than serving half a list.
-          }
-        }
-        const detail =
-          filesError instanceof Error ? filesError.message : String(filesError);
-        return {
-          setups: [],
-          unreadable: 0,
-          asOf: new Date().toISOString(),
-          source: "none" as const,
-          generatedAt: null,
-          sourceHash: null,
-          trigger: null,
-          error: `${detail} No mirrored setups yet; sync TPT setups to bridge them from the VM.`,
-        };
-      }
+      return loadTptSetups(ctx);
     },
   }),
 
@@ -1461,25 +1663,7 @@ export const Actions = {
     request: z.object({ symbol: symbolSchema }),
     response: z.object({ drawings: z.array(drawingSchema) }),
     async handler(ctx, args) {
-      const rows = await ctx
-        .db<typeof schema>()
-        .select()
-        .from(schema.drawings)
-        .where(eq(schema.drawings.symbol, args.symbol))
-        .orderBy(asc(schema.drawings.id));
-      const dbDrawings = rows.map(toDrawing);
-      try {
-        const { drawings } = await store<{
-          drawings: z.infer<typeof drawingSchema>[];
-        }>(ctx, "listDrawings", args);
-        // DB is truth: union by id, DB row wins a clash,
-        // file-only legacy rows backfill the DB once.
-        const { rows, fileOnly } = mergeDurableRows(drawings, dbDrawings);
-        for (const d of fileOnly) await writeThroughDrawing(ctx, d);
-        return { drawings: rows };
-      } catch {
-        return { drawings: dbDrawings };
-      }
+      return loadDrawings(ctx, args.symbol);
     },
   }),
 
@@ -1655,27 +1839,7 @@ export const Actions = {
     request: z.object({ symbol: symbolSchema }),
     response: z.object({ setups: z.array(setupSchema) }),
     async handler(ctx, args) {
-      const rows = await ctx
-        .db<typeof schema>()
-        .select()
-        .from(schema.setups)
-        .where(eq(schema.setups.symbol, args.symbol))
-        .orderBy(asc(schema.setups.id));
-      const dbSetups = rows.map(toSetup);
-      try {
-        const { setups } = await store<{ setups: SetupShape[] }>(
-          ctx,
-          "listSetups",
-          args,
-        );
-        const merged = mergeDurableRows(setups, dbSetups);
-        for (const setup of merged.fileOnly) {
-          await writeThroughSetup(ctx, setup);
-        }
-        return { setups: merged.rows };
-      } catch {
-        return { setups: dbSetups };
-      }
+      return loadSetups(ctx, args.symbol);
     },
   }),
 

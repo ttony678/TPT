@@ -56,6 +56,10 @@ export function translateRay(
   snapPrice: number | null,
   epochAt: (idx: number) => number,
   barCount: number,
+  // Right clamp: last future bar slot when projecting
+  // (cursor.ts FUTURE_BARS), so a trend ray can drag into
+  // the future; defaults to the last loaded bar.
+  maxIdx: number = barCount - 1,
 ): RayAnchors {
   if (type === "h" || !before.b) {
     return {
@@ -67,7 +71,7 @@ export function translateRay(
     };
   }
   const shift = Math.round(dLogical);
-  const clamp = (i: number) => Math.max(0, Math.min(barCount - 1, i));
+  const clamp = (i: number) => Math.max(0, Math.min(maxIdx, i));
   const ai = clamp(before.a.idx + shift);
   const bi = clamp(before.b.idx + shift);
   const aRaw = before.a.price * priceRatio;

@@ -6,7 +6,7 @@
 // Do not fork logic here: land changes in core first, then re-sync
 // rendering. See SYNC.md. Wrapper-only: symbol/timeframe selection,
 // server-persisted drawings, touch placement.
-// PORTED_FROM: render() sha256 286734454813315d3f856f67a83dfed11729fffd651dbcab95550ae46ce027df
+// PORTED_FROM: render() sha256 93abd98559b40cab29ea121ec6afcbbe8f6f589a803e0e349fbe0d50e83fe971
 // (sha256 of the render() source segment in core analysis_chart.py,
 // checked by scripts/sync-core.sh; update only after porting/reviewing
 // the render diff. Dec 18 2026: midpoint dots plain chosen color,
@@ -662,6 +662,29 @@
 // through on defaults. Dataset cache capped at 50 rows
 // server-side, oldest-fetch eviction. Space-first; core sync
 // pending. ADR indicator-prefs.
+// Horizontal snap + future projection (Dec 23 2026, Tony:
+// "we can't project into the future... TV seems to snap its
+// horizontal movements to the center of each candle... do
+// horizontal snaps too and add projection"; supersedes the
+// Dec 19 free-horizontal glide above). Every cursor
+// (inspect/sticky, mouse hover, drawing aim, TP/SL pick)
+// snaps horizontally to a bar-slot center: logical is always
+// an integer, date pill reads that bar's start, vertical
+// stays free + OHLC+M snap on real candles only. 500 future
+// bar slots (cursor.ts FUTURE_BARS) ride as whitespace on a
+// separate invisible line series, never the candle series
+// (the 1s tick series.update(live) throws past a later
+// point), so axis dates/grid/scroll extend past the live
+// bar and trend/horizontal rays, active computed trends,
+// setup lines, and unmitigated FVG boxes (now to the axis)
+// project into dated space. Cursor/anchors may stand on a
+// future bar: date pill shows its start, OHLC blanks, no
+// price snap; future anchor times persist and remap by
+// extrapolation, never clamp to the live bar. >> never
+// shows in the future (it got in the way projecting); it
+// appears only 15+ bars back in history (history.ts).
+// Space-first; core parity
+// pending packaging (SYNC.md).
 // Lazy indicators (Dec 20 2026, Tony yes): only selected
 // groups compute. Core dataset() takes the selected server
 // groups (fvg/trends/opens; sub-toggles share a group) and
@@ -699,11 +722,15 @@ type PickG,
 } from "./pick";
 import {
 dateLabelTop,
+epochAtBarIdx,
+futureBarTimes,
+futureIdxAtEpoch,
+FUTURE_BARS,
 logicalAtX,
 longPressCanPlace,
-nearestBarIdx,
 relativeGlideChartPoint,
 shouldHealStaleTouch,
+snapBarIdx,
 snapLabelTop,
 xAtLogical,
 type GlideOrigin,
@@ -775,6 +802,7 @@ chartRetryDelayMs,
 COUNTDOWN_TICK_MS,
 msUntilNextPeriod,
 needsFullRetry,
+TF_SECS,
 tickDelayMs,
 } from "./live";
 import {
@@ -921,6 +949,10 @@ const barFormatters: Record<string, Intl.DateTimeFormat> = {};
 // Make setup helpers, ported from core render() (anchorKind /
 // anchorLabel / fmtAnchor / buildSetupSpec).
 function anchorKind(data: Candle[], an: Anchor): string {
+  // Future anchor (Dec 23 2026 projection): no candle owns
+  // its levels, never borrow the live bar's.
+  const last = data[data.length - 1];
+  if (last && an.time > candleEpoch(last)) return "?";
   let best: Candle | null = null;
   let bd = 1e18;
   for (const r of data) {
@@ -1032,6 +1064,12 @@ function toLocalInput(ms: number): string {
 interface Store {
   chart: IChartApi | null;
   series: ISeriesApi<"Candlestick"> | null;
+  // Future projection whitespace (Dec 23 2026): invisible
+  // line series carrying only future bar times, so the time
+  // scale extends past the live bar. Separate from the
+  // candle series, whose 1s tick update(live) would throw
+  // if a later point existed on it.
+  futureSeries: ISeriesApi<"Line"> | null;
   // Library price lines carrying the horizontal-ray (white),
   // live-entry (blue), and TP/SL (green/red) axis labels,
   // keyed ray:<drawingId> / entry:<setupId> / tp:<setupId> /
@@ -1258,8 +1296,8 @@ export function App() {
   const [aimDragging, setAimDragging] = useState(false);
   const [ohlc, setOhlc] = useState<Candle | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; hitId: number | null; viaContext?: boolean } | null>(null);
-  // >> return-to-current (Tony Dec 21 2026): visible only
-  // when scrolled back from the current bars.
+  // >> return-to-current (Tony Dec 21 2026; Dec 23: never
+  // in the future, only 15+ bars back in history).
   const [scrolledBack, setScrolledBack] = useState(false);
   // Make setup form (core setupPane): snapshot of the drawing plus
   // the line timeframe it was opened on; fields never pre-pick
@@ -1537,6 +1575,7 @@ export function App() {
   const storeRef = useRef<Store>({
     chart: null,
     series: null,
+    futureSeries: null,
     priceLines: new Map(),
     data: [],
     dataset: null,
@@ -1972,25 +2011,23 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const lastViewQuery = useQuery({
-    queryKey: ["lastView"],
-    queryFn: () => api.getLastView({}),
+  // Cold start in one round trip (Tony Dec 22 2026: startup
+  // still double-loads sometimes): getStartup returns the
+  // restored view + prefs + that view's chart/drawings/setups/
+  // TPT overlay together. The old flow gated the chart on
+  // getLastView+getIndicatorPrefs, painted candles, then
+  // repainted as drawings, setups, and the TPT overlay landed
+  // one by one. The effect below seeds the existing query
+  // caches from the batch and opens both gates at once, so
+  // the first paint already carries every overlay; a null
+  // piece (or a failed batch) falls back to its own query.
+  const startupQuery = useQuery({
+    queryKey: ["startup"],
+    queryFn: () => api.getStartup({}),
     staleTime: Infinity,
+    retry: false,
   });
-  useEffect(() => {
-    if (viewReady) return;
-    if (lastViewQuery.data) {
-      if (!viewTouchedRef.current) {
-        setSymbol(lastViewQuery.data.symbol);
-        setTf(lastViewQuery.data.tf);
-      }
-      setViewReady(true);
-    } else if (lastViewQuery.isError) {
-      // Restore failed: fall through on the ETH 1d default rather
-      // than blocking the chart; picks still save.
-      setViewReady(true);
-    }
-  }, [lastViewQuery.data, lastViewQuery.isError, viewReady]);
+  const startupAppliedRef = useRef(false);
   // Last-view save (Dec 21 2026 bug: closed on BTC 1d,
   // reopened on LTC 1d): the old 700ms debounce let a quick
   // close kill the app before the save even started, and the
@@ -2029,11 +2066,6 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const indicatorPrefsQuery = useQuery({
-    queryKey: ["indicatorPrefs"],
-    queryFn: () => api.getIndicatorPrefs({}),
-    staleTime: Infinity,
-  });
   // Global toggle saves start immediately, serialized
   // latest-wins (same saver as last view): parallel full-set
   // saves could land out of order and resurrect an older
@@ -2052,28 +2084,70 @@ export function App() {
     prefsSaverRef.current?.queue(next);
   }
   useEffect(() => {
-    if (prefsAppliedRef.current) return;
-    if (indicatorPrefsQuery.data) {
+    if (startupAppliedRef.current) return;
+    const data = startupQuery.data;
+    if (data) {
+      startupAppliedRef.current = true;
       prefsAppliedRef.current = true;
+      // Seed the per-piece caches before opening the gates:
+      // each query below then reads its piece as fresh data
+      // (chart staleTime runs to period end, drawings/setups
+      // 30s, TPT 15s) instead of refetching it, and the first
+      // paint carries candles + drawings + setups + overlay.
+      // Seeded under the restored symbol even if a pick beat
+      // the batch: the pick's own queries fetch, the restored
+      // view stays warm for a switch back.
+      queryClient.setQueryData(["lastView"], {
+        symbol: data.symbol,
+        tf: data.tf,
+      });
+      queryClient.setQueryData(["indicatorPrefs"], {
+        toggles: data.toggles,
+      });
+      if (data.chart) {
+        const seedKey = selectedIndicatorGroups(
+          mergeToggles(data.toggles),
+        ).join(",");
+        queryClient.setQueryData(
+          ["chart", data.symbol, data.tf, seedKey],
+          data.chart,
+        );
+      }
+      if (data.drawings)
+        queryClient.setQueryData(["drawings", data.symbol], data.drawings);
+      if (data.setups)
+        queryClient.setQueryData(["setups", data.symbol], data.setups);
+      if (data.tptSetups)
+        queryClient.setQueryData(["tptSetups"], data.tptSetups);
+      // A pick/flip made before the batch lands wins, as with
+      // the old separate restores.
+      if (!viewTouchedRef.current) {
+        setSymbol(data.symbol);
+        setTf(data.tf);
+      }
       const restored = applyTouchedToggles(
-        mergeToggles(indicatorPrefsQuery.data.toggles),
+        mergeToggles(data.toggles),
         touchedTogglesRef.current,
       );
       setToggles(restored);
-      setPrefsReady(true);
       if (togglesTouchedRef.current) queueSaveIndicatorPrefs(restored);
-    } else if (indicatorPrefsQuery.isError) {
-      // Restore failed: fall through on core defaults rather
-      // than blocking the chart; flips still save.
-      prefsAppliedRef.current = true;
+      setViewReady(true);
       setPrefsReady(true);
+    } else if (startupQuery.isError) {
+      // Batch failed: fall through on the ETH 1d default +
+      // core toggle defaults rather than blocking the chart;
+      // the per-piece queries fetch individually as before.
+      startupAppliedRef.current = true;
+      prefsAppliedRef.current = true;
       if (togglesTouchedRef.current)
         queueSaveIndicatorPrefs(
           applyTouchedToggles(DEFAULT_TOGGLES, touchedTogglesRef.current),
         );
+      setViewReady(true);
+      setPrefsReady(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [indicatorPrefsQuery.data, indicatorPrefsQuery.isError]);
+  }, [startupQuery.data, startupQuery.isError]);
   function flipToggle(key: keyof Toggles, checked: boolean) {
     togglesTouchedRef.current = true;
     touchedTogglesRef.current = {
@@ -2983,12 +3057,14 @@ export function App() {
   }
 
   // Aim snap geometry: chart coords clamped to the pane
-  // (price axis + time axis excluded), raw price + true
-  // fractional logical, snap to the candle-under-x OHLC+M
-  // within 24px touch / 14px mouse unless Shift/Ctrl frees
-  // it. Deliberately its own writer (not pick's snapAt):
-  // the only state it touches is the aim cursor it returns
-  // plus the OHLC readout.
+  // (price axis + time axis excluded), raw price, horizontal
+  // snap to the nearest bar-slot center (future slots
+  // included, Dec 23 2026), price snap to that candle's
+  // OHLC+M within 24px touch / 14px mouse unless Shift/Ctrl
+  // frees it; a future slot has no candle, so no price snap
+  // and the OHLC readout blanks. Deliberately its own writer
+  // (not pick's snapAt): the only state it touches is the
+  // aim cursor it returns plus the OHLC readout.
   function aimSnapAt(x: number, y: number, touch: boolean): AimCursor | null {
     const candles = S.series;
     const chartEl = chartElRef.current;
@@ -2999,30 +3075,32 @@ export function App() {
       Math.max(0, chartEl.clientWidth - S.axisW),
       Math.max(0, chartEl.clientHeight - paneTimeH()),
     );
-    const logical = fractionalLogicalAt(pt.x);
-    if (logical === null) return null;
-    const idx = nearestBarIdx(logical, S.data.length);
+    const fractional = fractionalLogicalAt(pt.x);
+    if (fractional === null) return null;
+    const idx = snapBarIdx(fractional, S.data.length);
     const raw = candles.coordinateToPrice(pt.y) as number | null;
     const r = S.data[idx];
-    if (raw === null || !(raw > 0) || !r) return null;
+    if (raw === null || !(raw > 0)) return null;
     const levels = (
-      [
-        ["O", r.open],
-        ["H", r.high],
-        ["L", r.low],
-        ["C", r.close],
-        ["M", (r.open + r.close) / 2],
-      ] as [string, number][]
+      r
+        ? ([
+            ["O", r.open],
+            ["H", r.high],
+            ["L", r.low],
+            ["C", r.close],
+            ["M", (r.open + r.close) / 2],
+          ] as [string, number][])
+        : []
     ).flatMap(([label, price]) => {
       const ly = candles.priceToCoordinate(price);
       return ly === null ? [] : [{ label, price, y: ly }];
     });
     const snap = snapLevel(levels, pt.y, touch ? 24 : 14, S.ctrl || S.shift);
-    showOhlc(r);
+    showOhlc(r ?? null);
     return {
       idx,
-      logical,
-      time: candleEpoch(r),
+      logical: idx,
+      time: epochAtBarIdx(S.dataEpochs, idx, TF_SECS[S.tf]),
       price: raw,
       snapLabel: snap.snapLabel,
       snapPrice: snap.snapPrice,
@@ -3401,9 +3479,9 @@ export function App() {
     // is OFF: the pick branch below renders S.sticky directly,
     // never through the inspecting/mouseCursor gating.
     if (S.sticky && !S.pricePick && !S.drawAim && !S.drag && !S.mouseCursor) {
-      // True fractional x (cursor.ts): logicalToCoordinate
-      // alone returns 0 for a fractional logical and the
-      // integer anchor it forced hopped bar to bar.
+      // Snapped bar center (Dec 23 2026): sticky.logical is
+      // the integer bar slot (future slots included), so x
+      // is that slot's center through scroll/pinch/zoom.
       S.cursorX = xAtFractionalLogical(S.sticky.logical);
       S.cursorY = candles.priceToCoordinate(S.sticky.price);
       S.hoverIdx = S.sticky.idx;
@@ -3450,7 +3528,13 @@ export function App() {
         : b.mitigated
           ? C.fvgBearMit
           : C.fvgBear;
-      fctx.fillRect(x1, y1, Math.max(x2 - x1, 2) + sp, y2 - y1);
+      // Unmitigated FVG projects to the price axis (Dec 23
+      // 2026 future projection, like the rays/trends): its
+      // box end is the live bar, and scrolling right keeps
+      // the zone in view so a trend/price meeting it dates
+      // off the axis. Mitigated boxes keep their fixed end.
+      const boxRight = b.mitigated ? x2 + sp : paneW;
+      fctx.fillRect(x1, y1, Math.max(boxRight - x1, 2), y2 - y1);
     }
     fctx.restore();
     }
@@ -4477,9 +4561,10 @@ export function App() {
         ctx.lineTo(cx, paneH);
         ctx.stroke();
         ctx.setLineDash([]);
-        const hover = data[cur.idx];
-        if (hover) {
-          const label = barLabel(hover);
+        // Date pill from the snapped bar's start epoch:
+        // future slots date the same way (Dec 23 2026).
+        {
+          const label = epochLabel(cur.time);
           ctx.font = "12px system-ui";
           const lw = ctx.measureText(label).width + 16;
           const lx = Math.max(0, Math.min(cx - lw / 2, paneW - lw));
@@ -4583,12 +4668,15 @@ export function App() {
       ctx.lineTo(S.cursorX, paneH);
       ctx.stroke();
       ctx.setLineDash([]);
-      const hover = S.hoverIdx !== null ? data[S.hoverIdx] : undefined;
-      if (hover) {
+      if (S.hoverIdx !== null) {
         // Date pill floats above the time axis inside the
         // pane (cursor.ts dateLabelTop): in the axis row it
-        // half-covered the tick labels at its edges.
-        const label = barLabel(hover);
+        // half-covered the tick labels at its edges. Label
+        // is the snapped bar's start, future bars included
+        // (Dec 23 2026 projection).
+        const label = epochLabel(
+          epochAtBarIdx(S.dataEpochs, S.hoverIdx, TF_SECS[S.tf]),
+        );
         ctx.font = "12px system-ui";
         const lw = ctx.measureText(label).width + 16;
         const lx = Math.max(0, Math.min(S.cursorX - lw / 2, paneW - lw));
@@ -4939,32 +5027,33 @@ export function App() {
     ctx.restore();
   }
 
-  function barLabel(r: Candle): string {
-    const fmt = (d: Date, tz: string) => {
-      const parts: Record<string, string> = {};
-      (barFormatters[tz] ??= new Intl.DateTimeFormat("en-US", {
-        timeZone: tz,
-        weekday: "short",
-        day: "2-digit",
-        month: "short",
-        year: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: true,
-      }))
-        .formatToParts(d)
-        .forEach((x) => {
-          parts[x.type] = x.value;
-        });
-      let base = `${parts.weekday} ${parts.day} ${parts.month} '${parts.year}`;
-      if (typeof r.time === "number") {
-        base += ` ${parts.hour}${parts.minute === "00" ? "" : `:${parts.minute}`} ${parts.dayPeriod}`;
-      }
-      return base;
-    };
-    return typeof r.time === "number"
-      ? fmt(new Date(r.time * 1000), "America/Los_Angeles")
-      : fmt(new Date(`${r.time}T00:00:00Z`), "UTC");
+  // Bar-start label for a snapped bar slot, real or future
+  // (Dec 23 2026): intraday TFs read PT with the start time,
+  // 1d/1w read the UTC date only, matching core candle times
+  // (epoch intraday, ISO date daily/weekly).
+  function epochLabel(epoch: number): string {
+    const intraday = S.tf !== "1d" && S.tf !== "1w";
+    const tz = intraday ? "America/Los_Angeles" : "UTC";
+    const parts: Record<string, string> = {};
+    (barFormatters[tz] ??= new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      weekday: "short",
+      day: "2-digit",
+      month: "short",
+      year: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: true,
+    }))
+      .formatToParts(new Date(epoch * 1000))
+      .forEach((x) => {
+        parts[x.type] = x.value;
+      });
+    let base = `${parts.weekday} ${parts.day} ${parts.month} '${parts.year}`;
+    if (intraday) {
+      base += ` ${parts.hour}${parts.minute === "00" ? "" : `:${parts.minute}`} ${parts.dayPeriod}`;
+    }
+    return base;
   }
 
   function scheduleDraw() {
@@ -5031,7 +5120,11 @@ export function App() {
     return xAtLogical(logical, base, baseX, spacing);
   }
 
-  // ---- core anchorAt: snap OHLC+M within 14px (touch 24), CTRL free ----
+  // ---- core anchorAt: horizontal snap to bar center (future
+  // slots included, Dec 23 2026), price snap OHLC+M within
+  // 14px (touch 24) on real candles only, CTRL free ----
+  // x/y stay the raw pointer point for hit-testing; idx /
+  // logical / time are the snapped bar slot.
   function anchorAt(clientX: number, clientY: number, ctrl: boolean, touch: boolean) {
     const chart = S.chart;
     const candles = S.series;
@@ -5040,16 +5133,16 @@ export function App() {
     const rect = chartEl.getBoundingClientRect();
     const x = clientX - rect.left;
     const y = clientY - rect.top;
-    const logical = fractionalLogicalAt(x);
-    if (logical === null) return null;
-    // Nearest bar: round(ceil) biased hover/snap/OHLC/date
-    // to the next bar for the whole left half of each bar.
-    const idx = nearestBarIdx(logical, S.data.length);
+    // Pointer in the price axis reads the pane-edge bar slot,
+    // never a slot past the axis.
+    const paneW = Math.max(0, chartEl.clientWidth - S.axisW);
+    const fractional = fractionalLogicalAt(Math.min(x, paneW));
+    if (fractional === null) return null;
+    const idx = snapBarIdx(fractional, S.data.length);
     let price: number | null = candles.coordinateToPrice(y) as number | null;
     if (price === null) return null;
     const r = S.data[idx];
-    if (!r) return null;
-    if (!ctrl) {
+    if (!ctrl && r) {
       const levels = [r.open, r.high, r.low, r.close, (r.open + r.close) / 2];
       let best: number | null = null;
       let bd = 1e9;
@@ -5062,7 +5155,14 @@ export function App() {
       }
       if (best !== null && bd < (touch ? 24 : 14)) price = best;
     }
-    return { idx, price, x, y, time: candleEpoch(r), logical } satisfies Anchor & {
+    return {
+      idx,
+      price,
+      x,
+      y,
+      time: epochAtBarIdx(S.dataEpochs, idx, TF_SECS[S.tf]),
+      logical: idx,
+    } satisfies Anchor & {
       x: number;
       y: number;
       logical: number;
@@ -5100,9 +5200,20 @@ export function App() {
     if (S.selectedId === null) S.selectedIdx = null;
   }
 
+  // Bar slot for a persisted/cursor time on the loaded data:
+  // future times extrapolate to their future slot (Dec 23
+  // 2026, never clamp to the live bar), loaded times keep
+  // the nearest-candle match.
+  function idxForTime(time: number): number {
+    return (
+      futureIdxAtEpoch(S.dataEpochs, time, TF_SECS[S.tf]) ??
+      nearestIdx(S.dataEpochs, time)
+    );
+  }
+
   function remapIdx(d: LocalDrawing) {
     for (const an of d.type === "h" || !d.b ? [d.a] : [d.a, d.b]) {
-      an.idx = nearestIdx(S.dataEpochs, an.time);
+      an.idx = idxForTime(an.time);
     }
   }
 
@@ -5181,8 +5292,20 @@ export function App() {
         minMove: 10 ** -S.precision,
       },
     });
+    // Future projection whitespace series (Dec 23 2026):
+    // whitespace-only, overlay price scale, nothing paints
+    // and autoscale ignores it, but its points extend the
+    // time scale (axis dates, grid, scroll) past the live
+    // bar. Dataset effect feeds futureBarTimes per load.
+    const futureSeries = chart.addLineSeries({
+      priceScaleId: "future",
+      lastValueVisible: false,
+      priceLineVisible: false,
+      crosshairMarkerVisible: false,
+    });
     S.chart = chart;
     S.series = series;
+    S.futureSeries = futureSeries;
     let clamping = false;
     chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
       if (range)
@@ -5244,33 +5367,42 @@ export function App() {
       if (S.sticky && !S.touchActive && !(p && p.point)) {
         S.hoverIdx = S.sticky.idx;
         const sr = S.data[S.sticky.idx];
-        if (sr) {
-          ohlcTimeRef.current = null;
-          showOhlc(sr);
-        }
+        // Future sticky: readout blanks, no borrowed candle.
+        ohlcTimeRef.current = null;
+        showOhlc(sr ?? null);
         scheduleDraw();
         return;
       }
-      // p.logical is the library's ceil index: hover/snap/
-      // OHLC would sit on the next bar for the left half of
-      // every bar. Nearest bar from the true fractional
-      // logical at the point instead (cursor.ts).
-      const frac = p && p.point ? fractionalLogicalAt(p.point.x) : null;
+      // Horizontal snap (Dec 23 2026): hover bar is the
+      // nearest bar-slot center from the true fractional
+      // logical (p.logical is the library's ceil index,
+      // biased a bar early), future slots included; cursor x
+      // is that slot's center. In the price axis the cursor
+      // stays at the pointer (clipped) and hover reads the
+      // pane-edge bar, as before.
+      const paneW = Math.max(0, el.clientWidth - S.axisW);
+      const frac =
+        p && p.point
+          ? fractionalLogicalAt(Math.min(p.point.x, paneW))
+          : null;
       S.hoverIdx =
         frac !== null && S.data.length > 0
-          ? nearestBarIdx(frac, S.data.length)
+          ? snapBarIdx(frac, S.data.length)
           : p && p.logical != null
             ? Math.round(p.logical)
             : null;
       const r =
-        (S.hoverIdx !== null ? S.data[S.hoverIdx] : undefined) ??
-        (p && p.seriesData
-          ? (p.seriesData.get(series) as Candle | undefined)
-          : undefined);
-      if (r) showOhlc(r);
+        S.hoverIdx !== null ? S.data[S.hoverIdx] : undefined;
+      // Future slot: no candle, OHLC blanks, no price snap.
+      if (p && p.point) showOhlc(r ?? null);
       S.snapPrice = null;
       S.cursorY = p && p.point ? p.point.y : null;
-      S.cursorX = p && p.point ? p.point.x : null;
+      S.cursorX =
+        p && p.point
+          ? p.point.x > paneW || S.hoverIdx === null
+            ? p.point.x
+            : (xAtFractionalLogical(S.hoverIdx) ?? p.point.x)
+          : null;
       if (r && p.point && !S.ctrl) {
         const levels: [string, number][] = [
           ["O", r.open],
@@ -5380,11 +5512,17 @@ export function App() {
       const nw = Math.max(4, Math.min(500, wdt * Math.pow(1.1, px / 100)));
       if (e.ctrlKey || S.ctrl) {
         const rect = el.getBoundingClientRect();
-        const logical = chart.timeScale().coordinateToLogical(e.clientX - rect.left);
+        // True fractional anchor, future slots included
+        // (Dec 23 2026): zooming while projected keeps the
+        // future bar under the cursor.
+        const logical = fractionalLogicalAt(e.clientX - rect.left);
         const anchor =
           logical === null
             ? r.to
-            : Math.max(-0.5, Math.min(S.data.length - 0.5, logical));
+            : Math.max(
+                -0.5,
+                Math.min(S.data.length - 1 + FUTURE_BARS + 0.5, logical),
+              );
         const frac = (anchor - r.from) / wdt;
         const from = anchor - frac * nw;
         chart.timeScale().setVisibleLogicalRange({ from, to: from + nw });
@@ -5404,6 +5542,7 @@ export function App() {
       chart.remove();
       S.chart = null;
       S.series = null;
+      S.futureSeries = null;
       S.priceLines.clear();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -5504,6 +5643,13 @@ export function App() {
     });
     const key = `${payload.symbol}:${payload.tf}`;
     const range = S.chart.timeScale().getVisibleLogicalRange();
+    // Future whitespace (Dec 23 2026): clear first so a TF
+    // switch never mixes ISO-date and epoch times in the
+    // time scale, then candles, then the future slots from
+    // the new live bar. Range captured above is re-applied
+    // below, so the transient base-index change never moves
+    // the view.
+    S.futureSeries?.setData([]);
     S.series.setData(
       S.data.map((c) => ({
         time: c.time as unknown as UTCTimestamp,
@@ -5513,6 +5659,16 @@ export function App() {
         close: c.close,
       })),
     );
+    const liveBar = S.data[S.data.length - 1];
+    if (liveBar) {
+      S.futureSeries?.setData(
+        futureBarTimes(
+          liveBar.time,
+          candleEpoch(liveBar),
+          TF_SECS[payload.tf],
+        ).map((time) => ({ time: time as unknown as UTCTimestamp })),
+      );
+    }
     for (const d of S.drawings) remapIdx(d);
     if (historyShift > 0) {
       if (S.hoverIdx !== null) S.hoverIdx += historyShift;
@@ -5523,10 +5679,11 @@ export function App() {
       S.sticky = null;
     }
     if (S.sticky) {
-      const best = nearestIdx(S.dataEpochs, S.sticky.time);
-      // Keep the fractional offset within the candle: snapping
-      // logical to the integer on every full refetch jumped
-      // the cursor (and TP/SL pick cursor) sideways.
+      // Remap by bar-start time: a future sticky keeps its
+      // future slot (extrapolated, Dec 23 2026), a loaded
+      // sticky nearest-matches its candle. Logical is the
+      // snapped integer slot, shifted with the idx.
+      const best = idxForTime(S.sticky.time);
       const shift = best - S.sticky.idx;
       S.sticky.logical += shift;
       S.sticky.idx = best;
@@ -5543,9 +5700,9 @@ export function App() {
     // aim reaching here is always the same view.
     if (S.drawAim) {
       const aim = S.drawAim;
-      if (aim.first) aim.first.idx = nearestIdx(S.dataEpochs, aim.first.time);
+      if (aim.first) aim.first.idx = idxForTime(aim.first.time);
       if (aim.cursor) {
-        const best = nearestIdx(S.dataEpochs, aim.cursor.time);
+        const best = idxForTime(aim.cursor.time);
         const shift = best - aim.cursor.idx;
         aim.cursor.logical += shift;
         aim.cursor.idx = best;
@@ -5594,6 +5751,10 @@ export function App() {
     if (stickyRow) {
       ohlcTimeRef.current = null;
       showOhlc(stickyRow);
+    } else if (S.sticky) {
+      // Future sticky: readout blanks (Dec 23 2026).
+      ohlcTimeRef.current = null;
+      showOhlc(null);
     } else if (last && S.hoverIdx === null) {
       ohlcTimeRef.current = null;
       showOhlc(last);
@@ -6308,9 +6469,7 @@ export function App() {
       }
       const paneW = Math.max(0, chartEl.clientWidth - S.axisW);
       const paneH = Math.max(0, chartEl.clientHeight - timeH);
-      const centerLogical = chart
-        .timeScale()
-        .coordinateToLogical(paneW / 2);
+      const centerLogical = fractionalLogicalAt(paneW / 2);
       if (centerLogical !== null) logical = centerLogical;
       if (price === null) {
         const centerPrice = candles.coordinateToPrice(paneH / 2);
@@ -6318,15 +6477,14 @@ export function App() {
           seedPrice = centerPrice;
       }
     }
-    const idx = Math.max(
-      0,
-      Math.min(S.data.length - 1, Math.round(logical)),
-    );
-    const candle = S.data[idx] ?? last;
+    // Horizontal snap (Dec 23 2026): seed stands on the
+    // nearest bar-slot center, future slot if the pane is
+    // projected there.
+    const idx = snapBarIdx(logical, S.data.length);
     S.sticky = {
       idx,
-      logical,
-      time: candleEpoch(candle),
+      logical: idx,
+      time: epochAtBarIdx(S.dataEpochs, idx, TF_SECS[S.tf]),
       price: seedPrice,
       snapLabel: "",
       snapPrice: null,
@@ -6525,9 +6683,11 @@ export function App() {
   // ---- TP/SL pick gesture: one owner (pick.ts transitions) ----
   // snapAt is the only cursor writer in pick paths: chart
   // coords clamped to the pane (price axis + time axis
-  // excluded), raw price + fractional logical, snap to the
-  // candle-under-x OHLC+M within 24px touch / 14px mouse
-  // unless Shift/Ctrl/magnet frees it.
+  // excluded), raw price, horizontal snap to the nearest
+  // bar-slot center (future slots included, Dec 23 2026),
+  // price snap to that candle's OHLC+M within 24px touch /
+  // 14px mouse unless Shift/Ctrl/magnet frees it; a future
+  // slot has no candle, so the price stays free.
   function snapAt(x: number, y: number, touch: boolean) {
     const chart = S.chart;
     const candles = S.series;
@@ -6545,34 +6705,36 @@ export function App() {
       Math.max(0, chartEl.clientWidth - S.axisW),
       Math.max(0, chartEl.clientHeight - timeH),
     );
-    const logical = chart.timeScale().coordinateToLogical(pt.x);
-    if (logical === null) return null;
-    const idx = Math.max(0, Math.min(S.data.length - 1, Math.round(logical)));
+    const fractional = fractionalLogicalAt(pt.x);
+    if (fractional === null) return null;
+    const idx = snapBarIdx(fractional, S.data.length);
     const raw = candles.coordinateToPrice(pt.y) as number | null;
     const r = S.data[idx];
-    if (raw === null || !(raw > 0) || !r) return null;
+    if (raw === null || !(raw > 0)) return null;
     const free = S.ctrl || S.shift || S.snapOverride;
     const levels = (
-      [
-        ["O", r.open],
-        ["H", r.high],
-        ["L", r.low],
-        ["C", r.close],
-        ["M", (r.open + r.close) / 2],
-      ] as [string, number][]
+      r
+        ? ([
+            ["O", r.open],
+            ["H", r.high],
+            ["L", r.low],
+            ["C", r.close],
+            ["M", (r.open + r.close) / 2],
+          ] as [string, number][])
+        : []
     ).flatMap(([label, price]) => {
       const ly = candles.priceToCoordinate(price);
       return ly === null ? [] : [{ label, price, y: ly }];
     });
     const snap = snapLevel(levels, pt.y, touch ? 24 : 14, free);
-    showOhlc(r);
+    showOhlc(r ?? null);
     return {
       x: pt.x,
       y: pt.y,
       sticky: {
         idx,
-        logical,
-        time: candleEpoch(r),
+        logical: idx,
+        time: epochAtBarIdx(S.dataEpochs, idx, TF_SECS[S.tf]),
         price: raw,
         snapLabel: snap.snapLabel,
         snapPrice: snap.snapPrice,
@@ -6878,17 +7040,26 @@ export function App() {
     const free = S.ctrl;
     const a = anchorAt(clientX, clientY, free, touch);
     if (!a) return null;
-    S.cursorX = a.x;
+    // Horizontal snap (Dec 23 2026): cursor x is the snapped
+    // bar-slot center, future slots included; pointer in the
+    // price axis keeps the raw x (clipped in paint).
+    const paneW = Math.max(
+      0,
+      (chartElRef.current?.clientWidth ?? 0) - S.axisW,
+    );
+    S.cursorX =
+      a.x > paneW ? a.x : (xAtFractionalLogical(a.idx) ?? a.x);
     S.cursorY = a.y;
     S.hoverIdx = a.idx;
-    // Snap levels come from the candle under the point, like
+    // Snap levels come from the snapped bar's candle, like
     // the sticky cursor; freezing them at drag capture made
     // tap-move snap to a candle the drag had already left.
+    // A future slot has no candle: OHLC blanks, no snap.
     const r = S.data[a.idx];
+    showOhlc(r ?? null);
+    S.snapPrice = null;
+    S.snapLabel = "";
     if (r) {
-      showOhlc(r);
-      S.snapPrice = null;
-      S.snapLabel = "";
       if (!free) {
         const levels: [string, number][] = [
           ["O", r.open],
@@ -6982,14 +7153,13 @@ export function App() {
     logical?: number;
   }) {
     const wasUp = S.sticky !== null;
-    // Exact anchor (core setSticky): TRUE fractional logical
-    // (cursor.ts; the library's coordinateToLogical is an
-    // integer ceil, which hopped the cursor bar to bar) +
-    // unsnapped price, so release stays where the finger
-    // left it, no jump to candle center / snapped level.
+    // Snapped anchor (Dec 23 2026): logical is the integer
+    // bar slot the cursor stands on (future slots included),
+    // price stays unsnapped vertically, so release stays on
+    // that bar center at the finger's price.
     S.sticky = {
       idx: a.idx,
-      logical: a.logical ?? fractionalLogicalAt(a.x) ?? a.idx,
+      logical: a.logical ?? a.idx,
       time: a.time,
       price: S.series?.coordinateToPrice(a.y) ?? a.price,
       snapLabel: S.snapLabel,
@@ -7026,8 +7196,7 @@ export function App() {
     if (!p0 || !p1 || !r || !rect) return;
     const midX = (p0.x + p1.x) / 2;
     const anchor =
-      S.chart.timeScale().coordinateToLogical(midX - rect.left) ??
-      (r.from + r.to) / 2;
+      fractionalLogicalAt(midX - rect.left) ?? (r.from + r.to) / 2;
     pinchRef.current = {
       ids,
       dist: Math.max(24, Math.hypot(p1.x - p0.x, p1.y - p0.y)),
@@ -7146,11 +7315,10 @@ export function App() {
       dLogical,
       ratio,
       snap,
-      (idx) => {
-        const r = S.data[idx];
-        return r ? candleEpoch(r) : rd.before.a.time;
-      },
+      // Future slots date by extrapolation (Dec 23 2026).
+      (idx) => epochAtBarIdx(S.dataEpochs, idx, TF_SECS[S.tf]),
       S.data.length,
+      S.data.length - 1 + FUTURE_BARS,
     );
     d.a = out.a;
     if (out.b) d.b = out.b;
@@ -7310,7 +7478,7 @@ export function App() {
         // drags it by delta from where it was left. Pinch zooms.
         S.glideDrag = true;
         debugLog("glide-armed", debugEventDetail(e));
-        // Data-space origin (RAW price + fractional logical);
+        // Data-space origin (RAW price + snapped logical);
         // x/y reset to the threshold crossing on activation.
         S.glideFrom = {
           x: e.clientX,
@@ -7814,10 +7982,9 @@ export function App() {
       if (S.sticky) {
         S.hoverIdx = S.sticky.idx;
         const sr = S.data[S.sticky.idx];
-        if (sr) {
-          ohlcTimeRef.current = null;
-          showOhlc(sr);
-        }
+        // Future sticky: readout blanks, no borrowed candle.
+        ohlcTimeRef.current = null;
+        showOhlc(sr ?? null);
         scheduleDraw();
         return;
       }
@@ -8650,8 +8817,9 @@ export function App() {
               </div>
             )}
             {/* >> return to current bars (Tony Dec 21 2026):
-                bottom-right of the pane, only when scrolled
-                back; preserves zoom, shifts to latest + 2. */}
+                bottom-right of the pane, only 15+ bars back
+                in history, never while projecting into the
+                future; preserves zoom, shifts to latest + 2. */}
             {scrolledBack && !picking && !mode && (
               <button
                 type="button"

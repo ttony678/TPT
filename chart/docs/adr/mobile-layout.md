@@ -32,3 +32,5 @@ TPT_HOME cutover (Dec 20 2026, TPT ADR-0025): Manage pane setups now read from $
 Space platform fact (verified Dec 20, 2026; supersedes the host-fs-view wording above): each Space is a separate host/container with its own filesystem and DB, not the agent VM filesystem. Same absolute paths are shadow copies; symlinks resolve inside the Space host and never reach VM user files. Bridges export/import explicitly with hashes and conflict handling until a shared mount or hosted server exists; setting the same TPT_HOME string in a Space does not share files.
 
 Deep zoom (Tony Dec 20 2026): pinch floor 10 -> 4 bars (4 candles on screen); see wheel-navigation ADR.
+
+Horizontal free glide superseded Dec 23 2026: every cursor now snaps to bar-slot centers, future slots included, vertical unchanged. See `future-projection.md`.
