@@ -6,7 +6,7 @@
 // Do not fork logic here: land changes in core first, then re-sync
 // rendering. See SYNC.md. Wrapper-only: symbol/timeframe selection,
 // server-persisted drawings, touch placement.
-// PORTED_FROM: render() sha256 e1844e32f46e05bc8977e3c389597dc9a599e8d52090e36acff42aa35d990659
+// PORTED_FROM: render() sha256 286734454813315d3f856f67a83dfed11729fffd651dbcab95550ae46ce027df
 // (sha256 of the render() source segment in core analysis_chart.py,
 // checked by scripts/sync-core.sh; update only after porting/reviewing
 // the render diff. Dec 18 2026: midpoint dots plain chosen color,
@@ -368,9 +368,10 @@
 // matches the library labels (axislabels.ts): box on the
 // axis boundary, text at axis+10, width hugs the longer
 // line (Tony Dec 21 2026 screenshot: current text left of
-// TP/entry, empty space right of the countdown); a weekly
-// "6d 23:59:59" shrinks a font step to fit the axis
-// instead of widening it. Own 500ms clock updates the
+// TP/entry, empty space
+// right of the countdown); a weekly "6d 23:59:59" shrinks
+// a font step to fit the axis instead of widening it. Own
+// 500ms clock updates the
 // countdown text alone; paint() positions the box and sets
 // price/color. Space-first; core render() port + template
 // re-package landed after (this stamp); the live Space
@@ -380,19 +381,52 @@
 // Setup overlay import (ADR-0029, Dec 20 2026): active TPT
 // setups paint on the chart automatically from the mirror
 // rows' overlay geometry (entry/TP/SL/exit only, no size/P&L
-// field exists). Watching = direction glow on the entry
-// line/price + line-limit twin at the stored buffer + 👁
-// WATCHING/RETRY badge; live = solid direction entry ray
-// across the pane + blue axis entry price, no LIVE badge,
+// field exists). Watching = thin white ray like a normal
+// horizontal ray (single 1.5px stroke, no outline/shading/
+// glow; horizontal and trend, TPT overlay and local
+// setups) + line-limit
+// twin at the stored buffer + short pill
+// "Wait C-/C+ <tf> · exp ..." (C- close under/short, C+
+// close over/long; Retry variant on trigger_retry), with
+// direction-color fill and matching outline (short red,
+// long green), no long/short word (Tony Dec 22 2026
+// alternative waiting look; Expired variant keeps gray
+// pill fill/outline and the plain white ray). The waiting
+// ray starts at its anchor and extends right only
+// (price-only TPT entries use the matching local ray's
+// anchor, not the left edge), a single 1.5px white stroke
+// like a normal hand ray (Tony Dec 22 2026: the 3px outer
+// stroke read too thick); live = solid direction entry ray
+// anchored at its candle (exact fill time when known, else
+// the entry line's initial anchor candle, else the matching
+// local ray's anchor; TP/SL and a price exit start at the
+// same x, never the left edge when an anchor exists; Tony
+// Dec 22 2026 looking at LTC, manage.ts entryAnchorEpoch)
+// + blue axis entry price, no LIVE badge,
 // TP/SL longer dashes, Positions toggle hides live only; TP
 // green / SL red axis prices; exit gunmetal line/price + Exit
 // C-/C+ badge. Anchors paint by epoch, extrapolating outside
 // the loaded window. The mirror query runs on chart load and
 // polls every 30s; a stale/unknown mirror paints a red STALE
 // label on the chart and auto-requests one sync per stale
-// snapshot. A chart-local live copy matching an imported live
-// setup (direction + entry + TP) is suppressed, no
-// double-paint. Helpers pure in manage.ts.
+// snapshot. A chart-local copy matching an imported setup in
+// the same state (direction + entry/trigger price + TP + SL;
+// a watching copy's trigger is its horizontal drawing's
+// price) is suppressed, no double-paint (watching added
+// Dec 22 2026: duplicate XRP WATCHING SHORT pills). The
+// local setup itself is never deleted. Helpers pure in
+// manage.ts. WATCHING pill placement (Tony Dec 22 2026):
+// right edge sticks immediately left of the setup's
+// initial anchor (local drawing anchor / TPT entry-line
+// anchor; price-only entries keep the price-axis edge),
+// clamped in the plot, pressed right toward the price
+// axis when too few bars sit left of the anchor, never
+// overflowing it (setupBadgeX, manage.ts). Core parity
+// edited uncommitted, formal PR after work hours.
+// External drawing/setup updates (Tony Dec 22 2026): the
+// per-symbol queries poll 15s while open so agent/other-
+// device/file writes paint in place; the switch fade
+// stays pick-only (ticker/TF handlers).
 // Segmented pickers + instrument sync (Dec 18 2026, Tony voice
 // feedback): core landed first, Make setup dropdowns are now
 // side-by-side one-tap buttons (Long green/Short red, trigger,
@@ -654,109 +688,107 @@ type UTCTimestamp,
 import { api, type ApiResponse } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
-
-const FIELDS = actionFields<typeof Actions>();
 import {
-  clampToPaneCoords,
-  pickDownTransition,
-  pickMoveTransition,
-  pickUpTransition,
-  snapLevel,
-  tpSlPickLabel,
-  type PickG,
+clampToPaneCoords,
+pickDownTransition,
+pickMoveTransition,
+pickUpTransition,
+snapLevel,
+tpSlPickLabel,
+type PickG,
 } from "./pick";
 import {
-  dateLabelTop,
-  logicalAtX,
-  longPressCanPlace,
-  nearestBarIdx,
-  relativeGlideChartPoint,
-  shouldHealStaleTouch,
-  snapLabelTop,
-  xAtLogical,
-  type GlideOrigin,
+dateLabelTop,
+logicalAtX,
+longPressCanPlace,
+nearestBarIdx,
+relativeGlideChartPoint,
+shouldHealStaleTouch,
+snapLabelTop,
+xAtLogical,
+type GlideOrigin,
 } from "./cursor";
 import {
-  appendDebugLine,
-  fmtDebugClock,
-  fmtDebugGestureSummary,
-  fmtDebugNum,
-  fmtDebugPointList,
-  fmtDebugXY,
-  moveDebugGesture,
-  resolveDebugLogEnabled,
-  shouldLogThrottled,
-  startDebugGesture,
-  type DebugGesture,
+appendDebugLine,
+fmtDebugClock,
+fmtDebugGestureSummary,
+fmtDebugNum,
+fmtDebugPointList,
+fmtDebugXY,
+moveDebugGesture,
+resolveDebugLogEnabled,
+shouldLogThrottled,
+startDebugGesture,
+type DebugGesture,
 } from "./debuglog";
 import {
-  axisLabelBoxWidth,
-  axisBoundaryX,
-  AXIS_LABEL_BOX_EXTRA,
-  AXIS_LABEL_LEFT,
-  AXIS_LABEL_TEXT_LEFT,
-  planLibraryLabels,
-  stackAxisLabels,
+axisLabelBoxWidth,
+axisBoundaryX,
+AXIS_LABEL_BOX_EXTRA,
+AXIS_LABEL_LEFT,
+AXIS_LABEL_TEXT_LEFT,
+planLibraryLabels,
+stackAxisLabels,
 } from "./axislabels";
 import {
-  anchorsEqual,
-  snapRayPrice,
-  translateRay,
-  type RayAnchors,
+anchorsEqual,
+snapRayPrice,
+translateRay,
+type RayAnchors,
 } from "./raydrag";
 import {
-  adjustSelectedIdx,
-  dropDrawingOps,
-  findInstanceIndex,
-  reselectDrawingIndex,
-  resolveDrawingIndex,
-  nextTempDrawingId,
-  popOp,
-  pushOp,
-  remapStackIds,
-  exactDrawingIndex,
-  lastDrawingIndexById,
-  removeDrawingAt,
-  removeOneDrawing,
-  restoreFailedOp,
-  resolveTempIdentity,
-  undoRedoAction,
-  type UndoOp,
+adjustSelectedIdx,
+dropDrawingOps,
+exactDrawingIndex,
+findInstanceIndex,
+lastDrawingIndexById,
+removeDrawingAt,
+reselectDrawingIndex,
+resolveDrawingIndex,
+nextTempDrawingId,
+popOp,
+pushOp,
+remapStackIds,
+removeOneDrawing,
+restoreFailedOp,
+resolveTempIdentity,
+undoRedoAction,
+type UndoOp,
 } from "./undo";
 import {
-  aimAnchorOf,
-  aimNextStage,
-  drawDownTransition,
-  drawMoveTransition,
-  drawUpTransition,
-  type AimCursor,
-  type DrawG,
-  type DrawKind,
+aimAnchorOf,
+aimNextStage,
+drawDownTransition,
+drawMoveTransition,
+drawUpTransition,
+type AimCursor,
+type DrawG,
+type DrawKind,
 } from "./drawaim";
 import { mergeServerDrawings } from "./drawmerge";
 import { DEBUG_LOG_ENABLED } from "./config";
 import { touchMoveCanScroll, type ScrollBox } from "./pullrefresh";
 import {
-  applyTick,
-  candleCountdownText,
-  chartRetryDelayMs,
-  COUNTDOWN_TICK_MS,
-  msUntilNextPeriod,
-  needsFullRetry,
-  tickDelayMs,
+applyTick,
+candleCountdownText,
+chartRetryDelayMs,
+COUNTDOWN_TICK_MS,
+msUntilNextPeriod,
+needsFullRetry,
+tickDelayMs,
 } from "./live";
 import {
-  chartErrorSurface,
-  exactIdx,
-  LastViewSaver,
-  fractionalIdx,
-  MidDotsCache,
-  nearestIdx,
-  switchFadeClearDelayMs,
-  switchFadeDimOnPick,
-  switchFadeStyle,
-  tfPrefetchOrder,
-  type MidDot,
+chartErrorSurface,
+exactIdx,
+LastViewSaver,
+fractionalIdx,
+MidDotsCache,
+nearestIdx,
+switchFadeClearDelayMs,
+switchFadeDimOnPick,
+switchFadeStyle,
+tfPrefetchOrder,
+type MidDot,
 } from "./perf";
 import {
   currentBarsRange,
@@ -773,28 +805,33 @@ import {
   shouldLoadHistory,
 } from "./history";
 import {
-  applyTouchedToggles,
-  DEFAULT_TOGGLES,
-  mergeToggles,
-  selectedIndicatorGroups,
-  type Toggles,
+applyTouchedToggles,
+DEFAULT_TOGGLES,
+mergeToggles,
+selectedIndicatorGroups,
+type Toggles,
 } from "./prefs";
 import {
-  computedLineCoincidesWithExit,
-  epochLogical,
-  fmtSetupDate,
-  fmtTpPct,
-  groupSetups,
-  isDuplicateLocalLive,
-  linePriceAtEpoch,
-  logicalEpoch,
-  mirrorFreshness,
-  mirrorFreshnessLabel,
-  overlaySetupsForTicker,
-  setupsForTicker,
-  statusLabel,
-  type TptOverlayLine,
+computedLineCoincidesWithExit,
+entryAnchorEpoch,
+entryStartX,
+epochLogical,
+fmtSetupDate,
+fmtTpPct,
+groupSetups,
+isDuplicateLocalSetup,
+linePriceAtEpoch,
+logicalEpoch,
+mirrorFreshness,
+mirrorFreshnessLabel,
+overlaySetupsForTicker,
+setupsForTicker,
+setupBadgeX,
+statusLabel,
+type TptOverlayLine,
 } from "./manage";
+
+const FIELDS = actionFields<typeof Actions>();
 
 // Debug log master gate (config.ts DEBUG_LOG_ENABLED, or
 // ?debug=1 / ?pickdebug=1 for one load): resolved once at
@@ -1174,8 +1211,8 @@ export function App() {
   // the new data paints immediately dimmed, the dim holds
   // at least SWITCH_FADE_HOLD_MS from the pick, then
   // eases back to full opacity. No data is delayed and
-  // the loading banner keeps its 100ms delay, so cache
-  // hits stay instant with no flash.
+  // the fade is the only switch indicator: no Loading
+  // text on a switch (Tony Dec 21 2026).
   const [switchDimmed, setSwitchDimmed] = useState(false);
   const switchDimStartedAtRef = useRef(0);
   const paintedKeyRef = useRef<string | null>(null);
@@ -1215,6 +1252,10 @@ export function App() {
   const prefsAppliedRef = useRef(false);
   const [mode, setModeState] = useState<"h" | "t" | null>(null);
   const [pending, setPending] = useState(false);
+  // Aim drag/pinch in progress: the tiny status+X chip
+  // fades out so it never covers the chart mid-drag
+  // (Tony Dec 22 2026). Mirrors S.drawG transitions.
+  const [aimDragging, setAimDragging] = useState(false);
   const [ohlc, setOhlc] = useState<Candle | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; hitId: number | null; viaContext?: boolean } | null>(null);
   // >> return-to-current (Tony Dec 21 2026): visible only
@@ -1339,6 +1380,26 @@ export function App() {
   const isMobileRef = useRef(isMobile);
   const [indsOpen, setIndsOpen] = useState(false);
   const [manageOpen, setManageOpen] = useState(false);
+  const manageScrollRef = useRef<HTMLDivElement | null>(null);
+  // Manage opens at the top (this ticker, then all setups):
+  // without this the pane could open scrolled down to the last
+  // setup/Tools, hiding the watching rows (Dec 21 2026, with
+  // ETH/XRP watching above LTC live). Re-assert after paint and
+  // once more shortly after, as the Tools cards expand when
+  // their queries land.
+  useEffect(() => {
+    if (!manageOpen) return;
+    const toTop = () => {
+      if (manageScrollRef.current) manageScrollRef.current.scrollTop = 0;
+    };
+    toTop();
+    const raf = requestAnimationFrame(toTop);
+    const timer = setTimeout(toTop, 120);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(timer);
+    };
+  }, [manageOpen]);
   // Explicit migration trigger error (Dec 20 2026): the automatic
   // post-submit export left $TPT_HOME/chart empty with no visible
   // failure, so the Manage pane Chart data card carries a Migrate
@@ -2401,14 +2462,25 @@ export function App() {
   });
   // Per-symbol drawings/setups: 30s staleTime so ticker round
   // trips paint from cache without a server spawn each flip;
-  // own mutations invalidate immediately, cross-device edits
-  // land within the window.
+  // own mutations invalidate immediately. External updates
+  // while the chart stays open (agent/other-device writes,
+  // $TPT_HOME/chart file edits that bypass the actions and
+  // their invalidateQueries) poll every 15s (Tony Dec 22
+  // 2026): before this, nothing refetched until a ticker/TF
+  // switch, so the new drawing/setup only appeared with the
+  // switch fade. A poll that changes nothing keeps the same
+  // data identity (structural sharing), so no repaint; a
+  // changed snapshot merges and paints in place via the
+  // effects below, never dimming (the switch fade starts
+  // only in the ticker/TF pick handlers).
   const drawingsQuery = useQuery({
     queryKey: ["drawings", symbol],
     queryFn: () => api.listDrawings({ symbol }),
     enabled: viewReady && prefsReady,
     staleTime: 30_000,
     gcTime: 30 * 60_000,
+    refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
   });
   const setupsQuery = useQuery({
     queryKey: ["setups", symbol],
@@ -2416,6 +2488,8 @@ export function App() {
     enabled: viewReady && prefsReady,
     staleTime: 30_000,
     gcTime: 30 * 60_000,
+    refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
   });
   useEffect(() => {
     if (setupsQuery.data) {
@@ -2427,15 +2501,17 @@ export function App() {
 
   // TPT setups for the ellipsis pane and the automatic chart
   // overlay (ADR-0029): fetched on chart load and polled
-  // every 30s, so an imported setup paints without opening
-  // Manage and a mirror going stale labels itself on-chart.
-  // Read-only.
+  // every 15s (30s until Dec 22 2026, aligned with the
+  // drawings/setups external-sync poll), so an imported
+  // setup paints without opening Manage and a mirror going
+  // stale labels itself on-chart. Read-only.
   const tptSetupsQuery = useQuery({
     queryKey: ["tptSetups"],
     queryFn: () => api.listTptSetups({}),
     enabled: viewReady,
     staleTime: 15_000,
-    refetchInterval: 30_000,
+    refetchInterval: 15_000,
+    refetchIntervalInBackground: false,
   });
   useEffect(() => {
     const data = tptSetupsQuery.data;
@@ -2859,6 +2935,7 @@ export function App() {
     clearLongPress();
     seedAimCursor();
     setPending(false);
+    setAimDragging(false);
     setModeState(kind);
     applyBaseline();
     debugLog("draw-aim-start", `kind=${kind}`);
@@ -2877,6 +2954,7 @@ export function App() {
     S.drawAim = null;
     S.drawG = { k: "idle" };
     setPending(false);
+    setAimDragging(false);
     setModeState(null);
     applyBaseline();
     draw();
@@ -3043,6 +3121,7 @@ export function App() {
       desktop: !isMobileRef.current,
     });
     S.drawG = t.g;
+    setAimDragging(t.g.k === "drag" || t.g.k === "pinch" || t.g.k === "desktop");
     if (t.effect === "ignore") {
       debugLog("draw-down-ignore", debugEventDetail(e));
       return;
@@ -3091,6 +3170,7 @@ export function App() {
       desktop: !isMobileRef.current,
     });
     S.drawG = t.g;
+    setAimDragging(t.g.k === "drag" || t.g.k === "pinch" || t.g.k === "desktop");
     if (t.effect === "ignore") {
       debugLog("draw-move-ignore", debugEventDetail(e));
       return;
@@ -3146,6 +3226,7 @@ export function App() {
       pointersLeft: pointersRef.current.size,
     });
     S.drawG = t.g;
+    setAimDragging(t.g.k === "drag" || t.g.k === "pinch" || t.g.k === "desktop");
     debugLog(`draw-${e.type}`, `${debugEventDetail(e)} effect=${t.effect}`);
     if (t.effect === "pinch-end") {
       pinchRef.current = null;
@@ -3394,8 +3475,19 @@ export function App() {
       }
       const drawingByIdEarly = new Map(S.drawings.map((x) => [x.id, x]));
       for (const su of S.setups) {
-        if (!drawingByIdEarly.has(su.drawingId)) continue;
-        if (isDuplicateLocalLive(su, imported)) continue;
+        const suDrawing = drawingByIdEarly.get(su.drawingId);
+        if (!suDrawing) continue;
+        if (
+          isDuplicateLocalSetup(
+            {
+              ...su,
+              drawingPrice:
+                suDrawing.type === "h" ? suDrawing.a.price : null,
+            },
+            imported,
+          )
+        )
+          continue;
         if (su.status === "live" && !t.positions) continue;
         const exitD = su.exitDrawingId
           ? drawingByIdEarly.get(su.exitDrawingId)
@@ -3650,11 +3742,22 @@ export function App() {
         return [x1, y1, rx, yEdge === null ? y2 : yEdge];
       };
       const badgeRects: { x: number; y: number; w: number }[] = [];
-      const badge = (text: string, x: number, y: number, color: string) => {
+      // x is the point the pill's right edge sticks to
+      // (Tony Dec 22 2026: the setup's initial anchor, not
+      // the price axis); setupBadgeX clamps inside the plot,
+      // pressing right toward the price axis when too few
+      // bars sit left of the anchor, never overflowing it.
+      const badge = (
+        text: string,
+        x: number,
+        y: number,
+        color: string,
+        outline?: string,
+      ) => {
         ctx.font = "bold 11px system-ui";
         const bw = ctx.measureText(text).width + 14;
-        const bx = Math.max(4, Math.min(x - bw, rx - bw - 2));
-        drawBadge(text, bx, y, bw, color);
+        const bx = setupBadgeX(x, bw, rx);
+        drawBadge(text, bx, y, bw, color, outline);
       };
       const drawBadge = (
         text: string,
@@ -3662,6 +3765,7 @@ export function App() {
         y: number,
         bw: number,
         color: string,
+        outline?: string,
       ) => {
         let by = Math.max(2, Math.min(y - 9, paneH - 20));
         // Stack badges that would overlap (WATCHING over EXIT).
@@ -3678,6 +3782,15 @@ export function App() {
         if (typeof ctx.roundRect === "function") ctx.roundRect(bx, by, bw, 18, 9);
         else ctx.rect(bx, by, bw, 18);
         ctx.fill();
+        // Waiting pills carry direction in the fill and
+        // matching outline (Tony Dec 22 2026 alternative):
+        // red short, green long; the ray stays white, and
+        // the text drops the long/short word.
+        if (outline) {
+          ctx.strokeStyle = outline;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
         ctx.fillStyle = "#05070a";
         ctx.fillText(text, bx + 7, by + 13);
       };
@@ -3721,16 +3834,45 @@ export function App() {
         ctx.lineTo(x2, y2);
         ctx.stroke();
       };
+      // Waiting ray (Tony Dec 22 2026): looks like a normal
+      // horizontal ray, one thin white stroke at the hand
+      // ray's own 1.5 width, no outline, shading, or glow
+      // (the earlier 3px outer stroke read too thick);
+      // direction lives in the Wait pill fill. The ray
+      // starts at its anchor and extends right only, never
+      // back to the left edge. Horizontal and trend alike;
+      // local setups and the TPT overlay both paint here.
+      const strokeWaitingRay = (
+        x1: number,
+        y1: number,
+        x2: number,
+        y2: number,
+      ) => {
+        ctx.setLineDash([]);
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+      };
       // Imported TPT setups for this ticker (ADR-0029,
       // resolved above for exit-duplicate suppression): the
       // setup file is truth, painted automatically from the
-      // mirror geometry. A hand-saved live copy of the same
-      // trade is suppressed in the local loop below.
+      // mirror geometry. A hand-saved exact copy of the same
+      // setup (live or watching) is suppressed in the local
+      // loop below.
       for (const su of S.setups) {
         const d = drawingById.get(su.drawingId);
         if (!d) continue;
         const live = su.status === "live";
-        if (isDuplicateLocalLive(su, imported)) continue;
+        if (
+          isDuplicateLocalSetup(
+            { ...su, drawingPrice: d.type === "h" ? d.a.price : null },
+            imported,
+          )
+        )
+          continue;
         if (live && !t.positions) continue;
         const dirColor = su.direction === "long" ? "#00e676" : "#ff5252";
         const pts = linePoints(d);
@@ -3738,17 +3880,11 @@ export function App() {
         const expired =
           !live && Date.now() > expiryMs(su.createdAt, su.maxWait, su.tf);
         if (!live) {
-          ctx.strokeStyle = expired
-            ? "rgba(120,123,134,0.35)"
-            : su.direction === "long"
-              ? "rgba(0,230,118,0.35)"
-              : "rgba(255,82,82,0.35)";
-          ctx.lineWidth = 6;
-          ctx.setLineDash([]);
-          ctx.beginPath();
-          ctx.moveTo(pts[0], pts[1]);
-          ctx.lineTo(pts[2], pts[3]);
-          ctx.stroke();
+          // Thin white ray like a normal hand ray, no
+          // outline/shading/glow (strokeWaitingRay). Expired
+          // paints nothing here: the plain white hand ray
+          // underneath stays, with the gray Expired pill.
+          if (!expired) strokeWaitingRay(pts[0], pts[1], pts[2], pts[3]);
           if (su.trigger === "line_limit") {
             const twin = linePoints(d, su.direction === "long" ? 1.003 : 0.997);
             if (twin) {
@@ -3763,22 +3899,35 @@ export function App() {
             }
           }
         }
-        let startX = pts[0];
+        let startX = entryStartX(pts[0], rx);
         if (live && su.entryPrice) {
-          // Exact fill time paints inside its bar (fractional
-          // index), closest on 30m, never snapped to a bar start.
-          const fillIdx = fractionalIdx(S.dataEpochs, su.entryTime ?? 0);
-          // logicalToCoordinate returns 0 for fractional
-          // logicals; the fractional-x helper interpolates.
-          const fx = xAtFractionalLogical(fillIdx);
+          // Entry ray anchored at its candle (Tony Dec 22
+          // 2026, LTC): exact fill time paints inside its bar
+          // (fractional index), closest on 30m, never snapped
+          // to a bar start; a live copy with no fill time
+          // recorded starts at its drawing's initial anchor
+          // candle instead of the pane's left edge. TP/SL and
+          // a price exit below start at the same startX.
+          const anchorEpoch = entryAnchorEpoch({
+            entryTime: su.entryTime,
+            fallbackEpoch: d.a.time,
+          });
+          const fx =
+            su.entryTime && anchorEpoch === su.entryTime
+              ? // logicalToCoordinate returns 0 for fractional
+                // logicals; the fractional-x helper interpolates.
+                xAtFractionalLogical(
+                  fractionalIdx(S.dataEpochs, su.entryTime),
+                )
+              : pts[0];
           const ey = candles.priceToCoordinate(su.entryPrice);
           if (fx !== null && ey !== null) {
-            startX = fx;
+            startX = entryStartX(fx, rx);
             ctx.strokeStyle = dirColor;
             ctx.lineWidth = 2;
             ctx.setLineDash([]);
             ctx.beginPath();
-            ctx.moveTo(fx, ey);
+            ctx.moveTo(startX, ey);
             ctx.lineTo(rx, ey);
             ctx.stroke();
             // No anchor/fill dot (Tony Dec 20 2026: "The
@@ -3920,10 +4069,15 @@ export function App() {
         // deleting the line) takes the ray away with it.
         // Watching/expired keep their badge; the explicit
         // P&L / qty toggle still shows its numbers alone.
+        // Short pill (Tony Dec 22 2026): "Wait C- 4h · exp ..."
+        // (C- close under = short trigger, C+ close over =
+        // long); no long/short word, direction-color fill
+        // and matching outline (red short, green long; gray
+        // when expired), white-filled/white-outline ray.
         const parts: string[] = [];
         if (!live)
           parts.push(
-            `${expired ? "⌛ EXPIRED" : "👁 WATCHING"} ${su.direction.toUpperCase()} ${su.tf}`,
+            `${expired ? "Expired" : "Wait"} ${su.direction === "long" ? "C+" : "C-"} ${su.tf}`,
             `exp ${fmtExpiryShort(expiryMs(su.createdAt, su.maxWait, su.tf))}`,
           );
         // Emotional control: P&L and quantity hidden by default;
@@ -3946,18 +4100,25 @@ export function App() {
         if (parts.length)
           badge(
             parts.join(" · "),
-            pts[2],
-            pts[3],
-            live ? dirColor : expired ? "#b0bec5" : "#ffd54f",
+            pts[0],
+            pts[1],
+            live ? dirColor : expired ? "#b0bec5" : dirColor,
+            live ? undefined : expired ? "#b0bec5" : dirColor,
           );
       }
       // Imported TPT overlay (ADR-0029): same visuals as the
       // chart-local setup overlay above, geometry from the
       // setup file via the mirror. Anchors paint by epoch and
-      // extrapolate outside the loaded window; the live ray
-      // spans the pane (setup files store no fill timestamp,
-      // so no fill point is invented). No size/P&L exists in
-      // the geometry, so none can paint.
+      // extrapolate outside the loaded window; the live entry
+      // ray anchors at its candle (Tony Dec 22 2026, LTC):
+      // exact fill time when the mirror carries one, else
+      // the entry line's initial anchor candle, else the
+      // matching local ray's anchor, with TP/SL and a price
+      // exit starting at the same x. Setup files store no
+      // fill timestamp today, so LTC anchors at its entry
+      // line's Dec 5 anchor candle; no fill point is
+      // invented from order-check/created times. No size/P&L
+      // exists in the geometry, so none can paint.
       const rightLogical = fractionalLogicalAt(rx);
       const rightEpoch =
         rightLogical === null
@@ -4007,16 +4168,46 @@ export function App() {
         if (live && !t.positions) continue;
         const dirColor = ov.direction === "long" ? "#00e676" : "#ff5252";
         let startX = 0;
+        // Badge sticks to the entry line's initial anchor
+        // (Tony Dec 22 2026, same as local setups); a
+        // price-only entry has no anchor, so it keeps the
+        // price-axis edge (badgeX stays rx).
+        let badgeX = rx;
         let badgeY: number | null = null;
         if (live) {
           if (ov.entryPrice) {
             const y = candles.priceToCoordinate(ov.entryPrice);
+            // Anchor candle for the entry ray + TP/SL + price
+            // exit (entryAnchorEpoch): fill time when known,
+            // else entry-line initial anchor, else the
+            // matching local horizontal ray's anchor (the
+            // price-only case, same ray the waiting paint
+            // uses). No anchor data at all keeps the
+            // left-edge span rather than inventing a fill.
+            const anchorRay = S.drawings.find(
+              (d) => d.type === "h" && d.a.price === ov.entryPrice,
+            );
+            const anchorEpoch = entryAnchorEpoch({
+              entryTime: ov.entryTime,
+              entryLine: ov.entryLine,
+              fallbackEpoch: anchorRay?.a.time,
+            });
+            const anchorLogical =
+              anchorEpoch === null
+                ? null
+                : epochLogical(S.dataEpochs, anchorEpoch, S.tf);
+            startX = entryStartX(
+              anchorLogical === null
+                ? null
+                : xAtFractionalLogical(anchorLogical),
+              rx,
+            );
             if (y !== null) {
               ctx.strokeStyle = dirColor;
               ctx.lineWidth = 2;
               ctx.setLineDash([]);
               ctx.beginPath();
-              ctx.moveTo(0, y);
+              ctx.moveTo(startX, y);
               ctx.lineTo(rx, y);
               ctx.stroke();
               badgeY = y;
@@ -4032,18 +4223,12 @@ export function App() {
         } else {
           const pts = ov.entryLine ? overlayLinePoints(ov.entryLine) : null;
           if (pts) {
-            ctx.strokeStyle =
-              ov.direction === "long"
-                ? "rgba(0,230,118,0.35)"
-                : "rgba(255,82,82,0.35)";
-            ctx.lineWidth = 6;
-            ctx.setLineDash([]);
-            ctx.beginPath();
-            ctx.moveTo(pts[0], pts[1]);
-            ctx.lineTo(pts[2], pts[3]);
-            ctx.stroke();
+            // Thin white ray like a normal hand ray, no
+            // outline/shading/glow (same as local setups).
+            strokeWaitingRay(pts[0], pts[1], pts[2], pts[3]);
             startX = Math.max(0, Math.min(pts[0], rx));
-            badgeY = pts[3];
+            badgeX = pts[0];
+            badgeY = pts[1];
             if (
               ov.entryKind === "line_limit" &&
               ov.entryLine &&
@@ -4068,17 +4253,34 @@ export function App() {
           } else if (ov.entryPrice) {
             const y = candles.priceToCoordinate(ov.entryPrice);
             if (y !== null) {
-              ctx.strokeStyle =
-                ov.direction === "long"
-                  ? "rgba(0,230,118,0.35)"
-                  : "rgba(255,82,82,0.35)";
-              ctx.lineWidth = 6;
-              ctx.setLineDash([]);
-              ctx.beginPath();
-              ctx.moveTo(0, y);
-              ctx.lineTo(rx, y);
-              ctx.stroke();
+              // Price-only entry (XRP short: trigger_price,
+              // no entryLine in the overlay geometry): the
+              // anchor Tony sees is the matching local
+              // horizontal ray at the entry price (the
+              // duplicate-suppressed copy's drawing). The
+              // waiting ray starts at that anchor and
+              // extends right only (Tony Dec 22 2026: "is
+              // there a reason the line is extended so far
+              // back? Keep it a horizontal ray"), and the
+              // pill sticks to the same anchor. TP/SL/exit
+              // start there too, like the entry-line case.
+              // No matching ray = no anchor exists, so the
+              // ray spans from the left edge and the pill
+              // keeps the price-axis edge.
+              const anchorRay = S.drawings.find(
+                (d) => d.type === "h" && d.a.price === ov.entryPrice,
+              );
+              const ax = anchorRay
+                ? xAtFractionalLogical(anchorRay.a.idx)
+                : null;
+              // Thin white ray like a normal hand ray, no
+              // outline/shading/glow, same as entry lines.
+              strokeWaitingRay(ax ?? 0, y, rx, y);
               badgeY = y;
+              if (ax !== null) {
+                badgeX = ax;
+                startX = Math.max(0, Math.min(ax, rx));
+              }
             }
           }
         }
@@ -4127,12 +4329,16 @@ export function App() {
           }
         }
         if (!live && badgeY !== null) {
+          // Same short pill as local setups (Tony Dec 22
+          // 2026): "Wait C- 4h · exp ...", direction-color
+          // fill and matching outline (red short, green
+          // long), no long/short word; ray stays white.
           const parts = [
-            `${ov.status === "trigger_retry" ? "👁 RETRY" : "👁 WATCHING"} ${ov.direction.toUpperCase()}${ov.timeframe ? ` ${ov.timeframe}` : ""}`,
+            `${ov.status === "trigger_retry" ? "Retry" : "Wait"} ${ov.direction === "long" ? "C+" : "C-"}${ov.timeframe ? ` ${ov.timeframe}` : ""}`,
           ];
           const expMs = row.expiresAt ? Date.parse(row.expiresAt) : Number.NaN;
           if (!Number.isNaN(expMs)) parts.push(`exp ${fmtExpiryShort(expMs)}`);
-          badge(parts.join(" · "), rx, badgeY, "#ffd54f");
+          badge(parts.join(" · "), badgeX, badgeY, dirColor, dirColor);
         }
       }
       // Stale mirror labels itself on the chart (ADR-0029),
@@ -7936,20 +8142,18 @@ export function App() {
     ["pnlQty", "P&L / qty"],
   ];
 
+  // Desktop header hint only. Mobile gets no drawing hint
+  // text over the chart (Tony Dec 22 2026: the text and the
+  // bottom pill get in the way of drawing); mobile notices
+  // (save errors etc.) still overlay below.
   const hint =
     notice ||
     (mode === "h"
-      ? isMobile
-        ? "Drag to move the cursor, tap to confirm the Horizontal Ray (snaps to OHLC+M, Shift for free)."
-        : "Click to place the Horizontal Ray; hold and move to adjust, release to confirm (snaps to OHLC+M, Shift for free). Escape cancels."
+      ? "Click to place the Horizontal Ray; hold and move to adjust, release to confirm (snaps to OHLC+M, Shift for free). Escape cancels."
       : mode === "t"
-        ? isMobile
-          ? pending
-            ? "Drag to move the cursor, tap to confirm the second Trend Ray anchor."
-            : "Drag to move the cursor, tap to confirm the first Trend Ray anchor (snaps to OHLC+M, Shift for free)."
-          : pending
-            ? "Click to place the second Trend Ray anchor; hold and move to adjust. Escape cancels."
-            : "Click to place the first Trend Ray anchor; hold and move to adjust (snaps to OHLC+M, Shift for free). Escape cancels."
+        ? pending
+          ? "Click to place the second Trend Ray anchor; hold and move to adjust. Escape cancels."
+          : "Click to place the first Trend Ray anchor; hold and move to adjust (snaps to OHLC+M, Shift for free). Escape cancels."
         : "");
 
   // Shared controls: desktop header/left tools, mobile bottom bar
@@ -8397,14 +8601,14 @@ export function App() {
               style={chartLayerFadeStyle}
               aria-hidden="true"
             />
-            {isMobile && !picking && hint && (
+            {isMobile && !picking && notice && (
               <p
                 role="status"
                 className={`pointer-events-none absolute left-2 z-[7] max-w-[85%] rounded bg-[#131722]/90 px-2 py-1 text-[12px] leading-tight text-[#00e676] ${
                   DEBUG_LOG_ACTIVE ? "top-[52px]" : "top-2"
                 }`}
               >
-                {hint}
+                {notice}
               </p>
             )}
             {/* Failed first load only: error panel replaces
@@ -8713,7 +8917,15 @@ export function App() {
                 </svg>
               </button>
             </div>
-            <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3">
+            {/* overflow-anchor none: the Tools/chart-data cards
+                expand as their queries land, and scroll anchoring
+                otherwise drags the pane down past the setups, so
+                Manage opened showing LTC/Tools instead of the
+                watching rows at the top (Dec 21 2026). */}
+            <div
+              ref={manageScrollRef}
+              className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3 [overflow-anchor:none]"
+            >
               {tptSetupsQuery.isFetching && !tptSetupsQuery.data ? (
                 <p className="py-2 text-sm text-[#b2b5be]">Loading setups…</p>
               ) : tptSetupsQuery.data?.error ? (
@@ -9463,46 +9675,41 @@ export function App() {
         </div>
       )}
 
-      {/* Drawing aim bar: mobile tap / desktop click confirms
-          the anchor, X cancels
-          (tool toggle / Escape cancel too). Hidden during
-          exit-pick drawing, whose context bar X already
-          cancels the whole pick. */}
+      {/* Drawing aim chip: tiny status + X in the
+          bottom-left corner just above the toolbar, no
+          instruction text or wide pill over the chart
+          (Tony Dec 22 2026: the text and pill on the
+          bottom get in the way of drawing). Only the X
+          takes touches; the status is pointer-transparent,
+          and the whole chip fades out while dragging or
+          pinching so it never covers the chart mid-aim.
+          Tap/click confirms the anchor; X, tool toggle,
+          and Escape cancel. Hidden during exit-pick
+          drawing, whose context bar X already cancels
+          the whole pick. */}
       {mode && !picking && (
         <div
-          role="dialog"
-          aria-label={
-            mode === "h"
-              ? "Draw Horizontal Ray"
-              : pending
-                ? "Draw Trend Ray, second anchor"
-                : "Draw Trend Ray, first anchor"
-          }
-          className={`fixed left-1/2 z-[100] flex -translate-x-1/2 items-center gap-2 whitespace-nowrap rounded-full border border-[#2a2e39] bg-[#131722] py-2 pl-4 pr-2.5 shadow-2xl ${
-            isMobile ? "bottom-safe-offset-20" : "bottom-safe-offset-4"
+          className={`pointer-events-none fixed z-[100] flex items-center rounded-full border border-[#2a2e39] bg-[#131722]/95 shadow-2xl transition-opacity duration-150 motion-reduce:transition-none ${
+            aimDragging ? "opacity-0" : "opacity-100"
+          } ${
+            isMobile
+              ? "left-[max(12px,env(safe-area-inset-left))] bottom-safe-offset-20"
+              : "left-[60px] bottom-safe-offset-4"
           }`}
         >
-          <span className="text-sm">
-            {mode === "h"
-              ? isMobile
-                ? "Horizontal Ray · tap confirms"
-                : "Horizontal Ray · click places"
-              : pending
-                ? isMobile
-                  ? "Trend Ray anchor 2 · tap confirms"
-                  : "Trend Ray anchor 2 · click places"
-                : isMobile
-                  ? "Trend Ray anchor 1 · tap confirms"
-                  : "Trend Ray anchor 1 · click places"}
+          <span className="pl-3 text-[12px] font-semibold leading-none text-[#b2b5be]">
+            {mode === "h" ? "Horizontal" : pending ? "Trend 2/2" : "Trend 1/2"}
           </span>
           <button
             type="button"
             aria-label="Cancel drawing"
-            title="Cancel"
+            title="Cancel drawing"
             onClick={endDrawAim}
-            className="flex h-11 w-11 min-h-0 items-center justify-center rounded-full bg-[#2a2e39] text-white transition-colors active:bg-[#363a45]"
+            className={`flex h-11 w-11 min-h-0 items-center justify-center rounded-full text-white transition-colors active:bg-[#363a45] ${
+              aimDragging ? "pointer-events-none" : "pointer-events-auto"
+            }`}
           >
-            <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
               <path d="M5 5l14 14M19 5L5 19" fill="none" stroke="#ffffff" strokeWidth="2.4" strokeLinecap="round" />
             </svg>
           </button>

@@ -216,6 +216,7 @@ export const privileged = definePrivilegedContracts({
                 ])
                 .nullable(),
               entryPrice: z.number().positive().nullable(),
+              entryTime: z.number().positive().nullable().optional(),
               entryLine: z
                 .object({
                   a: z.object({

@@ -239,7 +239,9 @@ def read_previous_venue_status(hidden_dir):
 # retries, 62s of sleep total per stale timeframe, bounded. A fresh
 # retry replaces the cached probe and the venue stays ok; still
 # stale after the last retry marks blind exactly as before.
-STALE_PROBE_RETRY_DELAYS = (2, 4, 8, 16, 32)
+# Same ladder the fetch retry draws its first rungs from
+# (lib/instrument.py BACKOFF_DELAYS): one policy shape.
+STALE_PROBE_RETRY_DELAYS = instrument_api.BACKOFF_DELAYS
 
 
 def _retry_sleep(seconds):

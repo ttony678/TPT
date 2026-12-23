@@ -194,9 +194,7 @@ def chart_feed_for_symbol(symbol, bar_source="spot"):
 
 
 def get(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return json.load(r)
+    return instrument.http_get_json(url)
 
 
 def spot_bars(symbol, timeframe, limit=10, end_time_s=None):

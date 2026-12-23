@@ -637,7 +637,7 @@ INCIDENTS = [
                        "reproduces the one-probe blind skip.",
         "revert": [(
             "lib/health.py",
-            "STALE_PROBE_RETRY_DELAYS = (2, 4, 8, 16, 32)",
+            "STALE_PROBE_RETRY_DELAYS = instrument_api.BACKOFF_DELAYS",
             "STALE_PROBE_RETRY_DELAYS = ()  # publish-lag retry reverted",
         )],
         "tests": ["execution/tests/test_health.py"],
@@ -1447,5 +1447,27 @@ INCIDENTS = [
             "    found = None\n",
         )],
         "tests": ["execution/tests/test_lost_orders.py"],
+    },
+    {
+        "id": "bitunix-fetch-connection-drop",
+        "date": "2026-12-22",
+        "fix": "Dec 22, 2026 fetch connection-drop retry "
+               "(lib/instrument.py http_get_json)",
+        "description": "Bitunix spot public kline dropped "
+                       "connections intermittently from 03:31 PT "
+                       "(IncompleteRead / RemoteDisconnected), "
+                       "erroring the LTC live exit check while a "
+                       "retry seconds later got through. The fix "
+                       "retries connection drops only, on the "
+                       "shared 2/4/8 backoff rungs, never HTTP "
+                       "status or bad payload. Reverting the "
+                       "fetch rungs to empty reproduces the "
+                       "single-attempt drop.",
+        "revert": [(
+            "lib/instrument.py",
+            "FETCH_RETRY_DELAYS = BACKOFF_DELAYS[:3]",
+            "FETCH_RETRY_DELAYS = ()  # fetch retry reverted",
+        )],
+        "tests": ["execution/tests/test_instrument.py"],
     },
 ]

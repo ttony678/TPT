@@ -39,8 +39,27 @@ FAVORITES=['BTCUSDT','ETHUSDT','LTCUSDT','XRPUSDT','MES1!']
 CATALOG_TTL=86400
 _SYMBOL_RE=re.compile(r'^[A-Z0-9]{2,20}$')
 def _get_json(url):
-    req=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0'})
-    return json.load(urllib.request.urlopen(req,timeout=15))
+    # Bitunix public endpoint intermittently drops connections
+    # (IncompleteRead/RemoteDisconnected, Dec 22 2026). Retry
+    # connection drops only, on the shared 2/4/8 backoff rungs
+    # (lib/instrument.py FETCH_RETRY_DELAYS; core is synced
+    # standalone into the Space, so the rungs are restated
+    # here, never HTTP status or bad payload.
+    import http.client, time, urllib.error
+    for attempt,delay in enumerate((2,4,8,None),1):
+        req=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0'})
+        try:
+            with urllib.request.urlopen(req,timeout=15) as r:
+                return json.load(r)
+        except urllib.error.HTTPError:
+            raise
+        except (http.client.IncompleteRead,
+                http.client.RemoteDisconnected,
+                ConnectionResetError, urllib.error.URLError) as e:
+            if delay is None:
+                raise RuntimeError(
+                    f'{e} (after {attempt} attempts)') from e
+            time.sleep(delay)
 def _chart_dir():
     # $TPT_HOME/chart via chart_store (which delegates to
     # lib/paths.py in the repo). Fallback mirrors the same
@@ -222,8 +241,7 @@ def candles(symbol, tf, limit, end_time=None, allow_empty=False):
        f"?symbol={symbol}&interval={INTERVALS[tf]}&limit={limit}")
     if end_time is not None:
         u+=f"&endTime={int(end_time)}"
-    req=urllib.request.Request(u,headers={'User-Agent':'Mozilla/5.0'})
-    d=json.load(urllib.request.urlopen(req,timeout=15))
+    d=_get_json(u)
     if not d.get('data'):
         if allow_empty: return []
         raise ValueError(f'no candles for {symbol} on Bitunix spot yet')
@@ -691,9 +709,10 @@ body.m.pickExit #chart{{top:0;bottom:0}}
 #exitPickBar{{display:none;position:fixed;left:50%;transform:translateX(-50%);bottom:calc(16px + env(safe-area-inset-bottom));z-index:100;align-items:center;gap:8px;background:#131722;border:1px solid #2a2e39;border-radius:999px;padding:8px 10px 8px 16px;box-shadow:0 8px 28px rgba(0,0,0,.55);white-space:nowrap}}
 #exitPickBar button{{margin:0;width:44px;height:44px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;padding:0}}
 #exitPickConfirm{{background:#00e676}}
-#aimBar{{display:none;position:fixed;left:50%;transform:translateX(-50%);bottom:calc(16px + env(safe-area-inset-bottom));z-index:100;align-items:center;gap:8px;background:#131722;border:1px solid #2a2e39;border-radius:999px;padding:8px 10px 8px 16px;white-space:nowrap}}
-body.m #aimBar{{bottom:calc(68px + env(safe-area-inset-bottom))}}
-#aimBar button{{margin:0;width:44px;height:44px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;padding:0}}
+#aimBar{{display:none;position:fixed;left:max(12px,env(safe-area-inset-left));bottom:calc(16px + env(safe-area-inset-bottom));z-index:100;align-items:center;background:rgba(19,23,34,.95);border:1px solid #2a2e39;border-radius:999px;padding:0 0 0 12px;white-space:nowrap;pointer-events:none;transition:opacity .15s}}
+body.m #aimBar{{bottom:calc(80px + env(safe-area-inset-bottom))}}
+#aimLabel{{font-size:12px;font-weight:600;color:#b2b5be;pointer-events:none}}
+#aimBar button{{margin:0;width:44px;height:44px;pointer-events:auto;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;padding:0}}
 #toolUndo:disabled,#toolRedo:disabled{{opacity:.35}}
 /* Countdown into the price axis (Tony Dec 20 2026, TV
    screenshot, superseding the chip above the time axis):
@@ -1029,10 +1048,15 @@ const sp=Math.max(1,Math.abs(chart.timeScale().logicalToCoordinate(1)-chart.time
 const yEdge=candles.priceToCoordinate(d.b.price*factor*Math.exp(slope*(rx-x2)/sp));
 return[x1,y1,rx,yEdge===null?y2:yEdge];}}
 let badgeRects=[];const barFmt={{}};
-function setupBadge(ctx,text,x,y,color){{ctx.font='bold 11px system-ui';
+// x is the point the pill's right edge sticks to (Tony
+// Dec 22 2026: the setup's initial anchor, not the price
+// axis); clamped inside the plot, pressed right toward
+// the price axis when too few bars sit left of the
+// anchor, never overflowing it (manage.ts setupBadgeX).
+function setupBadge(ctx,text,x,y,color,outline){{ctx.font='bold 11px system-ui';
 const w=ctx.measureText(text).width+14;const bx=Math.max(4,Math.min(x-w,OW-(window.__axisW||65)-w-2));
-drawSetupBadge(ctx,text,bx,y,w,color);}}
-function drawSetupBadge(ctx,text,bx,y,w,color){{
+drawSetupBadge(ctx,text,bx,y,w,color,outline);}}
+function drawSetupBadge(ctx,text,bx,y,w,color,outline){{
 let by=Math.max(2,Math.min(y-9,(PH||OH)-20));
 // Stack badges that would overlap (LIVE over EXIT) instead of covering.
 for(let guard=0;guard<6;guard++){{const hit=badgeRects.find(r=>bx<r.x+r.w&&bx+w>r.x&&by<r.y+18&&by+18>r.y);
@@ -1040,7 +1064,7 @@ if(!hit)break;by=Math.max(2,hit.y-20);}}
 badgeRects.push({{x:bx,y:by,w:w}});
 ctx.fillStyle=color;ctx.beginPath();
 if(ctx.roundRect)ctx.roundRect(bx,by,w,18,9);else ctx.rect(bx,by,w,18);
-ctx.fill();ctx.fillStyle='#05070a';ctx.fillText(text,bx+7,by+13);}}
+ctx.fill();if(outline){{ctx.strokeStyle=outline;ctx.lineWidth=2;ctx.stroke();}}ctx.fillStyle='#05070a';ctx.fillText(text,bx+7,by+13);}}
 // Exit badge at the exit line's initial anchor (Tony Dec 21
 // 2026), centered on it; when the anchor is out of view the
 // badge clamps to the visible edge and its y follows the
@@ -1277,26 +1301,39 @@ function drawTptSetups(ctx){{const rows=(TPT_OVERLAY&&TPT_OVERLAY.setups)||[];
 for(const row of rows){{const ov=row.overlay;if(!ov)continue;
 const live=ov.state==='live';if(live&&!positionsOn)continue;
 const dirColor=ov.direction==='long'?'#00e676':'#ff5252';
-const rx=OW-(window.__axisW||65);let badgeY=null;
+const rx=OW-(window.__axisW||65);let badgeY=null;let badgeX=rx;let startX=0;
 // Entry: live solid direction ray + blue axis price (no LIVE
-// badge, no fill dot; setup files carry no fill timestamp, so
-// the ray spans the pane rather than inventing a fill point).
-// Watching: direction glow on the entry line/price + badge.
+// badge, no fill dot). Live entry/TP/SL anchor at the fill
+// time when the payload carries one (entryTime), else the
+// entry line's initial anchor, else the matching local ray's
+// anchor, else the pane edge: setup files carry no fill
+// timestamp today, so no fill point is ever invented.
+// Watching: thin white ray like a normal horizontal ray
+// (single 1.5px stroke, no outline/shading/glow; the 3px
+// outer stroke read too thick, Tony Dec 22 2026), from
+// its anchor right
+// only; price-only entries use the matching local ray anchor.
 const entryPts=tptLinePoints(ov.entryLine);
-if(entryPts){{ctx.strokeStyle=live?'rgba(209,212,220,0.65)':
-(ov.direction==='long'?'rgba(0,230,118,0.35)':'rgba(255,82,82,0.35)');
-ctx.lineWidth=live?2:6;ctx.setLineDash([]);ctx.beginPath();
+if(entryPts){{ctx.strokeStyle=live?'rgba(209,212,220,0.65)':'#ffffff';
+ctx.lineWidth=live?2:1.5;ctx.setLineDash([]);ctx.beginPath();
 ctx.moveTo(entryPts[0],entryPts[1]);ctx.lineTo(entryPts[2],entryPts[3]);
-ctx.stroke();badgeY=entryPts[3];
+ctx.stroke();
+badgeY=entryPts[3];badgeX=entryPts[0];startX=Math.max(0,Math.min(entryPts[0],rx));
 if(!live&&ov.entryKind==='line_limit'&&ov.bufferPct>0){{
 const twin=tptLinePoints(ov.entryLine,
 ov.direction==='long'?1+ov.bufferPct/100:1-ov.bufferPct/100);
 if(twin){{ctx.strokeStyle='rgba(255,255,255,0.55)';ctx.lineWidth=1;
 ctx.setLineDash([2,4]);ctx.beginPath();ctx.moveTo(twin[0],twin[1]);
 ctx.lineTo(twin[2],twin[3]);ctx.stroke();ctx.setLineDash([]);}}}}}}
-if(ov.entryPrice){{const y=tptHLine(ctx,ov.entryPrice,0,
-live?dirColor:'rgba(255,255,255,0.55)',live?2:1,
-live?[]:[2,4]);if(y!==null){{badgeY=y;
+if(ov.entryPrice&&(live||!entryPts)){{const fillX=live&&ov.entryTime?xAtLogical(epochToLogical(ov.entryTime)):null;
+const anchorRay=entryPts?null:drawings.find(d=>d.type==='h'&&d.a.price===ov.entryPrice);
+const ax=fillX!==null?fillX:(entryPts?entryPts[0]:(anchorRay?xAtLogical(anchorRay.a.idx):null));
+startX=ax===null?0:Math.max(0,Math.min(ax,rx));if(ax!==null&&!entryPts)badgeX=ax;let y=null;
+if(live)y=tptHLine(ctx,ov.entryPrice,startX,dirColor,2,[]);
+else{{y=candles.priceToCoordinate(ov.entryPrice);
+if(y!==null){{ctx.strokeStyle='#ffffff';ctx.lineWidth=1.5;ctx.setLineDash([]);
+ctx.beginPath();ctx.moveTo(ax===null?0:ax,y);ctx.lineTo(rx,y);ctx.stroke();}}}}
+if(y!==null){{badgeY=y;
 if(live){{if(y>=0&&y<=PH)libLabels.push({{key:'entry:tpt:'+row.id,
 price:ov.entryPrice,y:y,bg:'#2962ff',fg:'#ffffff'}});
 else axisLabels.push({{price:ov.entryPrice,y:y,height:17,
@@ -1306,7 +1343,7 @@ text:String(Number(ov.entryPrice.toPrecision(8)))}});}}}}}}
 for(const [price,label,color,labelBg] of
 [[ov.tp,'TP','#00e676','#00e676'],
 [ov.sl,'SL','#ff5252','{THEME['candle_bear']['hex']}']]){{if(!price)continue;
-const y=tptHLine(ctx,price,0,color,1.5,live?[9,6]:[2,4]);
+const y=tptHLine(ctx,price,startX,color,1.5,live?[9,6]:[2,4]);
 if(y===null)continue;
 if(y>=0&&y<=PH)libLabels.push({{key:label.toLowerCase()+':tpt:'+row.id,
 price:price,y:y,bg:labelBg,fg:'#05070a'}});
@@ -1332,11 +1369,11 @@ if(y!==null)exitBadge(ctx,'Exit '+(ov.direction==='long'?'C-':'C+')+
 '{THEME['setup_exit']['hex']}');}}
 // Watching/retry badge distinguishes it from live at a glance;
 // live needs none (solid direction ray). No P&L/qty, ever.
-if(!live)setupBadge(ctx,(ov.status==='trigger_retry'?'👁 RETRY ':'👁 WATCHING ')+
-ov.direction.toUpperCase()+(ov.timeframe?' '+ov.timeframe:''),
-rx,badgeY===null?24:badgeY,'#ffd54f');
+if(!live)setupBadge(ctx,(ov.status==='trigger_retry'?'Retry ':'Wait ')+
+(ov.direction==='long'?'C+':'C-')+(ov.timeframe?' '+ov.timeframe:''),
+badgeX,badgeY===null?24:(entryPts?entryPts[1]:badgeY),dirColor,dirColor);
 else if(!ov.entryPrice)setupBadge(ctx,'LIVE '+ov.direction.toUpperCase()+
-(ov.timeframe?' '+ov.timeframe:''),rx,badgeY===null?24:badgeY,dirColor);}}
+(ov.timeframe?' '+ov.timeframe:''),(entryPts?entryPts[0]:rx),badgeY===null?24:(entryPts?entryPts[1]:badgeY),dirColor);}}
 // Stale mirror/source is labeled on the chart itself, not only
 // in Manage: an old overlay must never read as current.
 if(TPT_OVERLAY&&TPT_OVERLAY.stale&&TPT_OVERLAY.label){{
@@ -1346,25 +1383,24 @@ ctx.fillStyle='#ff5252';ctx.beginPath();
 if(ctx.roundRect)ctx.roundRect(8,8,w,18,9);else ctx.rect(8,8,w,18);
 ctx.fill();ctx.fillStyle='#05070a';
 ctx.fillText(TPT_OVERLAY.label,15,21);}}}}
-function drawSetups(ctx){{badgeRects=[];const byId=new Map(drawings.map(x=>[x.id,x]));const tptLive=((TPT_OVERLAY&&TPT_OVERLAY.setups)||[]).map(r=>r.overlay).filter(o=>o&&o.state==='live');for(const su of setups){{if(su.status==='live'&&tptLive.some(o=>o.direction===su.direction&&o.entryPrice===su.entryPrice&&(o.tp||null)===(su.tp||null)))continue;const d=byId.get(su.drawingId);
+function drawSetups(ctx){{badgeRects=[];const byId=new Map(drawings.map(x=>[x.id,x]));const tpt=((TPT_OVERLAY&&TPT_OVERLAY.setups)||[]).map(r=>r.overlay).filter(Boolean);for(const su of setups){{const d=byId.get(su.drawingId);const localEntry=su.entryPrice??(d&&d.type==='h'?d.a.price:null);if(tpt.some(o=>o.direction===su.direction&&o.entryPrice===localEntry&&(o.tp||null)===(su.tp||null)&&(o.sl||null)===(su.sl||null)))continue;
 if(!d)continue;const live=su.status==='live';
 if(live&&!positionsOn)continue;
 const dirColor=su.direction==='long'?'#00e676':'#ff5252';
 const pts=linePoints(d);if(!pts)continue;
 const expired=!live&&su.createdAt&&Date.now()>expiryMs(su.createdAt,su.maxWait,su.tf);
-if(!live){{ctx.strokeStyle=expired?'rgba(120,123,134,0.35)':
-su.direction==='long'?'rgba(0,230,118,0.35)':'rgba(255,82,82,0.35)';
-ctx.lineWidth=6;ctx.setLineDash([]);ctx.beginPath();ctx.moveTo(pts[0],pts[1]);
-ctx.lineTo(pts[2],pts[3]);ctx.stroke();
-if(su.trigger==='line_limit'){{const twin=linePoints(d,su.direction==='long'?1.003:0.997);
+if(!live&&!expired){{ctx.strokeStyle='#ffffff';
+ctx.lineWidth=1.5;ctx.setLineDash([]);ctx.beginPath();ctx.moveTo(pts[0],pts[1]);
+ctx.lineTo(pts[2],pts[3]);ctx.stroke();}}
+if(!live&&su.trigger==='line_limit'){{const twin=linePoints(d,su.direction==='long'?1.003:0.997);
 if(twin){{ctx.strokeStyle='rgba(255,255,255,0.55)';ctx.lineWidth=1;ctx.setLineDash([2,4]);
-ctx.beginPath();ctx.moveTo(twin[0],twin[1]);ctx.lineTo(twin[2],twin[3]);ctx.stroke();ctx.setLineDash([]);}}}}}}
+ctx.beginPath();ctx.moveTo(twin[0],twin[1]);ctx.lineTo(twin[2],twin[3]);ctx.stroke();ctx.setLineDash([]);}}}}
 let startX=pts[0];
-if(live&&su.entryPrice){{const fillIdx=nearestIdx(su.entryTime||0);
-const fx=chart.timeScale().logicalToCoordinate(fillIdx),ey=candles.priceToCoordinate(su.entryPrice);
+if(live&&su.entryPrice){{const fillIdx=su.entryTime?nearestIdx(su.entryTime):null;
+const fx=fillIdx===null?null:chart.timeScale().logicalToCoordinate(fillIdx),ey=candles.priceToCoordinate(su.entryPrice);
 if(ey!==null){{if(fx!==null)startX=fx;const rx=OW-(window.__axisW||65);
 ctx.strokeStyle=dirColor;ctx.lineWidth=2;ctx.setLineDash([]);
-if(fx!==null){{ctx.beginPath();ctx.moveTo(fx,ey);ctx.lineTo(rx,ey);ctx.stroke();}}
+ctx.beginPath();ctx.moveTo(startX,ey);ctx.lineTo(rx,ey);ctx.stroke();
 // No anchor/fill dot and no ENTRY word (Tony Dec 20 2026):
 // the ray starts at the fill point, the price sits on the
 // axis as a blue library price line (paintAxisLabels).
@@ -1399,13 +1435,13 @@ exitBadge(ctx,'Exit '+(su.direction==='long'?'C-':'C+')+' '+Number(su.exitPrice.
 // itself means live. Watching/expired keep their badge; the
 // explicit P&L / qty toggle shows its numbers alone.
 const parts=[];
-if(!live){{parts.push((expired?'⌛ EXPIRED ':'👁 WATCHING ')+su.direction.toUpperCase()+' '+su.tf);
+if(!live){{parts.push((expired?'Expired ':'Wait ')+(su.direction==='long'?'C+':'C-')+' '+su.tf);
 if(su.createdAt)parts.push('exp '+fmtExpiryShort(expiryMs(su.createdAt,su.maxWait,su.tf)));}}
 if(pnlOn){{parts.push(su.instrument==='futures'?su.margin+' USDT x'+su.leverage:'qty '+su.size);
 if(live&&su.entryPrice&&data.length){{const last=data[data.length-1].close;
 const pnl=(last/su.entryPrice-1)*100*(su.direction==='long'?1:-1);
 parts.push((pnl>=0?'+':'')+pnl.toFixed(2)+'%');}}}}
-if(parts.length)setupBadge(ctx,parts.join(' · '),pts[2],pts[3],live?dirColor:expired?'#b0bec5':'#ffd54f');}}drawTptSetups(ctx);}}
+if(parts.length)setupBadge(ctx,parts.join(' · '),pts[0],pts[1],expired?'#b0bec5':dirColor,expired?'#b0bec5':dirColor);}}drawTptSetups(ctx);}}
 let paintRaf=0;
 function drawMids(){{if(paintRaf)return;
 paintRaf=requestAnimationFrame(()=>{{paintRaf=0;paintMids();}});}}
@@ -1424,7 +1460,7 @@ axisSentinel=top;
 if(axisPointers.size>0||axisStable<3)axisRaf=requestAnimationFrame(axisWatchStep);}}
 function startAxisWatch(id){{if(id!==undefined)axisPointers.add(id);
 axisStable=0;if(!axisRaf)axisRaf=requestAnimationFrame(axisWatchStep);}}
-function paintMids(){{remapDrawings();saveDrawings();const ctx=overlay.getContext('2d');
+function paintMids(){{syncAimBar();remapDrawings();saveDrawings();const ctx=overlay.getContext('2d');
 const chartEl=document.getElementById('chart');
 overlay.style.top=chartEl.offsetTop+'px';fvgCanvas.style.top=chartEl.offsetTop+'px';overlay.style.left=chartEl.offsetLeft+'px';fvgCanvas.style.left=chartEl.offsetLeft+'px';let axisW=65;try{{axisW=chart.priceScale('right').width()||65;}}catch(e){{}} let timeH=0;try{{timeH=chart.timeScale().height()||0;}}catch(e){{}} overlay.style.clipPath='none';fvgCanvas.style.clipPath='inset(0 '+axisW+'px '+timeH+'px 0)';window.__axisW=axisW;
 const dpr=window.devicePixelRatio||1;OW=chartEl.clientWidth;OH=chartEl.clientHeight;PW=Math.max(0,OW-axisW);PH=Math.max(0,OH-timeH);
@@ -1697,14 +1733,21 @@ const axisW=window.__axisW||65;
 let timeH=0;try{{timeH=chart.timeScale().height()||0;}}catch(_){{}}
 if(x<0||y<0||x>OW-axisW||y>OH-timeH)return null;
 return aimSnapAt(x,y,e.pointerType==='touch');}}
+// Drawing aim chip (Tony Dec 22 2026, loved it): tiny
+// status+X bottom-left, no instruction text or wide pill
+// over the chart; only the X takes touches, and the chip
+// fades while dragging/pinching. Exit-pick drawing keeps
+// its context bar instead.
 function syncAimBar(){{
 const bar=document.getElementById('aimBar');
+if(!bar)return;
 if(!drawAim||exitPick){{bar.style.display='none';return;}}
 bar.style.display='flex';
+const aiming=drawG.k==='drag'||drawG.k==='pinch'||drawG.k==='desktop';
+bar.style.opacity=aiming?'0':'1';
+document.getElementById('aimCancel').style.pointerEvents=aiming?'none':'auto';
 document.getElementById('aimLabel').textContent=
-drawAim.kind==='h'?(MOBILE?'Horizontal Ray · tap confirms':'Horizontal Ray · click places'):
-(drawAim.stage===2?(MOBILE?'Trend Ray anchor 2 · tap confirms':'Trend Ray anchor 2 · click places'):
-(MOBILE?'Trend Ray anchor 1 · tap confirms':'Trend Ray anchor 1 · click places'));}}
+drawAim.kind==='h'?'Horizontal':(drawAim.stage===2?'Trend 2/2':'Trend 1/2');}}
 function startDrawAim(kind){{
 drawAim={{kind:kind,stage:1,cursor:null,first:null}};
 drawG={{k:'idle'}};

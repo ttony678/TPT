@@ -124,6 +124,30 @@ def overlay_line(cfg):
         return None
     return {'a': a, 'b': b}
 
+def overlay_entry_time(s, status):
+    # Exact fill epoch seconds, only when the setup file
+    # records one and the setup is live. TPT reads the venue
+    # fill time at detection but never persists it, so this
+    # is null for every current setup and the chart anchors
+    # the entry ray at the entry line's initial anchor
+    # candle instead; order_checked_at/created are bounds,
+    # never dressed up as the fill. Keep in step with the
+    # other formatter.
+    if status != 'in_trade':
+        return None
+    for key in ('entry_time', 'filled_at', 'fill_time'):
+        v = s.get(key)
+        n = num(v)
+        if n is not None and n > 0:
+            # Epoch milliseconds vs seconds.
+            return n / 1000.0 if n > 1e12 else n
+        if isinstance(v, str) and v:
+            try:
+                return parse_iso(v).timestamp()
+            except Exception:
+                continue
+    return None
+
 def overlay_for(s, status, direction):
     if direction not in ('long', 'short'):
         return None
@@ -161,6 +185,7 @@ def overlay_for(s, status, direction):
         'timeframe': tf.lower() if tf else None,
         'entryKind': entry_kind,
         'entryPrice': entry_price,
+        'entryTime': overlay_entry_time(s, status),
         'entryLine': entry_line,
         'lineLimitBufferPct': buffer_pct,
         'tp': pos(s.get('target')),
