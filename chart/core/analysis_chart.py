@@ -39,26 +39,41 @@ FAVORITES=['BTCUSDT','ETHUSDT','LTCUSDT','XRPUSDT','MES1!']
 CATALOG_TTL=86400
 _SYMBOL_RE=re.compile(r'^[A-Z0-9]{2,20}$')
 def _get_json(url):
-    # Bitunix public endpoint intermittently drops connections
-    # (IncompleteRead/RemoteDisconnected, Dec 22 2026). Retry
-    # connection drops only, on the shared 2/4/8 backoff rungs
-    # (lib/instrument.py FETCH_RETRY_DELAYS; core is synced
-    # standalone into the Space, so the rungs are restated
-    # here, never HTTP status or bad payload.
-    import http.client, time, urllib.error
+    # Mirror of lib/instrument.py http_get_json (Dec 23, 2026):
+    # gzip+Accept vs Cloudflare identity-encoding drops, salvage
+    # complete JSON from IncompleteRead, retry CF challenge 403,
+    # shared 2/4/8 rungs; other HTTP/bad payload never retry.
+    import gzip,http.client,urllib.error
+    def decode(body,enc=None):
+        if enc and 'gzip' in enc.lower(): body=gzip.decompress(body)
+        return json.loads(body)
+    def salvage(partial):
+        try: return json.loads(partial)
+        except Exception: return decode(partial,'gzip')
+    def challenge(e):
+        if e.code!=403: return False
+        h=e.headers or {}
+        if ('cloudflare' in str(h.get('Server','')).lower() or h.get('CF-RAY')) and 'html' in str(h.get('Content-Type','')).lower(): return True
+        try: body=(e.read() or b'')[:8192].lower()
+        except Exception: body=b''
+        return b'just a moment' in body or b'challenge-platform' in body
     for attempt,delay in enumerate((2,4,8,None),1):
-        req=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0'})
+        req=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0','Accept':'application/json','Accept-Encoding':'gzip'})
         try:
             with urllib.request.urlopen(req,timeout=15) as r:
-                return json.load(r)
-        except urllib.error.HTTPError:
-            raise
-        except (http.client.IncompleteRead,
-                http.client.RemoteDisconnected,
-                ConnectionResetError, urllib.error.URLError) as e:
-            if delay is None:
-                raise RuntimeError(
-                    f'{e} (after {attempt} attempts)') from e
+                h=getattr(r,'headers',None) or {}
+                return decode(r.read(),h.get('Content-Encoding'))
+        except http.client.IncompleteRead as e:
+            try: return salvage(e.partial)
+            except Exception: err=e
+            if delay is None: raise RuntimeError(f'{err} (after {attempt} attempts)') from err
+            time.sleep(delay)
+        except urllib.error.HTTPError as e:
+            if not challenge(e): raise
+            if delay is None: raise RuntimeError(f'{e} (after {attempt} attempts)') from e
+            time.sleep(delay)
+        except (http.client.RemoteDisconnected,ConnectionResetError,urllib.error.URLError) as e:
+            if delay is None: raise RuntimeError(f'{e} (after {attempt} attempts)') from e
             time.sleep(delay)
 def _chart_dir():
     # $TPT_HOME/chart via chart_store (which delegates to

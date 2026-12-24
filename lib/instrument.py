@@ -46,6 +46,7 @@ insert this directory into sys.path, derived from their own __file__,
 then `import instrument`.
 """
 import datetime as dt
+import gzip
 import json
 import math
 import os
@@ -161,20 +162,77 @@ def _fetch_retry_sleep(seconds):
     time.sleep(seconds)
 
 
+def _decode_json_body(body, encoding=None):
+    if encoding and "gzip" in encoding.lower():
+        body = gzip.decompress(body)
+    return json.loads(body)
+
+
+def _salvage_json(partial):
+    """Complete JSON whose chunked terminator was lost (Dec 23,
+    2026 probes: IncompleteRead partials were whole payloads).
+    Try plain, then gzip; truncated payloads raise and retry.
+    Downstream code/shape checks still gate salvaged data."""
+    try:
+        return json.loads(partial)
+    except Exception:
+        return _decode_json_body(partial, "gzip")
+
+
+def _is_cloudflare_challenge(e):
+    if e.code != 403:
+        return False
+    headers = e.headers or {}
+    server = str(headers.get("Server", "")).lower()
+    if "cloudflare" in server or headers.get("CF-RAY"):
+        # Challenge pages are HTML; a JSON 403 is a real refusal.
+        ctype = str(headers.get("Content-Type", "")).lower()
+        if "html" in ctype:
+            return True
+    try:
+        body = e.read() or b""
+    except Exception:
+        body = b""
+    text = body[:8192].lower()
+    return b"just a moment" in text or b"challenge-platform" in text
+
+
 def http_get_json(url):
-    # Bitunix public endpoint intermittently drops connections
-    # (IncompleteRead/RemoteDisconnected, Dec 22, 2026). Retry only
-    # connection drops, never HTTP status or bad payload.
+    # Bitunix spot host (Cloudflare, chunked) drops urllib's
+    # identity-encoding fingerprint through rotating egress
+    # (Dec 22-23, 2026: ~25% usable). gzip+Accept, salvage
+    # complete JSON from IncompleteRead, retry Cloudflare
+    # challenge 403 (new egress exit) on the shared rungs.
+    # Other HTTP status and bad payload never retry.
     for attempt in range(1, len(FETCH_RETRY_DELAYS) + 2):
-        req = urllib.request.Request(
-            url, headers={"User-Agent": "Mozilla/5.0"})
+        req = urllib.request.Request(url, headers={
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip"})
         try:
             with urllib.request.urlopen(req, timeout=15) as r:
-                return json.load(r)
-        except urllib.error.HTTPError:
-            raise
-        except (http.client.IncompleteRead,
-                http.client.RemoteDisconnected,
+                headers = getattr(r, "headers", None) or {}
+                return _decode_json_body(
+                    r.read(), headers.get("Content-Encoding"))
+        except http.client.IncompleteRead as e:
+            try:
+                return _salvage_json(e.partial)
+            except Exception:
+                err = e
+            if attempt > len(FETCH_RETRY_DELAYS):
+                raise RuntimeError(
+                    "%s (after %d attempts)"
+                    % (err, attempt)) from err
+            _fetch_retry_sleep(FETCH_RETRY_DELAYS[attempt - 1])
+        except urllib.error.HTTPError as e:
+            if not _is_cloudflare_challenge(e):
+                raise
+            if attempt > len(FETCH_RETRY_DELAYS):
+                raise RuntimeError(
+                    "%s (after %d attempts)"
+                    % (e, attempt)) from e
+            _fetch_retry_sleep(FETCH_RETRY_DELAYS[attempt - 1])
+        except (http.client.RemoteDisconnected,
                 ConnectionResetError, urllib.error.URLError) as e:
             if attempt > len(FETCH_RETRY_DELAYS):
                 raise RuntimeError(
