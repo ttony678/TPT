@@ -41,6 +41,19 @@ describe("translateRay", () => {
     expect(out.b?.price).toBeCloseTo(132);
   });
 
+  test("trend: bar shift drags into future slots when allowed", () => {
+    const before = {
+      a: { idx: 90, price: 100, time: epochAt(90) },
+      b: { idx: 98, price: 120, time: epochAt(98) },
+    };
+    // maxIdx = last future slot (99 loaded + 500 future).
+    const out = translateRay("t", before, 10, 1, null, epochAt, 100, 599);
+    expect(out.a).toEqual({ idx: 100, price: 100, time: epochAt(100) });
+    expect(out.b).toEqual({ idx: 108, price: 120, time: epochAt(108) });
+    const far = translateRay("t", before, 9999, 1, null, epochAt, 100, 599);
+    expect(far.b?.idx).toBe(599);
+  });
+
   test("trend: bar shift clamps at data edges", () => {
     const before = {
       a: { idx: 90, price: 100, time: epochAt(90) },

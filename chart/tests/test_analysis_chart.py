@@ -105,8 +105,10 @@ def test_ctrl_wheel_anchored_zoom():
     # cursor zoom either direction, cap 500.
     src=open(os.path.join(CORE,'analysis_chart.py')).read()
     assert 'e.ctrlKey' in src
-    assert 'coordinateToLogical(e.clientX-rect.left)' in src
-    assert 'Math.max(-0.5,Math.min(data.length-0.5,logical))' in src
+    # True fractional anchor (never the library's ceil index), up to
+    # the last future slot so zoom holds while projected (Dec 23).
+    assert 'fractionalLogicalAt(e.clientX-rect.left)' in src
+    assert 'Math.max(-0.5,Math.min(lastSlot()+0.5,logical))' in src
     assert 'const frac=(anchor-r.from)/w;const from=anchor-frac*nw;' in src
     assert 'clampRange(from,from+nw)' in src
 
@@ -292,10 +294,10 @@ def test_sticky_cursor():
     assert 'glideDrag=true' in src and 'glideFrom.sx+(e.clientX-glideFrom.x)' in src  # relative glide anywhere
     # Relative glide only (Tony Dec 18, jump on continue): with a
     # sticky cursor up, long-press never re-places at the finger;
-    # anchor is exact (fractional logical, unsnapped price) so
-    # release does not jump to candle center / snapped level.
+    # anchor price is unsnapped so release does not jump to the
+    # snapped level; logical is the bar slot (Dec 23 horizontal snap).
     assert 'if(!sticky&&!exitPick)lpTimer=setTimeout' in src  # no inspect while picking exit ray
-    assert 'logical:chart.timeScale().coordinateToLogical(a.x)??a.idx' in src
+    assert src.count('idx:a.idx,logical:a.idx,time:a.time')==2  # setSticky + glide target
     assert 'price:candles.coordinateToPrice(a.y)??a.price' in src
     assert 'logicalToCoordinate(sticky.logical??sticky.idx)' in src
     assert 'sticky.logical=best' in src  # TF remap
@@ -323,7 +325,7 @@ def test_static_drawings_localstorage():
     assert "localStorage.setItem('drawings:'+'{symbol}',dj)" in src  # dirty-checked save
     assert 'Array.isArray(saved)' in src and '}}catch(_){{}}' in src
     assert 'function paintMids(){{syncAimBar();remapDrawings();saveDrawings();' in src  # coalesced paint still saves
-    assert 'function remapDrawings()' in src and 'an.idx=nearestIdx(an.time)' in src
+    assert 'function remapDrawings()' in src and 'an.idx=idxForTime(an.time)' in src
     assert 'data=d.data;precomputeDataset();remapDrawings();' in src  # TF switch
     h=ac.render('ETHUSDT','1d',rows,{'1d':rows,'4h':rows})
     assert "localStorage.getItem('drawings:'+'ETHUSDT')" in h
@@ -675,7 +677,7 @@ def test_pane_clip_and_margins():
     assert 'const clipPane=()=>{{ctx.save();ctx.beginPath();ctx.rect(0,0,PW,PH);ctx.clip();}};' in src
     assert src.count('clipPane();')>=3  # initial + date pill + paintAxisLabels re-clip (Dec 20 labels)
     assert 'if(!on||exitPick){{ctx.restore();return;}}' in src
-    assert 'const lx=Math.max(0,Math.min(cursorX-w/2,PW-w));' in src
+    assert 'const lx=Math.max(0,Math.min(x-w/2,PW-w));' in src
     assert 'let by=Math.max(2,Math.min(y-9,(PH||OH)-20));' in src
     h=ac.render('ETHUSDT','1d',rows,{'1d':rows,'4h':rows})
     js=re.findall(r'<script>(.*?)</script>',h,re.S)[-1]
@@ -727,8 +729,8 @@ def test_no_loading_text_fade_only_pinned():
     assert "prefers-reduced-motion: reduce" in src
 
 def test_to_current_and_reset_view():
-    # Tony Dec 21 2026: >> bottom-right when scrolled back
-    # brings current bars preserving zoom; right-click pane
+    # Tony Dec 21 2026: >> bottom-right 15+ bars back in
+    # history (Dec 23, never in the future) brings current bars preserving zoom; right-click pane
     # Reset View = current bars + default count (mobile 60,
     # desktop 180, latest + 2 right offset). Tap-select menu
     # never shows Reset View (right-click only).
@@ -738,9 +740,9 @@ def test_to_current_and_reset_view():
         "aria-label=\"Go to current bars\"",
         '#toCurrentBtn{{display:none;position:absolute;right:86px;bottom:34px;z-index:8;margin:0;width:44px;height:32px;padding:0;border:1px solid #363a45;border-radius:999px;background:rgba(30,34,45,.95)',
         'M6 5l7 7-7 7M13 5l7 7-7 7',
-        "const CURRENT_RIGHT_OFFSET_BARS=2;",
+        "const CURRENT_RIGHT_OFFSET_BARS=2,RETURN_BUTTON_AFTER_BARS=15;",
         "Math.min(data.length,MOBILE?60:180)",
-        "range.to<data.length+CURRENT_RIGHT_OFFSET_BARS-0.5",
+        "range.to<=data.length+CURRENT_RIGHT_OFFSET_BARS-RETURN_BUTTON_AFTER_BARS",
         "function goToCurrentBars()",
         "function resetView()",
         'id="ctxResetView">Reset View</button>',
@@ -848,9 +850,6 @@ def test_labels_center_drawing_undo():
     open('/tmp/chart-labels.js','w').write(js)
     subprocess.run(['node','--check','/tmp/chart-labels.js'],check=True)
 
-if __name__=='__main__':
-    test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_render_invariants();test_fixture_invariants();test_symbols();test_favorites_and_dataset();test_catalog_search_precision();test_shift_wheel_pan();test_deep_zoom_four_candles();test_ctrl_wheel_anchored_zoom();test_live_candle_first_30m();test_drawing_menu_trash_only();test_mobile_tv_gestures();test_sticky_cursor();test_static_drawings_localstorage();test_make_setup();test_setup_overlay();test_tpt_setup_overlay_import();test_exit_pick_on_chart();test_pane_clip_and_margins();test_perf_batches_1_to_4();test_labels_center_drawing_undo();test_no_loading_text_fade_only_pinned();print('all chart tests pass')
-
 def test_tp_sl_percent_label_pinned():
     # Tony Dec 21 2026: TP/SL left label while moved reads
     # "TP +2.9% H" (percent from entry, one decimal max,
@@ -898,3 +897,103 @@ def test_get_json_gzip_salvage_challenge():
         assert ac._get_json('https://x.test')=={'ok':True} and len(seen)==2
     finally:
         ac.urllib.request.urlopen,ac.time.sleep=orig_open,orig_sleep
+
+def _run_slot_js(tf,data,checks):
+    # Execute the real rendered helpers in node against a fake time
+    # scale with the library's own semantics: coordinateToLogical is
+    # ceil(), logicalToCoordinate is 0 for a non-integer.
+    h=ac.render('ETHUSDT',tf,data)
+    js=re.findall(r'<script>(.*?)</script>',h,re.S)[-1]
+    def cut(start,end):
+        i=js.index(start);return js[i:js.index(end,i)]
+    import json
+    prog='\n'.join([
+        "const assert=require('assert');const curTf="+json.dumps(tf)+";",
+        'const data='+json.dumps(data)+';',
+        "const SP=10,X0=5,chart={timeScale:()=>({",
+        "coordinateToLogical:x=>Math.ceil((x-X0)/SP),",
+        "logicalToCoordinate:l=>Number.isInteger(l)?X0+l*SP:0})};",
+        cut('const TF_SECS=','function candleCountdownText'),
+        'let dataEpochs=[];',
+        cut('function precomputeDataset','// Lazy midpoints'),
+        'precomputeDataset();',
+        cut('function nearestIdx','// Bar slots'),
+        cut('const FUTURE_BARS=','const chart='),
+        cut('const CURRENT_RIGHT_OFFSET_BARS=','function defaultVisibleBars'),
+        cut('function isScrolledBack','function currentBarsRange'),
+        cut('function xAtLogical','// True fractional'),
+        cut('function fractionalLogicalAt','function tptLinePoints'),
+        checks])
+    subprocess.run(['node','-e',prog],check=True)
+
+def test_future_slots_and_horizontal_snap():
+    # Tony Dec 23 2026 (ADR future-projection): 500 dated future
+    # slots; every cursor stands on a slot center.
+    _run_slot_js('1d',rows,"""
+    assert.strictEqual(FUTURE_BARS,500);
+    const t=futureBarTimes();
+    assert.strictEqual(t.length,500);
+    assert.deepStrictEqual(t.slice(0,2),['2026-12-04','2026-12-05']);
+    assert.ok(t.every((x,i)=>!i||x>t[i-1]));
+    // Unbiased: the slot flips at bar midpoints, not at ceil().
+    assert.strictEqual(fractionalLogicalAt(X0+1.4*SP).toFixed(6),'1.400000');
+    assert.strictEqual(snapBarIdx(fractionalLogicalAt(X0+1.4*SP)),1);
+    assert.strictEqual(snapBarIdx(fractionalLogicalAt(X0+1.6*SP)),2);
+    assert.strictEqual(xAtLogical(snapBarIdx(7.3)),X0+7*SP);
+    assert.strictEqual(snapBarIdx(-9),0);
+    assert.strictEqual(snapBarIdx(1e9),502);
+    // Future times round-trip and never clamp to the live bar.
+    const live=Date.parse('2026-12-03')/1000;
+    assert.strictEqual(epochAtBarIdx(2),live);
+    assert.strictEqual(epochAtBarIdx(12),live+10*86400);
+    assert.strictEqual(idxForTime(live+10*86400),12);
+    assert.strictEqual(idxForTime(live+9999*86400),502);
+    assert.strictEqual(idxForTime(live-86400),1);
+    """)
+    intraday=[dict(r,time=1766000000//14400*14400+i*14400) for i,r in enumerate(rows)]
+    _run_slot_js('4h',intraday,"""
+    const t=futureBarTimes();
+    assert.strictEqual(t[0],data[2].time+14400);
+    assert.strictEqual(t[499],data[2].time+500*14400);
+    assert.strictEqual(idxForTime(t[499]),502);
+    """)
+
+def test_return_button_history_only():
+    # Tony Dec 23 2026: >> appears at 15 bars back, never future.
+    _run_slot_js('1d',[dict(rows[0],time=f'2026-{m:02d}-{d:02d}') for m in (9,10) for d in range(1,29)],"""
+    const now=data.length+CURRENT_RIGHT_OFFSET_BARS,at=to=>isScrolledBack({from:to-40,to:to});
+    assert.strictEqual(at(now),false);
+    assert.strictEqual(at(now-14.9),false);
+    assert.strictEqual(at(now-15),true);
+    assert.strictEqual(at(now+1),false);
+    assert.strictEqual(at(now+400),false);
+    assert.strictEqual(isScrolledBack(null),false);
+    """)
+
+def test_future_projection_wiring():
+    src=open(os.path.join(CORE,'analysis_chart.py')).read()
+    # Whitespace lives on its own invisible overlay-scale series,
+    # never the candle series (a live update() would throw), and is
+    # cleared before candles swap so time formats never mix.
+    assert "chart.addLineSeries({{priceScaleId:'future',lastValueVisible:false," in src
+    assert 'futureSeries.setData([]);candles.setData(data);' in src
+    assert src.count('candles.setData(')==1 and src.count('setBars();')==2  # load + TF switch
+    # One slot rule for every cursor: no other x->bar conversion.
+    assert src.count('coordinateToLogical(x)')==1
+    assert src.count('coordinateToLogical(')==1
+    assert 'Math.min(data.length-1,Math.round' not in src
+    # Aim cursor and drags may stand on a future slot; price snap
+    # needs a candle, OHLC blanks without one.
+    assert 'return{{idx:idx,logical:idx,time:epochAtBarIdx(idx),' in src
+    assert 'if(r&&!ctrlDown){{let bd=1e9;' in src
+    assert 'snapBarIdx(rayDrag.before.a.idx+shift)' in src
+    assert 'if(!r){{lastOhlcT=null;' in src
+    assert "if(data.length&&an.time>dataEpochs[data.length-1])return '?';" in src
+    # Date pill reads the slot's bar start for hover and aim.
+    assert src.count('paintDatePill(ctx,')==3  # def + hover + aim
+    assert 'epochLabel(epochAtBarIdx(idx))' in src
+    # Unmitigated FVG reaches the axis, mitigated keeps its end.
+    assert 'const boxRight=b.mitigated?x2+spacing:PW;' in src
+
+if __name__=='__main__':
+    test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_render_invariants();test_fixture_invariants();test_symbols();test_favorites_and_dataset();test_catalog_search_precision();test_shift_wheel_pan();test_deep_zoom_four_candles();test_ctrl_wheel_anchored_zoom();test_live_candle_first_30m();test_drawing_menu_trash_only();test_mobile_tv_gestures();test_sticky_cursor();test_static_drawings_localstorage();test_make_setup();test_setup_overlay();test_tpt_setup_overlay_import();test_exit_pick_on_chart();test_pane_clip_and_margins();test_perf_batches_1_to_4();test_labels_center_drawing_undo();test_no_loading_text_fade_only_pinned();test_to_current_and_reset_view();test_tp_sl_percent_label_pinned();test_future_slots_and_horizontal_snap();test_return_button_history_only();test_future_projection_wiring();print('all chart tests pass')

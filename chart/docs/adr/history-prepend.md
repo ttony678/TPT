@@ -59,7 +59,9 @@ limit still gets the bounded trend window.
 Return-to-current button is TV style (Tony Dec 21 2026):
 dark pill, double-chevron icon, bottom-right of the pane
 above the time axis and left of the price axis
-(right 86px, bottom 34px), shown only when scrolled back.
+(right 86px, bottom 34px), shown only when scrolled back
+(15+ bars since Dec 23 2026, never in the future:
+`future-projection.md`).
 
 Opens identity fix (Tony Dec 21 2026, flaky Opens): defended
 opens resolve by start epoch in core render and Space paint,
