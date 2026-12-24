@@ -28,6 +28,9 @@ chart/app/
                      gesture/pane helpers and their unit tests
     server/src/      actions.ts, privileged.ts (core host glue),
                      schema.ts (seed/mirror tables only)
+                     shapes.ts, chartload.ts (shared with the hosted
+                     app, docs/adr/hosted-user-id.md), user.ts
+                     (Tony hardcoded; every user-data row has user_id)
     drizzle/         Space DB migrations (seed + setups mirror)
     scripts/         sync-core.sh, tpt_setups_rows.py (bridges)
     package.template.json / space.template.json

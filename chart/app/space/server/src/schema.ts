@@ -10,9 +10,14 @@
 // tpt_setups_mirror (below) is a live bridge copy,
 // written by importTptSetups. See SYNC.md at the artifact root.
 import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { SPACE_USER_ID } from "./user";
+
+// user_id (Tony Dec 23 2026): on every table holding user data.
+// chart_cache has none: candles are public and shared.
 
 export const drawings = sqliteTable("drawings", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: text("user_id").notNull().default(SPACE_USER_ID),
   symbol: text("symbol").notNull(),
   type: text("type", { enum: ["h", "t"] }).notNull(),
   aTime: real("a_time").notNull(),
@@ -32,6 +37,7 @@ export const drawings = sqliteTable("drawings", {
 // Server-side like drawings/setups so it syncs across devices.
 export const lastView = sqliteTable("last_view", {
   id: integer("id").primaryKey(),
+  userId: text("user_id").notNull().default(SPACE_USER_ID),
   symbol: text("symbol").notNull(),
   tf: text("tf", { enum: ["30m", "1h", "4h", "1d", "1w"] }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
@@ -46,6 +52,7 @@ export const lastView = sqliteTable("last_view", {
 // Server-side like last_view so it syncs across devices.
 export const indicatorPrefs = sqliteTable("indicator_prefs", {
   id: integer("id").primaryKey(),
+  userId: text("user_id").notNull().default(SPACE_USER_ID),
   toggles: text("toggles").notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
@@ -77,6 +84,7 @@ export const chartCache = sqliteTable("chart_cache", {
 // start of whatever candle was open when the form saved.
 export const setups = sqliteTable("setups", {
   id: integer("id").primaryKey({ autoIncrement: true }),
+  userId: text("user_id").notNull().default(SPACE_USER_ID),
   symbol: text("symbol").notNull(),
   drawingId: integer("drawing_id").notNull(),
   direction: text("direction", { enum: ["long", "short"] }).notNull(),
@@ -121,6 +129,7 @@ export const setups = sqliteTable("setups", {
 // Real $TPT_HOME/setups on the host, when it exists, wins.
 export const tptSetupsMirror = sqliteTable("tpt_setups_mirror", {
   id: integer("id").primaryKey(),
+  userId: text("user_id").notNull().default(SPACE_USER_ID),
   payload: text("payload").notNull(),
   importedAt: integer("imported_at", { mode: "timestamp_ms" })
     .notNull()

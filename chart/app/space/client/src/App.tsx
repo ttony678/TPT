@@ -794,6 +794,14 @@ type DrawKind,
 } from "./drawaim";
 import { mergeServerDrawings } from "./drawmerge";
 import { DEBUG_LOG_ENABLED } from "./config";
+import {
+  SETUP_COPIED,
+  SETUP_SPEC_FOOTER,
+  SETUP_SPEC_READY,
+  TPT_LINKED,
+  useTptLink,
+} from "./tptlink";
+import type { TptSetup } from "./tpttypes";
 import { touchMoveCanScroll, type ScrollBox } from "./pullrefresh";
 import {
 applyTick,
@@ -844,22 +852,16 @@ computedLineCoincidesWithExit,
 entryAnchorEpoch,
 entryStartX,
 epochLogical,
-fmtSetupDate,
-fmtTpPct,
-groupSetups,
 isDuplicateLocalSetup,
 linePriceAtEpoch,
 logicalEpoch,
-mirrorFreshness,
-mirrorFreshnessLabel,
 overlaySetupsForTicker,
-setupsForTicker,
 setupBadgeX,
-statusLabel,
 type TptOverlayLine,
 } from "./manage";
 
 const FIELDS = actionFields<typeof Actions>();
+const MANAGE_LABEL = TPT_LINKED ? "Manage setups and tools" : "Chart tools";
 
 // Debug log master gate (config.ts DEBUG_LOG_ENABLED, or
 // ?debug=1 / ?pickdebug=1 for one load): resolved once at
@@ -877,7 +879,6 @@ type Theme = ChartPayload["theme"];
 type Timeframe = ChartPayload["tf"];
 type ServerDrawing = ApiResponse<typeof api, "listDrawings">["drawings"][number];
 type Setup = ApiResponse<typeof api, "listSetups">["setups"][number];
-type TptSetup = ApiResponse<typeof api, "listTptSetups">["setups"][number];
 
 interface Anchor {
   idx: number;
@@ -1438,29 +1439,6 @@ export function App() {
       clearTimeout(timer);
     };
   }, [manageOpen]);
-  // Explicit migration trigger error (Dec 20 2026): the automatic
-  // post-submit export left $TPT_HOME/chart empty with no visible
-  // failure, so the Manage pane Chart data card carries a Migrate
-  // button whose result/error shows inline instead of silently
-  // falling back to the Space DB.
-  const [migrateError, setMigrateError] = useState("");
-  // Host/VM mirror sync (Dec 20 2026): host fs is not the VM fs,
-  // so the Chart data card states provenance plainly and carries
-  // a Sync button that asks the agent to export + hash-verify
-  // the mirror in {{TPT_HOME}}/chart. Result text
-  // shows inline; conflicts surface via the agent, never a
-  // silent overwrite either way.
-  const [mirrorSyncMsg, setMirrorSyncMsg] = useState("");
-  // TPT setups bridge (Dec 20 2026): host cannot see
-  // $TPT_HOME/setups, so the pane list is mirrored setup files.
-  // Freshness (ADR-0028): the mirror carries generatedAt +
-  // sourceHash; stale (>35m, or unknown from a pre-contract
-  // import) is labeled STALE in the header and banner, and
-  // opening Manage auto-requests one sync per stale snapshot
-  // (server dedupe keeps one agent task in flight). The Sync
-  // button remains the manual path.
-  const [setupsSyncMsg, setSetupsSyncMsg] = useState("");
-  const setupsAutoSyncRef = useRef<string | null>(null);
   const [tfMenuOpen, setTfMenuOpen] = useState(false);
   // 1s live tick pauses while hidden/backgrounded (Tony Dec 20
   // 2026): visibilitychange covers tab switch and app
@@ -2559,7 +2537,7 @@ export function App() {
   const setupsQuery = useQuery({
     queryKey: ["setups", symbol],
     queryFn: () => api.listSetups({ symbol }),
-    enabled: viewReady && prefsReady,
+    enabled: TPT_LINKED && viewReady && prefsReady,
     staleTime: 30_000,
     gcTime: 30 * 60_000,
     refetchInterval: 15_000,
@@ -2573,116 +2551,17 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [setupsQuery.data]);
 
-  // TPT setups for the ellipsis pane and the automatic chart
-  // overlay (ADR-0029): fetched on chart load and polled
-  // every 15s (30s until Dec 22 2026, aligned with the
-  // drawings/setups external-sync poll), so an imported
-  // setup paints without opening Manage and a mirror going
-  // stale labels itself on-chart. Read-only.
-  const tptSetupsQuery = useQuery({
-    queryKey: ["tptSetups"],
-    queryFn: () => api.listTptSetups({}),
-    enabled: viewReady,
-    staleTime: 15_000,
-    refetchInterval: 15_000,
-    refetchIntervalInBackground: false,
-  });
+  // TPT setups for the automatic chart overlay (ADR-0029) and
+  // the Manage pane: queries, sync tools, and their markup all
+  // live in tptlink.tsx, the seam the hosted chart swaps out.
+  const tpt = useTptLink({ symbol, viewReady, manageOpen });
   useEffect(() => {
-    const data = tptSetupsQuery.data;
-    if (!data) return;
-    S.tptSetups = data.setups;
-    S.tptStale = mirrorFreshness(data).stale;
+    if (!tpt.setups) return;
+    S.tptSetups = tpt.setups;
+    S.tptStale = tpt.stale;
     draw();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tptSetupsQuery.data]);
-
-  // Chart data store status for the pane Tools section: where the
-  // chart user files live ($TPT_HOME/chart) and their counts, so
-  // the Space DB cutover is verifiable at a glance.
-  const storeStatusQuery = useQuery({
-    queryKey: ["chartStoreStatus"],
-    queryFn: () => api.getChartStoreStatus({}),
-    enabled: manageOpen,
-    staleTime: 15_000,
-  });
-
-  // Run the Space DB -> $TPT_HOME/chart export on demand (same
-  // idempotent seed the post-submit action runs; per absent file
-  // only, so a second tap after cutover changes nothing). Success
-  // swaps in the returned status so the card flips to the migrated
-  // counts; failure stays inline on the card, never a silent
-  // DB-fallback.
-  const migrateMut = useMutation({
-    mutationFn: () => api.migrateChartStore({}),
-    onSuccess: ({ status }) => {
-      setMigrateError("");
-      queryClient.setQueryData(["chartStoreStatus"], {
-        status,
-        error: null,
-      });
-      queryClient.invalidateQueries({ queryKey: ["drawings", symbol] });
-      queryClient.invalidateQueries({ queryKey: ["setups", symbol] });
-    },
-    onError: (e) => {
-      setMigrateError(
-        `Migration failed. ${e instanceof Error ? e.message : ""}`.trim(),
-      );
-    },
-  });
-
-  const setupsSyncMut = useMutation({
-    mutationFn: () => api.requestTptSetupsSync({}),
-    onSuccess: ({ requested, error }) => {
-      setSetupsSyncMsg(
-        requested
-          ? "Sync requested. The agent mirrors the current setup files from the VM; reopen Manage to see them."
-          : `Sync not started. ${error ?? ""}`.trim(),
-      );
-    },
-    onError: (e) => {
-      setSetupsSyncMsg(
-        `Sync failed. ${e instanceof Error ? e.message : ""}`.trim(),
-      );
-    },
-  });
-
-  // Auto-refresh a stale mirror once per stale snapshot
-  // (ADR-0029: on chart load too, not only Manage open): the
-  // key is the snapshot identity (hash, else generatedAt/asOf),
-  // so a failed sync does not loop and a fresh import (new
-  // hash/time) re-arms. Manual Sync stays available either way.
-  const tptMirrorStale = tptSetupsQuery.data
-    ? mirrorFreshness(tptSetupsQuery.data).stale
-    : false;
-  useEffect(() => {
-    const data = tptSetupsQuery.data;
-    if (!data || !tptMirrorStale) return;
-    if (data.source === "files") return;
-    const key = `${data.source}:${data.sourceHash ?? data.generatedAt ?? data.asOf}`;
-    if (setupsAutoSyncRef.current === key) return;
-    setupsAutoSyncRef.current = key;
-    setSetupsSyncMsg(
-      "Mirror is stale; sync requested automatically. The agent re-mirrors the current setup files from the VM; the chart overlay and Manage list update when it lands.",
-    );
-    setupsSyncMut.mutate();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tptSetupsQuery.data, tptMirrorStale]);
-
-  const mirrorSyncMut = useMutation({
-    mutationFn: () => api.requestChartMirrorSync({}),
-    onSuccess: ({ requested, error }) => {
-      setMirrorSyncMsg(
-        requested
-          ? "Sync requested. The agent exports the host files, verifies hashes, and writes the tpt_user_files mirror; a conflict stops it and gets reported."
-          : `Sync not started. ${error ?? ""}`.trim(),
-      );
-    },
-    onError: (e) => {
-      setMirrorSyncMsg(
-        `Sync failed. ${e instanceof Error ? e.message : ""}`.trim(),
-      );
-    },
-  });
+  }, [tpt.setups, tpt.stale]);
 
   // 1s tick -> forming candle in place (series.update, never
   // setData): view, cursor, pane, and drawings are untouched.
@@ -6941,7 +6820,14 @@ export function App() {
     };
   }
 
+  // Unlinked (hosted chart): Make setup stays visible but does
+  // nothing (Tony Dec 23 2026). Say so instead of failing.
+  function setupUnavailable() {
+    setSuDone("Setups aren't available in this version. Nothing was saved.");
+  }
+
   function saveSetupFromForm() {
+    if (!TPT_LINKED) return setupUnavailable();
     const su = readSetupForm();
     if (!su) return;
     saveSetupMut.mutate(su, {
@@ -6959,6 +6845,7 @@ export function App() {
 
   async function copySetupSpec() {
     if (!setupFor) return;
+    if (!TPT_LINKED) return setupUnavailable();
     const su = readSetupForm();
     if (!su) return;
     const d = S.drawings.find((x) => x.id === setupFor.drawing.id) ?? setupFor.drawing;
@@ -7010,14 +6897,14 @@ export function App() {
       `Stop: ${su.sl === null ? "none" : su.sl}`,
       // TPT_HOME cutover (Dec 20 2026, TPT ADR-0025): name the
       // create CLI invocation + landing path in the copied spec.
-      "Create via execution/create_setup.py with TPT_HOME set; setup file lands in $TPT_HOME/setups/<venue>/",
+      SETUP_SPEC_FOOTER,
     ].join("\n");
     setSuSpec(spec);
     try {
       await navigator.clipboard.writeText(spec);
-      setSuDone("Copied. Paste to Trade Assistant to confirm; nothing created yet.");
+      setSuDone(SETUP_COPIED);
     } catch {
-      setSuDone("Spec ready below. Paste to Trade Assistant to confirm; nothing created yet.");
+      setSuDone(SETUP_SPEC_READY);
     }
   }
 
@@ -8305,8 +8192,13 @@ export function App() {
     ["activeTrends", "Trends"],
     ["brokenTrends", "Trends 💥"],
     ["invalidatedTrends", "Trends 🚫"],
-    ["positions", "Positions"],
-    ["pnlQty", "P&L / qty"],
+    // These two draw the TPT overlay, so they need the link.
+    ...(TPT_LINKED
+      ? ([
+          ["positions", "Positions"],
+          ["pnlQty", "P&L / qty"],
+        ] as [keyof Toggles, string][])
+      : []),
   ];
 
   // Desktop header hint only. Mobile gets no drawing hint
@@ -8395,9 +8287,9 @@ export function App() {
   const manageButton = (
     <button
       type="button"
-      aria-label="Manage setups and tools"
+      aria-label={MANAGE_LABEL}
       aria-expanded={manageOpen}
-      title="Manage setups and tools"
+      title={MANAGE_LABEL}
       onClick={() => {
         setManageOpen((v) => !v);
         setTfMenuOpen(false);
@@ -8421,96 +8313,6 @@ export function App() {
       {!isMobile && "Manage"}
     </button>
   );
-  // One read-only TPT setup row (ellipsis pane). Direction and
-  // TP/SL keep chart colors; status chip Live green, Watching
-  // amber, Retry red.
-  const tptSetupRow = (setup: TptSetup, showTicker: boolean) => {
-    const tpPct = fmtTpPct(setup.tpPct);
-    const expires = fmtSetupDate(setup.expiresAt);
-    const expired =
-      setup.expiresAt !== null && new Date(setup.expiresAt).getTime() < Date.now();
-    const meta = [
-      setup.timeframe,
-      setup.sizeText,
-      setup.leverageText,
-      setup.category,
-      setup.origin === "ai" ? "From: AI" : null,
-      fmtSetupDate(setup.createdAt)
-        ? `created ${fmtSetupDate(setup.createdAt)}`
-        : null,
-      expires ? `${expired ? "expired" : "expires"} ${expires}` : null,
-    ].filter(Boolean);
-    return (
-      <div
-        key={`${setup.venue}:${setup.id}`}
-        className="rounded-xl bg-[#1e222d] px-3 py-2.5"
-      >
-        <div className="flex items-center gap-2">
-          <span className="min-w-0 flex-1 truncate text-sm font-bold text-white">
-            {showTicker ? `${setup.chartSymbol ?? setup.symbol} ` : ""}
-            <span
-              className={
-                setup.direction === "long"
-                  ? "text-[#00e676]"
-                  : setup.direction === "short"
-                    ? "text-[#ff5252]"
-                    : "text-[#d1d4dc]"
-              }
-            >
-              {setup.direction}
-            </span>
-          </span>
-          <span
-            className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-bold leading-tight ${
-              setup.status === "in_trade"
-                ? "bg-[#00e676]/15 text-[#00e676]"
-                : setup.status === "trigger_retry"
-                  ? "bg-[#ff5252]/15 text-[#ff8a80]"
-                  : "bg-[#ffb74d]/15 text-[#ffb74d]"
-            }`}
-          >
-            {statusLabel(setup.status)}
-          </span>
-        </div>
-        <div className="mt-1 text-[13px] leading-snug text-[#d1d4dc]">
-          {setup.triggerText}
-          {setup.entryPriceText ? ` · ${setup.entryPriceText}` : ""}
-        </div>
-        <div className="mt-0.5 flex flex-wrap gap-x-2 text-[13px] leading-snug">
-          {setup.tpText ? (
-            <span className="text-[#00e676]">
-              TP {setup.tpText}
-              {tpPct ? ` (${tpPct})` : ""}
-            </span>
-          ) : (
-            <span className="text-[#787b86]">No TP</span>
-          )}
-          {setup.slText ? (
-            <span className="text-[#ff8a80]">SL {setup.slText}</span>
-          ) : (
-            <span className="text-[#787b86]">No SL</span>
-          )}
-          {setup.exitText && (
-            <span className="text-[#b2b5be]">Exit {setup.exitText}</span>
-          )}
-        </div>
-        {meta.length > 0 && (
-          <div
-            className={`mt-0.5 text-[12px] leading-snug ${
-              expired ? "text-[#ff8a80]" : "text-[#787b86]"
-            }`}
-          >
-            {meta.join(" · ")}
-          </div>
-        )}
-        {setup.note && (
-          <div className="mt-1 line-clamp-2 text-[12px] leading-snug text-[#787b86]">
-            {setup.note}
-          </div>
-        )}
-      </div>
-    );
-  };
   const sourceLabel = (
     <span className="shrink-0 whitespace-nowrap text-[12px] text-[#787b86]">
       Bitunix spot, log
@@ -9045,7 +8847,7 @@ export function App() {
           <div
             role="dialog"
             aria-modal="true"
-            aria-label="Manage setups and tools"
+            aria-label={MANAGE_LABEL}
             className="flex max-h-[78dvh] w-[min(560px,100%)] flex-col rounded-2xl border border-[#2a2e39] bg-[#131722] shadow-2xl sm:max-h-[86dvh]"
             onClick={(e) => e.stopPropagation()}
           >
@@ -9054,25 +8856,7 @@ export function App() {
                 <div className="text-[15px] font-bold leading-tight text-white">
                   Manage
                 </div>
-                <div className="text-[12px] leading-tight text-[#787b86]">
-                  TPT setups, read-only
-                  {tptSetupsQuery.data && !tptSetupsQuery.data.error ? (
-                    <>
-                      {" · "}
-                      <span
-                        className={
-                          mirrorFreshness(tptSetupsQuery.data).stale
-                            ? "font-semibold text-[#ffb74d]"
-                            : undefined
-                        }
-                      >
-                        {mirrorFreshnessLabel(tptSetupsQuery.data)}
-                      </span>
-                    </>
-                  ) : (
-                    ""
-                  )}
-                </div>
+                {tpt.subtitle}
               </div>
               <button
                 type="button"
@@ -9094,104 +8878,7 @@ export function App() {
               ref={manageScrollRef}
               className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3 [overflow-anchor:none]"
             >
-              {tptSetupsQuery.isFetching && !tptSetupsQuery.data ? (
-                <p className="py-2 text-sm text-[#b2b5be]">Loading setups…</p>
-              ) : tptSetupsQuery.data?.error ? (
-                <p role="alert" className="rounded-xl bg-[#ff5252]/10 px-3 py-2.5 text-sm leading-snug text-[#ff8a80]">
-                  {tptSetupsQuery.data.error}
-                </p>
-              ) : (
-                <>
-                  {tptSetupsQuery.data?.source === "mirror" &&
-                    tptMirrorStale && (
-                      <p
-                        role="alert"
-                        className="mb-2 rounded-xl bg-[#ffb74d]/10 px-3 py-2.5 text-sm font-semibold leading-snug text-[#ffb74d]"
-                      >
-                        STALE mirror:{" "}
-                        {mirrorFreshnessLabel(tptSetupsQuery.data)}.
-                        Sync requested automatically; this list may
-                        not match the current setup files until the
-                        agent re-mirrors them.
-                      </p>
-                    )}
-                  <h2 className="text-[13px] font-semibold text-[#787b86]">
-                    This ticker · {symbol}
-                  </h2>
-                  <div className="mt-1.5 flex flex-col gap-1.5">
-                    {setupsForTicker(tptSetupsQuery.data?.setups ?? [], symbol).map(
-                      (setup) => tptSetupRow(setup, false),
-                    )}
-                    {setupsForTicker(tptSetupsQuery.data?.setups ?? [], symbol)
-                      .length === 0 && (
-                      <p className="py-1 text-sm text-[#787b86]">
-                        No active TPT setups for {symbol}.
-                      </p>
-                    )}
-                  </div>
-                  <h2 className="mt-4 text-[13px] font-semibold text-[#787b86]">
-                    All setups
-                    {tptSetupsQuery.data
-                      ? ` · ${tptSetupsQuery.data.setups.length} active`
-                      : ""}
-                  </h2>
-                  {(tptSetupsQuery.data?.setups.length ?? 0) === 0 ? (
-                    <p className="py-1 text-sm text-[#787b86]">
-                      No active TPT setups.
-                    </p>
-                  ) : (
-                    groupSetups(tptSetupsQuery.data?.setups ?? [], symbol).map(
-                      (group) => (
-                        <div key={group.ticker} className="mt-2">
-                          <div className="px-0.5 text-[12px] font-bold leading-tight text-[#b2b5be]">
-                            {group.ticker}
-                            <span className="font-normal text-[#787b86]">
-                              {" "}
-                              · {group.setups.length}
-                            </span>
-                          </div>
-                          <div className="mt-1 flex flex-col gap-1.5">
-                            {group.setups.map((setup) =>
-                              tptSetupRow(setup, false),
-                            )}
-                          </div>
-                        </div>
-                      ),
-                    )
-                  )}
-                  {(tptSetupsQuery.data?.unreadable ?? 0) > 0 && (
-                    <p role="alert" className="mt-2 text-[12px] leading-snug text-[#ffb74d]">
-                      {tptSetupsQuery.data?.unreadable} setup file
-                      {tptSetupsQuery.data?.unreadable === 1 ? "" : "s"}{" "}
-                      could not be read and{" "}
-                      {tptSetupsQuery.data?.unreadable === 1 ? "is" : "are"}{" "}
-                      not shown.
-                    </p>
-                  )}
-                </>
-              )}
-
-              {(tptSetupsQuery.data?.source === "mirror" ||
-                tptSetupsQuery.data?.error) && (
-                <>
-                  <button
-                    type="button"
-                    aria-label="Sync TPT setups from the VM"
-                    disabled={setupsSyncMut.isPending}
-                    onClick={() => setupsSyncMut.mutate()}
-                    className="mt-3 flex min-h-11 w-full items-center gap-2.5 rounded-xl bg-[#1e222d] px-3 text-left text-sm text-[#00e676] transition-colors hover:bg-[#2a2e39] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] disabled:opacity-60"
-                  >
-                    {setupsSyncMut.isPending
-                      ? "Requesting sync…"
-                      : "Sync TPT setups from the VM"}
-                  </button>
-                  {setupsSyncMsg && (
-                    <p className="mt-1 text-[12px] leading-snug text-[#787b86]">
-                      {setupsSyncMsg}
-                    </p>
-                  )}
-                </>
-              )}
+              {tpt.setupsSection}
 
               <h2 className="mt-5 text-[13px] font-semibold text-[#787b86]">
                 Tools
@@ -9202,8 +8889,7 @@ export function App() {
                   aria-label="Refresh chart"
                   onClick={() => {
                     refreshChart();
-                    void tptSetupsQuery.refetch();
-                    void storeStatusQuery.refetch();
+                    tpt.refetch();
                   }}
                   className="flex min-h-11 w-full items-center gap-2.5 rounded-xl bg-[#1e222d] px-3 text-left text-sm text-[#d1d4dc] transition-colors hover:bg-[#2a2e39] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff]"
                 >
@@ -9213,7 +8899,7 @@ export function App() {
                     viewBox="0 0 24 24"
                     aria-hidden="true"
                     className={
-                      chartQuery.isFetching || tptSetupsQuery.isFetching
+                      chartQuery.isFetching || tpt.fetching
                         ? "animate-spin text-[#00e676]"
                         : undefined
                     }
@@ -9277,80 +8963,7 @@ export function App() {
                   )}
                 </div>
 
-                <div className="rounded-xl bg-[#1e222d] px-3 py-2.5">
-                  <div className="flex items-center gap-2">
-                    <span className="flex-1 text-sm text-[#d1d4dc]">
-                      Chart data
-                    </span>
-                    <span className="text-[12px] text-[#787b86]">
-                      {storeStatusQuery.data?.status
-                        ? `${storeStatusQuery.data.status.drawings} drawings · ${storeStatusQuery.data.status.setups} setups`
-                        : storeStatusQuery.data?.error
-                          ? "unreachable"
-                          : "…"}
-                    </span>
-                  </div>
-                  {storeStatusQuery.data?.status ? (
-                    <p className="mt-1 break-all text-[12px] leading-snug text-[#787b86]">
-                      Space host store, mirrored to
-                      {{TPT_HOME}}/chart by sync (host
-                      and VM filesystems are separate)
-                      {storeStatusQuery.data.status.migratedFromSpaceDb
-                        ? ` · seeded ${storeStatusQuery.data.status.migratedFromSpaceDb.drawings} drawings, ${storeStatusQuery.data.status.migratedFromSpaceDb.setups} setups from Space DB`
-                        : ""}
-                      {` · drawings ${storeStatusQuery.data.status.hashes["drawings.json"]?.slice(0, 8) ?? "none"} · setups ${storeStatusQuery.data.status.hashes["setups.json"]?.slice(0, 8) ?? "none"} · prefs ${storeStatusQuery.data.status.hashes["prefs.json"]?.slice(0, 8) ?? "none"}`}
-                    </p>
-                  ) : storeStatusQuery.data?.error ? (
-                    <p role="alert" className="mt-1 text-[12px] leading-snug text-[#ff8a80]">
-                      {storeStatusQuery.data.error}
-                    </p>
-                  ) : null}
-                  {storeStatusQuery.data &&
-                    !storeStatusQuery.data.status?.migratedFromSpaceDb && (
-                      <>
-                        <p className="mt-1 text-[12px] leading-snug text-[#787b86]">
-                          Not seeded yet. Copies drawings, setups, and
-                          prefs from the Space DB into the host chart
-                          store, then sync mirrors them to
-                          tpt_user_files.
-                        </p>
-                        <button
-                          type="button"
-                          aria-label="Migrate chart data now"
-                          disabled={migrateMut.isPending}
-                          onClick={() => migrateMut.mutate()}
-                          className="mt-2 flex min-h-11 w-full items-center gap-2.5 rounded-lg bg-[#131722] px-3 text-left text-sm text-[#00e676] transition-colors hover:bg-[#2a2e39] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] disabled:opacity-60"
-                        >
-                          {migrateMut.isPending
-                            ? "Migrating…"
-                            : "Migrate chart data now"}
-                        </button>
-                      </>
-                    )}
-                  {migrateError && (
-                    <p role="alert" className="mt-1 text-[12px] leading-snug text-[#ff8a80]">
-                      {migrateError}
-                    </p>
-                  )}
-                  {storeStatusQuery.data?.status && (
-                    <button
-                      type="button"
-                      aria-label="Sync mirror to tpt_user_files"
-                      disabled={mirrorSyncMut.isPending}
-                      onClick={() => mirrorSyncMut.mutate()}
-                      className="mt-2 flex min-h-11 w-full items-center gap-2.5 rounded-lg bg-[#131722] px-3 text-left text-sm text-[#00e676] transition-colors hover:bg-[#2a2e39] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] disabled:opacity-60"
-                    >
-                      {mirrorSyncMut.isPending
-                        ? "Requesting sync…"
-                        : "Sync mirror to tpt_user_files"}
-                    </button>
-                  )}
-                  {mirrorSyncMsg && (
-                    <p className="mt-1 text-[12px] leading-snug text-[#787b86]">
-                      {mirrorSyncMsg}
-                    </p>
-                  )}
-                </div>
+                {tpt.chartDataCard}
 
                 {DEBUG_LOG_ACTIVE && (
                   <label className="flex min-h-11 cursor-pointer items-center gap-2.5 rounded-xl bg-[#1e222d] px-3 text-sm text-[#d1d4dc]">

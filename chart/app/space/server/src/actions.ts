@@ -13,158 +13,33 @@ z,
 type ActionsModule,
 type Ctx,
 } from "@hatch/space-sdk";
-import { asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, type SQL } from "drizzle-orm";
+import type { AnySQLiteColumn } from "drizzle-orm/sqlite-core";
 import { privileged } from "@space/privileged";
 import * as schema from "./schema";
 import { friendlyUpstreamError } from "./upstream-error";
 import { getDurableLastView, saveDurableLastView } from "./lastview";
 import { getDurable, mergeDurableRows, saveDurable } from "./durable";
+import {
+  symbolSchema,
+  tfSchema,
+  HISTORY_CHUNK,
+  candleSchema,
+  datasetSchema,
+  themeSchema,
+  historySchema,
+  drawingSchema,
+  togglesSchema,
+  catalogEntrySchema,
+  anchorSchema,
+  setupSchema,
+  chartResponseSchema,
+} from "./shapes";
+import { type CacheRow, type ChartArgs, loadChartWith } from "./chartload";
+import { SPACE_USER_ID } from "./user";
 import { startupIndicatorGroups } from "./startup";
 import { cachedChartFresh } from "./chartcache";
 
-// "!" allowed for futures favorites like MES1! (core FAVORITES).
-const symbolSchema = z
-  .string()
-  .trim()
-  .toUpperCase()
-  .regex(/^[A-Z0-9!]{2,20}$/, "Symbol like ETHUSDT or MES1!");
-const tfSchema = z.enum(["30m", "1h", "4h", "1d", "1w"]);
-// v3 commit: 180 bars. Core CLI default stays 90 (backlog item 9 unpicked).
-const LIMIT = 180;
-const HISTORY_CHUNK = 180;
-
-const candleSchema = z.object({
-  time: z.union([z.string(), z.number()]),
-  open: z.number(),
-  high: z.number(),
-  low: z.number(),
-  close: z.number(),
-});
-const datasetSchema = z.object({
-  data: z.array(candleSchema),
-  fvg: z.array(
-    z.object({
-      start: z.union([z.string(), z.number()]),
-      end: z.union([z.string(), z.number()]),
-      lo: z.number(),
-      hi: z.number(),
-      bull: z.boolean(),
-      mitigated: z.boolean(),
-    }),
-  ),
-  lines: z.array(
-    z.object({
-      kind: z.enum(["high", "low"]),
-      touches: z.number(),
-      broken: z.boolean(),
-      invalidated: z.boolean(),
-      x1: z.union([z.string(), z.number()]),
-      y1: z.number(),
-      x2: z.union([z.string(), z.number()]),
-      y2: z.number(),
-      slope: z.number(),
-    }),
-  ),
-  opens: z.array(
-    z.object({
-      start: z.union([z.string(), z.number()]),
-      idx: z.number(),
-      price: z.number(),
-      bull: z.boolean(),
-    }),
-  ),
-  color: z.string(),
-  // Lazy indicators (Tony Dec 20 2026): groups core actually
-  // computed for barKey. Optional so pre-lazy cached payloads
-  // (all groups computed) still parse; absent = all computed.
-  computedIndicators: z
-    .array(z.enum(["fvg", "trends", "opens"]))
-    .optional(),
-  barKey: z.string().optional(),
-});
-const themeSchema = z.record(
-  z.string(),
-  z.object({ hex: z.string(), opacity: z.number() }),
-);
-const historySchema = z.object({
-  added: z.number().int().nonnegative(),
-  before: z.number().int().positive(),
-  oldestEpoch: z.number().int().positive(),
-  loaded: z.number().int().nonnegative(),
-  exhausted: z.boolean(),
-  capped: z.boolean(),
-});
-const drawingSchema = z.object({
-  id: z.number(),
-  symbol: z.string(),
-  type: z.enum(["h", "t"]),
-  aTime: z.number(),
-  aPrice: z.number(),
-  bTime: z.number().nullable(),
-  bPrice: z.number().nullable(),
-});
-// Indicator toggles (Tony Dec 20 2026): full set saved on
-// every flip; defaults live client-side (core defaults), so
-// get returns null until the first flip and partial for a
-// set saved before a toggle existed.
-const togglesSchema = z.object({
-  midpoints: z.boolean(),
-  opens: z.boolean(),
-  fvg: z.boolean(),
-  fvgInvalidated: z.boolean(),
-  activeTrends: z.boolean(),
-  brokenTrends: z.boolean(),
-  invalidatedTrends: z.boolean(),
-  positions: z.boolean(),
-  pnlQty: z.boolean(),
-  // One-time trends-off default migration marker (Dec 21
-  // 2026): absent on pre-change saves, whose trend toggles
-  // reset off once; set on the next flip save.
-  trendsDefaultOffV1: z.boolean().optional(),
-});
-// One Bitunix catalog entry (core search_catalog): futures OPEN
-// merged with spot open; futures-only entries load into the
-// honest no-spot-candles error, never a fake chart.
-const catalogEntrySchema = z.object({
-  symbol: z.string(),
-  base: z.string(),
-  quote: z.string(),
-  name: z.string().nullable(),
-  precision: z.number().int().min(0).max(12),
-  spot: z.boolean(),
-  futures: z.boolean(),
-  favorite: z.boolean(),
-});
-const anchorSchema = z.object({
-  time: z.number().finite(),
-  price: z.number().finite().positive(),
-});
-
-const setupSchema = z.object({
-  id: z.number(),
-  symbol: z.string(),
-  drawingId: z.number(),
-  direction: z.enum(["long", "short"]),
-  trigger: z.enum(["close", "line_limit", "market"]),
-  tf: tfSchema,
-  lineTf: tfSchema,
-  tp: z.number().nullable(),
-  sl: z.number().nullable(),
-  instrument: z.enum(["spot", "futures"]),
-  size: z.number().nullable(),
-  margin: z.number().nullable(),
-  leverage: z.number().nullable(),
-  category: z.enum(["thesis", "reps"]),
-  status: z.enum(["watching", "live"]),
-  entryPrice: z.number().nullable(),
-  entryTime: z.number().nullable(),
-  exitDrawingId: z.number().nullable(),
-  exitPrice: z.number().nullable(),
-  // Expiry: max_wait duration from created ("2 days" etc.),
-  // null = timeframe default. createdAt is epoch seconds.
-  maxWait: z.string().nullable(),
-  createdAt: z.number(),
-});
 // Ellipsis management pane (Tony Dec 20 2026, read-only v1):
 // one active TPT setup file, pre-worded by TPT's own journal
 // helpers in the privileged reader. Display only; the chart's
@@ -232,20 +107,7 @@ const tptSetupSchema = z.object({
   note: z.string().nullable(),
   overlay: tptOverlaySchema.nullable().optional(),
 });
-// Shared response shapes: getStartup returns these nested so
-// the client can seed the getChart/listTptSetups query caches
-// verbatim (Dec 22 2026 startup batch).
-const chartResponseSchema = z.object({
-  symbol: z.string(),
-  tf: tfSchema,
-  dataset: datasetSchema,
-  theme: themeSchema,
-  favorites: z.array(z.string()),
-  precision: z.number().int().min(0).max(12),
-  asOf: z.string(),
-  stale: z.boolean(),
-  error: z.string().nullable(),
-});
+// listTptSetups response, nested in getStartup (Dec 22 2026).
 const tptSetupsResponseSchema = z.object({
   setups: z.array(tptSetupSchema),
   unreadable: z.number(),
@@ -304,6 +166,13 @@ const mirrorHashesSchema = z.object({
   "prefs.json": z.string().nullable(),
 });
 
+// Every user-data query goes through here: rows belong to a
+// user (user_id), and the Space has exactly one, Tony.
+function mine(table: { userId: AnySQLiteColumn }, where?: SQL): SQL {
+  const owner = eq(table.userId, SPACE_USER_ID);
+  return where ? (and(owner, where) ?? owner) : owner;
+}
+
 type SetupRow = typeof schema.setups.$inferSelect;
 function toSetup(row: SetupRow) {
   return {
@@ -355,13 +224,21 @@ function toDrawing(row: DrawingRow) {
 async function seedSnapshot(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
   const [drawings, setups, lastViewRows, prefsRows] = await Promise.all([
-    db.select().from(schema.drawings).orderBy(asc(schema.drawings.id)),
-    db.select().from(schema.setups).orderBy(asc(schema.setups.id)),
-    db.select().from(schema.lastView).where(eq(schema.lastView.id, 1)),
+    db
+      .select()
+      .from(schema.drawings)
+      .where(mine(schema.drawings))
+      .orderBy(asc(schema.drawings.id)),
+    db
+      .select()
+      .from(schema.setups)
+      .where(mine(schema.setups))
+      .orderBy(asc(schema.setups.id)),
+    db.select().from(schema.lastView).where(mine(schema.lastView, eq(schema.lastView.id, 1))),
     db
       .select()
       .from(schema.indicatorPrefs)
-      .where(eq(schema.indicatorPrefs.id, 1)),
+      .where(mine(schema.indicatorPrefs, eq(schema.indicatorPrefs.id, 1))),
   ]);
   let indicators: unknown = null;
   const prefsRow = prefsRows[0];
@@ -451,6 +328,7 @@ async function writeThroughDrawing(ctx: Ctx, d: DrawingShape) {
     .insert(schema.drawings)
     .values({
       id: d.id,
+      userId: SPACE_USER_ID,
       symbol: d.symbol,
       type: d.type,
       aTime: d.aTime,
@@ -489,7 +367,7 @@ async function writeThroughLastView(
   await ctx
     .db<typeof schema>()
     .insert(schema.lastView)
-    .values({ id: 1, symbol: view.symbol, tf: view.tf, updatedAt: now })
+    .values({ id: 1, userId: SPACE_USER_ID, symbol: view.symbol, tf: view.tf, updatedAt: now })
     .onConflictDoUpdate({
       target: schema.lastView.id,
       set: { symbol: view.symbol, tf: view.tf, updatedAt: now },
@@ -501,7 +379,7 @@ async function readDbLastView(ctx: Ctx) {
     .db<typeof schema>()
     .select()
     .from(schema.lastView)
-    .where(eq(schema.lastView.id, 1))
+    .where(mine(schema.lastView, eq(schema.lastView.id, 1)))
     .limit(1);
   return row ? { symbol: row.symbol, tf: row.tf } : null;
 }
@@ -517,7 +395,7 @@ async function writeThroughIndicatorPrefs(ctx: Ctx, toggles: TogglesShape) {
   await ctx
     .db<typeof schema>()
     .insert(schema.indicatorPrefs)
-    .values({ id: 1, toggles: JSON.stringify(toggles), updatedAt: now })
+    .values({ id: 1, userId: SPACE_USER_ID, toggles: JSON.stringify(toggles), updatedAt: now })
     .onConflictDoUpdate({
       target: schema.indicatorPrefs.id,
       set: { toggles: JSON.stringify(toggles), updatedAt: now },
@@ -531,7 +409,7 @@ async function readDbIndicatorPrefs(
     .db<typeof schema>()
     .select()
     .from(schema.indicatorPrefs)
-    .where(eq(schema.indicatorPrefs.id, 1))
+    .where(mine(schema.indicatorPrefs, eq(schema.indicatorPrefs.id, 1)))
     .limit(1);
   if (!row) return null;
   try {
@@ -548,6 +426,7 @@ async function writeThroughSetup(ctx: Ctx, setup: SetupShape) {
   const created = new Date(setup.createdAt * 1000);
   const values = {
     id: setup.id,
+    userId: SPACE_USER_ID,
     symbol: setup.symbol,
     drawingId: setup.drawingId,
     direction: setup.direction,
@@ -570,7 +449,12 @@ async function writeThroughSetup(ctx: Ctx, setup: SetupShape) {
     createdAt: created,
     updatedAt: now,
   };
-  const { id: _id, createdAt: _created, ...update } = values;
+  const {
+    id: _id,
+    userId: _user,
+    createdAt: _created,
+    ...update
+  } = values;
   await ctx
     .db<typeof schema>()
     .insert(schema.setups)
@@ -584,11 +468,11 @@ async function deleteDbSetupsForDrawing(ctx: Ctx, drawingId: number) {
   const db = ctx.db<typeof schema>();
   await db
     .delete(schema.setups)
-    .where(eq(schema.setups.drawingId, drawingId));
+    .where(mine(schema.setups, eq(schema.setups.drawingId, drawingId)));
   await db
     .update(schema.setups)
     .set({ exitDrawingId: null, updatedAt: new Date() })
-    .where(eq(schema.setups.exitDrawingId, drawingId));
+    .where(mine(schema.setups, eq(schema.setups.exitDrawingId, drawingId)));
 }
 
 
@@ -610,8 +494,8 @@ async function replaceDbFromImport(
     indicators?: TogglesShape | null;
   };
   const db = ctx.db<typeof schema>();
-  await db.delete(schema.setups);
-  await db.delete(schema.drawings);
+  await db.delete(schema.setups).where(mine(schema.setups));
+  await db.delete(schema.drawings).where(mine(schema.drawings));
   for (const raw of drawingsFile.drawings ?? []) {
     const parsed = drawingSchema.safeParse(raw);
     if (parsed.success) await writeThroughDrawing(ctx, parsed.data);
@@ -628,12 +512,12 @@ async function replaceDbFromImport(
   if (prefsFile.lastView) {
     await writeThroughLastView(ctx, prefsFile.lastView);
   } else {
-    await db.delete(schema.lastView);
+    await db.delete(schema.lastView).where(mine(schema.lastView));
   }
   if (prefsFile.indicators) {
     await writeThroughIndicatorPrefs(ctx, prefsFile.indicators);
   } else {
-    await db.delete(schema.indicatorPrefs);
+    await db.delete(schema.indicatorPrefs).where(mine(schema.indicatorPrefs));
   }
 }
 
@@ -705,21 +589,17 @@ async function loadIndicatorPrefs(ctx: Ctx) {
   return { toggles };
 }
 
-type ChartArgs = {
-  symbol: string;
-  tf: z.infer<typeof tfSchema>;
-  force?: boolean;
-  indicators?: ("fvg" | "trends" | "opens")[];
-};
-async function loadChart(ctx: Ctx, args: ChartArgs) {
-  const key = `${args.symbol}:${args.tf}`;
-  type CacheRow = { payload: string; asOfMs: number; fresh: boolean };
+async function readChartCache(
+  ctx: Ctx,
+  key: string,
+  tf: z.infer<typeof tfSchema>,
+): Promise<CacheRow | null> {
   let cached: CacheRow | null = null;
   try {
     const { row } = await store<{ row: CacheRow | null }>(
       ctx,
       "cacheGet",
-      { key, tf: args.tf },
+      { key, tf: tf },
     );
     cached = row;
   } catch {
@@ -747,7 +627,7 @@ async function loadChart(ctx: Ctx, args: ChartArgs) {
             dataset?: { data?: { time: string | number }[] };
           };
           fresh = cachedChartFresh(
-            args.tf,
+            tf,
             row.asOf.getTime(),
             parsed.dataset?.data ?? [],
             Date.now(),
@@ -768,237 +648,51 @@ async function loadChart(ctx: Ctx, args: ChartArgs) {
       // path below still answers.
     }
   }
-  // Lazy indicators: selected groups only. The cache row
-  // (one per symbol+tf, period-current) records which
-  // groups were computed for its barKey; a superset hit
-  // serves stripped to the selection with no core run, a
-  // missing group computes from the cached bars alone
-  // (toggle-on), and a new bar (cache no longer fresh)
-  // refetches candles computing only the selection.
-  const ALL_GROUPS = ["fvg", "trends", "opens"] as const;
-  type Group = (typeof ALL_GROUPS)[number];
-  const selected: Group[] = args.indicators
-    ? ALL_GROUPS.filter((g) => args.indicators?.includes(g))
-    : ["fvg", "opens"];
-  type Dataset = z.infer<typeof datasetSchema>;
-  const computedOf = (ds: Dataset): Group[] =>
-    ds.computedIndicators
-      ? ALL_GROUPS.filter((g) => ds.computedIndicators?.includes(g))
-      : [...ALL_GROUPS]; // pre-lazy payload: all computed
-  const stripTo = (ds: Dataset, groups: Group[]): Dataset => ({
-    ...ds,
-    fvg: groups.includes("fvg") ? ds.fvg : [],
-    lines: groups.includes("trends") ? ds.lines : [],
-    opens: groups.includes("opens") ? ds.opens : [],
-    computedIndicators: groups,
-  });
-  const mergeGroups = (base: Dataset, extra: Dataset): Dataset => {
-    const union = ALL_GROUPS.filter(
-      (g) =>
-        computedOf(base).includes(g) || computedOf(extra).includes(g),
-    );
-    return {
-      ...base,
-      fvg: computedOf(extra).includes("fvg") ? extra.fvg : base.fvg,
-      lines: computedOf(extra).includes("trends")
-        ? extra.lines
-        : base.lines,
-      opens: computedOf(extra).includes("opens")
-        ? extra.opens
-        : base.opens,
-      computedIndicators: union,
-      barKey: base.barKey ?? extra.barKey,
-    };
-  };
-  const parseCached = () => {
-    if (!cached) return null;
-    try {
-      const parsed = JSON.parse(cached.payload) as {
-        dataset?: Dataset;
-        theme?: z.infer<typeof themeSchema>;
-        favorites?: string[];
-        precision?: number;
-      };
-      if (!parsed.dataset || !parsed.theme) return null;
-      const lastClose =
-        parsed.dataset.data[parsed.dataset.data.length - 1]?.close;
-      const precision =
-        typeof parsed.precision === "number"
-          ? parsed.precision
-          : lastClose && lastClose > 0
-            ? Math.max(
-                2,
-                Math.min(10, Math.ceil(-Math.log10(lastClose)) + 3),
-              )
-            : 2;
-      return {
-        dataset: parsed.dataset,
-        theme: parsed.theme,
-        favorites: parsed.favorites ?? [],
-        precision,
-        legacy: typeof parsed.precision !== "number",
-        asOf: new Date(cached.asOfMs).toISOString(),
-      };
-    } catch {
-      return null;
-    }
-  };
-  const putCache = async (payload: {
-    dataset: Dataset;
-    theme: z.infer<typeof themeSchema>;
-    favorites: string[];
-    precision: number;
-  }) => {
-    const text = JSON.stringify(payload);
-    try {
-      await store(ctx, "cachePut", { key, payload: text });
-    } catch {
-      // Cache is regenerable; a failed write never fails the
-      // chart Tony is looking at.
-    }
-    try {
-      // Durable copy (see the DB-cache read above), bounded
-      // like the file cache: 50 rows, oldest-fetch eviction.
-      const db = ctx.db<typeof schema>();
-      const now = new Date();
-      await db
-        .insert(schema.chartCache)
-        .values({ key, payload: text, asOf: now })
-        .onConflictDoUpdate({
-          target: schema.chartCache.key,
-          set: { payload: text, asOf: now },
-        });
-      const rows = await db
-        .select({ key: schema.chartCache.key })
-        .from(schema.chartCache)
-        .orderBy(desc(schema.chartCache.asOf));
-      for (const extra of rows.slice(50)) {
-        await db
-          .delete(schema.chartCache)
-          .where(eq(schema.chartCache.key, extra.key));
-      }
-    } catch {
-      // Same: never fail the chart over a cache write.
-    }
-  };
-  // Period-current cache serves without re-running core;
-  // freshness + contiguity are judged in chart_store.py.
-  if (!args.force && cached?.fresh) {
-    const hit = parseCached();
-    if (hit && !hit.legacy) {
-      const missing = selected.filter(
-        (g) => !computedOf(hit.dataset).includes(g),
-      );
-      if (missing.length === 0) {
-        const { legacy: _legacy, ...rest } = hit;
-        return {
-          symbol: args.symbol,
-          tf: args.tf,
-          ...rest,
-          dataset: stripTo(hit.dataset, selected),
-          stale: false,
-          error: null,
-        };
-      }
-      // Toggle-on inside the period: compute only the
-      // missing group(s) from cached bars, merge, and
-      // cache the union so the next flip is a hit.
-      try {
-        const extra = await ctx.executePrivileged(
-          privileged.coreChart,
-          {
-            symbol: args.symbol,
-            tf: args.tf,
-            limit: LIMIT,
-            indicators: missing,
-            rows: hit.dataset.data,
-          },
-        );
-        if (
-          hit.dataset.barKey &&
-          extra.dataset.barKey !== hit.dataset.barKey
-        ) {
-          throw new Error("bar rolled during toggle-on compute");
-        }
-        const merged = mergeGroups(hit.dataset, extra.dataset);
-        await putCache({
-          dataset: merged,
-          theme: hit.theme,
-          favorites: hit.favorites,
-          precision: hit.precision,
-        });
-        const { legacy: _legacy, ...rest } = hit;
-        return {
-          symbol: args.symbol,
-          tf: args.tf,
-          ...rest,
-          dataset: stripTo(merged, selected),
-          stale: false,
-          error: null,
-        };
-      } catch {
-        // Missing group stays empty under the stale label
-        // below via the full-fetch path; never invented.
-      }
-    }
+  return cached;
+}
+
+async function writeChartCache(ctx: Ctx, key: string, text: string) {
+  try {
+    await store(ctx, "cachePut", { key, payload: text });
+  } catch {
+    // Cache is regenerable; a failed write never fails the
+    // chart Tony is looking at.
   }
   try {
-    const { dataset, theme, favorites, precision } =
-      await ctx.executePrivileged(privileged.coreChart, {
-        symbol: args.symbol,
-        tf: args.tf,
-        limit: LIMIT,
-        indicators: selected,
+    // Durable copy (see the DB-cache read above), bounded
+    // like the file cache: 50 rows, oldest-fetch eviction.
+    const db = ctx.db<typeof schema>();
+    const now = new Date();
+    await db
+      .insert(schema.chartCache)
+      .values({ key, payload: text, asOf: now })
+      .onConflictDoUpdate({
+        target: schema.chartCache.key,
+        set: { payload: text, asOf: now },
       });
-    const asOf = new Date();
-    // Same closed bar as the cache row: keep already-
-    // computed unselected groups in storage (toggle back
-    // on stays a hit); a new barKey discards them.
-    const hit = parseCached();
-    const stored =
-      hit &&
-      hit.dataset.barKey &&
-      dataset.barKey === hit.dataset.barKey
-        ? mergeGroups(dataset, hit.dataset)
-        : dataset;
-    await putCache({ dataset: stored, theme, favorites, precision });
-    return {
-      symbol: args.symbol,
-      tf: args.tf,
-      dataset: stripTo(dataset, selected),
-      theme,
-      favorites,
-      precision,
-      asOf: asOf.toISOString(),
-      stale: false,
-      error: null,
-    };
-  } catch (e) {
-    const hit = parseCached();
-    if (hit) {
-      const { legacy: _legacy, ...rest } = hit;
-      const available = selected.filter((g) =>
-        computedOf(hit.dataset).includes(g),
-      );
-      return {
-        symbol: args.symbol,
-        tf: args.tf,
-        ...rest,
-        dataset: stripTo(hit.dataset, available),
-        stale: true,
-        // Plain words only (Dec 20 2026 screenshot): the
-        // raw urllib exception never reaches the chart;
-        // the stale cache stays up under a banner.
-        error: friendlyUpstreamError(e),
-      };
+    const rows = await db
+      .select({ key: schema.chartCache.key })
+      .from(schema.chartCache)
+      .orderBy(desc(schema.chartCache.asOf));
+    for (const extra of rows.slice(50)) {
+      await db
+        .delete(schema.chartCache)
+        .where(eq(schema.chartCache.key, extra.key));
     }
-    throw new Error(
-      friendlyUpstreamError(
-        e,
-        `Couldn't load ${args.symbol} ${args.tf}.`,
-      ),
-    );
+  } catch {
+    // Same: never fail the chart over a cache write.
   }
+}
+
+function loadChart(ctx: Ctx, args: ChartArgs) {
+  return loadChartWith(
+    {
+      readCache: (key, tf) => readChartCache(ctx, key, tf),
+      writeCache: (key, payload) => writeChartCache(ctx, key, payload),
+      runCore: (req) => ctx.executePrivileged(privileged.coreChart, req),
+    },
+    args,
+  );
 }
 
 async function loadTptSetups(ctx: Ctx) {
@@ -1024,7 +718,7 @@ async function loadTptSetups(ctx: Ctx) {
       .db<typeof schema>()
       .select()
       .from(schema.tptSetupsMirror)
-      .where(eq(schema.tptSetupsMirror.id, 1))
+      .where(mine(schema.tptSetupsMirror, eq(schema.tptSetupsMirror.id, 1)))
       .limit(1);
     if (mirror) {
       try {
@@ -1076,7 +770,7 @@ async function loadDrawings(ctx: Ctx, symbol: string) {
     .db<typeof schema>()
     .select()
     .from(schema.drawings)
-    .where(eq(schema.drawings.symbol, symbol))
+    .where(mine(schema.drawings, eq(schema.drawings.symbol, symbol)))
     .orderBy(asc(schema.drawings.id));
   const dbDrawings = rows.map(toDrawing);
   try {
@@ -1098,7 +792,7 @@ async function loadSetups(ctx: Ctx, symbol: string) {
     .db<typeof schema>()
     .select()
     .from(schema.setups)
-    .where(eq(schema.setups.symbol, symbol))
+    .where(mine(schema.setups, eq(schema.setups.symbol, symbol)))
     .orderBy(asc(schema.setups.id));
   const dbSetups = rows.map(toSetup);
   try {
@@ -1455,7 +1149,7 @@ export const Actions = {
       await ctx
         .db<typeof schema>()
         .insert(schema.tptSetupsMirror)
-        .values({ id: 1, payload, importedAt: now })
+        .values({ id: 1, userId: SPACE_USER_ID, payload, importedAt: now })
         .onConflictDoUpdate({
           target: schema.tptSetupsMirror.id,
           set: { payload, importedAt: now },
@@ -1713,7 +1407,7 @@ export const Actions = {
         .db<typeof schema>()
         .select()
         .from(schema.drawings)
-        .where(eq(schema.drawings.symbol, args.symbol))
+        .where(mine(schema.drawings, eq(schema.drawings.symbol, args.symbol)))
         .orderBy(asc(schema.drawings.id));
       const existing = new Set(
         rows.filter((r) => r.type === "h").map((r) => r.aPrice),
@@ -1788,7 +1482,7 @@ export const Actions = {
       await ctx
         .db<typeof schema>()
         .delete(schema.drawings)
-        .where(eq(schema.drawings.id, args.id));
+        .where(mine(schema.drawings, eq(schema.drawings.id, args.id)));
       await deleteDbSetupsForDrawing(ctx, args.id);
       // Deleting a line can cascade to its setup / clear an exit.
       if (result.symbol) {
@@ -1818,10 +1512,10 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       await db
         .delete(schema.drawings)
-        .where(eq(schema.drawings.symbol, args.symbol));
+        .where(mine(schema.drawings, eq(schema.drawings.symbol, args.symbol)));
       await db
         .delete(schema.setups)
-        .where(eq(schema.setups.symbol, args.symbol));
+        .where(mine(schema.setups, eq(schema.setups.symbol, args.symbol)));
       ctx.invalidateQueries({
         queryKeys: [
           ["drawings", args.symbol],
@@ -1992,12 +1686,12 @@ export const Actions = {
       if (result.setupId !== null) {
         await db
           .delete(schema.setups)
-          .where(eq(schema.setups.id, result.setupId));
+          .where(mine(schema.setups, eq(schema.setups.id, result.setupId)));
       }
       if (result.entryDrawingId !== null) {
         await db
           .delete(schema.drawings)
-          .where(eq(schema.drawings.id, result.entryDrawingId));
+          .where(mine(schema.drawings, eq(schema.drawings.id, result.entryDrawingId)));
       }
       ctx.invalidateQueries({
         queryKeys: [
@@ -2024,7 +1718,7 @@ export const Actions = {
       await ctx
         .db<typeof schema>()
         .delete(schema.setups)
-        .where(eq(schema.setups.id, args.id));
+        .where(mine(schema.setups, eq(schema.setups.id, args.id)));
       if (result.symbol) {
         ctx.invalidateQueries({ queryKey: ["setups", result.symbol] });
       }
