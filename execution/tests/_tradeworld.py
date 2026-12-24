@@ -657,8 +657,8 @@ class TradeWorld:
     def _run(self, cmd, **kw):
         if cmd[0] == "ssh":
             argv = shlex.split(cmd[-1])
-            if argv[:4] == ["sudo", "-u", "apps", "/opt/bitunix/bitunix.py"]:
-                return self._script(cmd, signer_script, argv[4:])
+            if argv[:1] == ["/opt/bitunix/bitunix.py"]:
+                return self._script(cmd, signer_script, argv[1:])
         elif cmd[0] == "python3" and cmd[1] == os.path.join(
                 ROOT, "bitunix", "check_setup.py"):
             if self.real_checker:

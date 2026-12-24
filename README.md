@@ -522,7 +522,7 @@ There is no fallback feed. **Perp exception:** a setup may declare `"bar_source"
 
 #### Signing
 
-Bitunix signs every private request with a per-request SHA256 signature that Muse cannot reproduce on egress. A signing helper runs on hobby-vm, where the secret lives and never leaves: `sudo -u apps /opt/bitunix/bitunix.py METHOD PATH [--params k=v...] [--data '{...}'] [--public]`. Credentials live at `/opt/bitunix/credentials.json` (0600, apps:apps); the key is trade-only, withdrawals off. The IP list is left empty because the Muse VM egress IP rotates; hobby-vm's static IP is `<your-static-ip>` and can optionally be whitelisted. Revocation is deleting the API key on Bitunix, or deleting the credentials file. **No demo/paper mode has been found on Bitunix. Every order there is real money.**
+Bitunix signs every private request with a per-request SHA256 signature that Muse cannot reproduce on egress. A signing helper runs on hobby-vm, where the secret lives and never leaves: `/opt/bitunix/bitunix.py METHOD PATH [--params k=v...] [--data '{...}'] [--public]`. Credentials live at `/opt/bitunix/credentials.json` (0600, root:root); the SSH session lands as root and runs the signer directly, no sudo hop; the key is trade-only, withdrawals off. The IP list is left empty because the Muse VM egress IP rotates; hobby-vm's static IP is `<your-static-ip>` and can optionally be whitelisted. Revocation is deleting the API key on Bitunix, or deleting the credentials file. **No demo/paper mode has been found on Bitunix. Every order there is real money.**
 
 ### IBKR (index futures, paper)
 
