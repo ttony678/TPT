@@ -231,7 +231,9 @@ class VenueClient:
         return d
 
     def bitunix_signer(self, method, path, params=None, data=None, timeout=30):
-        """Call the Bitunix signing helper on hobby-vm. Returns parsed JSON.
+        """Call the Bitunix signing helper on hobby-vm directly as root
+        (SSH lands as root; credentials are root-owned, no sudo hop).
+        Returns parsed JSON.
         Raises RuntimeError on SSH failure, a non-zero signer exit, or a
         non-JSON / error response. (§5 Signing)
         When this run carries a venue mock (testing only), returns the
@@ -240,7 +242,7 @@ class VenueClient:
         resp = self._mocked(method, path)
         if resp is not MOCK_MISS:
             return resp
-        parts = ["sudo -u apps /opt/bitunix/bitunix.py", method,
+        parts = ["/opt/bitunix/bitunix.py", method,
                  shlex.quote(path)]
         if params:
             parts.append("--params")

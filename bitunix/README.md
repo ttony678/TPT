@@ -25,8 +25,8 @@ timestamp (ms), builds the signature per Bitunix docs:
 - body: compact JSON, all spaces removed (empty string for GET)
 
 and calls `https://fapi.bitunix.com`. The secret is never printed or
-logged. Invoked from the Muse VM over SSH as the apps user:
-`sudo -u apps /opt/bitunix/bitunix.py ...`. Empty credentials exit 2.
+logged. Invoked from the Muse VM over SSH as root, directly:
+`/opt/bitunix/bitunix.py ...`. Empty credentials exit 2.
 
 ## Verified Nov 24, 2026
 
