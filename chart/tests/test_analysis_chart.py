@@ -872,3 +872,29 @@ def test_tp_sl_percent_label_pinned():
         'id="suSlPct"',
     ]:
         assert needle in src, needle
+
+def test_get_json_gzip_salvage_challenge():
+    # Dec 23, 2026 mirror of lib/instrument.py Option A.
+    import gzip,http.client,io,urllib.error
+    orig_open,orig_sleep=ac.urllib.request.urlopen,ac.time.sleep
+    ac.time.sleep=lambda s: None
+    try:
+        seen=[]
+        def fake(req,timeout=None):
+            seen.append(req)
+            out=outcomes[len(seen)-1]
+            if isinstance(out,Exception): raise out
+            if isinstance(out,tuple):
+                r=io.BytesIO(out[0]);r.headers=out[1];return r
+            return io.BytesIO(out)
+        ac.urllib.request.urlopen=fake
+        outcomes=[(gzip.compress(b'{"ok":true}'),{'Content-Encoding':'gzip'})]
+        assert ac._get_json('https://x.test')=={'ok':True}
+        assert seen[0].get_header('Accept-encoding')=='gzip'
+        seen.clear();outcomes=[http.client.IncompleteRead(b'{"ok":true}')]
+        assert ac._get_json('https://x.test')=={'ok':True} and len(seen)==1
+        seen.clear()
+        outcomes=[urllib.error.HTTPError('https://x.test',403,'Forbidden',{'Server':'cloudflare','Content-Type':'text/html'},io.BytesIO(b'Just a moment')),b'{"ok":true}']
+        assert ac._get_json('https://x.test')=={'ok':True} and len(seen)==2
+    finally:
+        ac.urllib.request.urlopen,ac.time.sleep=orig_open,orig_sleep

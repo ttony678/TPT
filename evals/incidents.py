@@ -1470,4 +1470,25 @@ INCIDENTS = [
         )],
         "tests": ["execution/tests/test_instrument.py"],
     },
+    {
+        "id": "bitunix-spot-cloudflare-identity-drop",
+        "date": "2026-12-23",
+        "fix": "Option A gzip+Accept, IncompleteRead salvage, "
+               "Cloudflare challenge 403 retry "
+               "(lib/instrument.py http_get_json, chart core mirror)",
+        "description": "Spot host behind Cloudflare dropped "
+                       "urllib identity-encoding requests through "
+                       "rotating egress (~25% usable Dec 23 probes; "
+                       "30/118 run logs exhausted 4 attempts). "
+                       "Complete JSON arrived with only the chunked "
+                       "terminator lost; some exits got challenge "
+                       "403s never retried. Reverting the gzip "
+                       "header reproduces the fingerprint.",
+        "revert": [(
+            "lib/instrument.py",
+            '"Accept-Encoding": "gzip"',
+            '"Accept-Encoding": "identity"',
+        )],
+        "tests": ["execution/tests/test_instrument.py"],
+    },
 ]

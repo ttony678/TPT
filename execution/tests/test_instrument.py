@@ -672,10 +672,15 @@ class TestHttpGetJsonRetry(unittest.TestCase):
         calls, sleeps = [], []
 
         def fake_urlopen(req, timeout=None):
-            calls.append(req.full_url)
+            calls.append(req)
             out = outcomes[len(calls) - 1]
             if isinstance(out, Exception):
                 raise out
+            if isinstance(out, tuple):
+                body, headers = out
+                resp = io.BytesIO(body)
+                resp.headers = headers
+                return resp
             return io.BytesIO(out)
 
         with mock.patch.object(instrument.urllib.request, "urlopen",
@@ -718,6 +723,50 @@ class TestHttpGetJsonRetry(unittest.TestCase):
         out, calls, sleeps = self._run([b"not json"])
         self.assertIsInstance(out, ValueError)
         self.assertEqual((len(calls), sleeps), (1, []))
+
+    def test_gzip_headers_and_gunzip(self):
+        import gzip
+        body = gzip.compress(b'{"ok": true}')
+        out, calls, sleeps = self._run([(body, {"Content-Encoding": "gzip"})])
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(calls[0].get_header("Accept-encoding"), "gzip")
+        self.assertEqual(calls[0].get_header("Accept"), "application/json")
+        self.assertEqual(sleeps, [])
+
+    def test_salvage_complete_incomplete_read(self):
+        import gzip
+        import http.client
+        for partial in (b'{"ok": true}', gzip.compress(b'{"ok": true}')):
+            out, calls, sleeps = self._run([http.client.IncompleteRead(partial)])
+            self.assertEqual(out, {"ok": True})
+            self.assertEqual((len(calls), sleeps), (1, []))
+
+    def test_truncated_incomplete_read_retries(self):
+        import http.client
+        out, calls, sleeps = self._run([
+            http.client.IncompleteRead(b'{"ok": tr'),
+            b'{"ok": true}'])
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(sleeps, [2])
+
+    def test_cloudflare_challenge_403_retries_other_403_raises(self):
+        import io
+        import urllib.error
+        challenge = urllib.error.HTTPError(
+            "https://x.test/k", 403, "Forbidden",
+            {"Server": "cloudflare", "Content-Type": "text/html"},
+            io.BytesIO(b"<title>Just a moment...</title>"))
+        out, calls, sleeps = self._run([challenge, b'{"ok": true}'])
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(sleeps, [2])
+        plain = urllib.error.HTTPError(
+            "https://x.test/k", 403, "Forbidden",
+            {"Content-Type": "application/json"},
+            io.BytesIO(b'{"code":"403"}'))
+        out, calls, sleeps = self._run([plain])
+        self.assertIs(out, plain)
+        self.assertEqual((len(calls), sleeps), (1, []))
+
 
 if __name__ == "__main__":
     unittest.main()
