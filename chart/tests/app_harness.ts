@@ -18,6 +18,7 @@ import * as live from "../app/space/client/src/live";
 import * as manage from "../app/space/client/src/manage";
 import * as paintindicators from "../app/space/client/src/paint-indicators";
 import * as paintrays from "../app/space/client/src/paint-rays";
+import * as paintsetups from "../app/space/client/src/paint-setups";
 import * as perf from "../app/space/client/src/perf";
 import * as pick from "../app/space/client/src/pick";
 import * as prefs from "../app/space/client/src/prefs";
@@ -34,6 +35,7 @@ const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), "utf8"
 export const APP_SRC = read("../app/space/client/src/App.tsx");
 export const CONTROLS_SRC = read("../app/space/client/src/controls.tsx");
 export const PAINTINDICATORS_SRC = read("../app/space/client/src/paint-indicators.ts");
+export const PAINTSETUPS_SRC = read("../app/space/client/src/paint-setups.ts");
 export const QUICKSWITCHVIEW_SRC = read("../app/space/client/src/quickswitchview.tsx");
 export const RSIPANE_SRC = read("../app/space/client/src/rsipane.tsx");
 export const SETUPFORM_SRC = read("../app/space/client/src/setupform.ts");
@@ -46,7 +48,7 @@ export const FIXTURE = JSON.parse(read("./fixtures/eth-1d4h-20261218.json"));
 const noop = () => {};
 const MODULES: Record<string, unknown> = {
   ...axislabels, ...cursor, ...debuglog, ...drawaim, ...history,
-  ...live, ...manage, ...paintindicators, ...paintrays, ...perf, ...pick, ...prefs, ...quickswitch,
+  ...live, ...manage, ...paintindicators, ...paintrays, ...paintsetups, ...perf, ...pick, ...prefs, ...quickswitch,
   ...raydrag, ...rsi, ...setupform, ...tickersearch, ...undo,
   debugLog: noop,
   debugLogThrottled: noop,
@@ -107,10 +109,11 @@ export function loadFns(names: string[], scope: Record<string, unknown> = {}): A
 }
 
 // Module-level App.tsx helpers (theme, date text). Anchor and
-// expiry math moved to setupform.ts, Epic 6.3.
+// expiry math moved to setupform.ts, Epic 6.3; fmtExpiryShort to
+// paint-setups.ts, Epic 6.7.
 const HELPER_NAMES = [
   "TIMEFRAMES", "TF_SLIDE_ROWS", "FALLBACK_THEME", "hex", "rgba", "fmtPrice",
-  "barFormatters", "fmtExpiryShort",
+  "barFormatters",
 ];
 let HELPERS: Any = {};
 HELPERS = load(
