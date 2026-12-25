@@ -758,14 +758,7 @@ type Logical,
 type UTCTimestamp,
 } from "lightweight-charts";
 import { api, type ApiResponse } from "./api";
-import {
-clampToPaneCoords,
-pickDownTransition,
-pickMoveTransition,
-pickUpTransition,
-snapLevel,
-type PickG,
-} from "./pick";
+import type { PickG } from "./pick";
 import { qsShortSymbol } from "./quickswitch";
 import {
 QuickSwitchColumn,
@@ -805,24 +798,13 @@ translateRay,
 type RayAnchors,
 } from "./raydrag";
 import {
-dropDrawingOps,
 removeDrawingAt,
 reselectDrawingIndex,
 resolveDrawingIndex,
-nextTempDrawingId,
 removeOneDrawing,
 undoRedoAction,
 } from "./undo";
-import {
-aimAnchorOf,
-aimNextStage,
-drawDownTransition,
-drawMoveTransition,
-drawUpTransition,
-type AimCursor,
-type DrawG,
-type DrawKind,
-} from "./drawaim";
+import type { AimCursor, DrawG, DrawKind } from "./drawaim";
 import { mergeServerDrawings } from "./drawmerge";
 import { useDrawingState, type Anchor, type LocalDrawing } from "./drawingstate";
 import { DEBUG_LOG_ACTIVE, DebugPanel, useDebugLog } from "./debugpanel";
@@ -892,7 +874,6 @@ type Toggles,
 } from "./prefs";
 import {
 isDuplicateLocalSetup,
-linePriceAtEpoch,
 overlaySetupsForTicker,
 type TptOverlayLine,
 } from "./manage";
@@ -924,6 +905,8 @@ import {
 } from "./paint-cursor";
 import { paintHandRays, type RayAxisLabel } from "./paint-rays";
 import { paintSetups } from "./paint-setups";
+import { usePricePick } from "./pricepick";
+import { useRayPlacing } from "./rayplacing";
 
 const MANAGE_LABEL = TPT_LINKED ? "Manage setups and tools" : "Chart tools";
 
@@ -1323,12 +1306,8 @@ export function App() {
     prior: string;
     setupId: number;
   } | null>(null);
-  const mirrorRafRef = useRef(0);
   const pricePickRef = useRef(pricePick);
   pricePickRef.current = pricePick;
-  // Last temp drawing id issued; nextTempDrawingId keeps ids
-  // unique even for two rays confirmed in the same ms.
-  const lastTempIdRef = useRef(0);
   const setupForRef = useRef(setupFor);
   setupForRef.current = setupFor;
   const [notice, setNotice] = useState("");
@@ -2585,7 +2564,10 @@ export function App() {
     draw,
     remapIdx,
     selectDrawingIndex,
-    startDrawAim,
+    // Wrapped: useRayPlacing below needs this hook's saves, so
+    // startDrawAim exists only later in the render. Called only
+    // when a save fails, long after.
+    startDrawAim: (kind) => startDrawAim(kind),
     exitPickRef,
     setExitPick,
     setSuExitLine,
@@ -2644,358 +2626,52 @@ export function App() {
     });
   }
 
-  // ---- drawing aim (drawaim.ts) ----
-  // Tool buttons arm/disarm aiming. Mobile arming seeds the
-  // aim cursor in the pane center; desktop arming leaves it
-  // null until hover (cursor is the anchor, Tony Dec 21).
-  // Either touches NO normal-cursor
-  // or pick state: a sticky cursor up before arming is
-  // preserved untouched and returns when drawing ends, and
-  // the TP/SL pick machine never sees an aim gesture.
-  function toggleTool(kind: DrawKind) {
-    setMenu(null);
-    setIndsOpen(false);
-    setTfMenuOpen(false);
-    setNotice("");
-    if (mode === kind) endDrawAim();
-    else startDrawAim(kind);
-  }
-
-  function startDrawAim(kind: DrawKind) {
-    S.drawAim = { kind, stage: 1, cursor: null, first: null };
-    S.drawG = { k: "idle" };
-    // No finger is on the chart while tapping the tool
-    // button; dropping tracked touches keeps a stale id from
-    // reading as a pinch partner on the first aim touch
-    // (same guard as startPricePick, own state only).
-    pointersRef.current.clear();
-    touchIdsRef.current.clear();
-    edgeOriginRef.current.clear();
-    touchIdMapRef.current.clear();
-    pendingTouchRef.current = [];
-    pinchRef.current = null;
-    S.pinching = false;
-    clearLongPress();
-    seedAimCursor();
-    setPending(false);
-    setAimDragging(false);
-    setModeState(kind);
-    applyBaseline();
-    debugLog("draw-aim-start", `kind=${kind}`);
-    draw();
-  }
-
-  // End aiming (confirmed, X, tool toggle, Escape, symbol/TF
-  // change): clears ONLY aim state and restores the scroll
-  // baseline. Idempotent; safe to call when not aiming.
-  function endDrawAim() {
-    if (!S.drawAim && S.drawG.k === "idle") return;
-    debugLog(
-      "draw-aim-end",
-      `kind=${S.drawAim?.kind ?? "-"} stage=${S.drawAim?.stage ?? "-"}`,
-    );
-    S.drawAim = null;
-    S.drawG = { k: "idle" };
-    setPending(false);
-    setAimDragging(false);
-    setModeState(null);
-    applyBaseline();
-    draw();
-  }
-
-  // Mobile: seed (or reseed for trend anchor 2) the aim
-  // cursor in the pane center, snapped exactly like a drag
-  // move would leave it there, so an immediate tap confirms
-  // the same anchor the cursor shows. Desktop: no seed, the
-  // cursor stays null until hover places it at the pointer.
-  // No data yet (still loading): cursor stays null and the
-  // dataset effect seeds it when bars land (mobile); taps /
-  // clicks before then confirm nothing.
-  function seedAimCursor() {
-    const aim = S.drawAim;
-    const chartEl = chartElRef.current;
-    if (!aim) return;
-    if (!isMobileRef.current) {
-      aim.cursor = null;
-      return;
-    }
-    if (!chartEl || S.data.length === 0) return;
-    const paneW = Math.max(0, chartEl.clientWidth - S.axisW);
-    const paneH = Math.max(0, chartEl.clientHeight - paneTimeH());
-    aim.cursor = aimSnapAt(paneW / 2, paneH / 2, isMobileRef.current);
-  }
-
-  // Aim snap geometry: chart coords clamped to the pane
-  // (price axis + time axis excluded), raw price, horizontal
-  // snap to the nearest bar-slot center (future slots
-  // included, Dec 23 2026), price snap to that candle's
-  // OHLC+M within 24px touch / 14px mouse unless Shift/Ctrl
-  // frees it; a future slot has no candle, so no price snap
-  // and the OHLC readout blanks. Deliberately its own writer
-  // (not pick's snapAt): the only state it touches is the
-  // aim cursor it returns plus the OHLC readout.
-  function aimSnapAt(x: number, y: number, touch: boolean): AimCursor | null {
-    const candles = S.series;
-    const chartEl = chartElRef.current;
-    if (!candles || !chartEl || S.data.length === 0) return null;
-    const pt = clampToPaneCoords(
-      x,
-      y,
-      Math.max(0, chartEl.clientWidth - S.axisW),
-      Math.max(0, chartEl.clientHeight - paneTimeH()),
-    );
-    const fractional = fractionalLogicalAt(pt.x);
-    if (fractional === null) return null;
-    const idx = snapBarIdx(fractional, S.data.length);
-    const raw = candles.coordinateToPrice(pt.y) as number | null;
-    const r = S.data[idx];
-    if (raw === null || !(raw > 0)) return null;
-    const levels = (
-      r
-        ? ([
-            ["O", r.open],
-            ["H", r.high],
-            ["L", r.low],
-            ["C", r.close],
-            ["M", (r.open + r.close) / 2],
-          ] as [string, number][])
-        : []
-    ).flatMap(([label, price]) => {
-      const ly = candles.priceToCoordinate(price);
-      return ly === null ? [] : [{ label, price, y: ly }];
-    });
-    const snap = snapLevel(levels, pt.y, touch ? 24 : 14, S.ctrl || S.shift);
-    showOhlc(r ?? null);
-    return {
-      idx,
-      logical: idx,
-      time: epochAtBarIdx(S.dataEpochs, idx, TF_SECS[S.tf]),
-      price: raw,
-      snapLabel: snap.snapLabel,
-      snapPrice: snap.snapPrice,
-    };
-  }
-
-  // Desktop cursor-is-anchor: aim cursor at the pointer,
-  // snapped like any aim move; null outside the pane (price /
-  // time axis, off-chart) so no anchor paints there.
-  function aimCursorAtEvent(e: PointerEvent): AimCursor | null {
-    const chartEl = chartElRef.current;
-    if (!chartEl) return null;
-    const rect = chartEl.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-    if (
-      x < 0 ||
-      y < 0 ||
-      x > chartEl.clientWidth - S.axisW ||
-      y > chartEl.clientHeight - paneTimeH()
-    )
-      return null;
-    return aimSnapAt(x, y, e.pointerType === "touch");
-  }
-
-  // Confirmed an anchor at the aim cursor (mobile still tap,
-  // desktop click release). Trend anchor 1 stores and
-  // reseeds (mobile center / desktop hover) for anchor 2; the
-  // final anchor creates the drawing (temp id, server save
-  // via createMut, exit candidate recorded when this aim is
-  // an exit-ray Draw) and ends aiming.
-  function confirmAimAnchor() {
-    const aim = S.drawAim;
-    if (!aim || !aim.cursor) return;
-    const anchor = aimAnchorOf(aim.cursor);
-    setNotice("");
-    debugLog(
-      "draw-aim-confirm",
-      `kind=${aim.kind} stage=${aim.stage} idx=${anchor.idx} px=${fmtDebugNum(anchor.price)}`,
-    );
-    if (aimNextStage(aim.kind, aim.stage) === "second") {
-      aim.first = anchor;
-      aim.stage = 2;
-      aim.cursor = null;
-      seedAimCursor();
-      setPending(true);
-      draw();
-      return;
-    }
-    const tempId = nextTempDrawingId(Date.now(), lastTempIdRef.current);
-    lastTempIdRef.current = tempId;
-    const d: LocalDrawing =
-      aim.kind === "h"
-        ? { id: tempId, type: "h", a: anchor }
-        : { id: tempId, type: "t", a: aim.first ?? anchor, b: anchor };
-    S.drawings.push(d);
-    selectDrawingIndex(S.drawings.length - 1);
-    // Record the create NOW, in draw order, under the temp
-    // id (exit candidate included; discarding it on X drops
-    // the op in cancelExitPick). Recording on save success
-    // made undo pop the oldest ray when the newest save was
-    // still in flight (Dec 21). Success remaps temp->server.
-    recordUndo({ kind: "create", drawing: cloneDrawing(d) });
-    syncCount();
-    if (S.exitPick) {
-      S.candidateIdx = S.drawings.length - 1;
-      S.exitPick.candidateId = d.id;
-      setExitPick((prev) => (prev ? { ...prev, candidateId: d.id } : prev));
-    }
-    endDrawAim();
-    createMut.mutate(d);
-    draw();
-  }
-
-  // Aim gesture handlers: routed FIRST from the generic
-  // pointer handlers while aiming and return, so glide /
-  // inspect / anchor-drag / tap-select never run mid-aim.
-  function drawDown(e: PointerEvent) {
-    const touch = e.pointerType === "touch";
-    S.touchCrosshairGuard = touch;
-    S.ctrl = e.ctrlKey;
-    S.shift = e.shiftKey;
-    S.lastClient = { x: e.clientX, y: e.clientY };
-    if (touch) {
-      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      noteTouchDown(e.pointerId, e.clientX, e.clientY);
-      S.touchActive = true;
-      lastTouchAtRef.current = Date.now();
-    }
-    const t = drawDownTransition(S.drawG, {
-      id: e.pointerId,
-      touch,
-      button: e.button,
-      x: e.clientX,
-      y: e.clientY,
-      pointers: pointersRef.current.size,
-      desktop: !isMobileRef.current,
-    });
-    S.drawG = t.g;
-    setAimDragging(t.g.k === "drag" || t.g.k === "pinch" || t.g.k === "desktop");
-    if (t.effect === "ignore") {
-      debugLog("draw-down-ignore", debugEventDetail(e));
-      return;
-    }
-    // The aim owns the chart: capture + full lock +
-    // preventDefault/stopPropagation, so neither the library
-    // nor compat mouse events compete with the gesture.
-    e.preventDefault();
-    e.stopPropagation();
-    S.chart?.applyOptions({ handleScroll: false, handleScale: false });
-    try {
-      chartWrapRef.current?.setPointerCapture(e.pointerId);
-    } catch {
-      /* capture is best-effort */
-    }
-    if (t.effect === "pinch") {
-      S.pinching = true;
-      beginPinch();
-    }
-    if (t.effect === "place" && S.drawAim) {
-      // Desktop click places the anchor at the pointer; hold
-      // + move drags it, release confirms (drawUp).
-      S.drawAim.cursor = aimCursorAtEvent(e);
-    }
-    // Mobile "pending": down alone never moves the centered
-    // cursor and never confirms; release decides tap vs drag.
-    debugLog("draw-down", `${debugEventDetail(e)} effect=${t.effect}`);
-    draw();
-  }
-  function drawMove(e: PointerEvent) {
-    const touch = e.pointerType === "touch";
-    if (!touch) S.touchCrosshairGuard = false;
-    S.ctrl = e.ctrlKey;
-    S.shift = e.shiftKey;
-    S.lastClient = { x: e.clientX, y: e.clientY };
-    if (touch && pointersRef.current.has(e.pointerId))
-      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    const aim = S.drawAim;
-    const t = drawMoveTransition(S.drawG, {
-      id: e.pointerId,
-      touch,
-      x: e.clientX,
-      y: e.clientY,
-      startPrice: aim?.cursor?.price ?? 0,
-      startLogical: aim?.cursor?.logical ?? 0,
-      desktop: !isMobileRef.current,
-    });
-    S.drawG = t.g;
-    setAimDragging(t.g.k === "drag" || t.g.k === "pinch" || t.g.k === "desktop");
-    if (t.effect === "ignore") {
-      debugLog("draw-move-ignore", debugEventDetail(e));
-      return;
-    }
-    if (t.effect === "pinch") {
-      pinchMove(e);
-      debugLog("draw-move-pinch", debugEventDetail(e));
-      return;
-    }
-    if (t.effect === "absolute") {
-      // Desktop hover / held drag: cursor follows the pointer
-      // absolute (null off-pane). No preventDefault on hover.
-      if (aim) aim.cursor = aimCursorAtEvent(e);
-      if (t.g.k === "desktop") e.preventDefault();
-      scheduleDraw();
-      return;
-    }
-    e.preventDefault();
-    // Mobile relative drag only: data-space origin re-projected
-    // every move + pointer delta, so refetch autoscale /
-    // resize cannot jump it and the cursor never jumps to
-    // the finger. Raw (unsnapped) start price: no dead zone
-    // then hop off the snapped level.
-    if (t.g.k === "drag" && aim && S.series) {
-      const sx = xAtFractionalLogical(t.g.startLogical);
-      const sy = S.series.priceToCoordinate(t.g.startPrice);
-      if (sx !== null && sy !== null) {
-        const hit = aimSnapAt(
-          sx + (e.clientX - t.g.ox),
-          sy + (e.clientY - t.g.oy),
-          touch,
-        );
-        if (hit) aim.cursor = hit;
-      }
-    }
-    debugLog("draw-move", `${debugEventDetail(e)} effect=${t.effect}`);
-    scheduleDraw();
-  }
-  function drawUp(e: PointerEvent) {
-    const touch = e.pointerType === "touch";
-    if (touch) {
-      pointersRef.current.delete(e.pointerId);
-      noteTouchUp(e.pointerId);
-      lastTouchAtRef.current = Date.now();
-      S.touchCrosshairGuard = true;
-      if (pointersRef.current.size === 0) {
-        S.touchActive = false;
-        S.chart?.clearCrosshairPosition();
-      }
-    }
-    const t = drawUpTransition(S.drawG, {
-      id: e.pointerId,
-      type: e.type === "pointercancel" ? "pointercancel" : "pointerup",
-      pointersLeft: pointersRef.current.size,
-    });
-    S.drawG = t.g;
-    setAimDragging(t.g.k === "drag" || t.g.k === "pinch" || t.g.k === "desktop");
-    debugLog(`draw-${e.type}`, `${debugEventDetail(e)} effect=${t.effect}`);
-    if (t.effect === "pinch-end") {
-      pinchRef.current = null;
-      S.pinching = false;
-      applyBaseline();
-    } else if (t.effect === "confirm") {
-      // Mobile still tap / desktop click release: anchor at
-      // the cursor. Confirming the final anchor ends aiming
-      // (baseline restored there); trend anchor 1 reseeds
-      // (mobile center / desktop hover) and keeps the lock.
-      confirmAimAnchor();
-      if (S.drawAim) applyBaseline();
-    } else if (t.effect === "keep" || t.effect === "noop") {
-      // Drag release leaves the cursor standing; cancel
-      // confirms nothing. Baseline keeps scroll off while
-      // the aim is still up.
-      applyBaseline();
-    }
-    draw();
-  }
+  // Placing rays (drawing aim) lives in rayplacing.ts.
+  const {
+    toggleTool,
+    startDrawAim,
+    endDrawAim,
+    seedAimCursor,
+    drawDown,
+    drawMove,
+    drawUp,
+  } = useRayPlacing({
+    S,
+    mode,
+    setModeState,
+    setPending,
+    setAimDragging,
+    setExitPick,
+    setMenu,
+    setIndsOpen,
+    setTfMenuOpen,
+    setNotice,
+    chartElRef,
+    chartWrapRef,
+    isMobileRef,
+    pointersRef,
+    pinchRef,
+    lastTouchAtRef,
+    clearLongPress,
+    beginPinch,
+    pinchMove,
+    applyBaseline,
+    paneTimeH,
+    fractionalLogicalAt,
+    xAtFractionalLogical,
+    draw,
+    scheduleDraw,
+    showOhlc,
+    debugLog,
+    debugEventDetail,
+    selectDrawingIndex,
+    recordUndo,
+    cloneDrawing,
+    syncCount,
+    createMut,
+    noteTouchDown,
+    noteTouchUp,
+  });
 
   // ---- core overlay port (drawMids) ----
   // Batch 2 coalesce: draw() schedules, paint() paints, one
@@ -4411,536 +4087,70 @@ export function App() {
     setSetupFor({ drawing: { ...d, a: { ...d.a }, b: d.b ? { ...d.b } : undefined }, lineTf: existing ? existing.lineTf : tf });
   }
 
-  // Pick exit ray on chart (core startExitPick/cancel/confirm):
-  // pane collapses to the context bar (setupFor stays mounted,
-  // hidden, so form state + scroll return intact), chart UI
-  // limits, rays highlight, Draw arms its tool. X restores the
-  // prior exit and discards an unconfirmed drawn ray; the check
-  // confirms a tapped or freshly drawn ray alike.
-  function startExitPick(kind: "existing" | "draw_t" | "draw_h") {
-    if (exitPick || !setupFor) return;
-    const setupId = setupFor.drawing.id;
-    const priorLineNum = Number(suExitLine);
-    const candidateId =
-      kind === "existing" &&
-      suExitLine &&
-      priorLineNum !== setupId &&
-      S.drawings.some((d) => d.id === priorLineNum)
-        ? priorLineNum
-        : null;
-    setExitPick({
-      kind,
-      candidateId,
-      priorExit: suExit,
-      priorLine: suExitLine,
-      setupId,
-    });
-    S.exitPick = { kind, candidateId, setupId };
-    S.pickHoverId = null;
-    S.sticky = null;
-    S.cursorX = null;
-    S.cursorY = null;
-    S.rsiCursorValue = null;
-    S.snapPrice = null;
-    setMenu(null);
-    setIndsOpen(false);
-    setTfMenuOpen(false);
-    setSuExit(kind);
-    setSuSpec("");
-    setSuDone("");
-    debugLog("exit-pick-start", `kind=${kind} candidate=${candidateId ?? "-"}`);
-    // Draw options arm center-seeded aiming (drag moves, tap
-    // confirms each anchor, candidate recorded on confirm);
-    // existing-ray pick just arms nothing.
-    if (kind === "draw_t" || kind === "draw_h") {
-      startDrawAim(kind === "draw_t" ? "t" : "h");
-    } else {
-      endDrawAim();
-      draw();
-    }
-  }
-  function endExitPick() {
-    setExitPick(null);
-    S.exitPick = null;
-    S.pickHoverId = null;
-    endDrawAim();
-    draw();
-  }
-  function cancelExitPick() {
-    const pickState = exitPickRef.current;
-    if (!pickState) return;
-    if (pickState.kind !== "existing" && pickState.candidateId !== null) {
-      const cid = pickState.candidateId;
-      undoStackRef.current = dropDrawingOps(undoStackRef.current, cid);
-      syncUndoCounts();
-      S.drawings = removeOneDrawing(S.drawings, cid);
-      if (cid > 0) deleteMut.mutate(cid);
-      else cancelledTempRef.current.add(cid);
-      syncCount();
-    }
-    selectDrawingIndex(
-      S.drawings.findIndex((x) => x.id === pickState.setupId),
-    );
-    setSuExit(pickState.priorExit);
-    setSuExitLine(pickState.priorLine);
-    endExitPick();
-  }
-  function confirmExitPick() {
-    const pickState = exitPickRef.current;
-    if (!pickState || pickState.candidateId === null) return;
-    setSuExit(pickState.kind);
-    setSuExitLine(String(pickState.candidateId));
-    setSuSpec("");
-    setSuDone("");
-    selectDrawingIndex(
-      S.drawings.findIndex((x) => x.id === pickState.setupId),
-    );
-    endExitPick();
-  }
-
-  // Pick TP/SL price on chart: same collapse as exit pick.
-  // Centered cursor (Tony Dec 19 2026): the cursor is the
-  // sticky cursor object, borrowed for the pick, and it is
-  // ALWAYS up. On collapse it seeds centered in the pane:
-  // blank field = center price, textbox stays blank (not
-  // chosen, check hidden, typing still possible); existing
-  // TP/SL = centered x at that price, textbox carries it.
-  // X restores prior, check writes the textbox back into the
-  // field. Nothing is saved until the setup itself saves.
-  function seedPickCursor(price: number | null) {
-    const chart = S.chart;
-    const candles = S.series;
-    const chartEl = chartElRef.current;
-    const last = S.data[S.data.length - 1];
-    if (!last) {
-      S.sticky = null;
-      return;
-    }
-    let logical = S.data.length - 1;
-    let seedPrice = price ?? last.close;
-    if (chart && candles && chartEl) {
-      let timeH = 0;
-      try {
-        timeH = chart.timeScale().height() || 0;
-      } catch {
-        timeH = 0;
-      }
-      const paneW = Math.max(0, chartEl.clientWidth - S.axisW);
-      const paneH = Math.max(0, chartEl.clientHeight - timeH);
-      const centerLogical = fractionalLogicalAt(paneW / 2);
-      if (centerLogical !== null) logical = centerLogical;
-      if (price === null) {
-        const centerPrice = candles.coordinateToPrice(paneH / 2);
-        if (centerPrice !== null && centerPrice > 0)
-          seedPrice = centerPrice;
-      }
-    }
-    // Horizontal snap (Dec 23 2026): seed stands on the
-    // nearest bar-slot center, future slot if the pane is
-    // projected there.
-    const idx = snapBarIdx(logical, S.data.length);
-    S.sticky = {
-      idx,
-      logical: idx,
-      time: epochAtBarIdx(S.dataEpochs, idx, TF_SECS[S.tf]),
-      price: seedPrice,
-      snapLabel: "",
-      snapPrice: null,
-      rsiValue: null,
-    };
-  }
-  function stickyCursorPrice(): number | null {
-    return S.sticky ? (S.sticky.snapPrice ?? S.sticky.price) : null;
-  }
-  // Textbox mirror: one setPricePick per animation frame, from
-  // S.sticky only, and ONLY called from drag movement (per-move
-  // sync re-rendered the whole app). A still tap, pinch, or
-  // unmoved centered cursor never writes the textbox.
-  function mirrorPricePick() {
-    if (!S.pricePick) return;
-    S.pricePick.chosen = true;
-    const cursorPrice = stickyCursorPrice();
-    const text =
-      cursorPrice !== null
-        ? String(Number(cursorPrice.toPrecision(8)))
-        : "";
-    if (pricePickRef.current && pricePickRef.current.text !== text)
-      debugLog("pick-mirror", `text=${text || "-"}`);
-    setPricePick((prev) =>
-      prev && prev.text !== text ? { ...prev, text } : prev,
-    );
-  }
-  function scheduleMirror() {
-    if (mirrorRafRef.current) return;
-    mirrorRafRef.current = requestAnimationFrame(() => {
-      mirrorRafRef.current = 0;
-      mirrorPricePick();
-    });
-  }
-  function cancelMirror() {
-    if (mirrorRafRef.current) cancelAnimationFrame(mirrorRafRef.current);
-    mirrorRafRef.current = 0;
-  }
-  function startPricePick(field: "tp" | "sl") {
-    // No direction needed: TP is always green, SL always red.
-    if (exitPick || pricePick || !setupFor) return;
-    const prior = field === "tp" ? suTp : suSl;
-    const priorNum = Number(prior);
-    const seeded = prior.trim() !== "" && priorNum > 0 ? priorNum : null;
-    const setupId = setupFor.drawing.id;
-    // Blank/invalid prior: textbox blank, centered cursor
-    // unchosen. Existing price: textbox carries it, check up.
-    setPricePick({
-      field,
-      text: seeded !== null ? prior : "",
-      snapOff: false,
-      prior,
-      setupId,
-    });
-    S.snapOverride = false;
-    // Entry reference for the left-label percent: the fill
-    // when live, else the entry line priced at the latest
-    // bar (projected entry now), line-limit buffer applied
-    // inside the line like the resting twin. Direction flips
-    // the sign for shorts (TP reads +, SL reads -).
-    const fill = Number(suEntry);
-    let entryRef: number | null =
-      suEntry.trim() !== "" && fill > 0 ? fill : null;
-    if (entryRef === null) {
-      const d =
-        S.drawings.find((x) => x.id === setupId) ?? setupFor.drawing;
-      const last = S.data[S.data.length - 1];
-      if (d && last) {
-        const linePrice =
-          d.type === "h" || !d.b
-            ? d.a.price
-            : linePriceAtEpoch(
-                { a: d.a, b: d.b },
-                candleEpoch(last),
-              );
-        const buffer =
-          suTrigger === "line_limit"
-            ? suDirection === "short"
-              ? 0.997
-              : 1.003
-            : 1;
-        if (linePrice > 0) entryRef = linePrice * buffer;
-      }
-    }
-    S.pricePick = {
-      field,
-      setupId,
-      entryRef,
-      direction: suDirection,
-      chosen: seeded !== null,
-    };
-    S.pickG = { k: "idle" };
-    // No finger is on the chart while tapping the pane textbox;
-    // dropping tracked touches keeps a stale id from reading as
-    // a pinch partner on the first pick touch.
-    pointersRef.current.clear();
-    touchIdsRef.current.clear();
-    edgeOriginRef.current.clear();
-    touchIdMapRef.current.clear();
-    pendingTouchRef.current = [];
-    pinchRef.current = null;
-    S.pinching = false;
-    S.mouseCursor = false;
-    S.chart?.clearCrosshairPosition();
-    clearLongPress();
-    seedPickCursor(seeded);
-    S.cursorX = null;
-    S.cursorY = null;
-    S.rsiCursorValue = null;
-    S.snapPrice = null;
-    setMenu(null);
-    setIndsOpen(false);
-    setTfMenuOpen(false);
-    endDrawAim(); // applyBaseline locks pan/axis while picking
-    debugLog("pick-start", `field=${field} prior=${prior || "-"} seeded=${seeded ?? "-"}`);
-    draw();
-  }
-  function endPricePick() {
-    debugLog("pick-end", `field=${S.pricePick?.field ?? "-"} text=${pricePickRef.current?.text || "-"}`);
-    cancelMirror();
-    S.chart?.clearCrosshairPosition();
-    setPricePick(null);
-    S.pricePick = null;
-    S.pickG = { k: "idle" };
-    S.snapOverride = false;
-    // Borrowed sticky returns empty: no pick cursor left
-    // standing on the chart after the pick.
-    S.sticky = null;
-    S.inspecting = false;
-    S.glideDrag = false;
-    S.glideFrom = null;
-    S.cursorX = null;
-    S.cursorY = null;
-    S.rsiCursorValue = null;
-    S.snapPrice = null;
-    endDrawAim();
-    draw();
-  }
-  function cancelPricePick() {
-    const pickState = pricePickRef.current;
-    debugLog("pick-cancel", `field=${pickState?.field ?? "-"} prior=${pickState?.prior || "-"}`);
-    if (!pickState) return;
-    if (pickState.field === "tp") setSuTp(pickState.prior);
-    else setSuSl(pickState.prior);
-    selectDrawingIndex(
-      S.drawings.findIndex((x) => x.id === pickState.setupId),
-    );
-    endPricePick();
-  }
-  function confirmPricePick() {
-    const pickState = pricePickRef.current;
-    if (!pickState) return;
-    // The textbox is the chosen value (drag movement or
-    // typing wrote it); an unmoved centered cursor confirms
-    // nothing, blank/invalid text is a no-op.
-    const price = Number(pickState.text);
-    debugLog("pick-confirm", `field=${pickState.field} text=${pickState.text || "-"}`);
-    if (pickState.text.trim() === "" || !(price > 0)) return;
-    const value = String(Number(price.toPrecision(8)));
-    if (pickState.field === "tp") setSuTp(value);
-    else setSuSl(value);
-    setSuSpec("");
-    setSuDone("");
-    selectDrawingIndex(
-      S.drawings.findIndex((x) => x.id === pickState.setupId),
-    );
-    endPricePick();
-  }
-  // Typing in the context-bar textbox overrides the cursor
-  // (line follows the typed price in place, snap label drops);
-  // blank/invalid text (incl. the clear icon) leaves the
-  // cursor standing where it is. The next drag movement
-  // fills the textbox again; a still tap never does.
-  function editPricePickText(text: string) {
-    debugLog("pick-type", `text=${text || "-"}`);
-    cancelMirror(); // a pending mirror must not rewrite typing
-    const num = Number(text);
-    if (S.pricePick && S.sticky && text.trim() !== "" && num > 0) {
-      S.sticky = { ...S.sticky, price: num, snapLabel: "", snapPrice: null };
-      S.pricePick.chosen = true;
-    } else if (S.pricePick && text.trim() === "") {
-      // Cleared textbox: no chosen price, no percent (the
-      // cursor itself stands, per the centered paradigm).
-      S.pricePick.chosen = false;
-    }
-    S.cursorX = null;
-    S.cursorY = null;
-    S.rsiCursorValue = null;
-    S.snapPrice = null;
-    setPricePick((prev) => (prev ? { ...prev, text } : prev));
-    draw();
-  }
-  // Magnet toggle (mobile, no Shift key): snap override on =
-  // next drag movement is a free price for a buffer.
-  function toggleSnapOverride() {
-    S.snapOverride = !S.snapOverride;
-    debugLog("pick-snap-toggle", `snapOff=${S.snapOverride ? 1 : 0}`);
-    setPricePick((prev) =>
-      prev ? { ...prev, snapOff: S.snapOverride } : prev,
-    );
-    draw();
-  }
-
-  // ---- TP/SL pick gesture: one owner (pick.ts transitions) ----
-  // snapAt is the only cursor writer in pick paths: chart
-  // coords clamped to the pane (price axis + time axis
-  // excluded), raw price, horizontal snap to the nearest
-  // bar-slot center (future slots included, Dec 23 2026),
-  // price snap to that candle's OHLC+M within 24px touch /
-  // 14px mouse unless Shift/Ctrl/magnet frees it; a future
-  // slot has no candle, so the price stays free.
-  function snapAt(x: number, y: number, touch: boolean) {
-    const chart = S.chart;
-    const candles = S.series;
-    const chartEl = chartElRef.current;
-    if (!chart || !candles || !chartEl || S.data.length === 0) return null;
-    let timeH = 0;
-    try {
-      timeH = chart.timeScale().height() || 0;
-    } catch {
-      timeH = 0;
-    }
-    const pt = clampToPaneCoords(
-      x,
-      y,
-      Math.max(0, chartEl.clientWidth - S.axisW),
-      Math.max(0, chartEl.clientHeight - timeH),
-    );
-    const fractional = fractionalLogicalAt(pt.x);
-    if (fractional === null) return null;
-    const idx = snapBarIdx(fractional, S.data.length);
-    const raw = candles.coordinateToPrice(pt.y) as number | null;
-    const r = S.data[idx];
-    if (raw === null || !(raw > 0)) return null;
-    const free = S.ctrl || S.shift || S.snapOverride;
-    const levels = (
-      r
-        ? ([
-            ["O", r.open],
-            ["H", r.high],
-            ["L", r.low],
-            ["C", r.close],
-            ["M", (r.open + r.close) / 2],
-          ] as [string, number][])
-        : []
-    ).flatMap(([label, price]) => {
-      const ly = candles.priceToCoordinate(price);
-      return ly === null ? [] : [{ label, price, y: ly }];
-    });
-    const snap = snapLevel(levels, pt.y, touch ? 24 : 14, free);
-    showOhlc(r ?? null);
-    return {
-      x: pt.x,
-      y: pt.y,
-      sticky: {
-        idx,
-        logical: idx,
-        time: epochAtBarIdx(S.dataEpochs, idx, TF_SECS[S.tf]),
-        price: raw,
-        snapLabel: snap.snapLabel,
-        snapPrice: snap.snapPrice,
-        rsiValue: null,
-      },
-    };
-  }
-  function pickDown(e: PointerEvent) {
-    const touch = e.pointerType === "touch";
-    S.touchCrosshairGuard = touch;
-    S.ctrl = e.ctrlKey;
-    S.shift = e.shiftKey;
-    S.lastClient = { x: e.clientX, y: e.clientY };
-    if (touch) {
-      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      noteTouchDown(e.pointerId, e.clientX, e.clientY);
-      S.touchActive = true;
-      lastTouchAtRef.current = Date.now();
-    }
-    const t = pickDownTransition(S.pickG, {
-      id: e.pointerId,
-      touch,
-      button: e.button,
-      x: e.clientX,
-      y: e.clientY,
-      pointers: pointersRef.current.size,
-    });
-    S.pickG = t.g;
-    if (t.effect === "ignore") {
-      debugLog("pick-down-ignore", debugEventDetail(e));
-      return;
-    }
-    // The pick owns the chart: capture + full lock +
-    // preventDefault/stopPropagation, so neither the library
-    // nor compat mouse events compete with the gesture.
-    e.preventDefault();
-    e.stopPropagation();
-    S.chart?.applyOptions({ handleScroll: false, handleScale: false });
-    try {
-      chartWrapRef.current?.setPointerCapture(e.pointerId);
-    } catch {
-      /* capture is best-effort */
-    }
-    if (t.effect === "pinch") {
-      S.pinching = true;
-      beginPinch();
-    }
-    // "pending": down alone never moves the centered cursor
-    // or writes the textbox; only movement past the
-    // threshold does. Still tap/hold release is a no-op.
-    debugLog("pick-down", `${debugEventDetail(e)} effect=${t.effect}`);
-    draw();
-  }
-  function pickMove(e: PointerEvent) {
-    const touch = e.pointerType === "touch";
-    if (!touch) S.touchCrosshairGuard = false;
-    S.ctrl = e.ctrlKey;
-    S.shift = e.shiftKey;
-    S.lastClient = { x: e.clientX, y: e.clientY };
-    if (touch && pointersRef.current.has(e.pointerId))
-      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    const t = pickMoveTransition(S.pickG, {
-      id: e.pointerId,
-      touch,
-      x: e.clientX,
-      y: e.clientY,
-      startPrice: S.sticky?.price ?? 0,
-      startLogical: S.sticky?.logical ?? 0,
-    });
-    S.pickG = t.g;
-    if (t.effect === "ignore") {
-      debugLog("pick-move-ignore", debugEventDetail(e));
-      return;
-    }
-    if (t.effect === "pinch") {
-      pinchMove(e);
-      debugLog("pick-move-pinch", debugEventDetail(e));
-      return;
-    }
-    e.preventDefault();
-    // Relative drag only: data-space origin re-projected
-    // every move + pointer delta, so refetch autoscale/
-    // resize cannot jump it, the cursor never jumps to the
-    // finger, and the raw (unsnapped) start price means no
-    // dead zone then hop off the snapped level.
-    if (t.g.k === "drag" && S.chart && S.series) {
-      const sx = S.chart
-        .timeScale()
-        .logicalToCoordinate(t.g.startLogical as Logical);
-      const sy = S.series.priceToCoordinate(t.g.startPrice);
-      if (sx !== null && sy !== null) {
-        const hit = snapAt(
-          sx + (e.clientX - t.g.ox),
-          sy + (e.clientY - t.g.oy),
-          touch,
-        );
-        if (hit) S.sticky = hit.sticky;
-      }
-    }
-    if (S.pricePick) S.pricePick.chosen = true;
-    debugLog("pick-move", `${debugEventDetail(e)} effect=${t.effect}`);
-    scheduleDraw();
-    // Movement is the only chart writer of the textbox.
-    scheduleMirror();
-  }
-  function pickUp(e: PointerEvent) {
-    const touch = e.pointerType === "touch";
-    if (touch) {
-      pointersRef.current.delete(e.pointerId);
-      noteTouchUp(e.pointerId);
-      lastTouchAtRef.current = Date.now();
-      S.touchCrosshairGuard = true;
-      if (pointersRef.current.size === 0) {
-        S.touchActive = false;
-        S.chart?.clearCrosshairPosition();
-      }
-    }
-    const t = pickUpTransition(S.pickG, {
-      id: e.pointerId,
-      type: e.type === "pointercancel" ? "pointercancel" : "pointerup",
-      pointersLeft: pointersRef.current.size,
-    });
-    S.pickG = t.g;
-    if (t.effect === "pinch-end") {
-      pinchRef.current = null;
-      S.pinching = false;
-      applyBaseline();
-    } else if (t.effect === "keep" || t.effect === "noop") {
-      // Release never applies its coords. "keep": last drag
-      // move stands. "noop": still tap/hold changed nothing,
-      // cursor and textbox untouched. Baseline keeps pan/
-      // axis off while the pick is still up.
-      applyBaseline();
-    }
-    debugLog(`pick-${e.type}`, `${debugEventDetail(e)} effect=${t.effect}`);
-    // Only a drag that actually moved mirrors on release;
-    // a no-op tap must not write the centered price.
-    if (t.effect === "keep") mirrorPricePick();
-    draw();
-  }
+  // Exit-ray and TP/SL picks live in pricepick.ts.
+  const {
+    startExitPick,
+    cancelExitPick,
+    confirmExitPick,
+    startPricePick,
+    cancelPricePick,
+    confirmPricePick,
+    editPricePickText,
+    toggleSnapOverride,
+    pickDown,
+    pickMove,
+    pickUp,
+  } = usePricePick({
+    S,
+    exitPick,
+    exitPickRef,
+    setExitPick,
+    pricePick,
+    pricePickRef,
+    setPricePick,
+    setupFor,
+    suTp,
+    setSuTp,
+    suSl,
+    setSuSl,
+    suEntry,
+    suTrigger,
+    suDirection,
+    suExit,
+    setSuExit,
+    suExitLine,
+    setSuExitLine,
+    setSuSpec,
+    setSuDone,
+    setMenu,
+    setIndsOpen,
+    setTfMenuOpen,
+    chartElRef,
+    chartWrapRef,
+    pointersRef,
+    pinchRef,
+    lastTouchAtRef,
+    clearLongPress,
+    beginPinch,
+    pinchMove,
+    applyBaseline,
+    startDrawAim,
+    endDrawAim,
+    fractionalLogicalAt,
+    draw,
+    scheduleDraw,
+    showOhlc,
+    debugLog,
+    debugEventDetail,
+    selectDrawingIndex,
+    undoStackRef,
+    cancelledTempRef,
+    deleteMut,
+    syncCount,
+    syncUndoCounts,
+    noteTouchDown,
+    noteTouchUp,
+  });
 
   function readSetupForm(): SetupFormResult | null {
     if (!setupFor) return null;
