@@ -22,7 +22,7 @@ import * as prefs from "../app/space/client/src/prefs";
 import * as quickswitch from "../app/space/client/src/quickswitch";
 import * as raydrag from "../app/space/client/src/raydrag";
 import * as rsi from "../app/space/client/src/rsi";
-import * as setupform from "../app/space/client/src/setupform";
+import * as setupform from "../app/space/client/src/setupform.js";
 import * as tickersearch from "../app/space/client/src/tickersearch";
 import * as undo from "../app/space/client/src/undo";
 
@@ -32,6 +32,7 @@ const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), "utf8"
 export const APP_SRC = read("../app/space/client/src/App.tsx");
 export const CONTROLS_SRC = read("../app/space/client/src/controls.tsx");
 export const SETUPFORM_SRC = read("../app/space/client/src/setupform.ts");
+export const SETUPFORM_PANE_SRC = read("../app/space/client/src/setupform.tsx");
 export const TICKERPANE_SRC = read("../app/space/client/src/tickerpane.tsx");
 export const TPTLINK_SRC = read("../app/space/client/src/tptlink.tsx");
 export const THEME = JSON.parse(read("../core/theme.json"));
@@ -104,7 +105,7 @@ export function loadFns(names: string[], scope: Record<string, unknown> = {}): A
 // expiry math moved to setupform.ts, Epic 6.3.
 const HELPER_NAMES = [
   "TIMEFRAMES", "TF_SLIDE_ROWS", "FALLBACK_THEME", "hex", "rgba", "fmtPrice",
-  "barFormatters", "fmtMaxWaitMs", "fmtExpiryShort", "toLocalInput",
+  "barFormatters", "fmtExpiryShort",
 ];
 let HELPERS: Any = {};
 HELPERS = load(
