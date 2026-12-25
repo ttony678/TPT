@@ -1,0 +1,44 @@
+# Epic 8.2: run the Python test suites on every PR.
+# Python only: the chart client tests need the Space platform
+# packages, so they run in NomsOps (which carries them), not here.
+# Each tests/ directory runs as its own pytest invocation because
+# test module basenames repeat across directories (test_bootstrap.py
+# exists twice) and a single root run fails collection.
+name: tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # No actions/checkout: this is a SHA-256 git repo and the
+      # runner's git is SHA-1 ("mismatched algorithms: client
+      # sha1; server sha256"). Fetch the branch tip as a tarball
+      # through the API instead; CI tests the branch tip, not
+      # the PR merge result.
+      - name: fetch source tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/tarball/${{ github.head_ref || github.ref_name }}" \
+            -o /tmp/src.tar.gz
+          tar -xzf /tmp/src.tar.gz --strip-components=1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest
+      - name: chart tests (offline; network guard in conftest)
+        run: python -m pytest chart/tests -q -p no:cacheprovider
+      - name: execution tests
+        run: python -m pytest execution/tests -q -p no:cacheprovider
+      # journal/tests and outbox/tests are script-style suites
+      # (python3 tests/test_journal.py) that render real setup
+      # files; pytest collects nothing from them, so they are not
+      # in CI until they run against fixtures alone.

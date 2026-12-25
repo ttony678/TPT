@@ -280,9 +280,16 @@ class CloseCliCase(unittest.TestCase):
         self.assertIn("take the win", reason)
 
     def test_journal_and_outbox_see_closed_manual(self):
-        sys.path.insert(0, os.path.join(
-            os.path.dirname(os.path.dirname(HERE)), "journal"))
-        import lib as journal_lib
+        # Load journal/lib.py by path: plain `import lib` gets
+        # the root lib/ package once any earlier test imported
+        # it (order-dependent failure in full-suite/CI runs).
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "journal_lib",
+            os.path.join(os.path.dirname(os.path.dirname(HERE)),
+                         "journal", "lib.py"))
+        journal_lib = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(journal_lib)
         self.assertIn("closed_manual",
                       journal_lib.CLOSED_WITH_POSITION)
         setup = {"status": "closed_manual",
