@@ -40,7 +40,8 @@ chat/account IDs, or hostnames: env var names only.
    explicitly and fail loud without it, never guess). It
    aggregates `execution/tpt_home.py doctor` (layout, unmigrated
    legacy `data/`) and `chart/bootstrap.py doctor` (packaged
-   core, `render()` fingerprint). Fix every PROBLEM. Warnings
+   core, template manifest byte-identity). Fix every PROBLEM.
+   Warnings
    name unconfigured optional pieces: unset `TPT_REPO`/`TPT_HOME` env,
    absent publisher credential names, missing SSH signer-host
    alias. Dependencies: Python >= 3.10, stdlib only, nothing to
@@ -58,10 +59,13 @@ chat/account IDs, or hostnames: env var names only.
    TPT_HOME. Publishing is optional. No secret value ever enters
    the repo, chat, TPT_HOME, briefs, or logs.
 6. **Chart core first, then the Space.** `chart/core/` is the
-   one render source (ADR-0026). A Chart Space is a lightweight
-   wrapper, never a fork: core functions verbatim, client JS a
-   checked port stamped with the `render()` sha, synced core
-   copy byte-identical and cmp-checked. Platform fact (verified
+   one calculation source (ADR-0026); App.tsx + client modules
+   are the one UI source, shared byte-identical by template,
+   Space, and hosted (manifest hashes are the sync proof,
+   `chart/docs/adr/render-removal.md`; no standalone HTML).
+   A Chart Space is a lightweight wrapper, never a fork: core
+   functions verbatim, synced core copy byte-identical and
+   cmp-checked. Platform fact (verified
    Dec 20, 2026): each Space runs on a separate host/container
    with its own filesystem and DB, not the agent VM filesystem.
    Same absolute paths are shadow copies. Symlinks resolve inside

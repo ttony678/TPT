@@ -1,5 +1,12 @@
 # Remove core render() after its tests migrate
 
+Status: done. Phase 1 (test migration, PR #104) merged to main
+b228d98; Tony approved the obsolete list Dec 25 2026 ("Approve
+obsolete list, merge PR #104, delete render()"), accepting the
+client make-setup spec as-is (obsolete item 7). Phase 2 deletes
+render(), the standalone CLI page, and the PORTED_FROM/render_sha
+machinery; manifest byte-identity is the sync proof.
+
 Tony Dec 25 2026: "Intelligently and exhaustively recreate those
 tests with the latest hosting architecture. Then let's work
 towards removing it."
@@ -25,12 +32,13 @@ after   engine -> App.tsx + modules      (the one UI source)
 2. Remove. A separate PR on Tony's word, after the obsolete list
    is signed off.
 
-Until phase 2 merges, the current rules hold: core first, checked
-port, `PORTED_FROM` gate, zero tests deleted.
+Phase 2 has landed: the checked-port and `PORTED_FROM` rules no
+longer hold. Core stays the one calculation source; App.tsx +
+client modules are the one UI source.
 
 ## Supersedes
 
-Takes effect when phase 2 merges. The old records are left as
+In effect (phase 2 merged). The old records are left as
 written; this one says what no longer holds.
 
 - `self-contained-html.md`: whole record. Its reason was a panel

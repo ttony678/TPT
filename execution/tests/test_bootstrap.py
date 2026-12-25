@@ -59,7 +59,8 @@ class BootstrapTest(unittest.TestCase):
         self.assertTrue(after['ok'])
         self.assertEqual(after['tpt_home'], self.home)
         self.assertEqual(after['setups']['bitunix']['active'], 0)
-        self.assertIn('render()', after['chart_core_sha256'])
+        self.assertNotIn('render()', after['chart_core_sha256'])
+        self.assertIn('analysis_chart.py', after['chart_core_sha256'])
         # Warnings name the unconfigured optional pieces.
         joined = '\n'.join(after['warnings'])
         self.assertIn('TPT_HOME env is unset', joined)
@@ -104,7 +105,8 @@ class BootstrapTest(unittest.TestCase):
                 'execution/bootstrap.py init',
                 'execution/bootstrap.py doctor',
                 'TPT_HOME',
-                'PORTED_FROM',
+                'hashes are the sync proof',
+                'no standalone',
                 'Mirror bridge caveats',
                 'hash-guarded mirror',
                 'separate host/container with',

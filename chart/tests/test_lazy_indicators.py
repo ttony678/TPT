@@ -119,18 +119,17 @@ def test_cache_bounded():
     assert len(cache) == 2
 
 
-def test_render_selected_only_and_disabled_toggles():
-    html = ac.render("ETHUSDT", "1d", rows(), indicators=["fvg"])
-    assert 'id="fvgToggle" checked' in html
-    assert 'id="lineToggle" disabled' in html
-    assert 'id="openToggle" disabled' in html
-    assert "Not computed in this render" in html
-    assert '"computedIndicators": ["fvg"]' in html
-    assert "ensureMidDots" in html
-    # Default render: trends off by default (Dec 21 2026).
-    html = ac.render("ETHUSDT", "1d", rows())
-    assert 'id="lineToggle" disabled' in html
-    assert '"computedIndicators": ["fvg", "opens"]' in html
+def test_dataset_selected_only():
+    # Engine half of the old render toggle test (obsolete item 6:
+    # disabled "Not computed in this render" toggles are gone; the
+    # client computes selected groups on toggle, pinned by
+    # prefs.test.ts + app_client.test.ts).
+    ds = ac.dataset("1d", rows(), ["fvg"], "ETHUSDT")
+    assert ds["computedIndicators"] == ["fvg"]
+    assert ds["lines"] == [] and ds["opens"] == []
+    # Default: trends off by default (Dec 21 2026).
+    ds = ac.dataset("1d", rows(), None, "ETHUSDT")
+    assert ds["computedIndicators"] == ["fvg", "opens"]
 
 
 if __name__ == "__main__":
@@ -139,5 +138,5 @@ if __name__ == "__main__":
     test_cache_per_symbol_tf_bar_and_toggle()
     test_new_bar_invalidates()
     test_cache_bounded()
-    test_render_selected_only_and_disabled_toggles()
+    test_dataset_selected_only()
     print("lazy indicator tests pass")

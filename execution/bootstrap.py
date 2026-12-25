@@ -19,7 +19,7 @@ unchanged) and doctor warns, because hosted/external processes
 must set it explicitly and never guess.
 
 init creates directories only: the full $TPT_HOME layout
-(setups/<venue>/completed, chart/renders, journal, state/handoffs,
+(setups/<venue>/completed, chart, journal, state/handoffs,
 config). It never creates setup, config, or chart user JSON: absent
 config is a valid configuration, the chart store creates its files
 on demand, and an empty chart file would block a Space seed
@@ -31,7 +31,8 @@ be one `git clean -fdx` from deletion (ADR-0025).
 doctor is read-only and aggregates the existing checks rather than
 reimplementing them: execution/tpt_home.py doctor (layout, legacy
 repo data not yet migrated), chart/bootstrap.py doctor (packaged
-core, user-file state, core + render() fingerprints), the Python
+core, user-file state, core fingerprints, template manifest
+byte-identity), the Python
 floor, and the home-inside-repo refusal. Warnings (exit stays 0)
 name what bootstrap deliberately does not set up: an unset
 TPT_HOME env (generic default in use; every VM cron and shell
@@ -105,10 +106,9 @@ def _inside_repo(home, repo=None):
 
 
 def layout_dirs(home):
-    """The full fresh-clone layout: TPT_HOME dirs (ADR-0025) plus
-    the chart renders dir (ADR-0026)."""
-    return paths.layout_dirs(home) + [
-        os.path.join(home, "chart", "renders")]
+    """The full fresh-clone layout: TPT_HOME dirs (ADR-0025,
+    chart/ included; no renders/ since render() removal)."""
+    return paths.layout_dirs(home)
 
 
 def _repo_problems(repo=None, env=None):
@@ -433,15 +433,16 @@ paths. A fresh copy starts with zero setups; that is correct.
 
 ## 5. Chart core first, then the Space
 
-The chart engine is `chart/core/` in the repo (ADR-0026);
-`render()` in `chart/core/analysis_chart.py` is the one render
-source. Changes land in core first, then sync the wrapper the
-same turn. A fix made only in the wrapper is a bug.
+The chart engine is `chart/core/` in the repo (ADR-0026), the
+one source of calculations; App.tsx + client modules are the one
+UI source (chart/docs/adr/render-removal.md). Calculation changes
+land in core first, then sync the wrapper the same turn. A fix
+made only in the wrapper is a bug.
 
 To create the owner's Chart Space:
 
-1. Run `python3 chart/bootstrap.py init` and `doctor`; note the
-   `render()` sha256 fingerprint doctor prints.
+1. Run `python3 chart/bootstrap.py init` and `doctor`; doctor
+   verifies the template manifest hashes byte-identical.
 2. Install the packaged wrapper, never rebuild it from docs and
    never fork it: create a TypeScript Space through the Muse
    builder, then `python3 chart/app/template.py check` and
@@ -459,24 +460,25 @@ To create the owner's Chart Space:
    symbol/timeframe/barKey/group; toggle-on computes just
    the missing group from cached bars (chart ADR
    lazy-indicators).
-3. The Space client JS is a checked port of `render()`, stamped
-   `PORTED_FROM: render() sha256 <hash>`. If core `render()`
-   changed since the port was checked, sync fails and prints the
-   diff; review/update the port and bump the stamp before sync
-   proceeds. Never edit the port ahead of core.
+3. The Space client is the one UI source, shared byte-identical
+   by template, Space, and hosted; the TEMPLATE.json manifest
+   per-file sha256 hashes are the sync proof (template.py check
+   and chart doctor both verify them). There is no standalone
+   HTML render. Wrapper changes re-package the template in the
+   same PR.
 4. Core location: a verbatim synced copy inside the Space
    (`analysis_chart.py`, `theme.json`, `chart_store.py`, the
    vendored library), byte-identical, never hand-edited. The
    live clone is not mounted into the Space host. The sync
-   copies from the clone, verifies the port stamp, and
-   cmp-checks every file against doctor's fingerprints.
+   copies from the clone and cmp-checks every file against
+   doctor's core fingerprints.
 5. A `TPT_HOME` value in the Space host environment names only
    the Space-local shadow tree. The synced copy has no repo
    around it, so it mirrors `lib/paths.py` semantics inline for
    that shadow tree; it never reaches VM user files, and
    symlinks resolve inside the Space host.
 6. Chart user files are `$TPT_HOME/chart/` on the VM (drawings,
-   chart-local setup copies, prefs, caches, renders); the Space
+   chart-local setup copies, prefs, caches); the Space
    holds its own shadow store at whatever path it uses. Never
    create `chart/data/` in the repo. The TPT setup files under
    VM `$TPT_HOME/setups` stay the truth; chart setup copies are

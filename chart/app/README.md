@@ -4,12 +4,14 @@ The reference Chart Space wrapper, packaged (Dec 20 2026) so a
 fresh TPT clone recreates the *same* Space: UI shell, panes,
 gestures, actions, and sync bridges. Before this, bootstrap told
 another Muse to build a wrapper from core docs; the result
-rendered the core chart but rebuilt the surrounding chrome
-differently and dropped the make-setup pane. The wrapper is code,
-so it ships as code.
+rebuilt the surrounding chrome differently and dropped the
+make-setup pane. The wrapper is code, so it ships as code.
 
-Core is unchanged and stays the one engine (`chart/core/`,
-ADR-0026). This template is only the Space wrapper around it.
+Core stays the one calculation engine (`chart/core/`, ADR-0026);
+App.tsx + client modules here are the one UI source, shared
+byte-identical by template, Space, and hosted
+(`../docs/adr/render-removal.md`). This template is the Space
+wrapper around core.
 `server/src/core/` is deliberately absent: it is the verbatim
 synced copy of `chart/core/`, created by `scripts/sync-core.sh`
 at install time and `cmp`-checked, never a second source.
@@ -20,11 +22,11 @@ at install time and `cmp`-checked, never a second source.
 chart/app/
   README.md          this file: the bootstrap copy sequence
   template.py        package | install | check (stdlib only)
-  TEMPLATE.json      manifest: per-file sha256, PORTED_FROM stamp,
-                     placeholders, exclusions
+  TEMPLATE.json      manifest: per-file sha256 (byte-identity
+                     sync proof), placeholders, exclusions
   space/             the wrapper source, deployment paths replaced
                      by {{PLACEHOLDERS}} (see TEMPLATE.json)
-    client/src/      App.tsx (checked port of core render()) plus
+    client/src/      App.tsx (the one UI source) plus
                      gesture/pane helpers and their unit tests
     server/src/      actions.ts, privileged.ts (core host glue),
                      schema.ts (seed/mirror tables only)
@@ -57,10 +59,10 @@ nothing.
    python3 chart/app/template.py check
    ```
 
-   Manifest hashes must match and the template's `PORTED_FROM`
-   stamp must equal core `render()`'s sha256. A mismatch means
-   core moved since packaging: port/review the render change in
-   the wrapper first (core-first rule), then re-package.
+   Every manifest sha256 must match the file on disk
+   (byte-identity). A mismatch means the template tree moved
+   since packaging: re-package from the live Space, never
+   hand-edit hashes.
 
 2. **Create a TypeScript Space** through the Muse builder (name
    and slug are the owner's choice; reference deployment: Chart /
@@ -105,9 +107,8 @@ nothing.
    bash <space source dir>/scripts/sync-core.sh
    ```
 
-   Verifies the `PORTED_FROM` stamp against the clone's core,
-   copies `analysis_chart.py`, `theme.json`, `chart_store.py`,
-   and the vendored library into `server/src/core/`, and
+   Copies `analysis_chart.py`, `theme.json`, `chart_store.py`,
+   and the vendored library into `server/src/core/` and
    `cmp`-checks every file. Never edit that copy by hand.
 
 6. **Build and audit the Space**, then compare against
@@ -157,9 +158,9 @@ nothing.
 
 ## Update the template
 
-Wrapper changes land in the live Space first (core changes land
-in `chart/core/` first, then sync the Space the same turn), then
-re-package in the same PR:
+Wrapper changes land in the live Space first (calculation
+changes land in `chart/core/` first, then sync the Space the
+same turn), then re-package in the same PR:
 
 ```bash
 python3 chart/app/template.py package --space-dir <live space source>

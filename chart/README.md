@@ -12,12 +12,12 @@ the same user files, so that move changes hosting, not layout.
 ```text
 chart/
   core/
-    analysis_chart.py   engine + render(): the ONE render source
+    analysis_chart.py   engine: the ONE calculation source
     chart_store.py      user-data store over $TPT_HOME/chart
     chart_sync.py       host/VM mirror bridge (hash-guarded)
     theme.json          all chart colors
     vendor/             TradingView Lightweight Charts 4.2.0
-                        (Apache-2.0, inlined into output, no CDN)
+                        (Apache-2.0, vendored, no CDN)
     ports/pine/         TradingView Pine port of midpoint/FVG
   app/                  Space wrapper template (UI shell, panes,
                         gestures, actions, sync bridges) +
@@ -40,7 +40,6 @@ $TPT_HOME/chart/
   prefs.json      last view + indicator toggles
   cache.db        candle cache, regenerable, capped
   catalog.json    ticker catalog cache, regenerable
-  renders/        standalone HTML renders (default CLI output)
   .sync-manifest.json  host/VM bridge hashes (when bridged)
 ```
 
@@ -55,8 +54,8 @@ section is the chart-scoped piece it delegates to.
 export TPT_HOME=~/tpt_user_files   # or your deployment's home
 python3 chart/bootstrap.py init    # creates $TPT_HOME/chart dirs
 python3 chart/bootstrap.py doctor  # read-only health + fingerprints
-python3 chart/core/analysis_chart.py ETHUSDT 1d,4h
-# -> $TPT_HOME/chart/renders/ethusdt-1d,4h.html, self-contained
+# No standalone HTML CLI: the UI is App.tsx + client modules in
+# the Space/hosted app (docs/adr/render-removal.md).
 ```
 
 `init` creates directories only, never `drawings.json` /
@@ -65,7 +64,8 @@ and an empty file would block a Space seed migration (seed
 applies per file only while absent). Re-running is a no-op.
 `doctor` verifies the packaged core, reports the resolved home
 and user-file state, refuses a repo `chart/data/`, and prints
-sha256 fingerprints of the core files and of `render()`.
+sha256 fingerprints of the core files, and verifies every
+`chart/app/TEMPLATE.json` manifest hash byte-identical to disk.
 
 Home resolution is `lib/paths.py` (ADR-0025): `TPT_HOME` env when
 set, else `~/tpt_user_files`. There is no deployment-path guard:
@@ -93,35 +93,36 @@ build/audit, and compare against `chart/app/screenshots/`. Full
 sequence, placeholders, and bridge wiring: `chart/app/README.md`.
 Wrapper changes land in the live Space first, then re-package
 (`template.py package`) in the same PR; `template.py check` and
-doctor both gate the template's `PORTED_FROM` against core.
+doctor both verify the template manifest hashes byte-identical.
 
-## One render source, Space wrapper sync
+## One calculation source, one UI source, Space wrapper sync
 
-`render()` in `chart/core/analysis_chart.py` is the only render
-source. A Chart Space is a lightweight wrapper, never a fork:
+Core (`chart/core/analysis_chart.py`) is the only calculation
+source; App.tsx + client modules are the only UI source
+(`docs/adr/render-removal.md`, Dec 25 2026: render() and the
+standalone HTML page deleted after Phase 1 test migration).
+A Chart Space is a lightweight wrapper, never a fork:
 
 - Dataset, theme, favorites, catalog search, live tick, and all
   store business rules come from core functions verbatim
   (`chart_payload`, `live_tick`, `search_catalog`, `THEME`,
   `FAVORITES`, `chart_store.handle`). The wrapper validates
   boundary shape and forwards; it re-declares none of it.
-- The Space client JS is a checked port of `render()`, stamped
-  with `PORTED_FROM: render() sha256 <hash>` (the hash
-  `bootstrap.py doctor` prints). If core `render()` changed since
-  the port was checked, sync fails and prints the render diff;
-  the port is reviewed/updated and the stamp bumped before sync
-  proceeds. The port is never edited ahead of core.
+- The client is shared byte-identical by template, Space, and
+  hosted; the `TEMPLATE.json` per-file sha256 manifest is the
+  sync proof (`template.py check` and `bootstrap.py doctor` both
+  verify every hash against disk). No PORTED_FROM stamp.
 - Core location: a verbatim synced copy inside the Space (the
   platform fact above means the live clone is not mounted into
   the Space host; only a future shared mount could change this)
   (`server/src/core/`: `analysis_chart.py`, `theme.json`,
   `chart_store.py`, `vendor/lightweight-charts-4.2.0.standalone.js`),
   byte-identical, never edited by hand. The wrapper's sync script
-  copies those files from the clone, verifies the port stamp,
-  and `cmp`-checks every file; `doctor` fingerprints prove the
-  copy matches this core.
-- Changes land in core first, then sync the wrapper the same
-  turn. A fix made only in the wrapper is a bug.
+  copies those files from the clone and `cmp`-checks every file;
+  `doctor` fingerprints prove the copy matches this core.
+- Calculation changes land in core first, then sync the wrapper
+  the same turn. A calculation fix made only in the wrapper is
+  a bug; UI changes land in the client and re-package.
 - The synced copy has no repo around it, so `chart_store`
   mirrors `lib/paths.py` semantics inline there. A `TPT_HOME`
   value in the Space host only names the Space-local shadow
@@ -136,9 +137,9 @@ source. A Chart Space is a lightweight wrapper, never a fork:
 - Automatic TPT overlay (ADR-0029): active setups paint
   entry/TP/SL/exit on the chart without a hand-saved copy.
   `lib/setup_overlay.py` is the one extractor (geometry only,
-  no size/P&L); core `render(tpt_overlay=...)` paints it and
-  the static CLI builds the payload from `$TPT_HOME/setups`
-  (missing home labeled STALE). Watching thin white ray +
+  no size/P&L); core `tpt_overlay_payload` builds the payload
+  from `$TPT_HOME/setups` (missing home labeled STALE) and the
+  client paints it. Watching thin white ray +
   Wait C-/C+ pill (direction fill, right edge left of the
   anchor), live solid direction ray anchored at its candle
   + blue axis entry price, exit gunmetal C-/C+. The Space port consumes the same geometry from the
@@ -152,9 +153,8 @@ source. A Chart Space is a lightweight wrapper, never a fork:
   core (`IndicatorCache`), in the Space dataset-cache row
   (toggle-on computes just the missing group from cached
   bars; a new bar refetches computing only the selection),
-  and client-side for midpoints (`MidDotsCache`). A static
-  `render(indicators=...)` computes only the selection and
-  disables unselected server toggles. Trends off took a
+  and client-side for midpoints (`MidDotsCache`); the client
+  computes a group on toggle-on. Trends off took a
   181-bar dataset from ~35ms to ~0.7ms, and trends are off
   by default since Dec 21 2026 (one-time prefs migration).
 - Chunked history (Tony Dec 21 2026; `docs/adr/history-prepend.md`):
@@ -184,8 +184,8 @@ source. A Chart Space is a lightweight wrapper, never a fork:
   collapsible quarter-height pane under the price chart,
   white Wilder 14 plus yellow 14-SMA Avg, dashed guides at
   20/50/80 with 20 and 80 always in view. Off by default,
-  computed client-side only while on. The static CLI embeds
-  500 older closes per timeframe so values are converged.
+  computed client-side only while on; the client deep-fetches
+  ~500 older closes (core `rsi_warmup`) so values converge.
 - Slide to pick (Tony Dec 24 2026; `docs/adr/slide-to-pick.md`):
   on phones, press the ticker or a timeframe control, slide up
   the column, release to switch once. 1w and favorite #1 sit
@@ -210,7 +210,9 @@ source. A Chart Space is a lightweight wrapper, never a fork:
 ## Tests
 
 ```bash
-python3 chart/tests/test_analysis_chart.py   # engine + render
+python3 chart/tests/test_analysis_chart.py   # engine
+bun test chart/tests                         # client paint/behavior
+bun test chart/app/space/client/src          # client modules
 python3 chart/tests/test_chart_store.py      # store rules
 python3 chart/tests/test_chart_sync.py       # mirror bridge
 python3 chart/tests/test_bootstrap.py        # init/doctor
@@ -219,7 +221,8 @@ python3 chart/tests/test_lazy_indicators.py  # lazy indicators
 python3 chart/tests/test_history_prepend.py  # chunked history
 ```
 
-The analysis tests fetch live Bitunix candles for a few symbols
-(the render invariants run the real CLI); the rest are offline.
+The Python engine tests are offline (network faked/stubbed);
+client tests run the real client modules/paint harness on fixed
+bars, no network.
 Decisions live in `docs/adr/`; read them before chart work and
 append/update an ADR the same turn as any new decision.
