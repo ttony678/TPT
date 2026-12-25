@@ -19,7 +19,10 @@ export type CoreChartArgs = {
 export type CoreChartResult = {
   dataset: z.infer<typeof datasetSchema>;
   theme: z.infer<typeof themeSchema>;
-  favorites: string[];
+  // A legacy core may still send this. Never stored, never
+  // returned: the cache row is shared by every user, so it must
+  // never carry a per-user list.
+  favorites?: string[];
   precision: number;
 };
 export type ChartLoadDeps = {
@@ -98,11 +101,12 @@ export async function loadChartWith(
       const parsed = JSON.parse(cached.payload) as {
         dataset?: Dataset;
         theme?: z.infer<typeof themeSchema>;
-        favorites?: string[];
         precision?: number;
         themeRev?: number;
       };
       if (!parsed.dataset || !parsed.theme) return null;
+      // Rows cached before Epic 3.1 also hold favorites; the
+      // explicit fields below leave them behind.
       const lastClose =
         parsed.dataset.data[parsed.dataset.data.length - 1]?.close;
       const precision =
@@ -117,7 +121,6 @@ export async function loadChartWith(
       return {
         dataset: parsed.dataset,
         theme: parsed.theme,
-        favorites: parsed.favorites ?? [],
         precision,
         legacy:
           typeof parsed.precision !== "number" ||
@@ -128,10 +131,10 @@ export async function loadChartWith(
       return null;
     }
   };
+  // Shared across users: never add a per-user field here.
   const putCache = async (payload: {
     dataset: Dataset;
     theme: z.infer<typeof themeSchema>;
-    favorites: string[];
     precision: number;
   }) => {
     try {
@@ -185,7 +188,6 @@ export async function loadChartWith(
         await putCache({
           dataset: merged,
           theme: hit.theme,
-          favorites: hit.favorites,
           precision: hit.precision,
         });
         const { legacy: _legacy, ...rest } = hit;
@@ -204,13 +206,12 @@ export async function loadChartWith(
     }
   }
   try {
-    const { dataset, theme, favorites, precision } =
-      await deps.runCore({
-        symbol: args.symbol,
-        tf: args.tf,
-        limit: LIMIT,
-        indicators: selected,
-      });
+    const { dataset, theme, precision } = await deps.runCore({
+      symbol: args.symbol,
+      tf: args.tf,
+      limit: LIMIT,
+      indicators: selected,
+    });
     const asOf = new Date();
     // Same closed bar as the cache row: keep already-
     // computed unselected groups in storage (toggle back
@@ -222,13 +223,12 @@ export async function loadChartWith(
       dataset.barKey === hit.dataset.barKey
         ? mergeGroups(dataset, hit.dataset)
         : dataset;
-    await putCache({ dataset: stored, theme, favorites, precision });
+    await putCache({ dataset: stored, theme, precision });
     return {
       symbol: args.symbol,
       tf: args.tf,
       dataset: stripTo(dataset, selected),
       theme,
-      favorites,
       precision,
       asOf: asOf.toISOString(),
       stale: false,

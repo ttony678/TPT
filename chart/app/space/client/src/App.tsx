@@ -66,8 +66,9 @@
 // Principle:
 // minimum logic outside core, pass into core wherever possible.
 // Favorites, dataset construction, theme, and the no-candles error
-// all live in core and arrive in the getChart payload; the Space
-// re-declares none of them. What remains here is the render() JS
+// all live in core and arrive via getWatchlist (favorites) and the
+// getChart payload (the rest); the Space re-declares none of
+// them. What remains here is the render() JS
 // port (embedded in a Python f-string, cannot be consumed as a
 // component) plus wrapper concerns: selection state, persisted
 // drawings, stale cache, touch. Zoom-out sync (Dec 18 2026):
@@ -978,8 +979,9 @@ const TIMEFRAMES: Timeframe[] = ["30m", "1h", "4h", "1d", "1w"];
 // the same way: list item #1 nearest the thumb, list reads
 // upward. See quickswitch.ts.
 const TF_SLIDE_ROWS: Timeframe[] = [...TIMEFRAMES].reverse();
-// Favorites are core's list (analysis_chart.FAVORITES), delivered in
-// every getChart payload. No copy lives in the Space.
+// Favorites are core's list (analysis_chart.watchlist), delivered by
+// getWatchlist, not the shared getChart payload. No copy lives in
+// the Space.
 
 // Pre-fetch fallback = core theme.json values; replaced by the served
 // theme (verbatim core copy) in the first getChart payload.
@@ -2779,10 +2781,19 @@ export function App() {
     refetchIntervalInBackground: false,
     retry: false,
   });
+  const watchlistQuery = useQuery({
+    queryKey: ["watchlist"],
+    queryFn: () => api.getWatchlist({}),
+    staleTime: Infinity,
+    retry: false,
+  });
   useEffect(() => {
-    const favs = chartQuery.data?.favorites;
+    // Chart-payload favorites are only a deploy-skew fallback: a
+    // new client on an old server has no getWatchlist yet.
+    const symbols = watchlistQuery.data?.symbols;
+    const favs = symbols?.length ? symbols : chartQuery.data?.favorites;
     if (favs && favs.length > 0) setFavorites(favs);
-  }, [chartQuery.data]);
+  }, [watchlistQuery.data, chartQuery.data]);
   const tickerSearchQuery = useQuery({
     queryKey: ["tickerSearch", tickerQuery],
     queryFn: () => api.searchSymbols({ query: tickerQuery }),

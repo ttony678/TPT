@@ -6,7 +6,7 @@ import {
   loadChartWith,
 } from "./chartload";
 
-function harness(opts: { fail?: boolean } = {}) {
+function harness(opts: { fail?: boolean; legacyCore?: boolean } = {}) {
   let row: CacheRow | null = null;
   const calls: CoreChartArgs[] = [];
   const state = { fail: opts.fail ?? false, fresh: true };
@@ -24,12 +24,13 @@ function harness(opts: { fail?: boolean } = {}) {
         barKey: "k1",
       },
       theme: { text: { hex: "#fff", opacity: 1 } },
-      favorites: ["BTCUSDT"],
+      ...(opts.legacyCore ? { favorites: ["BTCUSDT"] } : {}),
       precision: 2,
     }) satisfies CoreChartResult;
   return {
     calls,
     state,
+    written: () => (row ? JSON.parse(row.payload) : null),
     seed: (payload: string) => {
       row = { payload, asOfMs: Date.now(), fresh: true };
     },
@@ -109,4 +110,39 @@ test("feed down serves the old payload labeled stale", async () => {
 test("feed down with no cache fails, never invents bars", async () => {
   const h = harness({ fail: true });
   await expect(loadChartWith(h.deps, btc)).rejects.toThrow("403");
+});
+
+// The cache row is shared by every user (Epic 3.1): a per-user
+// list must never get in, or come back out of an old row.
+test("legacy core favorites are never cached or returned", async () => {
+  const h = harness({ legacyCore: true });
+  const first = await loadChartWith(h.deps, { ...btc, indicators: ["opens"] });
+  expect(first).not.toHaveProperty("favorites");
+  expect(h.written()).toHaveProperty("dataset");
+  expect(h.written()).not.toHaveProperty("favorites");
+  // The toggle-on merge is the other cache write.
+  const toggled = await loadChartWith(h.deps, {
+    ...btc,
+    indicators: ["fvg", "opens"],
+  });
+  expect(h.calls.length).toBe(2);
+  expect(h.written().dataset.computedIndicators).toEqual(["fvg", "opens"]);
+  expect(toggled).not.toHaveProperty("favorites");
+  expect(h.written()).not.toHaveProperty("favorites");
+});
+
+test("cached row with old favorites still serves, without them", async () => {
+  const h = harness();
+  await loadChartWith(h.deps, btc);
+  h.seed(JSON.stringify({ ...h.written(), favorites: ["BTCUSDT"] }));
+  const got = await loadChartWith(h.deps, btc);
+  expect(h.calls.length).toBe(1);
+  expect(got.stale).toBe(false);
+  expect(got).not.toHaveProperty("favorites");
+  // Feed down serves the same row stale, also without them.
+  h.state.fresh = false;
+  h.state.fail = true;
+  const stale = await loadChartWith(h.deps, btc);
+  expect(stale.stale).toBe(true);
+  expect(stale).not.toHaveProperty("favorites");
 });

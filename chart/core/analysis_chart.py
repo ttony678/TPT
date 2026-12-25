@@ -18,9 +18,14 @@ def rgba(name):
     return f"rgba({r},{g},{b},{c['opacity']})"
 INTERVALS = {"30m":"30","1h":"60","4h":"240","1d":"D","1w":"W"}
 # Hard-coded ticker Favorites (TradingView-style pane). Core owns
-# this list; the client consumes it via core payloads and
-# never re-declares it. Favorites stay pinned above catalog search.
+# this list; the client consumes it via watchlist() and never
+# re-declares it. Favorites stay pinned above catalog search.
 FAVORITES=['BTCUSDT','ETHUSDT','LTCUSDT','XRPUSDT','MES1!']
+def watchlist(user=None):
+    """One user's watchlist symbols. Stub until W1 saves real
+    lists: every user gets the starting five. user is accepted
+    now so callers are already per-user shaped."""
+    return list(FAVORITES)
 # All Bitunix tickers (Tony Dec 20 2026: support every ticker,
 # changes in core when possible). The catalog merges futures OPEN
 # pairs (fapi trading_pairs, 811 verified Dec 20 2026) with spot
@@ -568,8 +573,9 @@ def dataset(tf,rows,indicators=None,symbol='',cache=None):
         "computedIndicators":list(selected),"barKey":key,
         "color":LINE_COLORS.get(tf,rgba('line_1d'))}
 def chart_payload(symbol,tf,limit,indicators=None,cache=None):
-    """One chart load for the Space: dataset + theme + favorites
-    + price precision, all core-owned. A futures-only symbol
+    """One chart load for the Space: dataset + theme + price
+    precision, all core-owned. Shared across users, so never a
+    per-user list (see watchlist()). A futures-only symbol
     fails honestly by name instead of a generic no-candles."""
     try:
         rows=with_live(symbol,tf,candles(symbol,tf,limit))
@@ -585,7 +591,6 @@ def chart_payload(symbol,tf,limit,indicators=None,cache=None):
                 "Bitunix spot candles yet, so the chart can't load it.")
         raise
     return {'dataset':dataset(tf,rows,indicators,symbol,cache),'theme':THEME,
-            'favorites':FAVORITES,
             'precision':price_precision(symbol,rows[-1]['close'])}
 def merge_history_rows(existing,older,max_rows=HISTORY_MAX_BARS):
     """Prepend an older chunk: dedupe by bar epoch (the
@@ -606,7 +611,8 @@ def history_payload(symbol,tf,before,existing_rows,indicators=None,
     with the loaded rows, and compute only the selected
     indicator groups over the merged set (no seam). At the
     cap or with no older bars this returns the loaded set
-    labeled capped/exhausted instead of fetching."""
+    labeled capped/exhausted instead of fetching. Like
+    chart_payload, carries no per-user list."""
     if not existing_rows:
         raise ValueError('history prepend needs loaded rows')
     before=int(before)
@@ -619,7 +625,7 @@ def history_payload(symbol,tf,before,existing_rows,indicators=None,
                       allow_empty=True)
     rows,added=merge_history_rows(existing_rows,older)
     return {'dataset':dataset(tf,rows,indicators,symbol,cache),
-            'theme':THEME,'favorites':FAVORITES,
+            'theme':THEME,
             'precision':price_precision(symbol,rows[-1]['close']),
             'history':{'added':added,'before':before,
                 'oldestEpoch':candle_epoch(rows[0]),

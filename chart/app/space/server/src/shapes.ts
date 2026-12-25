@@ -161,9 +161,15 @@ export const chartResponseSchema = z.object({
   tf: tfSchema,
   dataset: datasetSchema,
   theme: themeSchema,
-  favorites: z.array(z.string()),
+  // Optional first, deleted in a later release: old tabs still
+  // read it, the new client reads getWatchlist instead.
+  favorites: z.array(z.string()).optional(),
   precision: z.number().int().min(0).max(12),
   asOf: z.string(),
   stale: z.boolean(),
   error: z.string().nullable(),
 });
+
+// One user's watchlist (getWatchlist), separate from the shared
+// chart payload.
+export const watchlistSchema = z.object({ symbols: z.array(z.string()) });
