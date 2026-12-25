@@ -7,7 +7,7 @@
 // app_paint.test.ts; module behavior in client/src/*.test.ts.
 // No browser, no network. Run: bun test chart/tests
 import { describe, expect, test } from "bun:test";
-import { APP_SRC, CONTROLS_SRC, QUICKSWITCHVIEW_SRC, SETUPFORM_PANE_SRC, SETUPFORM_SRC, THEME, TICKERPANE_SRC, helpers } from "./app_harness";
+import { APP_SRC, CONTROLS_SRC, QUICKSWITCHVIEW_SRC, RSIPANE_SRC, SETUPFORM_PANE_SRC, SETUPFORM_SRC, THEME, TICKERPANE_SRC, helpers } from "./app_harness";
 import { DEFAULT_TOGGLES, selectedIndicatorGroups } from "../app/space/client/src/prefs";
 import {
   CURRENT_RIGHT_OFFSET_BARS, RETURN_BUTTON_AFTER_BARS, isScrolledBack,
@@ -228,7 +228,9 @@ describe("RSI pane wiring (was test_rsi_pane_wiring/rsi_warmup_render)", () => {
   test("off by default, Avg remembered, collapsible pane", () => {
     expect(DEFAULT_TOGGLES.rsi).toBe(false);
     expect(DEFAULT_TOGGLES.rsiAvg).toBe(true);
-    has("Collapse RSI pane", "Expand RSI pane", "rsiAvg");
+    // Pane markup moved out of App.tsx, Epic 6.5.
+    for (const n of ["Collapse RSI pane", "Expand RSI pane", "rsiAvg"])
+      expect(RSIPANE_SRC).toContain(n);
   });
 });
 
