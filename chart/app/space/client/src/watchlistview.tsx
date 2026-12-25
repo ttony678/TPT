@@ -213,6 +213,20 @@ export function Watchlist({
                 </span>
               )}
 
+              {/* Star toggle (Tony Dec 25 2026): filled star on
+                  every watchlist row; tap removes without
+                  loading. Edit mode keeps the X instead. */}
+              {!editing && (
+                <button
+                  type="button"
+                  aria-label={`Remove ${sym} from watchlist`}
+                  onClick={() => onRemove(sym)}
+                  className="flex shrink-0 items-center justify-center rounded-full p-1 text-[#f5c518] transition-colors hover:bg-[#2a2e39]"
+                >
+                  <StarIcon filled />
+                </button>
+              )}
+
               {/* Remove in edit mode (W3) */}
               {editing && (
                 <button
