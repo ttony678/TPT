@@ -16,6 +16,7 @@ import * as drawaim from "../app/space/client/src/drawaim";
 import * as history from "../app/space/client/src/history";
 import * as live from "../app/space/client/src/live";
 import * as manage from "../app/space/client/src/manage";
+import * as paintcursor from "../app/space/client/src/paint-cursor";
 import * as paintindicators from "../app/space/client/src/paint-indicators";
 import * as paintrays from "../app/space/client/src/paint-rays";
 import * as paintsetups from "../app/space/client/src/paint-setups";
@@ -34,6 +35,7 @@ type Any = any;
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), "utf8");
 export const APP_SRC = read("../app/space/client/src/App.tsx");
 export const CONTROLS_SRC = read("../app/space/client/src/controls.tsx");
+export const PAINTCURSOR_SRC = read("../app/space/client/src/paint-cursor.ts");
 export const PAINTINDICATORS_SRC = read("../app/space/client/src/paint-indicators.ts");
 export const PAINTSETUPS_SRC = read("../app/space/client/src/paint-setups.ts");
 export const QUICKSWITCHVIEW_SRC = read("../app/space/client/src/quickswitchview.tsx");
@@ -48,7 +50,7 @@ export const FIXTURE = JSON.parse(read("./fixtures/eth-1d4h-20261218.json"));
 const noop = () => {};
 const MODULES: Record<string, unknown> = {
   ...axislabels, ...cursor, ...debuglog, ...drawaim, ...history,
-  ...live, ...manage, ...paintindicators, ...paintrays, ...paintsetups, ...perf, ...pick, ...prefs, ...quickswitch,
+  ...live, ...manage, ...paintcursor, ...paintindicators, ...paintrays, ...paintsetups, ...perf, ...pick, ...prefs, ...quickswitch,
   ...raydrag, ...rsi, ...setupform, ...tickersearch, ...undo,
   debugLog: noop,
   debugLogThrottled: noop,

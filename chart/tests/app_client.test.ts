@@ -7,7 +7,7 @@
 // app_paint.test.ts; module behavior in client/src/*.test.ts.
 // No browser, no network. Run: bun test chart/tests
 import { describe, expect, test } from "bun:test";
-import { APP_SRC, CONTROLS_SRC, PAINTINDICATORS_SRC, PAINTSETUPS_SRC, QUICKSWITCHVIEW_SRC, RSIPANE_SRC, SETUPFORM_PANE_SRC, SETUPFORM_SRC, THEME, TICKERPANE_SRC, helpers } from "./app_harness";
+import { APP_SRC, CONTROLS_SRC, PAINTCURSOR_SRC, PAINTINDICATORS_SRC, PAINTSETUPS_SRC, QUICKSWITCHVIEW_SRC, RSIPANE_SRC, SETUPFORM_PANE_SRC, SETUPFORM_SRC, THEME, TICKERPANE_SRC, helpers } from "./app_harness";
 import { DEFAULT_TOGGLES, selectedIndicatorGroups } from "../app/space/client/src/prefs";
 import {
   CURRENT_RIGHT_OFFSET_BARS, RETURN_BUTTON_AFTER_BARS, isScrolledBack,
@@ -199,9 +199,11 @@ describe("to-current + reset view (was test_to_current_and_reset_view/return_but
 
 describe("labels, drawing, undo wiring (was test_labels_center_drawing_undo)", () => {
   test("axis label stacking, price lines, aim, undo/redo, Delete, Escape", () => {
-    has("stackAxisLabels", "planLibraryLabels", "createPriceLine",
-      "startDrawAim", "confirmAimAnchor", "undoDrawings", "redoDrawings",
+    has("startDrawAim", "confirmAimAnchor", "undoDrawings", "redoDrawings",
       "e.repeat");
+    // Axis label painting moved out of App.tsx, Epic 6.7.
+    for (const n of ["stackAxisLabels(", "planLibraryLabels(", "createPriceLine("])
+      expect(PAINTCURSOR_SRC).toContain(n);
     lacks("pendingAnchor"); // drawMode survives only in a comment
   });
 });
