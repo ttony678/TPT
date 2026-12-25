@@ -7,7 +7,7 @@
 // app_paint.test.ts; module behavior in client/src/*.test.ts.
 // No browser, no network. Run: bun test chart/tests
 import { describe, expect, test } from "bun:test";
-import { APP_SRC, CONTROLS_SRC, THEME, TICKERPANE_SRC, helpers } from "./app_harness";
+import { APP_SRC, CONTROLS_SRC, SETUPFORM_SRC, THEME, TICKERPANE_SRC, helpers } from "./app_harness";
 import { DEFAULT_TOGGLES, selectedIndicatorGroups } from "../app/space/client/src/prefs";
 import {
   CURRENT_RIGHT_OFFSET_BARS, RETURN_BUTTON_AFTER_BARS, isScrolledBack,
@@ -113,9 +113,11 @@ describe("make setup (was test_make_setup)", () => {
     expect(CONTROLS_SRC).toContain('role="radiogroup"');
   });
   test("validation and spec copy; never creates a trade itself", () => {
-    has("Pick Spot or Futures.", "Quantity must be a number above 0.",
+    // Checks and spec text moved out of App.tsx, Epic 6.3.
+    for (const n of ["Pick Spot or Futures.", "Quantity must be a number above 0.",
       "Margin must be a number above 0.", "Leverage must be a number above 0.",
-      "buildSetupSpec", "Make setup (confirm before creating):");
+      "Make setup (confirm before creating):"]) expect(SETUPFORM_SRC).toContain(n);
+    has("validateSetupForm(", "buildSetupSpecText(");
   });
   test("max-wait defaults by timeframe; anchor labels carry kind", () => {
     expect(helpers.maxWaitDays(null, "1w")).toBe(60);
