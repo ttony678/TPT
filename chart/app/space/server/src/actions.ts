@@ -4,9 +4,10 @@
 // $TPT_HOME/chart) come from core itself via the privileged host
 // handler (./privileged.ts); nothing is ported or duplicated here.
 // Wrapper concerns only: boundary validation, query invalidation,
-// stale-while-error serving, and the durable DB-first writes
-// (Dec 21 2026 one-truth; shadow files mirror the DB, see
-// ./durable.ts and chart/README.md).
+// stale-while-error serving, and DB-first writes (Epic 7,
+// Dec 25 2026: Space DB is the only truth, ids allocated in
+// the DB, files are an export rendered when asked; see
+// ./storage.ts and chart/README.md).
 import {
 defineAction,
 z,
@@ -18,8 +19,13 @@ import type { AnySQLiteColumn } from "drizzle-orm/sqlite-core";
 import { privileged } from "@space/privileged";
 import * as schema from "./schema";
 import { friendlyUpstreamError } from "./upstream-error";
-import { getDurableLastView, saveDurableLastView } from "./lastview";
-import { getDurable, mergeDurableRows, saveDurable } from "./durable";
+import {
+  dbTruthRows,
+  planCloseLiveTrade,
+  planLiveTradeImport,
+  validateImportFiles,
+  type ParsedImport,
+} from "./storage";
 import {
   symbolSchema,
   tfSchema,
@@ -151,6 +157,7 @@ const storeStatusSchema = z.object({
     "drawings.json": z.string().nullable(),
     "setups.json": z.string().nullable(),
     "prefs.json": z.string().nullable(),
+    "watchlist.json": z.string().nullable().optional(),
   }),
 });
 // Host/VM bridge payloads: exact file contents + sha256. The
@@ -167,6 +174,9 @@ const mirrorHashesSchema = z.object({
   "drawings.json": z.string().nullable(),
   "setups.json": z.string().nullable(),
   "prefs.json": z.string().nullable(),
+  // Optional: older payloads without a watchlist leave the
+  // current list alone (Epic 7.5).
+  "watchlist.json": z.string().nullable().optional(),
 });
 
 // Every user-data query goes through here: rows belong to a
@@ -216,33 +226,31 @@ function toDrawing(row: DrawingRow) {
   };
 }
 
-// One-time migration seed (Dec 20 2026 unwind): snapshot of the
-// Space DB tables, sent with store ops until cutover is verified.
-// Core chart_store.py applies it per absent file only (ids
-// preserved), then ignores it; the DB serves reads as a fallback
-// when the files are unreachable. Exceptions: drawings and
-// last_view write through to the DB on every mutation (Dec 21
-// 2026 durability bugs, shadow files are not durable).
-// Remove this snapshot + fallback once prod counts are verified.
-async function seedSnapshot(ctx: Ctx) {
+// DB snapshot for export/status (Epic 7.4): every user row,
+// ids + timestamps preserved, watchlist as persisted list or
+// null when no row exists (core seed applies). Core renders
+// this into export files; nothing reads shadow files back.
+async function dbSnapshot(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
-  const [drawings, setups, lastViewRows, prefsRows] = await Promise.all([
-    db
-      .select()
-      .from(schema.drawings)
-      .where(mine(schema.drawings))
-      .orderBy(asc(schema.drawings.id)),
-    db
-      .select()
-      .from(schema.setups)
-      .where(mine(schema.setups))
-      .orderBy(asc(schema.setups.id)),
-    db.select().from(schema.lastView).where(mine(schema.lastView, eq(schema.lastView.id, 1))),
-    db
-      .select()
-      .from(schema.indicatorPrefs)
-      .where(mine(schema.indicatorPrefs, eq(schema.indicatorPrefs.id, 1))),
-  ]);
+  const [drawings, setups, lastViewRows, prefsRows, watchRows] =
+    await Promise.all([
+      db
+        .select()
+        .from(schema.drawings)
+        .where(mine(schema.drawings))
+        .orderBy(asc(schema.drawings.id)),
+      db
+        .select()
+        .from(schema.setups)
+        .where(mine(schema.setups))
+        .orderBy(asc(schema.setups.id)),
+      db.select().from(schema.lastView).where(mine(schema.lastView, eq(schema.lastView.id, 1))),
+      db
+        .select()
+        .from(schema.indicatorPrefs)
+        .where(mine(schema.indicatorPrefs, eq(schema.indicatorPrefs.id, 1))),
+      db.select().from(schema.watchlists).where(mine(schema.watchlists)).limit(1),
+    ]);
   let indicators: unknown = null;
   const prefsRow = prefsRows[0];
   if (prefsRow) {
@@ -253,6 +261,14 @@ async function seedSnapshot(ctx: Ctx) {
     }
   }
   const view = lastViewRows[0];
+  let watchlist: string[] | null = null;
+  if (watchRows[0]) {
+    const parsed: unknown = JSON.parse(watchRows[0].symbols);
+    if (!Array.isArray(parsed) || parsed.some((x) => typeof x !== "string")) {
+      throw new Error("Stored watchlist is unreadable; export refused.");
+    }
+    watchlist = parsed as string[];
+  }
   return {
     drawings: drawings.map((r) => ({
       ...toDrawing(r),
@@ -269,62 +285,68 @@ async function seedSnapshot(ctx: Ctx) {
     }),
     lastView: view ? { symbol: view.symbol, tf: view.tf } : null,
     indicators,
+    watchlist,
   };
 }
 
 type StoreOp =
-  | "getLastView"
-  | "saveLastView"
-  | "getIndicatorPrefs"
-  | "saveIndicatorPrefs"
-  | "listDrawings"
-  | "createDrawing"
-  | "updateDrawing"
-  | "deleteDrawing"
-  | "clearDrawings"
-  | "listSetups"
-  | "saveSetup"
-  | "deleteSetup"
-  | "importLiveTrade"
-  | "closeLiveTrade"
+  | "deriveSetup"
+  | "renderExport"
   | "cacheGet"
-  | "cachePut"
-  | "status"
-  | "exportFiles"
-  | "importFiles";
+  | "cachePut";
 
-// Forward one op to core chart_store.py over $TPT_HOME/chart.
-// Cache ops skip the seed (cache is regenerable, never seeded).
+// Forward one op to core chart_store.py. Epic 7: core derives
+// setup values, renders export files from a DB snapshot, and
+// owns the regenerable candle cache. It no longer allocates
+// ids or holds chart truth in files, and no seed snapshot
+// rides along (two-way repair retired).
 async function store<T>(
   ctx: Ctx,
   op: StoreOp,
   args: Record<string, unknown>,
 ): Promise<T> {
-  const seed =
-    op === "cacheGet" || op === "cachePut"
-      ? undefined
-      : await seedSnapshot(ctx);
   const { result } = await ctx.executePrivileged(privileged.chartStore, {
     op,
     args,
-    ...(seed ? { seed } : {}),
   });
   return result as T;
 }
 
-// Drawing durability write-through (Dec 21 2026 bug:
-// createDrawing kept returning id 29, listDrawings showed only
-// id 28, horizontals never persisted). The privileged host
-// filesystem is a shadow tree and is not guaranteed durable
-// across invokes: when drawings.json is absent, core reseeds
-// it from the Space DB snapshot above, so nextId recomputes
-// as max(db id)+1 every time and the created row vanishes
-// with the shadow file. The Space DB is the durable store, so
-// every drawing mutation also writes through to it; the next
-// seed then carries the row and nextId advances. File store
-// stays the core-owned working copy + mirror export source.
+// Epic 7.2: drawings save to the DB first and the DB
+// allocates the id (autoincrement). No file picks an id, so a
+// stale file can never overwrite another drawing by reusing
+// its id. Explicit-id inserts below are import-restore only.
 type DrawingShape = z.infer<typeof drawingSchema>;
-async function writeThroughDrawing(ctx: Ctx, d: DrawingShape) {
+async function insertDrawingDb(
+  ctx: Ctx,
+  symbol: string,
+  type: "h" | "t",
+  aTime: number,
+  aPrice: number,
+  bTime: number | null,
+  bPrice: number | null,
+): Promise<DrawingShape> {
+  const now = new Date();
+  const [row] = await ctx
+    .db<typeof schema>()
+    .insert(schema.drawings)
+    .values({
+      userId: SPACE_USER_ID,
+      symbol,
+      type,
+      aTime,
+      aPrice,
+      bTime,
+      bPrice,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .returning();
+  if (!row) throw new Error("Drawing save failed.");
+  return toDrawing(row);
+}
+
+async function insertImportedDrawing(ctx: Ctx, d: DrawingShape) {
   const now = new Date();
   await ctx
     .db<typeof schema>()
@@ -427,7 +449,7 @@ async function readDbIndicatorPrefs(
 }
 
 type SetupShape = z.infer<typeof setupSchema>;
-async function writeThroughSetup(ctx: Ctx, setup: SetupShape) {
+async function insertImportedSetup(ctx: Ctx, setup: SetupShape) {
   const now = new Date();
   const created = new Date(setup.createdAt * 1000);
   const values = {
@@ -468,8 +490,8 @@ async function writeThroughSetup(ctx: Ctx, setup: SetupShape) {
     .onConflictDoUpdate({ target: schema.setups.id, set: update });
 }
 
-// Drawing delete/clear cascades in the DB too, or a reseeded
-// shadow file resurrects the setup copy / exit reference.
+// Drawing delete/clear cascades in the DB: setup copy on the
+// line goes, exit references clear.
 async function deleteDbSetupsForDrawing(ctx: Ctx, drawingId: number) {
   const db = ctx.db<typeof schema>();
   await db
@@ -482,49 +504,98 @@ async function deleteDbSetupsForDrawing(ctx: Ctx, drawingId: number) {
 }
 
 
-// Whole-store import replacement: parse the imported mirror
-// files (core already validated + wrote them) and replace
-// the durable DB state to match, ids preserved.
-async function replaceDbFromImport(
-  ctx: Ctx,
-  files: Record<"drawings.json" | "setups.json" | "prefs.json", string>,
-) {
-  const drawingsFile = JSON.parse(files["drawings.json"]) as {
-    drawings?: unknown[];
-  };
-  const setupsFile = JSON.parse(files["setups.json"]) as {
-    setups?: Record<string, unknown>[];
-  };
-  const prefsFile = JSON.parse(files["prefs.json"]) as {
-    lastView?: { symbol: string; tf: z.infer<typeof tfSchema> } | null;
-    indicators?: TogglesShape | null;
-  };
+// Whole-store import replacement (explicit restore only,
+// hash- + shape-checked by the caller): replace DB state to
+// match the imported files, ids preserved. Watchlist absent
+// (older payload) leaves the current list alone; null clears
+// the row back to the core seed; a list replaces it.
+async function replaceDbFromImport(ctx: Ctx, parsed: ParsedImport) {
   const db = ctx.db<typeof schema>();
   await db.delete(schema.setups).where(mine(schema.setups));
   await db.delete(schema.drawings).where(mine(schema.drawings));
-  for (const raw of drawingsFile.drawings ?? []) {
-    const parsed = drawingSchema.safeParse(raw);
-    if (parsed.success) await writeThroughDrawing(ctx, parsed.data);
+  for (const d of parsed.drawings) await insertImportedDrawing(ctx, d);
+  for (const setup of parsed.setups) {
+    await insertImportedSetup(ctx, setup);
   }
-  for (const raw of setupsFile.setups ?? []) {
-    // File rows carry createdAt ISO; public shape is epoch s.
-    const createdAt =
-      typeof raw.createdAt === "string"
-        ? Date.parse(raw.createdAt) / 1000
-        : raw.createdAt;
-    const parsed = setupSchema.safeParse({ ...raw, createdAt });
-    if (parsed.success) await writeThroughSetup(ctx, parsed.data);
-  }
-  if (prefsFile.lastView) {
-    await writeThroughLastView(ctx, prefsFile.lastView);
+  if (parsed.lastView) {
+    await writeThroughLastView(ctx, parsed.lastView);
   } else {
     await db.delete(schema.lastView).where(mine(schema.lastView));
   }
-  if (prefsFile.indicators) {
-    await writeThroughIndicatorPrefs(ctx, prefsFile.indicators);
+  if (parsed.indicators) {
+    await writeThroughIndicatorPrefs(ctx, parsed.indicators);
   } else {
     await db.delete(schema.indicatorPrefs).where(mine(schema.indicatorPrefs));
   }
+  if (parsed.watchlist === null) {
+    await db.delete(schema.watchlists).where(mine(schema.watchlists));
+  } else if (parsed.watchlist !== undefined) {
+    await persistWatchlist(ctx, parsed.watchlist);
+  }
+}
+
+// Core-derived setup values (status/sizing rules stay in
+// core chart_store.py deriveSetup; Epic 7.3).
+type SetupValues = Omit<SetupShape, "id" | "createdAt"> & {
+  updatedAt: string;
+};
+async function deriveSetupValues(
+  ctx: Ctx,
+  args: Record<string, unknown>,
+): Promise<SetupValues> {
+  const { values } = await store<{ values: SetupValues }>(
+    ctx,
+    "deriveSetup",
+    args,
+  );
+  return values;
+}
+
+// Save a setup copy DB-first: one per (symbol, drawingId),
+// update keeps id + createdAt, insert lets the DB allocate.
+async function saveSetupDb(
+  ctx: Ctx,
+  values: SetupValues,
+  createdAtEpoch?: number,
+): Promise<SetupShape> {
+  const db = ctx.db<typeof schema>();
+  const { updatedAt: _iso, ...rest } = values;
+  const now = new Date();
+  const [existing] = await db
+    .select()
+    .from(schema.setups)
+    .where(
+      mine(
+        schema.setups,
+        and(
+          eq(schema.setups.symbol, values.symbol),
+          eq(schema.setups.drawingId, values.drawingId),
+        ),
+      ),
+    )
+    .limit(1);
+  if (existing) {
+    const [row] = await db
+      .update(schema.setups)
+      .set({ ...rest, updatedAt: now })
+      .where(mine(schema.setups, eq(schema.setups.id, existing.id)))
+      .returning();
+    if (!row) throw new Error("Setup save failed.");
+    return toSetup(row);
+  }
+  const [row] = await db
+    .insert(schema.setups)
+    .values({
+      ...rest,
+      userId: SPACE_USER_ID,
+      createdAt: createdAtEpoch
+        ? new Date(createdAtEpoch * 1000)
+        : now,
+      updatedAt: now,
+    })
+    .returning();
+  if (!row) throw new Error("Setup save failed.");
+  return toSetup(row);
 }
 
 
@@ -539,59 +610,16 @@ async function replaceDbFromImport(
 // the existing query caches from it and paints once, overlays
 // included. The individual actions stay for polls/switches.
 async function loadLastView(ctx: Ctx) {
-  // DB row present = answer, no shadow-file read: DB is truth
-  // (Dec 21 2026) and the file copy is repaired on the next
-  // save, so the startup gate no longer spawns chart_store.py
-  // (plus a full seed snapshot) just to confirm the DB. The
-  // durable path below still handles the legacy file-only
-  // value (backfill once) and the no-save-yet default.
+  // DB only (Epic 7.4): no shadow-file read or backfill. The
+  // live switch compares before/after counts first, so a
+  // legacy file-only view is imported explicitly, never
+  // silently adopted or dropped.
   const dbView = await readDbLastView(ctx).catch(() => null);
-  if (dbView) return dbView;
-  // Durable DB row wins; a stale/reseeded shadow prefs
-  // copy is repaired from it, never the other way round.
-  return getDurableLastView({
-    readDb: () => readDbLastView(ctx),
-    readFile: () =>
-      store<{ symbol: string; tf: z.infer<typeof tfSchema> }>(
-        ctx,
-        "getLastView",
-        {},
-      ),
-    repairFile: (view) => store(ctx, "saveLastView", view),
-    fallback: { symbol: "ETHUSDT", tf: "1d" as const },
-  });
+  return dbView ?? { symbol: "ETHUSDT", tf: "1d" as const };
 }
 
 async function loadIndicatorPrefs(ctx: Ctx) {
-  // Same DB-first fast path as loadLastView.
-  const dbToggles = await readDbIndicatorPrefs(ctx).catch(() => null);
-  if (dbToggles) return { toggles: dbToggles };
-  const toggles = await getDurable<Partial<TogglesShape> | null>({
-    readDb: () => readDbIndicatorPrefs(ctx),
-    readFile: async () => {
-      const got = await store<{
-        toggles: Record<string, unknown> | null;
-      }>(ctx, "getIndicatorPrefs", {});
-      if (!got.toggles) return null;
-      const parsed = togglesSchema.partial().safeParse(got.toggles);
-      return parsed.success ? parsed.data : null;
-    },
-    repairFile: (t) =>
-      t ? store(ctx, "saveIndicatorPrefs", t) : Promise.resolve(),
-    // Legacy file-only set backfills the DB once; a
-    // partial legacy set is stored as-is (client merges
-    // defaults), never padded here.
-    backfillDb: (t) =>
-      t
-        ? writeThroughIndicatorPrefs(ctx, t as TogglesShape)
-        : Promise.resolve(),
-    equals: (a, b) => {
-      const canon = (v: unknown) =>
-        JSON.stringify(v, Object.keys(v ?? {}).sort());
-      return canon(a) === canon(b);
-    },
-    fallback: null,
-  });
+  const toggles = await readDbIndicatorPrefs(ctx).catch(() => null);
   return { toggles };
 }
 
@@ -833,25 +861,15 @@ async function loadTptSetups(ctx: Ctx) {
 }
 
 async function loadDrawings(ctx: Ctx, symbol: string) {
+  // DB rows only: a stale drawings.json cannot resurrect a
+  // deleted drawing or overwrite another one (Epic 7.2/7.4).
   const rows = await ctx
     .db<typeof schema>()
     .select()
     .from(schema.drawings)
     .where(mine(schema.drawings, eq(schema.drawings.symbol, symbol)))
     .orderBy(asc(schema.drawings.id));
-  const dbDrawings = rows.map(toDrawing);
-  try {
-    const { drawings } = await store<{
-      drawings: z.infer<typeof drawingSchema>[];
-    }>(ctx, "listDrawings", { symbol });
-    // DB is truth: union by id, DB row wins a clash,
-    // file-only legacy rows backfill the DB once.
-    const { rows, fileOnly } = mergeDurableRows(drawings, dbDrawings);
-    for (const d of fileOnly) await writeThroughDrawing(ctx, d);
-    return { drawings: rows };
-  } catch {
-    return { drawings: dbDrawings };
-  }
+  return { drawings: dbTruthRows(rows.map(toDrawing)) };
 }
 
 async function loadSetups(ctx: Ctx, symbol: string) {
@@ -861,29 +879,69 @@ async function loadSetups(ctx: Ctx, symbol: string) {
     .from(schema.setups)
     .where(mine(schema.setups, eq(schema.setups.symbol, symbol)))
     .orderBy(asc(schema.setups.id));
-  const dbSetups = rows.map(toSetup);
-  try {
-    const { setups } = await store<{ setups: SetupShape[] }>(
-      ctx,
-      "listSetups",
-      { symbol },
-    );
-    const merged = mergeDurableRows(setups, dbSetups);
-    for (const setup of merged.fileOnly) {
-      await writeThroughSetup(ctx, setup);
-    }
-    return { setups: merged.rows };
-  } catch {
-    return { setups: dbSetups };
-  }
+  return { setups: dbTruthRows(rows.map(toSetup)) };
 }
 
+// Render the export files from the DB snapshot (core owns
+// the file format; Epic 7.4/7.5). Watchlist always present:
+// symbols null = no persisted row.
+type ExportResult = {
+  store: string;
+  chartDir: string;
+  exportedAt: string;
+  files: Record<
+    "drawings.json" | "setups.json" | "prefs.json" | "watchlist.json",
+    { content: string; sha256: string; bytes: number }
+  >;
+  drawings: number;
+  setups: number;
+  watchlist: number | null;
+  migratedFromSpaceDb: { drawings: number; setups: number };
+};
+async function renderDbExport(ctx: Ctx): Promise<ExportResult> {
+  const snapshot = await dbSnapshot(ctx);
+  return store<ExportResult>(
+    ctx,
+    "renderExport",
+    snapshot as unknown as Record<string, unknown>,
+  );
+}
+
+async function dbStatus(ctx: Ctx) {
+  const [snapshot, exported, cacheRows] = await Promise.all([
+    dbSnapshot(ctx),
+    renderDbExport(ctx),
+    ctx.db<typeof schema>().select({ key: schema.chartCache.key })
+      .from(schema.chartCache),
+  ]);
+  return {
+    chartDir: "space-db",
+    drawings: exported.drawings,
+    setups: exported.setups,
+    cacheRows: cacheRows.length,
+    lastView: snapshot.lastView,
+    indicatorsSaved: snapshot.indicators !== null,
+    migratedFromSpaceDb: exported.migratedFromSpaceDb,
+    files: {
+      "drawings.json": true,
+      "setups.json": true,
+      "prefs.json": true,
+      "watchlist.json": true,
+      "cache.db": cacheRows.length > 0,
+    },
+    hashes: {
+      "drawings.json": exported.files["drawings.json"].sha256,
+      "setups.json": exported.files["setups.json"].sha256,
+      "prefs.json": exported.files["prefs.json"].sha256,
+      "watchlist.json": exported.files["watchlist.json"].sha256,
+    },
+  };
+}
 
 export const Actions = {
   getLastView: defineAction({
     description:
-      "Returns the last ticker and timeframe Tony was on, restored on open instead of resetting to ETH 1d (defaults ETHUSDT 1d before the first save). The durable Space DB row wins over the shadow prefs.json copy, which is repaired from it.",
-    privileged: [privileged.chartStore],
+      "Returns the last ticker and timeframe Tony was on, restored on open instead of resetting to ETH 1d (defaults ETHUSDT 1d before the first save). Space DB only; prefs.json is an export, never read back.",
     request: z.object({}),
     response: z.object({ symbol: z.string(), tf: tfSchema }),
     async handler(ctx) {
@@ -893,24 +951,21 @@ export const Actions = {
 
   saveLastView: defineAction({
     description:
-      "Saves the ticker and timeframe Tony just switched to, durable Space DB first then $TPT_HOME/chart/prefs.json, so the chart reopens where he left it even if the shadow file vanishes.",
-    privileged: [privileged.chartStore],
+      "Saves the ticker and timeframe Tony just switched to, in the Space DB, so the chart reopens where he left it.",
     request: z.object({ symbol: symbolSchema, tf: tfSchema }),
     response: z.object({ symbol: z.string(), tf: tfSchema }),
     async handler(ctx, args) {
       // No push: another open chart keeps its view, never yanked.
-      // DB first (durable), shadow prefs file second.
-      return saveDurableLastView(args, {
-        writeDb: (view) => writeThroughLastView(ctx, view),
-        writeFile: (view) => store(ctx, "saveLastView", view),
-      });
+      // DB only (Epic 7.4); prefs.json is export, not a copy
+      // maintained on every save.
+      await writeThroughLastView(ctx, args);
+      return args;
     },
   }),
 
   getIndicatorPrefs: defineAction({
     description:
-      "Returns Tony's saved indicator toggle set (Midpoints/Opens/FVG/Trends/Positions/P&L), restored on open; null before the first flip, meaning core defaults. The durable Space DB row wins over the shadow prefs.json copy, which is repaired from it.",
-    privileged: [privileged.chartStore],
+      "Returns Tony's saved indicator toggle set (Midpoints/Opens/FVG/Trends/Positions/P&L), restored on open; null before the first flip, meaning core defaults. Space DB only; prefs.json is an export, never read back.",
     request: z.object({}),
     response: z.object({ toggles: togglesSchema.partial().nullable() }),
     async handler(ctx) {
@@ -977,8 +1032,7 @@ export const Actions = {
 
   saveIndicatorPrefs: defineAction({
     description:
-      "Saves the full indicator toggle set Tony just flipped to, durable Space DB first then $TPT_HOME/chart/prefs.json, so it restores on the next open even if the shadow file vanishes.",
-    privileged: [privileged.chartStore],
+      "Saves the full indicator toggle set Tony just flipped to, in the Space DB, so it restores on the next open.",
     // Partial accepted (Epic 9.4): a tab opened before a new
     // checkbox shipped saves without that key; merging over
     // the stored set keeps the new toggle's saved value.
@@ -989,10 +1043,8 @@ export const Actions = {
       // its toggles until reopened, never yanked mid-view.
       // Client saves serialize latest-wins (App.tsx).
       const stored = await readDbIndicatorPrefs(ctx);
-      const toggles = await saveDurable({ ...stored, ...args }, {
-        writeDb: (t) => writeThroughIndicatorPrefs(ctx, t),
-        writeFile: (t) => store(ctx, "saveIndicatorPrefs", t),
-      });
+      const toggles = { ...stored, ...args };
+      await writeThroughIndicatorPrefs(ctx, toggles);
       return { toggles };
     },
   }),
@@ -1329,7 +1381,7 @@ export const Actions = {
 
   getChartStoreStatus: defineAction({
     description:
-      "Reports where the chart user files live ($TPT_HOME/chart) and what they hold (drawings/setups/cache counts, migration marker) for the Manage pane; a store failure returns the error so the pane tools still work.",
+      "Reports the Space DB chart counts (drawings/setups/watchlist, cache rows) and the export file hashes rendered from the DB for the Manage pane; a failure returns the error so the pane tools still work.",
     privileged: [privileged.chartStore],
     request: z.object({}),
     response: z.object({
@@ -1338,12 +1390,7 @@ export const Actions = {
     }),
     async handler(ctx) {
       try {
-        const status = await store<z.infer<typeof storeStatusSchema>>(
-          ctx,
-          "status",
-          {},
-        );
-        return { status, error: null };
+        return { status: await dbStatus(ctx), error: null };
       } catch (e) {
         return {
           status: null,
@@ -1355,23 +1402,18 @@ export const Actions = {
 
   migrateChartStore: defineAction({
     description:
-      "Exports the Space DB chart data (drawings, setup copies, prefs, last view) into $TPT_HOME/chart files once, ids preserved, and returns the file counts with the migration marker; idempotent, files already present are never overwritten.",
+      "Legacy Manage-pane action, now a no-op status read: the Space DB is already the truth (Epic 7), files are rendered on export, and there is no seed/migration left to run. Returns the DB counts.",
     privileged: [privileged.chartStore],
     request: z.object({}),
     response: z.object({ status: storeStatusSchema }),
     async handler(ctx) {
-      const status = await store<z.infer<typeof storeStatusSchema>>(
-        ctx,
-        "status",
-        {},
-      );
-      return { status };
+      return { status: await dbStatus(ctx) };
     },
   }),
 
   exportChartFiles: defineAction({
     description:
-      "Exports the exact drawings.json/setups.json/prefs.json contents plus sha256 hashes from the Space host chart store so the agent can write and verify the mirror in the real {{TPT_HOME}}/chart on the VM (host and VM filesystems are separate; cache.db is regenerable and never mirrored).",
+      "Renders drawings.json/setups.json/prefs.json/watchlist.json contents plus sha256 hashes from the Space DB (the only truth) so the agent can write and verify the mirror in the real {{TPT_HOME}}/chart on the VM (host and VM filesystems are separate; cache.db is regenerable and never mirrored). Watchlist symbols null means no persisted list (core seed).",
     privileged: [privileged.chartStore],
     request: z.object({}),
     response: z.object({
@@ -1382,9 +1424,11 @@ export const Actions = {
         "drawings.json": mirrorFileSchema,
         "setups.json": mirrorFileSchema,
         "prefs.json": mirrorFileSchema,
+        "watchlist.json": mirrorFileSchema,
       }),
       drawings: z.number(),
       setups: z.number(),
+      watchlist: z.number().nullable(),
       migratedFromSpaceDb: z
         .object({
           drawings: z.number(),
@@ -1393,22 +1437,20 @@ export const Actions = {
         .nullable(),
     }),
     async handler(ctx) {
-      // Seed rides along (store()): a first export materializes
-      // the host files from the Space DB snapshot before reading
-      // them, so the mirror never exports empty-by-accident.
-      return store(ctx, "exportFiles", {});
+      return renderDbExport(ctx);
     },
   }),
 
   importChartFiles: defineAction({
     description:
-      "Imports VM mirror drawings/setups/prefs contents back into the Space host chart store, all-or-nothing, only when current host hashes still match the supplied base hashes from the last sync manifest; divergence refuses and overwrites nothing.",
+      "Explicit restore: replaces Space DB chart state with VM mirror drawings/setups/prefs (watchlist optional; absent leaves the current list alone), ids preserved, all-or-nothing, only when the current DB export hashes still match the supplied base hashes from the last sync manifest; divergence or a malformed file refuses and overwrites nothing.",
     privileged: [privileged.chartStore],
     request: z.object({
       files: z.object({
         "drawings.json": z.string(),
         "setups.json": z.string(),
         "prefs.json": z.string(),
+        "watchlist.json": z.string().optional(),
       }),
       baseHashes: mirrorHashesSchema,
     }),
@@ -1418,19 +1460,29 @@ export const Actions = {
       setups: z.number(),
     }),
     async handler(ctx, args) {
-      const result = await store<{
-        hashes: z.infer<typeof mirrorHashesSchema>;
-        drawings: number;
-        setups: number;
-      }>(ctx, "importFiles", args);
-      // DB is truth, so an import replaces it too; otherwise
-      // the next read would repair the imported files back
-      // to the pre-import DB state.
-      await replaceDbFromImport(ctx, args.files);
-      // Whole-store replacement: every symbol's drawings/setups
-      // and prefs may have changed. Rare, agent-driven.
+      // Shape-check first: a malformed file changes nothing.
+      const parsed = validateImportFiles(args.files);
+      const current = await renderDbExport(ctx);
+      const names = Object.keys(args.files) as (keyof typeof args.files)[];
+      const diverged = names.filter(
+        (name) =>
+          current.files[name].sha256 !== args.baseHashes[name],
+      );
+      if (diverged.length) {
+        throw new Error(
+          `Chart data changed in the Space DB since the last sync (${diverged.join(", ")}); import refused, nothing overwritten. Export and reconcile first.`,
+        );
+      }
+      await replaceDbFromImport(ctx, parsed);
+      const after = await renderDbExport(ctx);
       ctx.invalidateQueries();
-      return result;
+      return {
+        hashes: Object.fromEntries(
+          names.map((name) => [name, after.files[name].sha256]),
+        ) as z.infer<typeof mirrorHashesSchema>,
+        drawings: after.drawings,
+        setups: after.setups,
+      };
     },
   }),
 
@@ -1478,8 +1530,7 @@ export const Actions = {
 
   listDrawings: defineAction({
     description:
-      "Lists saved Horizontal Ray and Trend Ray drawings for a symbol from $TPT_HOME/chart/drawings.json, anchors as time+price, oldest first.",
-    privileged: [privileged.chartStore],
+      "Lists saved Horizontal Ray and Trend Ray drawings for a symbol from the Space DB (the only truth; drawings.json is an export), anchors as time+price, oldest first.",
     request: z.object({ symbol: symbolSchema }),
     response: z.object({ drawings: z.array(drawingSchema) }),
     async handler(ctx, args) {
@@ -1489,8 +1540,7 @@ export const Actions = {
 
   createDrawing: defineAction({
     description:
-      "Saves one hand-drawn Horizontal Ray (one anchor) or Trend Ray (two anchors) for a symbol in $TPT_HOME/chart/drawings.json.",
-    privileged: [privileged.chartStore],
+      "Saves one hand-drawn Horizontal Ray (one anchor) or Trend Ray (two anchors) for a symbol in the Space DB, which allocates the id.",
     request: z.object({
       symbol: symbolSchema,
       type: z.enum(["h", "t"]),
@@ -1499,26 +1549,29 @@ export const Actions = {
     }),
     response: z.object({ drawing: drawingSchema }),
     async handler(ctx, args) {
-      const result = await store<{
-        drawing: z.infer<typeof drawingSchema>;
-      }>(ctx, "createDrawing", args);
-      await writeThroughDrawing(ctx, result.drawing);
-      // Push, targeted (Dec 20 2026): every open chart refetches
-      // only this symbol's drawings, never the full chart query.
+      if (args.type === "t" && !args.b) {
+        throw new Error("Trend Ray needs two anchors.");
+      }
+      const drawing = await insertDrawingDb(
+        ctx,
+        args.symbol,
+        args.type,
+        args.a.time,
+        args.a.price,
+        args.b?.time ?? null,
+        args.b?.price ?? null,
+      );
       ctx.invalidateQueries({ queryKey: ["drawings", args.symbol] });
-      return result;
+      return { drawing };
     },
   }),
 
-  // Agent markup (Dec 21 2026): Tony asked for BTC horizontal
-  // levels marked up in one go. One call, sequential creates
-  // (unique ids via the write-through above), exact-price
-  // horizontals already on the symbol are kept, never
-  // duplicated, so a retry is safe.
+  // Agent markup (Dec 21 2026): one call, sequential DB
+  // creates (unique ids), exact-price horizontals already on
+  // the symbol are kept, never duplicated, so a retry is safe.
   createHorizontalLevels: defineAction({
     description:
       "Saves horizontal rays at the given prices for a symbol in one call, anchored at aTime, skipping exact-price horizontals that already exist so retries never duplicate a level.",
-    privileged: [privileged.chartStore],
     request: z.object({
       symbol: symbolSchema,
       aTime: z.number().finite().positive(),
@@ -1538,32 +1591,20 @@ export const Actions = {
       const existing = new Set(
         rows.filter((r) => r.type === "h").map((r) => r.aPrice),
       );
-      try {
-        const { drawings } = await store<{
-          drawings: z.infer<typeof drawingSchema>[];
-        }>(ctx, "listDrawings", { symbol: args.symbol });
-        for (const d of drawings) {
-          if (d.type === "h") existing.add(d.aPrice);
-        }
-      } catch {
-        // DB set above still dedupes the durable rows.
-      }
       const made: DrawingShape[] = [];
       for (const price of args.prices) {
         if (existing.has(price)) continue;
-        const result = await store<{ drawing: DrawingShape }>(
+        const drawing = await insertDrawingDb(
           ctx,
-          "createDrawing",
-          {
-            symbol: args.symbol,
-            type: "h",
-            a: { time: args.aTime, price },
-            b: null,
-          },
+          args.symbol,
+          "h",
+          args.aTime,
+          price,
+          null,
+          null,
         );
-        await writeThroughDrawing(ctx, result.drawing);
         existing.add(price);
-        made.push(result.drawing);
+        made.push(drawing);
       }
       ctx.invalidateQueries({ queryKey: ["drawings", args.symbol] });
       return { drawings: made, created: made.length };
@@ -1572,8 +1613,7 @@ export const Actions = {
 
   updateDrawing: defineAction({
     description:
-      "Moves a saved drawing's anchors after a drag in $TPT_HOME/chart/drawings.json, keeping its symbol and type.",
-    privileged: [privileged.chartStore],
+      "Moves a saved drawing's anchors after a drag in the Space DB, keeping its symbol and type.",
     request: z.object({
       id: z.number().int().positive(),
       a: anchorSchema,
@@ -1581,81 +1621,89 @@ export const Actions = {
     }),
     response: z.object({ drawing: drawingSchema }),
     async handler(ctx, args) {
-      const result = await store<{
-        drawing: z.infer<typeof drawingSchema>;
-      }>(ctx, "updateDrawing", args);
-      await writeThroughDrawing(ctx, result.drawing);
+      const [row] = await ctx
+        .db<typeof schema>()
+        .update(schema.drawings)
+        .set({
+          aTime: args.a.time,
+          aPrice: args.a.price,
+          bTime: args.b?.time ?? null,
+          bPrice: args.b?.price ?? null,
+          updatedAt: new Date(),
+        })
+        .where(mine(schema.drawings, eq(schema.drawings.id, args.id)))
+        .returning();
+      if (!row) throw new Error("That drawing no longer exists.");
+      const drawing = toDrawing(row);
       ctx.invalidateQueries({
-        queryKey: ["drawings", result.drawing.symbol],
+        queryKey: ["drawings", drawing.symbol],
       });
-      return result;
+      return { drawing };
     },
   }),
 
   deleteDrawing: defineAction({
     description:
-      "Deletes one saved drawing by id from $TPT_HOME/chart/drawings.json, cascading to its setup copy and clearing it as an exit line.",
-    privileged: [privileged.chartStore],
+      "Deletes one saved drawing by id from the Space DB, cascading to its setup copy and clearing it as an exit line.",
     request: z.object({ id: z.number().int().positive() }),
     response: z.object({ ok: z.boolean(), remaining: z.number() }),
     async handler(ctx, args) {
-      const result = await store<{
-        ok: boolean;
-        remaining: number;
-        symbol: string | null;
-      }>(ctx, "deleteDrawing", args);
-      // Durable delete too, or the next reseed resurrects it.
-      await ctx
-        .db<typeof schema>()
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.drawings)
+        .where(mine(schema.drawings, eq(schema.drawings.id, args.id)))
+        .limit(1);
+      if (!row) return { ok: false, remaining: 0 };
+      await db
         .delete(schema.drawings)
         .where(mine(schema.drawings, eq(schema.drawings.id, args.id)));
       await deleteDbSetupsForDrawing(ctx, args.id);
-      // Deleting a line can cascade to its setup / clear an exit.
-      if (result.symbol) {
-        ctx.invalidateQueries({
-          queryKeys: [
-            ["drawings", result.symbol],
-            ["setups", result.symbol],
-          ],
-        });
-      }
-      return { ok: result.ok, remaining: result.remaining };
+      const remainingRows = await db
+        .select({ id: schema.drawings.id })
+        .from(schema.drawings)
+        .where(mine(schema.drawings, eq(schema.drawings.symbol, row.symbol)));
+      ctx.invalidateQueries({
+        queryKeys: [
+          ["drawings", row.symbol],
+          ["setups", row.symbol],
+        ],
+      });
+      return { ok: true, remaining: remainingRows.length };
     },
   }),
 
   clearDrawings: defineAction({
     description:
-      "Removes all saved drawings for a symbol (Remove X drawings) from $TPT_HOME/chart/drawings.json, with their setup copies.",
-    privileged: [privileged.chartStore],
+      "Removes all saved drawings for a symbol (Remove X drawings) from the Space DB, with their setup copies.",
     request: z.object({ symbol: symbolSchema }),
     response: z.object({ removed: z.number() }),
     async handler(ctx, args) {
-      const result = await store<{ removed: number }>(
-        ctx,
-        "clearDrawings",
-        args,
-      );
       const db = ctx.db<typeof schema>();
-      await db
-        .delete(schema.drawings)
+      const rows = await db
+        .select({ id: schema.drawings.id })
+        .from(schema.drawings)
         .where(mine(schema.drawings, eq(schema.drawings.symbol, args.symbol)));
+      for (const r of rows) await deleteDbSetupsForDrawing(ctx, r.id);
       await db
         .delete(schema.setups)
         .where(mine(schema.setups, eq(schema.setups.symbol, args.symbol)));
+      await db
+        .delete(schema.drawings)
+        .where(mine(schema.drawings, eq(schema.drawings.symbol, args.symbol)));
       ctx.invalidateQueries({
         queryKeys: [
           ["drawings", args.symbol],
           ["setups", args.symbol],
         ],
       });
-      return result;
+      return { removed: rows.length };
     },
   }),
 
   listSetups: defineAction({
     description:
-      "Lists saved watching/live chart setup copies for a symbol, each tied to its drawing so reanchoring the line updates the setup overlay. Durable Space DB rows win over the shadow setups.json copy.",
-    privileged: [privileged.chartStore],
+      "Lists saved watching/live chart setup copies for a symbol from the Space DB, each tied to its drawing so reanchoring the line updates the setup overlay.",
     request: z.object({ symbol: symbolSchema }),
     response: z.object({ setups: z.array(setupSchema) }),
     async handler(ctx, args) {
@@ -1665,7 +1713,7 @@ export const Actions = {
 
   saveSetup: defineAction({
     description:
-      "Saves or updates the chart-local watching/live setup copy on a drawing in $TPT_HOME/chart/setups.json (direction, trigger, spot quantity or futures margin+leverage, TP/SL, exit line or price); never places a trade.",
+      "Saves or updates the chart-local watching/live setup copy on a drawing in the Space DB (direction, trigger, spot quantity or futures margin+leverage, TP/SL, exit line or price); core derives status/sizing, the DB allocates the id; never places a trade.",
     privileged: [privileged.chartStore],
     request: z.object({
       symbol: symbolSchema,
@@ -1681,8 +1729,6 @@ export const Actions = {
       margin: z.number().positive().nullable(),
       leverage: z.number().positive().nullable(),
       category: z.enum(["thesis", "reps"]),
-      // No status input: derived from entryPrice (filled = live,
-      // blank = watching), never picked. Derivation is core's.
       entryPrice: z.number().positive().nullable(),
       entryTime: z.number().finite().nullable(),
       exitDrawingId: z.number().int().positive().nullable(),
@@ -1691,29 +1737,21 @@ export const Actions = {
         .string()
         .regex(/^(\d+ (months?|weeks?|days?|hours?|minutes?))( \d+ (months?|weeks?|days?|hours?|minutes?))*$/)
         .nullable(),
-      // Undo restore only (Dec 20 2026): recreating a deleted
-      // setup keeps its original created time so expiry does
-      // not extend. Omitted = now on insert, unchanged on
-      // update. Epoch seconds.
       createdAt: z.number().positive().finite().optional(),
     }),
     response: z.object({ setup: setupSchema }),
     async handler(ctx, args) {
-      const result = await store<{ setup: SetupShape }>(
-        ctx,
-        "saveSetup",
-        args,
-      );
-      // Ack only after the durable DB write lands.
-      await writeThroughSetup(ctx, result.setup);
+      const { createdAt, ...rest } = args;
+      const values = await deriveSetupValues(ctx, rest);
+      const setup = await saveSetupDb(ctx, values, createdAt);
       ctx.invalidateQueries({ queryKey: ["setups", args.symbol] });
-      return result;
+      return { setup };
     },
   }),
 
   importLiveTrade: defineAction({
     description:
-      "Places an already-live trade on the chart as a market-entry setup copy in $TPT_HOME/chart: entry horizontal ray anchored at the 30m bar containing the exact fill time, exit trend ray reused or created from its anchors, TP/SL and sizing recorded; idempotent for the same fill, and never places a venue trade.",
+      "Places an already-live trade on the chart as a market-entry setup copy in the Space DB: entry horizontal ray anchored at the 30m bar containing the exact fill time, exit trend ray reused or created from its anchors, TP/SL and sizing recorded; idempotent for the same fill, and never places a venue trade.",
     privileged: [privileged.chartStore],
     request: z.object({
       symbol: symbolSchema,
@@ -1728,10 +1766,6 @@ export const Actions = {
       leverage: z.number().positive().nullable(),
       category: z.enum(["thesis", "reps"]),
       entryPrice: z.number().positive(),
-      // Exact fill timestamp, epoch seconds. The entry ray
-      // anchors at the start of its 30m bar (closest bar to
-      // when the trade was made); the fill marker itself
-      // renders at the exact time inside the bar.
       entryTime: z.number().finite().positive(),
       exitLine: z
         .object({ a: anchorSchema, b: anchorSchema })
@@ -1749,48 +1783,94 @@ export const Actions = {
       exitDrawingId: z.number().nullable(),
     }),
     async handler(ctx, args) {
-      const result = await store<{
-        setup: SetupShape;
-        placed: boolean;
-        entryDrawingId: number;
-        exitDrawingId: number | null;
-      }>(ctx, "importLiveTrade", args);
-      await writeThroughSetup(ctx, result.setup);
-      // Entry/exit rays core created or reused write through
-      // too, or a shadow reset drops the overlay geometry.
-      try {
-        const { drawings } = await store<{ drawings: DrawingShape[] }>(
-          ctx,
-          "listDrawings",
-          { symbol: args.symbol },
-        );
-        for (const d of drawings) {
-          if (
-            d.id === result.entryDrawingId ||
-            d.id === result.exitDrawingId
-          ) {
-            await writeThroughDrawing(ctx, d);
-          }
-        }
-      } catch {
-        // Setup row is durable; rays reseed from it only via
-        // drawingId, so a failed ray write-through surfaces
-        // on the next listDrawings backfill instead.
+      const [drawings, setups] = await Promise.all([
+        loadDrawings(ctx, args.symbol).then((r) => r.drawings),
+        loadSetups(ctx, args.symbol).then((r) => r.setups),
+      ]);
+      const plan = planLiveTradeImport(drawings, setups, args);
+      if (plan.kind === "existing") {
+        return {
+          setup: plan.setup,
+          placed: false,
+          entryDrawingId: plan.setup.drawingId,
+          exitDrawingId: plan.setup.exitDrawingId,
+        };
       }
+      // Core validates/derives before any row is created
+      // (provisional ids only for the exit!=entry check).
+      const provisionalEntry =
+        plan.entry.kind === "reuse" ? plan.entry.id : -1;
+      const provisionalExit =
+        plan.exit?.kind === "reuse" ? plan.exit.id : null;
+      const values = await deriveSetupValues(ctx, {
+        symbol: args.symbol,
+        drawingId: provisionalEntry,
+        direction: args.direction,
+        trigger: "market",
+        tf: args.tf,
+        lineTf: args.lineTf,
+        tp: args.tp,
+        sl: args.sl,
+        instrument: args.instrument,
+        size: args.size,
+        margin: args.margin,
+        leverage: args.leverage,
+        category: args.category,
+        entryPrice: args.entryPrice,
+        entryTime: args.entryTime,
+        exitDrawingId: provisionalExit,
+        exitPrice: args.exitLine ? null : args.exitPrice,
+        maxWait: args.maxWait,
+      });
+      const entryDrawingId =
+        plan.entry.kind === "reuse"
+          ? plan.entry.id
+          : (
+              await insertDrawingDb(
+                ctx,
+                args.symbol,
+                plan.entry.type,
+                plan.entry.aTime,
+                plan.entry.aPrice,
+                plan.entry.bTime,
+                plan.entry.bPrice,
+              )
+            ).id;
+      let exitDrawingId: number | null = null;
+      if (plan.exit) {
+        exitDrawingId =
+          plan.exit.kind === "reuse"
+            ? plan.exit.id
+            : (
+                await insertDrawingDb(
+                  ctx,
+                  args.symbol,
+                  plan.exit.type,
+                  plan.exit.aTime,
+                  plan.exit.aPrice,
+                  plan.exit.bTime,
+                  plan.exit.bPrice,
+                )
+              ).id;
+      }
+      const setup = await saveSetupDb(ctx, {
+        ...values,
+        drawingId: entryDrawingId,
+        exitDrawingId,
+      });
       ctx.invalidateQueries({
         queryKeys: [
           ["drawings", args.symbol],
           ["setups", args.symbol],
         ],
       });
-      return result;
+      return { setup, placed: true, entryDrawingId, exitDrawingId };
     },
   }),
 
   closeLiveTrade: defineAction({
     description:
-      "Closes the live trade overlay matching a symbol and entry price in $TPT_HOME/chart: removes its setup copy (entry ray, TP/SL axis labels, exit badge) and the entry horizontal ray placed for it, keeping Tony's own exit drawing; idempotent when no matching live setup remains, and never places a venue trade.",
-    privileged: [privileged.chartStore],
+      "Closes the live trade overlay matching a symbol and entry price in the Space DB: removes its setup copy (entry ray, TP/SL axis labels, exit badge) and the entry horizontal ray placed for it, keeping Tony's own exit drawing; idempotent when no matching live setup remains, and never places a venue trade.",
     request: z.object({
       symbol: symbolSchema,
       entryPrice: z.number().positive(),
@@ -1802,53 +1882,56 @@ export const Actions = {
       exitDrawingId: z.number().nullable(),
     }),
     async handler(ctx, args) {
-      const result = await store<{
-        closed: boolean;
-        setupId: number | null;
-        entryDrawingId: number | null;
-        exitDrawingId: number | null;
-      }>(ctx, "closeLiveTrade", args);
+      const { setups } = await loadSetups(ctx, args.symbol);
+      const live = planCloseLiveTrade(setups, args.symbol, args.entryPrice);
+      if (!live) {
+        return {
+          closed: false,
+          setupId: null,
+          entryDrawingId: null,
+          exitDrawingId: null,
+        };
+      }
       const db = ctx.db<typeof schema>();
-      if (result.setupId !== null) {
-        await db
-          .delete(schema.setups)
-          .where(mine(schema.setups, eq(schema.setups.id, result.setupId)));
-      }
-      if (result.entryDrawingId !== null) {
-        await db
-          .delete(schema.drawings)
-          .where(mine(schema.drawings, eq(schema.drawings.id, result.entryDrawingId)));
-      }
+      await db
+        .delete(schema.setups)
+        .where(mine(schema.setups, eq(schema.setups.id, live.id)));
+      await db
+        .delete(schema.drawings)
+        .where(mine(schema.drawings, eq(schema.drawings.id, live.drawingId)));
       ctx.invalidateQueries({
         queryKeys: [
           ["drawings", args.symbol],
           ["setups", args.symbol],
         ],
       });
-      return result;
+      return {
+        closed: true,
+        setupId: live.id,
+        entryDrawingId: live.drawingId,
+        exitDrawingId: live.exitDrawingId,
+      };
     },
   }),
 
   deleteSetup: defineAction({
     description:
-      "Deletes one saved chart setup copy by id from $TPT_HOME/chart/setups.json, keeping its drawing.",
-    privileged: [privileged.chartStore],
+      "Deletes one saved chart setup copy by id from the Space DB, keeping its drawing.",
     request: z.object({ id: z.number().int().positive() }),
     response: z.object({ ok: z.boolean() }),
     async handler(ctx, args) {
-      const result = await store<{ ok: boolean; symbol: string | null }>(
-        ctx,
-        "deleteSetup",
-        args,
-      );
-      await ctx
-        .db<typeof schema>()
+      const db = ctx.db<typeof schema>();
+      const [row] = await db
+        .select()
+        .from(schema.setups)
+        .where(mine(schema.setups, eq(schema.setups.id, args.id)))
+        .limit(1);
+      if (!row) return { ok: false };
+      await db
         .delete(schema.setups)
         .where(mine(schema.setups, eq(schema.setups.id, args.id)));
-      if (result.symbol) {
-        ctx.invalidateQueries({ queryKey: ["setups", result.symbol] });
-      }
-      return { ok: result.ok };
+      ctx.invalidateQueries({ queryKey: ["setups", row.symbol] });
+      return { ok: true };
     },
   }),
 } satisfies ActionsModule;

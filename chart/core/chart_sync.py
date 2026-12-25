@@ -41,7 +41,8 @@ import tempfile
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from chart_store import EXPORT_FILES, resolve_home  # noqa: E402
+from chart_store import (EXPORT_FILES, LEGACY_EXPORT_FILES,
+                         resolve_home)  # noqa: E402
 
 MANIFEST = ".sync-manifest.json"
 
@@ -98,6 +99,11 @@ def _write_atomic(path, raw):
 
 
 def _write_manifest(home, hashes, export):
+    # Subset hashes (older export without watchlist) merge over
+    # the previous manifest so untouched entries survive.
+    previous = _read_manifest(home) or {}
+    hashes = {**{n: previous.get(n) for n in EXPORT_FILES},
+              **hashes}
     manifest = {
         "version": 1,
         "syncedAt": datetime.now(timezone.utc).isoformat()
@@ -126,13 +132,17 @@ def apply_export(export, home):
     """3-way mirror write. Returns (result_dict, exit_code)."""
     export = _unwrap(export)
     files = export.get("files") if isinstance(export, dict) else None
-    if not isinstance(files, dict) or set(files) != set(EXPORT_FILES):
+    # watchlist.json optional: an older export without it
+    # leaves the VM watchlist file + manifest entry alone.
+    if not isinstance(files, dict) or set(files) not in (
+            set(EXPORT_FILES), set(LEGACY_EXPORT_FILES)):
         return {"status": "error",
-                "error": "export needs exactly drawings.json, "
-                         "setups.json, prefs.json"}, 2
+                "error": "export needs drawings.json, setups.json, "
+                         "prefs.json (watchlist.json optional)"}, 2
+    names = [n for n in EXPORT_FILES if n in files]
     host = {}
     contents = {}
-    for name in EXPORT_FILES:
+    for name in names:
         entry = files[name] or {}
         content = entry.get("content")
         claimed = entry.get("sha256")
@@ -146,29 +156,33 @@ def apply_export(export, home):
                              "exported sha256; nothing written"}, 2
         host[name] = claimed
         contents[name] = raw
-    vm = _vm_hashes(home)
-    base = _read_manifest(home)
+    vm_all = _vm_hashes(home)
+    vm = {n: vm_all[n] for n in names}
+    base_all = _read_manifest(home)
+    base = ({n: base_all[n] for n in names}
+            if base_all is not None else None)
     if vm == host:
         _write_manifest(home, host, export)
-        return {"status": "up-to-date", "hashes": host,
+        return {"status": "up-to-date",
+                "hashes": _read_manifest(home),
                 "drawings": export.get("drawings"),
                 "setups": export.get("setups")}, 0
     if base is None:
         # No manifest: first sync writes the mirror only into an
         # empty/absent VM chart dir. Pre-existing differing files
         # have unknown provenance: conflict, never overwrite.
-        differing = [n for n in EXPORT_FILES
+        differing = [n for n in names
                      if vm[n] is not None and vm[n] != host[n]]
         if differing:
             return {"status": "conflict", "files": differing,
                     "error": "VM chart files exist with no sync "
                              "manifest and differ from the host "
                              "export; nothing overwritten"}, 3
-        host_changed = [n for n in EXPORT_FILES if host[n] != vm[n]]
+        host_changed = [n for n in names if host[n] != vm[n]]
         vm_changed = []
     else:
-        host_changed = [n for n in EXPORT_FILES if host[n] != base[n]]
-        vm_changed = [n for n in EXPORT_FILES if vm[n] != base[n]]
+        host_changed = [n for n in names if host[n] != base[n]]
+        vm_changed = [n for n in names if vm[n] != base[n]]
     if host_changed and vm_changed:
         return {"status": "conflict",
                 "hostChanged": host_changed, "vmChanged": vm_changed,
@@ -180,21 +194,22 @@ def apply_export(export, home):
                 "next": "run chart_sync.py import-payload, invoke "
                         "importChartFiles with it, then re-export "
                         "and apply-export to refresh the manifest"}, 0
-    for name in EXPORT_FILES:
+    for name in names:
         path = os.path.join(_chart_dir(home), name)
         if contents[name] is None:
             if os.path.isfile(path):
                 os.unlink(path)
         else:
             _write_atomic(path, contents[name])
-    written = _vm_hashes(home)
+    written_all = _vm_hashes(home)
+    written = {n: written_all[n] for n in names}
     if written != host:
         return {"status": "error",
                 "error": "mirror write did not verify against "
                          "exported hashes",
                 "hashes": written, "expected": host}, 2
     _write_manifest(home, host, export)
-    return {"status": "synced", "hashes": host,
+    return {"status": "synced", "hashes": _read_manifest(home),
             "drawings": export.get("drawings"),
             "setups": export.get("setups"),
             "chartDir": _chart_dir(home)}, 0
@@ -212,12 +227,15 @@ def import_payload(home):
     for name in EXPORT_FILES:
         raw = _read_bytes(os.path.join(_chart_dir(home), name))
         if raw is None:
+            if name == "watchlist.json":
+                continue  # older mirror: leave list alone
             return {"status": "error",
                     "error": f"{name} missing on the VM; whole-file "
                              "deletion import is not supported, "
                              "restore it or reconcile manually"}, 2
         files[name] = raw.decode("utf-8")
-    return {"files": files, "baseHashes": base}, 0
+    return {"files": files,
+            "baseHashes": {n: base[n] for n in files}}, 0
 
 
 def check(home):

@@ -13,9 +13,9 @@
 //         from the DB, never the other way round. A file-only
 //         legacy value (saved before write-through existed)
 //         backfills the DB once, then DB is truth.
-//   list: union by id, DB row wins a clash, file-only legacy
-//         rows backfill. Deletes remove the DB row too, so a
-//         reseeded file cannot resurrect them.
+//   list: DB rows only (Epic 7.4 retired the union/backfill
+//         repair; see ./storage.ts). A stale file cannot
+//         resurrect a deleted row or overwrite another row.
 // Favorites are not state: core FAVORITES is a constant list,
 // nothing to persist until Tony can edit it.
 
@@ -81,17 +81,4 @@ export async function getDurable<V>(deps: {
     // Fall through to fallback.
   }
   return deps.fallback;
-}
-
-// List merge: union by id, DB row wins a clash (DB is
-// truth), file-only legacy rows are reported for backfill.
-// Sorted by id, oldest first, like every list action.
-export function mergeDurableRows<R extends { id: number }>(
-  fileRows: R[],
-  dbRows: R[],
-): { rows: R[]; fileOnly: R[] } {
-  const dbIds = new Set(dbRows.map((r) => r.id));
-  const fileOnly = fileRows.filter((r) => !dbIds.has(r.id));
-  const rows = [...dbRows, ...fileOnly].sort((a, b) => a.id - b.id);
-  return { rows, fileOnly };
 }

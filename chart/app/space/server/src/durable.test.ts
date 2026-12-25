@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { getDurable, mergeDurableRows, saveDurable } from "./durable";
+import { getDurable, saveDurable } from "./durable";
+import { dbTruthRows } from "./storage";
 
 // Shadow-reset restart simulation per state kind: save, the
 // shadow file vanishes and reseeds stale, reopen must read
@@ -64,53 +65,30 @@ describe("durable chart state (DB truth, shadow reset)", () => {
     ).rejects.toThrow("db down");
   });
 
-  test("setups list: DB wins clash, file-only legacy backfills", () => {
+  test("setups list: DB rows only, stale file row ignored", () => {
+    // Epic 7.4: no union/backfill. File-only id 2 (deleted or
+    // legacy) does not reappear; DB id 1 wins its clash by
+    // being the only row read.
     const db = [{ id: 1, tp: 44.28 }, { id: 3, tp: 50 }];
-    const file = [{ id: 1, tp: 43.9 }, { id: 2, tp: 10 }];
-    const { rows, fileOnly } = mergeDurableRows(file, db);
-    expect(rows).toEqual([
-      { id: 1, tp: 44.28 },
-      { id: 2, tp: 10 },
-      { id: 3, tp: 50 },
-    ]);
-    expect(fileOnly).toEqual([{ id: 2, tp: 10 }]);
+    expect(dbTruthRows(db)).toEqual(db);
   });
 
   test("drawings list: deleted row does not resurrect on reseed", () => {
-    // Delete removed id 29 from DB and file; shadow reset
-    // reseeds the file from the DB snapshot (id 28 only).
     const db = [{ id: 28, aPrice: 47442.56 }];
-    const reseededFile = [{ id: 28, aPrice: 47442.56 }];
-    const { rows, fileOnly } = mergeDurableRows(reseededFile, db);
-    expect(rows.map((r) => r.id)).toEqual([28]);
-    expect(fileOnly).toEqual([]);
+    expect(dbTruthRows(db).map((r) => r.id)).toEqual([28]);
   });
 
   test("drawings list: created row survives shadow vanishing", () => {
-    // Create wrote through to DB (id 29); shadow file reset
-    // to the pre-create seed (id 28 only).
     const db = [{ id: 28 }, { id: 29 }];
-    const file = [{ id: 28 }];
-    expect(mergeDurableRows(file, db).rows.map((r) => r.id)).toEqual([
-      28, 29,
-    ]);
+    expect(dbTruthRows(db).map((r) => r.id)).toEqual([28, 29]);
   });
 });
 
-describe("known risk pinned for Epic 7 (today's behavior)", () => {
-  test("stale file-only row resurrects via union backfill", () => {
-    // Today: a drawing deleted from the DB whose stale file
-    // copy still carries it comes back as fileOnly and is
-    // backfilled. Epic 7.2-7.4 (DB allocates ids, files
-    // become export-only) removes this path; the live switch
-    // needs Tony's approval with before/after counts.
+describe("Epic 7 stale-file risk closed", () => {
+  test("stale file-only row no longer resurrects", () => {
+    // Was pinned as today's risk in 7.1: union backfill brought
+    // deleted id 29 back. DB-only lists close it (storage.ts).
     const db = [{ id: 28, aPrice: 100 }];
-    const staleFile = [
-      { id: 28, aPrice: 100 },
-      { id: 29, aPrice: 200 }, // deleted in DB, stale in file
-    ];
-    const { rows, fileOnly } = mergeDurableRows(staleFile, db);
-    expect(rows.map((r) => r.id)).toEqual([28, 29]);
-    expect(fileOnly.map((r) => r.id)).toEqual([29]);
+    expect(dbTruthRows(db).map((r) => r.id)).toEqual([28]);
   });
 });

@@ -322,6 +322,10 @@ export const privileged = definePrivilegedContracts({
         // in core. See chart_store.py / chart_sync.py.
         "exportFiles",
         "importFiles",
+        // Epic 7: DB is truth; core derives setup values and
+        // renders export files from a DB snapshot.
+        "deriveSetup",
+        "renderExport",
       ]),
       args: z.record(z.string(), z.unknown()),
       seed: z.record(z.string(), z.unknown()).optional(),
