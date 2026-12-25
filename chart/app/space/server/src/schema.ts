@@ -125,6 +125,18 @@ export const setups = sqliteTable("setups", {
 // Display only:
 // the VM setup files stay truth, this copy never writes back.
 // Real $TPT_HOME/setups on the host, when it exists, wins.
+// Per-user watchlist (Epic 4 W1, Dec 25 2026): ordered symbol
+// list, JSON array in a TEXT column. No row = core's starting
+// five (seed); an empty persisted array stays empty (never
+// re-seed). One row per user; the Space has one user.
+export const watchlists = sqliteTable("watchlists", {
+  userId: text("user_id").primaryKey(),
+  symbols: text("symbols").notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
 export const tptSetupsMirror = sqliteTable("tpt_setups_mirror", {
   id: integer("id").primaryKey(),
   userId: text("user_id").notNull().default(SPACE_USER_ID),

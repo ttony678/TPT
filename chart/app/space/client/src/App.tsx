@@ -156,6 +156,7 @@ import {
   useTickerPaneResolution,
 } from "./tickerpane";
 import { RsiPane, useRsiPane, useRsiPaneChart } from "./rsipane";
+import { applyWatchlistOp as wlApplyOp } from "./watchlist";
 import {
   paintFvgs,
   paintMidpoints,
@@ -1643,12 +1644,42 @@ export function App() {
     staleTime: Infinity,
     retry: false,
   });
+  // W1: updateWatchlist mutation (add/remove/move). Optimistic
+  // update of react-query cache + favorites state so slide
+  // column and pane update instantly; rollback on failure.
+  const updateWatchlistMut = useMutation({
+    mutationFn: (args: { op: "add"; symbol: string } | { op: "remove"; symbol: string } | { op: "move"; symbol: string; toIndex: number }) =>
+      api.updateWatchlist(args),
+    onMutate: async (args) => {
+      await queryClient.cancelQueries({ queryKey: ["watchlist"] });
+      const prev = queryClient.getQueryData<{ symbols: string[] }>(["watchlist"]);
+      if (prev) {
+        const next = wlApplyOp(prev.symbols, args);
+        queryClient.setQueryData(["watchlist"], { symbols: next });
+        setFavorites(next);
+      }
+      return { prev };
+    },
+    onError: (_err, _args, context) => {
+      if (context?.prev) {
+        queryClient.setQueryData(["watchlist"], context.prev);
+        setFavorites(context.prev.symbols);
+      }
+    },
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+    },
+  });
   useEffect(() => {
-    // Chart-payload favorites are only a deploy-skew fallback: a
-    // new client on an old server has no getWatchlist yet.
-    const symbols = watchlistQuery.data?.symbols;
-    const favs = symbols?.length ? symbols : chartQuery.data?.favorites;
-    if (favs && favs.length > 0) setFavorites(favs);
+    // W1: empty symbols array from getWatchlist is a real empty
+    // list (user removed everything); only fall back to
+    // chart-payload favorites when getWatchlist has no data yet
+    // (deploy skew: new client on old server).
+    if (watchlistQuery.data) {
+      setFavorites(watchlistQuery.data.symbols);
+    } else if (chartQuery.data?.favorites && chartQuery.data.favorites.length > 0) {
+      setFavorites(chartQuery.data.favorites);
+    }
   }, [watchlistQuery.data, chartQuery.data]);
   // Ticker pane state, search query, and results (tickerpane.tsx).
   const pane = useTickerPane({ paneOpen, favorites });
@@ -5401,6 +5432,7 @@ export function App() {
             chartLayerFadeStyle={chartLayerFadeStyle}
           />
           </div>
+
         </div>
         <DebugPanel
           {...debug.view}
@@ -5558,6 +5590,11 @@ export function App() {
           onClose={() => {
             pane.cancelPending();
             setPaneOpen(false);
+          }}
+          onToggleStar={(sym, inList) => {
+            updateWatchlistMut.mutate(
+              inList ? { op: "remove", symbol: sym } : { op: "add", symbol: sym },
+            );
           }}
         />
       )}

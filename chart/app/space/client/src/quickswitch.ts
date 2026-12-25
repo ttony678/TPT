@@ -123,9 +123,14 @@ export function qsShortSymbol(symbol: string): string {
   return symbol.endsWith("USDT") ? symbol.slice(0, -4) : symbol;
 }
 
+// W2: cap at 7 symbols + "All tickers" so the column fits
+// landscape without scrolling. The first 7 of the user's
+// watchlist are the slide rows; "All tickers" opens search.
+export const QS_TICKER_CAP = 7;
+
 export function qsTickerRows(favorites: string[]): QsTickerRow[] {
   return [
-    ...favorites.map((symbol) => ({ symbol, label: qsShortSymbol(symbol) })),
+    ...favorites.slice(0, QS_TICKER_CAP).map((symbol) => ({ symbol, label: qsShortSymbol(symbol) })),
     { symbol: null, label: "All tickers" },
   ];
 }

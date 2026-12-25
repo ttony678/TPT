@@ -76,6 +76,8 @@ ALLOWLIST_FILES = (
     "server/src/chartload.test.ts",
     "server/src/user.ts",
     "server/src/userid.test.ts",
+    "server/src/watchlist.ts",
+    "server/src/watchlist.test.ts",
     "server/.generated/privileged.contract.ts",
     "scripts/sync-core.sh",
     "scripts/tpt_setups_rows.py",

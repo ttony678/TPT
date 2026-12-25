@@ -41,6 +41,7 @@ import { type CacheRow, type ChartArgs, loadChartWith } from "./chartload";
 import { SPACE_USER_ID } from "./user";
 import { startupIndicatorGroups } from "./startup";
 import { cachedChartFresh } from "./chartcache";
+import { applyWatchlistOp, type WatchlistOp } from "./watchlist";
 
 // Ellipsis management pane (Tony Dec 20 2026, read-only v1):
 // one active TPT setup file, pre-worded by TPT's own journal
@@ -689,21 +690,37 @@ async function writeChartCache(ctx: Ctx, key: string, text: string) {
   }
 }
 
-// The watchlist is a constant stub, so one core call per server
-// process is enough. W1 replaces this memo with a per-user DB
-// read. A failure clears it so a later call retries.
-let watchlistMemo: Promise<string[]> | null = null;
-function watchlistSymbols(ctx: Ctx): Promise<string[]> {
-  if (!watchlistMemo) {
-    watchlistMemo = ctx
+// Core's starting five, memoized per process (never changes).
+let seedMemo: Promise<string[]> | null = null;
+function coreSeed(ctx: Ctx): Promise<string[]> {
+  if (!seedMemo) {
+    seedMemo = ctx
       .executePrivileged(privileged.coreWatchlist, { user: SPACE_USER_ID })
       .then((r) => r.symbols)
       .catch((e) => {
-        watchlistMemo = null;
+        seedMemo = null;
         throw e;
       });
   }
-  return watchlistMemo;
+  return seedMemo;
+}
+
+// W1: DB row present = user's list; no row = core seed.
+// An empty persisted array stays empty (never re-seed).
+async function watchlistSymbols(ctx: Ctx): Promise<string[]> {
+  const [row] = await ctx
+    .db<typeof schema>()
+    .select()
+    .from(schema.watchlists)
+    .where(mine(schema.watchlists))
+    .limit(1);
+  if (row) {
+    try {
+      const parsed = JSON.parse(row.symbols);
+      if (Array.isArray(parsed)) return parsed;
+    } catch { /* corrupt row: fall through to seed */ }
+  }
+  return coreSeed(ctx);
 }
 
 // Old tabs still read favorites off chart responses. Added after
@@ -711,6 +728,23 @@ function watchlistSymbols(ctx: Ctx): Promise<string[]> {
 // there, never a failed chart.
 function legacyFavorites(ctx: Ctx): Promise<string[]> {
   return watchlistSymbols(ctx).catch(() => []);
+}
+
+// W1: persist a watchlist (upsert).
+async function persistWatchlist(ctx: Ctx, symbols: string[]) {
+  const now = new Date();
+  await ctx
+    .db<typeof schema>()
+    .insert(schema.watchlists)
+    .values({
+      userId: SPACE_USER_ID,
+      symbols: JSON.stringify(symbols),
+      updatedAt: now,
+    })
+    .onConflictDoUpdate({
+      target: schema.watchlists.userId,
+      set: { symbols: JSON.stringify(symbols), updatedAt: now },
+    });
 }
 
 async function loadChart(ctx: Ctx, args: ChartArgs) {
@@ -1061,12 +1095,35 @@ export const Actions = {
 
   getWatchlist: defineAction({
     description:
-      "Returns the current user's watchlist symbols in display order. Per-user stub: returns core's starting five until W1 saves real lists.",
+      "Returns the current user's watchlist symbols in display order. DB row present = user's real list; no row = core's starting five (seed). An empty persisted list stays empty (never re-seed).",
     privileged: [privileged.coreWatchlist],
     request: z.object({}),
     response: watchlistSchema,
     async handler(ctx) {
       return { symbols: await watchlistSymbols(ctx) };
+    },
+  }),
+
+  updateWatchlist: defineAction({
+    description:
+      "Applies an add/remove/move op to the current user's watchlist, reading the latest stored list (or seed if none), applying the op, and persisting. Two devices cannot overwrite each other: each op reads the DB first. add: dedupe + cap 50 (no-op past cap). remove: absent no-op. move: clamp toIndex, absent no-op.",
+    privileged: [privileged.coreWatchlist],
+    request: z.union([
+      z.object({ op: z.literal("add"), symbol: symbolSchema }),
+      z.object({ op: z.literal("remove"), symbol: symbolSchema }),
+      z.object({
+        op: z.literal("move"),
+        symbol: symbolSchema,
+        toIndex: z.number().int(),
+      }),
+    ]),
+    response: watchlistSchema,
+    async handler(ctx, args) {
+      const current = await watchlistSymbols(ctx);
+      const next = applyWatchlistOp(current, args as WatchlistOp);
+      await persistWatchlist(ctx, next);
+      ctx.invalidateQueries({ queryKey: ["watchlist"] });
+      return { symbols: next };
     },
   }),
 
