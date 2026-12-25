@@ -63,6 +63,12 @@
 // the right-axis current-value pills): they appear only
 // while the cursor is up, reading the cursor bar.
 // Space-first, core parity with R6 pending.
+// Phantom finger fix (Dec 25 2026, census+lifecycle, phone gate
+// pending): TouchEvent.touches census reconciles pointersRef on
+// every touchstart/touchend/touchcancel; lifecycle events
+// (visibilitychange hidden, pagehide, blur) reconcile against
+// an empty census; return events (visible, pageshow, focus)
+// backstop. Eviction = cancel semantics (never tap/confirm).
 // Principle:
 // minimum logic outside core, pass into core wherever possible.
 // Favorites, dataset construction, theme, and the no-candles error
@@ -782,10 +788,13 @@ epochAtBarIdx,
 futureBarTimes,
 futureIdxAtEpoch,
 FUTURE_BARS,
+isEdgeOrigin,
 logicalAtX,
 longPressCanPlace,
+reconcileDecision,
 relativeGlideChartPoint,
 shouldHealStaleTouch,
+staleTouchIds,
 snapBarIdx,
 snapLabelTop,
 xAtLogical,
@@ -1577,6 +1586,20 @@ export function App() {
   // Touch pointers with positions: the pinch zoom below reads
   // both fingers (library pinch under-tracks, see header).
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  // Which pointersRef ids are touch (census reconciliation).
+  const touchIdsRef = useRef<Set<number>>(new Set());
+  // Touch ids whose down x was within the iOS edge-gesture zone.
+  const edgeOriginRef = useRef<Set<number>>(new Set());
+  // Touch.identifier -> pointerId. Safari uses the same value
+  // for both (Dec 21 log), Chromium does not, so the census
+  // must learn the pairing at touch-down (same coordinates)
+  // instead of comparing ids across the two namespaces.
+  const touchIdMapRef = useRef<Map<number, number>>(new Map());
+  // Changed touches seen before their pointerdown (event order
+  // differs by browser), awaiting a coordinate match.
+  const pendingTouchRef = useRef<
+    { identifier: number; x: number; y: number; at: number }[]
+  >([]);
   // Owning pointer of the current generic gesture (declared
   // here so the debug snapshot below can read it).
   const downRef = useRef<{
@@ -1891,6 +1914,106 @@ export function App() {
       document.removeEventListener("touchmove", move, { capture: true });
       document.removeEventListener("touchend", end, { capture: true });
       document.removeEventListener("touchcancel", end, { capture: true });
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Touch census + lifecycle reconciliation (Dec 25 2026,
+  // phantom finger fix): capture-phase document listeners run
+  // BEFORE chart gesture handlers, so a stale id is evicted
+  // before the next pointerdown can pair with it as a pinch.
+  useEffect(() => {
+    const census = (e: TouchEvent) => {
+      // Learn identifier->pointerId pairings from changed
+      // touches: identity (Safari) or same down coordinates
+      // as a tracked, still-unmapped touch pointer.
+      const mappedPointers = new Set(touchIdMapRef.current.values());
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        const t = e.changedTouches[i]!;
+        if (touchIdMapRef.current.has(t.identifier)) continue;
+        if (touchIdsRef.current.has(t.identifier)) {
+          touchIdMapRef.current.set(t.identifier, t.identifier);
+          mappedPointers.add(t.identifier);
+          continue;
+        }
+        let match: number | null = null;
+        const consider = (id: number, pt: { x: number; y: number }) => {
+          if (mappedPointers.has(id)) return;
+          if (Math.hypot(pt.x - t.clientX, pt.y - t.clientY) <= 2)
+            match = id;
+        };
+        pointersRef.current.forEach((pt, id) => consider(id, pt));
+        rsiTouchRef.current.pointers.forEach((pt, id) => consider(id, pt));
+        if (match !== null) {
+          touchIdMapRef.current.set(t.identifier, match);
+          mappedPointers.add(match);
+        } else if (e.type === "touchstart") {
+          // pointerdown has not run yet; noteTouchDown matches it.
+          pendingTouchRef.current.push({
+            identifier: t.identifier,
+            x: t.clientX,
+            y: t.clientY,
+            at: Date.now(),
+          });
+        }
+      }
+      const live = new Set<number>();
+      let unmappedLive = false;
+      for (let i = 0; i < e.touches.length; i++) {
+        const pid = touchIdMapRef.current.get(e.touches[i]!.identifier);
+        if (pid === undefined) unmappedLive = true;
+        else live.add(pid);
+      }
+      // A live finger we cannot name could be any tracked id:
+      // skip this census rather than evict a live gesture.
+      // Lifecycle reconciliation still heals the phantom.
+      if (unmappedLive) return;
+      const reason = `census:${e.type}`;
+      if (e.type === "touchstart") {
+        // New finger census: evict a phantom before its
+        // pointerdown can pair with it as a pinch.
+        handlersRef.current.reconcilePointers(live, reason);
+      } else {
+        // touchend/touchcancel: defer one tick so a normal
+        // pointerup (tap confirm, ray place, RSI release)
+        // processes first and removes the id itself, making
+        // this a no-op. Only a release pointer events never
+        // delivered (the phantom) is still tracked when the
+        // timer fires, and only it gets evicted as a cancel.
+        window.setTimeout(() => {
+          handlersRef.current.reconcilePointers(live, reason);
+        }, 0);
+      }
+    };
+    const lifecycleOut = (e: Event) => {
+      handlersRef.current.reconcilePointers(new Set(), `lifecycle:${e.type}`);
+    };
+    const lifecycleIn = () => {
+      if (touchIdsRef.current.size > 0) {
+        handlersRef.current.reconcilePointers(new Set(), "return");
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") lifecycleOut(new Event("visibilitychange-hidden"));
+      else lifecycleIn();
+    };
+    document.addEventListener("touchstart", census, { capture: true, passive: true });
+    document.addEventListener("touchend", census, { capture: true, passive: true });
+    document.addEventListener("touchcancel", census, { capture: true, passive: true });
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", lifecycleOut);
+    window.addEventListener("pageshow", lifecycleIn);
+    window.addEventListener("blur", lifecycleOut);
+    window.addEventListener("focus", lifecycleIn);
+    return () => {
+      document.removeEventListener("touchstart", census, { capture: true });
+      document.removeEventListener("touchend", census, { capture: true });
+      document.removeEventListener("touchcancel", census, { capture: true });
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", lifecycleOut);
+      window.removeEventListener("pageshow", lifecycleIn);
+      window.removeEventListener("blur", lifecycleOut);
+      window.removeEventListener("focus", lifecycleIn);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -2684,6 +2807,10 @@ export function App() {
     // reading as a pinch partner on the first aim touch
     // (same guard as startPricePick, own state only).
     pointersRef.current.clear();
+    touchIdsRef.current.clear();
+    edgeOriginRef.current.clear();
+    touchIdMapRef.current.clear();
+    pendingTouchRef.current = [];
     pinchRef.current = null;
     S.pinching = false;
     clearLongPress();
@@ -2866,6 +2993,7 @@ export function App() {
     S.lastClient = { x: e.clientX, y: e.clientY };
     if (touch) {
       pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      noteTouchDown(e.pointerId, e.clientX, e.clientY);
       S.touchActive = true;
       lastTouchAtRef.current = Date.now();
     }
@@ -2971,6 +3099,7 @@ export function App() {
     const touch = e.pointerType === "touch";
     if (touch) {
       pointersRef.current.delete(e.pointerId);
+      noteTouchUp(e.pointerId);
       lastTouchAtRef.current = Date.now();
       S.touchCrosshairGuard = true;
       if (pointersRef.current.size === 0) {
@@ -6096,6 +6225,7 @@ export function App() {
       S.mouseCursor = false;
       lastTouchAtRef.current = Date.now();
       rt.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      noteTouchDown(e.pointerId, e.clientX, e.clientY);
       if (rt.pointers.size === 2) {
         clearRsiLp();
         const pts = [...rt.pointers.values()];
@@ -6243,6 +6373,7 @@ export function App() {
       if (e.pointerType !== "touch") return;
       debugLog("rsi-pointerup", debugEventDetail(e));
       rt.pointers.delete(e.pointerId);
+      noteTouchUp(e.pointerId);
       lastTouchAtRef.current = Date.now();
       S.touchCrosshairGuard = true;
       if (rt.pointers.size > 0) return;
@@ -6304,6 +6435,10 @@ export function App() {
       el.removeEventListener("touchend", blockRsiTouch, touchOpts);
       el.removeEventListener("touchcancel", blockRsiTouch, touchOpts);
       clearRsiLp();
+      for (const id of rt.pointers.keys()) {
+        touchIdsRef.current.delete(id);
+        edgeOriginRef.current.delete(id);
+      }
       rt.pointers.clear();
       rt.mode = "idle";
       ro.disconnect();
@@ -6811,6 +6946,10 @@ export function App() {
     // dropping tracked touches keeps a stale id from reading as
     // a pinch partner on the first pick touch.
     pointersRef.current.clear();
+    touchIdsRef.current.clear();
+    edgeOriginRef.current.clear();
+    touchIdMapRef.current.clear();
+    pendingTouchRef.current = [];
     pinchRef.current = null;
     S.pinching = false;
     S.mouseCursor = false;
@@ -6984,6 +7123,7 @@ export function App() {
     S.lastClient = { x: e.clientX, y: e.clientY };
     if (touch) {
       pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      noteTouchDown(e.pointerId, e.clientX, e.clientY);
       S.touchActive = true;
       lastTouchAtRef.current = Date.now();
     }
@@ -7077,6 +7217,7 @@ export function App() {
     const touch = e.pointerType === "touch";
     if (touch) {
       pointersRef.current.delete(e.pointerId);
+      noteTouchUp(e.pointerId);
       lastTouchAtRef.current = Date.now();
       S.touchCrosshairGuard = true;
       if (pointersRef.current.size === 0) {
@@ -7519,6 +7660,110 @@ export function App() {
     }
   }
 
+  function noteTouchDown(pointerId: number, x: number, y: number) {
+    touchIdsRef.current.add(pointerId);
+    if (isEdgeOrigin(x)) edgeOriginRef.current.add(pointerId);
+    // Pair with a changed touch seen just before this
+    // pointerdown at the same coordinates (census id mapping).
+    const now = Date.now();
+    pendingTouchRef.current = pendingTouchRef.current.filter(
+      (t) => now - t.at < 1000,
+    );
+    const i = pendingTouchRef.current.findIndex(
+      (t) => Math.hypot(t.x - x, t.y - y) <= 2,
+    );
+    if (i >= 0) {
+      const t = pendingTouchRef.current[i]!;
+      pendingTouchRef.current.splice(i, 1);
+      touchIdMapRef.current.set(t.identifier, pointerId);
+    }
+  }
+  function noteTouchUp(pointerId: number) {
+    touchIdsRef.current.delete(pointerId);
+    edgeOriginRef.current.delete(pointerId);
+    for (const [tid, pid] of touchIdMapRef.current) {
+      if (pid === pointerId) touchIdMapRef.current.delete(tid);
+    }
+  }
+
+  function reconcilePointers(liveTouchIds: Set<number>, reason: string) {
+    const stale = staleTouchIds(touchIdsRef.current, liveTouchIds);
+    if (stale.length === 0) return;
+    for (const id of stale) {
+      const edge = edgeOriginRef.current.has(id);
+      debugLog("pointer-reconcile", `id=${id} reason=${reason}${edge ? " edge-origin" : ""}`);
+      pointersRef.current.delete(id);
+      touchIdsRef.current.delete(id);
+      edgeOriginRef.current.delete(id);
+      for (const [tid, pid] of touchIdMapRef.current) {
+        if (pid === id) touchIdMapRef.current.delete(tid);
+      }
+    }
+    const rt = rsiTouchRef.current;
+    for (const id of stale) {
+      rt.pointers.delete(id);
+    }
+    const d = reconcileDecision({
+      staleIds: stale,
+      pinching: S.pinching,
+      pinchIds: pinchRef.current?.ids ? [...pinchRef.current.ids] : null,
+      downId: downRef.current?.id ?? null,
+      remainingPointers: pointersRef.current.size + rt.pointers.size,
+    });
+    if (d.endPinch) {
+      pinchRef.current = null;
+      S.pinching = false;
+      applyBaseline();
+    }
+    // Draw/pick owners live in drawG/pickG, not downRef: a stale
+    // owner (or a pinch partner) cancels to idle, cursor/textbox
+    // kept unconfirmed, exactly like pointercancel.
+    const staleSet = new Set(stale);
+    if (
+      S.drawAim &&
+      (("id" in S.drawG && staleSet.has(S.drawG.id)) ||
+        (S.drawG.k === "pinch" && d.endPinch))
+    ) {
+      S.drawG = { k: "idle" };
+      setAimDragging(false);
+    }
+    if (
+      S.pricePick &&
+      (("id" in S.pickG && staleSet.has(S.pickG.id)) ||
+        (S.pickG.k === "pinch" && d.endPinch))
+    ) {
+      S.pickG = { k: "idle" };
+    }
+    if (d.clearDown) {
+      clearLongPress();
+      S.inspecting = false;
+      S.glideDrag = false;
+      S.glideFrom = null;
+      restoreDragBefore();
+      if (S.drawAim) {
+        S.drawG = { k: "idle" };
+        setAimDragging(false);
+      }
+      if (S.pricePick) {
+        S.pickG = { k: "idle" };
+      }
+      downRef.current = null;
+    }
+    if (d.allGone) {
+      S.touchActive = false;
+      S.chart?.clearCrosshairPosition();
+      applyBaseline();
+      if (rt.pointers.size === 0) {
+        if (rt.lpTimer !== null) {
+          window.clearTimeout(rt.lpTimer);
+          rt.lpTimer = null;
+        }
+        rt.mode = "idle";
+        rt.pinch = null;
+      }
+    }
+  }
+
   function onPointerDown(e: PointerEvent) {
     // TP/SL pick / drawing aim own the gesture: first, return.
     if (S.pricePick) { pickDown(e); return; }
@@ -7548,6 +7793,10 @@ export function App() {
       if (staleTouch) {
         debugLog("stale-touch-heal", debugEventDetail(e));
         pointersRef.current.clear();
+        touchIdsRef.current.clear();
+        edgeOriginRef.current.clear();
+        touchIdMapRef.current.clear();
+        pendingTouchRef.current = [];
         pinchRef.current = null;
         downRef.current = null;
         S.glideDrag = false;
@@ -7561,6 +7810,7 @@ export function App() {
         applyBaseline();
       }
       pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      noteTouchDown(e.pointerId, e.clientX, e.clientY);
       S.touchActive = true;
       lastTouchAtRef.current = Date.now();
       if (pointersRef.current.size > 1) {
@@ -7902,6 +8152,7 @@ export function App() {
     }
     if (touch) {
       pointersRef.current.delete(e.pointerId);
+      noteTouchUp(e.pointerId);
       lastTouchAtRef.current = Date.now();
       S.touchCrosshairGuard = true;
       if (pointersRef.current.size === 0) {
@@ -8043,8 +8294,8 @@ export function App() {
   // drag whose finger lifts over the context bar (or whose
   // pointer capture the device drops) must still finalize,
   // or the stale touch poisons every later TP/SL drag.
-  const handlersRef = useRef({ onPointerDown, onPointerMove, onPointerUp, onContextMenu });
-  handlersRef.current = { onPointerDown, onPointerMove, onPointerUp, onContextMenu };
+  const handlersRef = useRef({ onPointerDown, onPointerMove, onPointerUp, onContextMenu, reconcilePointers });
+  handlersRef.current = { onPointerDown, onPointerMove, onPointerUp, onContextMenu, reconcilePointers };
   useEffect(() => {
     const el = chartWrapRef.current;
     if (!el) return;

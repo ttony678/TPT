@@ -195,6 +195,52 @@ export function relativeGlideChartPoint(
   };
 }
 
+// Touch census reconciliation (Dec 25 2026, phantom finger fix):
+// TouchEvent.touches is ground truth for which fingers are down.
+// staleTouchIds compares tracked touch ids against the live census
+// and returns the ids to evict. Mouse/pen ids are never in the
+// touchIds set, so they are never evicted.
+export function staleTouchIds(
+  trackedTouchIds: ReadonlySet<number>,
+  liveTouchIds: ReadonlySet<number>,
+): number[] {
+  const stale: number[] = [];
+  for (const id of trackedTouchIds) {
+    if (!liveTouchIds.has(id)) stale.push(id);
+  }
+  return stale;
+}
+
+// Decision helper: what to do after evicting stale touch ids.
+// Returns which owner states to clear based on what was stale.
+export function reconcileDecision(state: {
+  staleIds: readonly number[];
+  pinching: boolean;
+  pinchIds: readonly number[] | null;
+  downId: number | null;
+  remainingPointers: number;
+}): {
+  endPinch: boolean;
+  clearDown: boolean;
+  allGone: boolean;
+} {
+  const { staleIds, pinching, pinchIds, downId, remainingPointers } = state;
+  const staleSet = new Set(staleIds);
+  const endPinch =
+    pinching &&
+    pinchIds !== null &&
+    pinchIds.some((id) => staleSet.has(id));
+  const clearDown = downId !== null && staleSet.has(downId);
+  const allGone = remainingPointers === 0;
+  return { endPinch, clearDown, allGone };
+}
+
+// Edge-origin diagnostic: a touch starting within ~20px of the
+// left viewport edge is in the iOS system gesture zone.
+export function isEdgeOrigin(x: number, threshold = 20): boolean {
+  return x < threshold;
+}
+
 // A tracked touch id with NO gesture owner is a leak from a
 // release the wrapper never saw; heal it on the next touch
 // down or it reads as a permanent pinch partner. Anything
