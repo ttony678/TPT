@@ -842,6 +842,7 @@ type DrawKind,
 } from "./drawaim";
 import { mergeServerDrawings } from "./drawmerge";
 import { DEBUG_LOG_ACTIVE, DebugPanel, useDebugLog } from "./debugpanel";
+import { ManagePane } from "./managepane";
 import {
   SETUP_COPIED,
   SETUP_SPEC_FOOTER,
@@ -9900,157 +9901,31 @@ export function App() {
         </>
       )}
 
-      {/* Ellipsis management pane (Tony Dec 20 2026, read-only
-          v1): this ticker's TPT setups, all active TPT setups
-          grouped by ticker/status, then tools. Refresh lives
-          here now; setups are display-only, no edit/delete. */}
+      {/* Ellipsis management pane (managepane.tsx). */}
       {manageOpen && !picking && (
-        <div
-          className="fixed inset-0 z-[100] flex items-end justify-center bg-black/60 px-2 pb-safe-offset-16 pt-2 sm:items-center sm:pb-6 sm:pt-6"
-          onClick={() => setManageOpen(false)}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={MANAGE_LABEL}
-            className="flex max-h-[78dvh] w-[min(560px,100%)] flex-col rounded-2xl border border-[#2a2e39] bg-[#131722] shadow-2xl sm:max-h-[86dvh]"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center gap-2 border-b border-[#1e222d] px-3.5 py-2.5">
-              <div className="min-w-0 flex-1">
-                <div className="text-[15px] font-bold leading-tight text-white">
-                  Manage
-                </div>
-                {tpt.subtitle}
-              </div>
-              <button
-                type="button"
-                aria-label="Close manage pane"
-                onClick={() => setManageOpen(false)}
-                className="flex h-9 w-9 min-h-0 shrink-0 items-center justify-center rounded-lg text-[#b2b5be] transition-colors hover:bg-[#1e222d] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff]"
-              >
-                <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" />
-                </svg>
-              </button>
-            </div>
-            {/* overflow-anchor none: the Tools/chart-data cards
-                expand as their queries land, and scroll anchoring
-                otherwise drags the pane down past the setups, so
-                Manage opened showing LTC/Tools instead of the
-                watching rows at the top (Dec 21 2026). */}
-            <div
-              ref={manageScrollRef}
-              className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3 [overflow-anchor:none]"
-            >
-              {tpt.setupsSection}
-
-              <h2 className="mt-5 text-[13px] font-semibold text-[#787b86]">
-                Tools
-              </h2>
-              <div className="mt-1.5 flex flex-col gap-1.5">
-                <button
-                  type="button"
-                  aria-label="Refresh chart"
-                  onClick={() => {
-                    refreshChart();
-                    tpt.refetch();
-                  }}
-                  className="flex min-h-11 w-full items-center gap-2.5 rounded-xl bg-[#1e222d] px-3 text-left text-sm text-[#d1d4dc] transition-colors hover:bg-[#2a2e39] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff]"
-                >
-                  <svg
-                    width="16"
-                    height="16"
-                    viewBox="0 0 24 24"
-                    aria-hidden="true"
-                    className={
-                      chartQuery.isFetching || tpt.fetching
-                        ? "animate-spin text-[#00e676]"
-                        : undefined
-                    }
-                  >
-                    <path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v4h-4" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                  </svg>
-                  <span className="flex-1">Refresh chart</span>
-                  <span className="text-[12px] text-[#787b86]">
-                    {payload?.stale
-                      ? "stale"
-                      : asOfLabel
-                        ? `as of ${asOfLabel}`
-                        : ""}
-                  </span>
-                </button>
-
-                <div className="rounded-xl bg-[#1e222d] px-3 py-2.5">
-                  <div className="flex items-center gap-2">
-                    <span className="flex-1 text-sm text-[#d1d4dc]">
-                      Drawings · {symbol}
-                    </span>
-                    <span className="text-[12px] text-[#787b86]">
-                      {drawingCount}
-                    </span>
-                  </div>
-                  {(drawingsQuery.data?.drawings.length ?? 0) === 0 ? (
-                    <p className="mt-1 text-[13px] text-[#787b86]">
-                      No drawings on this ticker.
-                    </p>
-                  ) : (
-                    <ul className="mt-1 flex flex-col gap-0.5">
-                      {(drawingsQuery.data?.drawings ?? []).map((d) => (
-                        <li
-                          key={d.id}
-                          className="flex items-baseline gap-2 text-[13px] leading-snug text-[#b2b5be]"
-                        >
-                          <span className="shrink-0 font-semibold text-[#d1d4dc]">
-                            {d.type === "h" ? "Horizontal ray" : "Trend ray"}
-                          </span>
-                          <span className="min-w-0 truncate">
-                            {fmtPrice(d.aPrice, precision)}
-                            {d.bPrice !== null
-                              ? ` → ${fmtPrice(d.bPrice, precision)}`
-                              : ""}
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                  {drawingCount > 0 && (
-                    <button
-                      type="button"
-                      aria-label={`Remove ${drawingCount} drawing${drawingCount === 1 ? "" : "s"}`}
-                      onClick={removeAll}
-                      className="mt-2 flex min-h-11 w-full items-center gap-2.5 rounded-lg bg-[#131722] px-3 text-left text-sm text-[#ff8a80] transition-colors hover:bg-[#2a2e39] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff]"
-                    >
-                      <TrashIcon />
-                      Remove {drawingCount} drawing
-                      {drawingCount === 1 ? "" : "s"}
-                    </button>
-                  )}
-                </div>
-
-                {tpt.chartDataCard}
-
-                {DEBUG_LOG_ACTIVE && (
-                  <label className="flex min-h-11 cursor-pointer items-center gap-2.5 rounded-xl bg-[#1e222d] px-3 text-sm text-[#d1d4dc]">
-                    <input
-                      type="checkbox"
-                      aria-label="Debug log"
-                      className="h-[18px] w-[18px] min-h-0 min-w-0 shrink-0 accent-[#00e676]"
-                      checked={debugOn}
-                      onChange={(e) => toggleDebugLog(e.target.checked)}
-                    />
-                    <span className="flex-1">Debug log</span>
-                    <span className="text-[12px] text-[#787b86]">
-                      {debugOn ? "On" : "Off"}
-                    </span>
-                  </label>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
+        <ManagePane
+          label={MANAGE_LABEL}
+          subtitle={tpt.subtitle}
+          setupsSection={tpt.setupsSection}
+          chartDataCard={tpt.chartDataCard}
+          scrollRef={manageScrollRef}
+          onClose={() => setManageOpen(false)}
+          onRefreshChart={refreshChart}
+          onRefetchTpt={tpt.refetch}
+          chartFetching={chartQuery.isFetching}
+          tptFetching={tpt.fetching}
+          stale={payload?.stale}
+          asOfLabel={asOfLabel}
+          symbol={symbol}
+          drawingCount={drawingCount}
+          drawings={drawingsQuery.data?.drawings}
+          fmtPrice={fmtPrice}
+          precision={precision}
+          onRemoveAll={removeAll}
+          debugOn={debugOn}
+          onToggleDebugLog={toggleDebugLog}
+        />
       )}
-
       {paneOpen && (
         <TickerPane
           {...pane.view}
