@@ -142,6 +142,10 @@ export function tfPrefetchOrder<T extends string>(
     );
 }
 
+export function midDotsKey(barKey: string, candleCount: number, firstCandleEpoch: number): string {
+  return `${barKey}:hist${candleCount}:${firstCandleEpoch}`;
+}
+
 // Lazy indicators (Tony Dec 20 2026): midpoint dots compute
 // only while selected, cached per symbol/timeframe/closed-bar
 // key (core dataset barKey). Toggle off/on or a symbol/TF

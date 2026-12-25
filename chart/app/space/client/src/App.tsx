@@ -875,6 +875,7 @@ chartErrorSurface,
 exactIdx,
 LastViewSaver,
 fractionalIdx,
+midDotsKey,
 MidDotsCache,
 nearestIdx,
 switchFadeClearDelayMs,
@@ -5984,7 +5985,7 @@ export function App() {
       S.toggles.midpoints,
       payload.symbol,
       payload.tf,
-      `${S.barKey}:hist${S.data.length}:${S.data[0] ? candleEpoch(S.data[0]) : 0}`,
+      midDotsKey(S.barKey, S.data.length, S.data[0] ? candleEpoch(S.data[0]) : 0),
       S.data,
     );
     const computed = payload.dataset.computedIndicators ?? [
@@ -6218,7 +6219,7 @@ export function App() {
         toggles.midpoints,
         S.symbol,
         S.tf,
-        S.barKey,
+        midDotsKey(S.barKey, S.data.length, S.data[0] ? candleEpoch(S.data[0]) : 0),
         S.data,
       );
     }
