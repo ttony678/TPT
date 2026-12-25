@@ -31,6 +31,7 @@ type Any = any;
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), "utf8");
 export const APP_SRC = read("../app/space/client/src/App.tsx");
 export const CONTROLS_SRC = read("../app/space/client/src/controls.tsx");
+export const QUICKSWITCHVIEW_SRC = read("../app/space/client/src/quickswitchview.tsx");
 export const SETUPFORM_SRC = read("../app/space/client/src/setupform.ts");
 export const SETUPFORM_PANE_SRC = read("../app/space/client/src/setupform.tsx");
 export const TICKERPANE_SRC = read("../app/space/client/src/tickerpane.tsx");

@@ -7,7 +7,7 @@
 // app_paint.test.ts; module behavior in client/src/*.test.ts.
 // No browser, no network. Run: bun test chart/tests
 import { describe, expect, test } from "bun:test";
-import { APP_SRC, CONTROLS_SRC, SETUPFORM_PANE_SRC, SETUPFORM_SRC, THEME, TICKERPANE_SRC, helpers } from "./app_harness";
+import { APP_SRC, CONTROLS_SRC, QUICKSWITCHVIEW_SRC, SETUPFORM_PANE_SRC, SETUPFORM_SRC, THEME, TICKERPANE_SRC, helpers } from "./app_harness";
 import { DEFAULT_TOGGLES, selectedIndicatorGroups } from "../app/space/client/src/prefs";
 import {
   CURRENT_RIGHT_OFFSET_BARS, RETURN_BUTTON_AFTER_BARS, isScrolledBack,
@@ -24,6 +24,10 @@ const has = (...needles: string[]) => {
 // Ticker pane pins (moved out of App.tsx, Epic 3.2).
 const paneHas = (...needles: string[]) => {
   for (const n of needles) expect(TICKERPANE_SRC).toContain(n);
+};
+// Slide-to-pick pins (moved out of App.tsx, Epic 3.3).
+const slideHas = (...needles: string[]) => {
+  for (const n of needles) expect(QUICKSWITCHVIEW_SRC).toContain(n);
 };
 const lacks = (...needles: string[]) => {
   for (const n of needles) expect(APP_SRC).not.toContain(n);
@@ -230,7 +234,7 @@ describe("RSI pane wiring (was test_rsi_pane_wiring/rsi_warmup_render)", () => {
 
 describe("slide-to-pick wiring (was test_slide_to_pick_render)", () => {
   test("hint once, guards, only existing switch paths", () => {
-    has("Hold and slide", "chart.qsHintSeen");
+    slideHas("Hold and slide", "chart.qsHintSeen");
   });
 });
 
