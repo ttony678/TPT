@@ -5,7 +5,7 @@
 // results for the typed text are in flight); Up/Down move a
 // visible highlight that Enter loads. Pure decisions live here
 // so the guards and the Enter resolution are unit-testable;
-// App.tsx owns the state, focus, and rendering. Space wrapper
+// tickerpane.tsx owns the state, focus, and rendering. Space wrapper
 // concern; core static HTML keeps click-to-open, core parity
 // pending packaging.
 
