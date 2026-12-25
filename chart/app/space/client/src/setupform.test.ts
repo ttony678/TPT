@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   anchorLabel,
   buildSetupSpecText,
+  buildTrendAnchorCopyText,
   expiryMs,
   fmtAnchor,
   fmtMaxWait,
@@ -290,6 +291,30 @@ describe("anchor and expiry text", () => {
     const an = { price: 0.123456789, time: T0 + 5400 };
     expect(fmtAnchor(an, "1w")).toBe("2026-12-01 @ 0.12345679");
     expect(fmtAnchor(an, "1h")).toBe("2026-12-01 01:30 UTC @ 0.12345679");
+  });
+  test("trend anchor copy text: symbol, tf, kinds, epochs; horizontal null", () => {
+    expect(
+      buildTrendAnchorCopyText({
+        symbol: "ETHUSDT",
+        tf: "1d",
+        drawing: up,
+        data,
+      }),
+    ).toBe(
+      [
+        "ETHUSDT 1d trend anchors (log scale)",
+        `A: 2026-12-01 @ 90 (L) [epoch ${T0}]`,
+        `B: 2026-12-02 @ 95 (L) [epoch ${T0 + DAY}]`,
+      ].join("\n"),
+    );
+    expect(
+      buildTrendAnchorCopyText({
+        symbol: "ETHUSDT",
+        tf: "1d",
+        drawing: level,
+        data,
+      }),
+    ).toBeNull();
   });
   test("max wait defaults, units, composites, expiry", () => {
     expect(["1w", "1d", "4h", "1h", "30m"].map((tf) => maxWaitDays(null, tf as SetupFormFields["tf"]))).toEqual([60, 14, 2, 2, 2]);
