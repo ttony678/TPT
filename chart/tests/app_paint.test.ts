@@ -140,6 +140,26 @@ describe("computed indicators", () => {
     expect(dead.dash).toEqual([6, 5]);
     expect(dead.path[1][0]).toBe(xOf(19));
   });
+
+  test("trend stroke color comes from the dataset, invalidated fades it", () => {
+    // Epic 8.4: replaces the ds.color source-text pin. A color no
+    // timeframe uses, so hardcoding the 1d blue would fail here.
+    const line = {
+      x1: iso(0), y1: 131, x2: iso(19), y2: 128,
+      slope: -0.001, kind: "high", broken: false, invalidated: false,
+    };
+    const make = (over: Any = {}) => {
+      const S = store(bars, {
+        trendIdx: [{ x1: 0, x2: 19 }],
+        toggles: on({ activeTrends: true, invalidatedTrends: true }),
+      });
+      S.dataset.color = "rgba(1,2,3,0.9)";
+      S.dataset.lines = [{ ...line, ...over }];
+      return paint(S);
+    };
+    expect(stroke(make(), "rgba(1,2,3,0.9)")).toHaveLength(1);
+    expect(stroke(make({ invalidated: true }), "rgba(1,2,3,0.35)")).toHaveLength(1);
+  });
 });
 
 describe("hand drawings", () => {
