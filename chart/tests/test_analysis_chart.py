@@ -220,7 +220,16 @@ def test_prices_batched():
     assert got=={'BADUSDT':None,'MES1!':None,'BTCUSDT':46500.5,
         'ZEROUSDT':None,'NEGUSDT':None,'NANUSDT':None,
         'NULLUSDT':None,'ETHUSDT':2500.0}
-    assert 'MES1!' not in calls and len(calls)==7
+    # BADUSDT (raises) and NULLUSDT (None) get one retry each
+    # (Epic 4 W4); answered-but-invalid prices do not.
+    assert 'MES1!' not in calls and len(calls)==9
+    # A dropped first attempt that answers on retry lands.
+    attempts={}
+    def flaky(s):
+        attempts[s]=attempts.get(s,0)+1
+        if attempts[s]==1: raise ConnectionResetError('dropped')
+        return 42.0
+    assert ac.prices(['BTCUSDT'],fetch=flaky)=={'BTCUSDT':42.0}
     # At most max_workers at once, and really parallel.
     active=[0,0]
     def slow(s):

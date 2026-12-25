@@ -156,6 +156,7 @@ import {
   useTickerPaneResolution,
 } from "./tickerpane";
 import { RsiPane, useRsiPane, useRsiPaneChart } from "./rsipane";
+import { Watchlist, WatchlistPane } from "./watchlistview";
 import { applyWatchlistOp as wlApplyOp } from "./watchlist";
 import {
   paintFvgs,
@@ -1681,6 +1682,29 @@ export function App() {
       setFavorites(chartQuery.data.favorites);
     }
   }, [watchlistQuery.data, chartQuery.data]);
+  // W4 prices query: last prices for watchlist symbols, 10s
+  // refetch only when the list is visible (pane open or desktop
+  // panel open) and the page is visible. placeholderData keeps
+  // the previous prices so there is no flicker on refetch.
+  // Backoff: interval grows with failureCount, capped at 60s.
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [watchlistOpen, setWatchlistOpen] = useState(false);
+  const pricesVisible = paneOpen || panelOpen || watchlistOpen;
+  const pricesQuery = useQuery({
+    queryKey: ["prices", favorites],
+    queryFn: () =>
+      favorites.length > 0
+        ? api.getPrices({ symbols: favorites })
+        : Promise.resolve({ prices: {} as Record<string, number | null>, asOf: new Date().toISOString() }),
+    enabled: favorites.length > 0 && pricesVisible && pageVisible,
+    refetchInterval: (query) => {
+      const fails = query.state.fetchFailureCount;
+      return Math.min(10_000 * Math.pow(2, fails), 60_000);
+    },
+    refetchIntervalInBackground: false,
+    placeholderData: (prev) => prev,
+    staleTime: 5_000,
+  });
   // Ticker pane state, search query, and results (tickerpane.tsx).
   const pane = useTickerPane({ paneOpen, favorites });
   // Per-symbol drawings/setups: 30s staleTime so ticker round
@@ -4787,6 +4811,7 @@ export function App() {
     setSymbol(next);
     queueSaveLastView({ symbol: next, tf });
     setPaneOpen(false);
+    setWatchlistOpen(false);
     pane.reset();
     setMenu(null);
     setNotice("");
@@ -5264,6 +5289,24 @@ export function App() {
             {timeframeGroup}
             {manageButton}
             {sourceLabel}
+            {/* W6 desktop watchlist panel toggle */}
+            <button
+              type="button"
+              aria-label={panelOpen ? "Close watchlist panel" : "Open watchlist panel"}
+              aria-pressed={panelOpen}
+              title="Watchlist"
+              onClick={() => setPanelOpen((v) => !v)}
+              className={`ml-auto flex h-8 min-h-0 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[13px] leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] ${
+                panelOpen
+                  ? "border-[#00e676]/50 bg-[#00e676]/15 text-[#00e676]"
+                  : "border-[#2a2e39] bg-[#131722] text-[#b2b5be] hover:bg-[#1e222d] hover:text-white"
+              }`}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.4l-5.9 3.1 1.2-6.5L2.5 9.4l6.6-.9z" fill="none" stroke="currentColor" strokeWidth="1.8" />
+              </svg>
+              Watchlist
+            </button>
           </div>
           <OhlcReadout
             candle={ohlc}
@@ -5433,6 +5476,48 @@ export function App() {
           />
           </div>
 
+          {/* W6 desktop watchlist panel: right side, never on
+              phone, starts closed. Chart narrows via flex;
+              ResizeObserver on the chart container handles
+              canvas resize automatically. Click loads, no
+              hover-load. */}
+          {!isMobile && panelOpen && !picking && (
+            <div
+              className="flex w-[260px] shrink-0 flex-col border-l border-[#1e222d] bg-[#0b0e14]"
+              aria-label="Watchlist panel"
+            >
+              <div className="flex items-center justify-between border-b border-[#1e222d] px-3 py-2">
+                <span className="text-[13px] font-semibold text-[#d1d4dc]">
+                  Watchlist
+                </span>
+                <button
+                  type="button"
+                  aria-label="Close watchlist panel"
+                  onClick={() => setPanelOpen(false)}
+                  className="flex h-7 w-7 items-center justify-center rounded text-[#787b86] transition-colors hover:bg-[#1e222d] hover:text-white"
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" />
+                  </svg>
+                </button>
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto px-1 py-1">
+                <Watchlist
+                  symbols={favorites}
+                  prices={pricesQuery.data?.prices}
+                  currentSymbol={symbol}
+                  onChoose={chooseSymbol}
+                  onRemove={(sym) =>
+                    updateWatchlistMut.mutate({ op: "remove", symbol: sym })
+                  }
+                  onMove={(sym, toIndex) =>
+                    updateWatchlistMut.mutate({ op: "move", symbol: sym, toIndex })
+                  }
+                  showPrices
+                />
+              </div>
+            </div>
+          )}
         </div>
         <DebugPanel
           {...debug.view}
@@ -5578,6 +5663,8 @@ export function App() {
           onRemoveAll={removeAll}
           debugOn={debugOn}
           onToggleDebugLog={toggleDebugLog}
+          watchlistCount={favorites.length}
+          onOpenWatchlist={() => { setManageOpen(false); setWatchlistOpen(true); }}
         />
       )}
       {paneOpen && (
@@ -5599,6 +5686,21 @@ export function App() {
         />
       )}
 
+      {watchlistOpen && (
+        <WatchlistPane
+          symbols={favorites}
+          prices={pricesQuery.data?.prices}
+          currentSymbol={symbol}
+          onChoose={chooseSymbol}
+          onRemove={(sym) =>
+            updateWatchlistMut.mutate({ op: "remove", symbol: sym })
+          }
+          onMove={(sym, toIndex) =>
+            updateWatchlistMut.mutate({ op: "move", symbol: sym, toIndex })
+          }
+          onClose={() => setWatchlistOpen(false)}
+        />
+      )}
       {/* Make setup pane (setupform.tsx). */}
       {setupFor && (
         <SetupFormPane

@@ -425,8 +425,10 @@ export function TickerPane({
               <span className="ml-auto flex shrink-0 items-center gap-2">
                 {/* W2 star toggle: filled = in watchlist. Click
                     adds/removes without loading the symbol or
-                    closing the pane. Shows on search results. */}
-                {favFilter.trim() && onToggleStar && (
+                    closing the pane. Shows on watchlist rows and
+                    search results (Tony Dec 25 2026: stars were
+                    missing on the watchlist rows themselves). */}
+                {onToggleStar && (
                   <button
                     type="button"
                     aria-label={

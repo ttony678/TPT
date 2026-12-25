@@ -41,3 +41,50 @@ export function applyWatchlistOp(
     }
   }
 }
+
+export type SortMode = "saved" | "az" | "za";
+
+export function sortSymbols(
+  list: string[],
+  mode: SortMode,
+): string[] {
+  if (mode === "saved") return list;
+  const sorted = [...list].sort((a, b) => a.localeCompare(b));
+  return mode === "za" ? sorted.reverse() : sorted;
+}
+
+export function nextSortMode(mode: SortMode): SortMode {
+  if (mode === "saved") return "az";
+  if (mode === "az") return "za";
+  return "saved";
+}
+
+export function moveItem(
+  list: string[],
+  fromIndex: number,
+  toIndex: number,
+): string[] {
+  if (fromIndex < 0 || fromIndex >= list.length) return list;
+  const to = Math.max(0, Math.min(toIndex, list.length - 1));
+  if (fromIndex === to) return list;
+  const next = [...list];
+  const [item] = next.splice(fromIndex, 1);
+  next.splice(to, 0, item!);
+  return next;
+}
+
+export function formatWatchlistPrice(
+  price: number | null | undefined,
+): string {
+  if (price == null || !Number.isFinite(price)) return "\u2014";
+  if (price >= 1) {
+    return price >= 10000
+      ? price.toLocaleString("en-US", { maximumFractionDigits: 0 })
+      : price.toLocaleString("en-US", {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        });
+  }
+  const sig = Math.max(4, -Math.floor(Math.log10(price)) + 2);
+  return price.toFixed(Math.min(sig, 12));
+}

@@ -34,6 +34,8 @@ export function ManagePane({
   onRemoveAll,
   debugOn,
   onToggleDebugLog,
+  watchlistCount,
+  onOpenWatchlist,
 }: {
   label: string;
   subtitle: ReactNode;
@@ -55,6 +57,8 @@ export function ManagePane({
   onRemoveAll: () => void;
   debugOn: boolean;
   onToggleDebugLog: (on: boolean) => void;
+  watchlistCount: number;
+  onOpenWatchlist: () => void;
 }) {
   return (
     <div
@@ -95,6 +99,22 @@ export function ManagePane({
           ref={scrollRef}
           className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3 [overflow-anchor:none]"
         >
+          {/* Watchlist access lives in the ellipsis Manage pane
+              (Tony Dec 25 2026): that is the settings menu he
+              opens; the Indicators popover was the wrong home. */}
+          <button
+            type="button"
+            aria-label="Watchlist"
+            onClick={() => onOpenWatchlist()}
+            className="flex min-h-11 w-full items-center gap-2.5 rounded-xl bg-[#1e222d] px-3 text-left text-sm text-[#d1d4dc] transition-colors hover:bg-[#2a2e39] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff]"
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true" className="shrink-0 text-[#f5c518]">
+              <path d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.4l-5.9 3.1 1.2-6.5L2.5 9.4l6.6-.9z" fill="currentColor" />
+            </svg>
+            <span className="flex-1">Watchlist</span>
+            <span className="text-[12px] text-[#787b86]">{watchlistCount}</span>
+          </button>
+
           {setupsSection}
 
           <h2 className="mt-5 text-[13px] font-semibold text-[#787b86]">
