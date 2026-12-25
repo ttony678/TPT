@@ -1,7 +1,7 @@
 {
   "template": "chart-app",
   "version": 1,
-  "ported_from_render_sha256": "366fe6ddaae265b3f890416e7c325c0ef6da16b748f6d890bc976d3481ed4bfe",
+  "ported_from_render_sha256": "ed2f0013e8a07a380c818d5e962fa22a9d46e64717bdab3e3c43fd1fca22baa5",
   "placeholders": {
     "{{TPT_DIR}}": "absolute path of the TPT clone on the agent VM",
     "{{TPT_HOME}}": "absolute path of the deployment TPT_HOME on the agent VM",
@@ -20,7 +20,7 @@
     "bunfig.toml": "77c99038fe2cbbdb274e3b324fc20cd0a02a3d3c1db2674d8703e0d2c8b7145e",
     "client/build.mjs": "e828666e5d505cbc481c7ddddd0d16000832fc26faf4177f3e312db2fdf1c4cc",
     "client/index.html": "ca9cfb113a4dd103d8022b9b6c8c16b56d9f3cad2496710dd495b6c38a350fe2",
-    "client/src/App.tsx": "2c57eaf96ab4a2fea8333cb10b80f3051ae99ad0bfd955753f906a1323141526",
+    "client/src/App.tsx": "eab7ad1a00f89b71913b5425c069afe6d108ada6dbc60dc4bada9ad7fc851a08",
     "client/src/api.ts": "b37eff4d0ae161ae983d7fe49eab48f352dd64b832deb93d6298d7e689885f69",
     "client/src/axislabels.test.ts": "147430da537dfd24d7053841c89c8e8d53c162312294ea0233f3ad692e9bee63",
     "client/src/axislabels.ts": "6349621ab1e02812be08aba8de0cf02857579253b8fbfd7f859ec4f8c64c9e42",
@@ -49,6 +49,8 @@
     "client/src/prefs.ts": "137229ba12250b0e615a3ce34d504ec61f97015b4eb3de133514acdc50c453ec",
     "client/src/pullrefresh.test.ts": "407c194b4f5d26b83e3e6f4a740aeb38c28e85c044b4090c49fafac7248f223c",
     "client/src/pullrefresh.ts": "ac68e75119c305fe4806812ab6cb3e4ed80d818b49b9394b4079ae371b4a5e87",
+    "client/src/quickswitch.test.ts": "be999b9531744b5aa9730e571190cb3653f4e36f7e31c71a7fbd286cafe24a4d",
+    "client/src/quickswitch.ts": "5201f877f347280ad89bc8dd0aac65b855d65e7093b2b895365d34e3af94ab45",
     "client/src/raydrag.test.ts": "2b577b28e8b0106341a904c2ca1b1336644a1412b29984861d9d57078ab1f65e",
     "client/src/raydrag.ts": "c14cebaa25e11cc3e48d2d79609f3f966ea9fc42247263425a69f4849adad426",
     "client/src/rsi.test.ts": "f66b74d46c0ae063a3ff3e6acc152c5c769664652bd54aff519cda64e4b3c6c3",

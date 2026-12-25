@@ -1138,6 +1138,136 @@ def test_rsi_pane_wiring():
         assert call not in pane, call
     assert "for(const el of [chartEl2,rsiPane])el.addEventListener('wheel'" in js
 
+def test_slide_to_pick_render():
+    # Tony Dec 24 2026, ADR slide-to-pick.
+    h,js=_render_js()
+    open('/tmp/chart-slide.js','w').write(js)
+    subprocess.run(['node','--check','/tmp/chart-slide.js'],check=True)
+    assert '<div id="qsCol" aria-hidden="true"><div id="qsRows"></div><div id="qsName"></div></div>' in h
+    assert "['1w','1d','4h','1h','30m'].filter(" in js  # bottom-to-top
+    assert "concat({value:null,label:'All tickers'})" in js
+    assert 'QS_SLIDE_PX=10,QS_HOLD_MS=250,QS_ROW_H=48' in js
+    wire=_cut(js,'// Slide wiring','function initialRange')
+    # Phone layout only, and only the existing switch paths.
+    assert wire.index('if(MOBILE){')<wire.index('addEventListener')
+    assert "if(qsKind==='tf')loadTf(v);else if(v===null)openTickerPane('');else chooseTicker(v);" in wire
+    assert js.count('chooseTicker(e.symbol)')==1
+    assert "exitPick?'picking':drawAim?'drawing':pointers.size>0||touchActive?'chart-busy':'none'" in wire
+    assert 'Finish or cancel the drawing first.' in wire
+    assert "['pagehide','resize','orientationchange']" in wire and "'visibilitychange'" in wire
+    # Hint: chevrons on both controls, pill once.
+    assert 'Hold and slide up</div>' in h and "'chart.qsHintSeen'" in wire
+    assert 'body.m #tickerSearch,body.m .tfBtn.active{background-image:url(' in h
+    # Taps keep their own handlers.
+    assert 'b.onclick=()=>loadTf(b.dataset.tf)' in js
+
+def test_slide_to_pick_machine():
+    # The rendered transitions, run in node: Space quickswitch.test.ts
+    # sequences. Column bottom y=800, 48px rows.
+    _,js=_render_js()
+    subprocess.run(['node','-e','\n'.join([
+        "const assert=require('assert'),eq=assert.deepStrictEqual;",
+        _cut(js,'const QS_SLIDE_PX=','// Slide wiring'),
+        """eq(qsTfRows(['30m','1h','4h','1d','1w']).map(r=>r.value),['1w','1d','4h','1h','30m']);
+        eq(qsTfRows(['1d','4h']).map(r=>r.value),['1d','4h']);  // embedded only
+        const favs=['BTCUSDT','ETHUSDT','LTCUSDT','XRPUSDT','MES1!'];
+        eq(qsTickerRows(favs).map(r=>r.label),['BTC','ETH','LTC','XRP','MES1!','All tickers']);
+        eq(qsTickerRows(favs).map(r=>r.value),[...favs,null]);
+        const geom={left:90,right:150,bottom:800,rowH:48,count:5};
+        const down=(o={})=>qsDown({k:'idle'},{id:1,touch:true,x:120,y:820,now:0,guard:'none',...o});
+        const move=(g,x,y,id=1)=>qsMove(g,{id:id,x:x,y:y,geom:geom});
+        const hold=(g,now)=>qsHold(g,{now:now,x:120,y:820,geom:geom});
+        const up=(g,x,y,o={})=>qsUp(g,{id:1,x:x,y:y,geom:geom,current:2,...o});
+        // Geometry: rows, top overshoot, sideways slack, below, garbage.
+        eq([799,752,751,632,560,540,500,801].map(y=>qsRowAt(geom,120,y)),[0,1,1,3,4,4,null,null]);
+        eq([30,70,178,220,NaN].map(x=>qsRowAt(geom,x,680)),[null,2,2,null,null]);
+        // Taps: quick, slow with drift, hold-open never slid. Mouse never slides.
+        eq(up(down().g,120,820).effect,'tap');
+        eq(move(down().g,124,811).effect,'ignore');
+        eq(move(down().g,120,810).effect,'open');  // exactly 10px
+        eq(hold(down().g,249).effect,'ignore');
+        const held=hold(down().g,250);eq(held.effect,'open');
+        eq([up(held.g,120,820).effect,up(held.g,120,820).suppressClick],['tap',false]);
+        eq(down({touch:false}).effect,'ignore');
+        // Every row reachable; current row keeps; release point decides.
+        const open=move(down().g,120,780).g;eq(open.highlight,0);
+        [776,728,680,632,584].forEach((y,i)=>{const r=up(open,120,y);
+        eq([r.effect,r.index,r.suppressClick,r.g.k],[i===2?'keep':'choose',i,true,'idle']);
+        eq(up(r.g,120,y).effect,'ignore');});  // once
+        eq(up(open,120,776,{current:-1}).effect,'choose');  // not a favorite
+        // Away, back down, lost touch cancel; other pointers cannot drive.
+        for(const [x,y,o] of [[260,680],[120,820],[120,584,{lost:true}]]){
+        const r=up(open,x,y,o);eq([r.effect,r.suppressClick],['cancel',true]);}
+        eq(up(down().g,120,820,{lost:true}).effect,'cancel');
+        eq(move(open,120,584,2).effect,'ignore');eq(up(open,120,584,{id:2}).effect,'ignore');
+        // Drawing: notice once on slide or full hold, tap still taps.
+        const dr=down({guard:'drawing'}).g,n=move(dr,120,780);
+        eq([n.effect,n.g.k],['notice-drawing','blocked']);
+        eq(move(n.g,120,584).effect,'ignore');eq(up(n.g,120,584).effect,'cancel');
+        eq(hold(dr,100).effect,'ignore');eq(hold(dr,250).effect,'notice-drawing');
+        eq(up(dr,120,820).effect,'tap');
+        for(const guard of ['picking','chart-busy']){const b=move(down({guard:guard}).g,120,584);
+        eq([b.effect,b.g.k,up(b.g,120,584).effect],['ignore','blocked','cancel']);}"""])],check=True)
+
+def test_slide_to_pick_wiring():
+    # The rendered wiring on a stub DOM: events in, switches out.
+    _,js=_render_js()
+    subprocess.run(['node','-e','\n'.join([
+        """const assert=require('assert'),eq=assert.deepStrictEqual;
+        const emitter=o=>{const L={};o.addEventListener=(t,f)=>(L[t]=L[t]||[]).push(f);
+        o.emit=(t,e)=>(L[t]||[]).forEach(f=>f({type:t,preventDefault(){},stopPropagation(){e.stopped=true;},...e}));return o;};
+        const els={},make=id=>els[id]=emitter({id:id,style:{},children:[],classList:{remove(){}},
+        appendChild(c){this.children.push(c);},set textContent(v){this._t=v;this.children=[];},get textContent(){return this._t;},
+        closest(s){return s==='.tfBtn'&&this.tf?this:null;},setPointerCapture(){},
+        getBoundingClientRect(){return{left:100,top:808,width:40};}});
+        const doc=emitter({visibilityState:'visible',getElementById:id=>els[id]||make(id),createElement:()=>({style:{}})});
+        const tfb=make('tfb');tfb.tf=true;doc.querySelectorAll=()=>[tfb];
+        const win=emitter({});globalThis.document=doc;globalThis.addEventListener=win.addEventListener;
+        const store={};Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{getItem:k=>store[k]??null,setItem:(k,v)=>{store[k]=v;}}});
+        const timers=[];globalThis.setTimeout=(f,ms)=>timers.push({f:f,ms:ms});globalThis.clearTimeout=()=>{};
+        let clock=0;Object.defineProperty(globalThis,'performance',{configurable:true,value:{now:()=>clock}});
+        const MOBILE=true,DATASETS={'30m':1,'1h':1,'4h':1,'1d':1,'1w':1},FAVORITES=['BTCUSDT','ETHUSDT'];
+        let curTf='4h',shownTicker='ETHUSDT',exitPick=null,drawAim=null,touchActive=false,lastOhlcT=1;const pointers=new Map(),calls=[];
+        const loadTf=t=>calls.push('tf:'+t),chooseTicker=s=>calls.push('sym:'+s),openTickerPane=q=>calls.push('search:'+q);""",
+        _cut(js,'const QS_SLIDE_PX=','function initialRange'),
+        """const col=els.qsCol,press=(el,o={})=>{const e={pointerId:1,pointerType:'touch',clientX:120,clientY:820,...o};
+        win.emit('pointerdown',e);el.emit('pointerdown',{...e,currentTarget:el});};
+        const slide=y=>win.emit('pointermove',{pointerId:1,clientX:120,clientY:y});
+        const lift=y=>win.emit('pointerup',{pointerId:1,clientX:120,clientY:y});
+        const click=el=>{const e={target:el};els.bar.emit('click',e);return !e.stopped;};
+        const took=()=>calls.splice(0);
+        eq(els.qsHint.style.display,'flex');
+        // Slide over rows: nothing until release, then one switch.
+        press(tfb);slide(780);slide(584);
+        eq(col.style.display,'block');eq(els.qsRows.children.map(c=>c.textContent),['30m','1h','4h','1d','1w']);
+        eq(els.qsName.textContent,'30m');eq(took(),[]);lift(584);
+        eq(took(),['tf:30m']);eq(col.style.display,'none');eq(click(tfb),false);eq(click(tfb),true);
+        eq([els.qsHint.style.display,store['chart.qsHintSeen']],['none','1']);
+        press(tfb);slide(680);lift(680);eq(took(),[]);  // current row
+        const tk=els.tickerSearch;
+        press(tk);slide(776);eq(els.qsRows.children.map(c=>c.textContent),['All tickers','ETH','BTC']);
+        lift(776);eq(took(),['sym:BTCUSDT']);
+        press(tk);slide(680);lift(680);eq(took(),['search:']);
+        // Tap and mouse fall through to the control's own click.
+        press(tfb);lift(820);eq(click(tfb),true);
+        press(tfb,{pointerType:'mouse'});slide(584);lift(584);eq(took(),[]);eq(click(tfb),true);
+        // Hold opens at 250ms.
+        timers.length=0;clock=1000;press(tfb);clock=1255;timers[0].f();
+        eq(col.style.display,'block');lift(820);eq(click(tfb),true);
+        // Interrupts cancel, and the next slide works.
+        const cuts=[()=>win.emit('pointerdown',{pointerId:2}),()=>win.emit('resize',{}),
+        ()=>win.emit('orientationchange',{}),()=>win.emit('pagehide',{}),
+        ()=>{doc.visibilityState='hidden';doc.emit('visibilitychange',{});doc.visibilityState='visible';}];
+        for(const cut of cuts){press(tfb);slide(584);cut();eq(col.style.display,'none');lift(584);eq(took(),[]);
+        press(tfb);slide(584);lift(584);eq(took(),['tf:30m']);}
+        // Guards never open the column; only drawing says why.
+        drawAim={};press(tfb);slide(584);eq(els.ohlc.textContent,'Finish or cancel the drawing first.');
+        eq([col.style.display,lastOhlcT],['none',null]);lift(584);eq(took(),[]);drawAim=null;els.ohlc.textContent='';
+        exitPick={};press(tfb);slide(584);lift(584);exitPick=null;
+        pointers.set(9,{});press(tfb);slide(584);lift(584);pointers.clear();
+        eq([took(),els.ohlc.textContent,col.style.display],[[],'','none']);"""])],check=True)
+
 if __name__=='__main__':
+    test_slide_to_pick_render();test_slide_to_pick_machine();test_slide_to_pick_wiring()
     test_trend_1d_blue();test_search_favorites_first();test_typing_search();test_rsi_math();test_rsi_warmup_render();test_rsi_pane_wiring()
     test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_render_invariants();test_fixture_invariants();test_symbols();test_favorites_and_dataset();test_catalog_search_precision();test_shift_wheel_pan();test_deep_zoom_four_candles();test_ctrl_wheel_anchored_zoom();test_live_candle_first_30m();test_drawing_menu_trash_only();test_mobile_tv_gestures();test_sticky_cursor();test_static_drawings_localstorage();test_make_setup();test_setup_overlay();test_tpt_setup_overlay_import();test_exit_pick_on_chart();test_pane_clip_and_margins();test_perf_batches_1_to_4();test_labels_center_drawing_undo();test_no_loading_text_fade_only_pinned();test_to_current_and_reset_view();test_tp_sl_percent_label_pinned();test_future_slots_and_horizontal_snap();test_return_button_history_only();test_future_projection_wiring();print('all chart tests pass')

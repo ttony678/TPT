@@ -6,7 +6,7 @@
 // Do not fork logic here: land changes in core first, then re-sync
 // rendering. See SYNC.md. Wrapper-only: symbol/timeframe selection,
 // server-persisted drawings, touch placement.
-// PORTED_FROM: render() sha256 366fe6ddaae265b3f890416e7c325c0ef6da16b748f6d890bc976d3481ed4bfe
+// PORTED_FROM: render() sha256 ed2f0013e8a07a380c818d5e962fa22a9d46e64717bdab3e3c43fd1fca22baa5
 // (sha256 of the render() source segment in core analysis_chart.py,
 // checked by scripts/sync-core.sh; update only after porting/reviewing
 // the render diff. Dec 18 2026: midpoint dots plain chosen color,
@@ -739,7 +739,7 @@
 // compute client-side only while selected, cached per
 // symbol/tf/barKey (perf.ts MidDotsCache). Core-first,
 // template synced same PR. ADR lazy-indicators.
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { OneScreen } from "@hatch/space-sdk/client";
 import {
@@ -766,6 +766,19 @@ snapLevel,
 tpSlPickLabel,
 type PickG,
 } from "./pick";
+import {
+QS_ROW_H,
+qsDown,
+qsInterrupt,
+qsMove,
+qsShortSymbol,
+qsTickerRows,
+qsTick,
+qsUp,
+type QsG,
+type QsGeom,
+type QsGuard,
+} from "./quickswitch";
 import {
 dateLabelTop,
 epochAtBarIdx,
@@ -960,6 +973,12 @@ interface LocalDrawing {
 // Toggles + core defaults + saved-prefs merge live in prefs.ts
 // (persisted server-side, restored on open).
 const TIMEFRAMES: Timeframe[] = ["30m", "1h", "4h", "1d", "1w"];
+// Slide-to-pick rows bottom-to-top (Tony Dec 24 2026):
+// higher timeframes away from the thumb, 1w nearest the
+// button, 30m up top. Q3 ticker slide inverts favorites
+// the same way: list item #1 nearest the thumb, list reads
+// upward. See quickswitch.ts.
+const TF_SLIDE_ROWS: Timeframe[] = [...TIMEFRAMES].reverse();
 // Favorites are core's list (analysis_chart.FAVORITES), delivered in
 // every getChart payload. No copy lives in the Space.
 
@@ -1642,6 +1661,56 @@ export function App() {
     };
   }, [manageOpen]);
   const [tfMenuOpen, setTfMenuOpen] = useState(false);
+  // Slide-to-pick (quickswitch.ts, Q2 timeframe + Q3
+  // ticker): machine in a ref (gesture-rate), view state
+  // only while the column is open. Suppress-click swallows
+  // the release click after a slide/cancel, on the button
+  // the slide started on, so the tap menu/search never
+  // opens under it. Rows snapshot at pointerdown,
+  // bottom-to-top (index 0 nearest the thumb).
+  const qsRef = useRef<QsG>({ k: "idle" });
+  const qsKindRef = useRef<"tf" | "ticker">("tf");
+  const qsRowsRef = useRef<
+    { label: string; current: boolean; all: boolean }[]
+  >([]);
+  const qsGeomRef = useRef<QsGeom | null>(null);
+  const qsPosRef = useRef({ x: 0, y: 0 });
+  const qsTimerRef = useRef<number | null>(null);
+  const qsSuppressClickRef = useRef<"tf" | "ticker" | null>(null);
+  const [qsView, setQsView] = useState<{
+    kind: "tf" | "ticker";
+    geom: QsGeom;
+    highlight: number | null;
+    rows: { label: string; current: boolean; all: boolean }[];
+  } | null>(null);
+  // Q4 hint: up-chevrons on both mobile buttons always;
+  // the "Hold and slide up" pill once, until the first
+  // slide opens or it has been shown for a few seconds.
+  const [qsHint, setQsHint] = useState(() => {
+    try {
+      return localStorage.getItem("chart.qsHintSeen") !== "1";
+    } catch {
+      return true;
+    }
+  });
+  const dismissQsHint = () => {
+    setQsHint((v) => {
+      if (v) {
+        try {
+          localStorage.setItem("chart.qsHintSeen", "1");
+        } catch {
+          /* private mode: hint just shows again next open */
+        }
+      }
+      return false;
+    });
+  };
+  useEffect(() => {
+    if (!qsHint || !isMobile) return;
+    const id = window.setTimeout(dismissQsHint, 8000);
+    return () => window.clearTimeout(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [qsHint, isMobile]);
   // 1s live tick pauses while hidden/backgrounded (Tony Dec 20
   // 2026): visibilitychange covers tab switch and app
   // background; pagehide/pageshow cover iOS bfcache-style
@@ -9123,6 +9192,223 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+
+  // Slide-to-pick handlers (quickswitch.ts Q2 timeframe,
+  // Q3 ticker). Touch on the mobile ticker/timeframe
+  // buttons only; desktop and mouse never enter the
+  // machine, normal tap falls through to onClick. Switch
+  // happens once, on release, via chooseTf/chooseSymbol
+  // (All tickers opens search); keep/cancel never call
+  // them, so cursor, selection, zoom, and undo survive
+  // untouched. Resting 150ms on a row preloads it.
+  function qsStopTimer() {
+    if (qsTimerRef.current !== null) {
+      window.clearInterval(qsTimerRef.current);
+      qsTimerRef.current = null;
+    }
+  }
+  function qsSyncView() {
+    const g = qsRef.current;
+    const geom = qsGeomRef.current;
+    if (g.k === "open" && geom)
+      setQsView({
+        kind: qsKindRef.current,
+        geom,
+        highlight: g.highlight,
+        rows: qsRowsRef.current,
+      });
+    else setQsView(null);
+  }
+  function qsOpened(how: string) {
+    setTfMenuOpen(false);
+    setIndsOpen(false);
+    dismissQsHint();
+    debugLog("qs-open", `${qsKindRef.current}:${how}`);
+    qsSyncView();
+  }
+  function qsApplyTick() {
+    const geom = qsGeomRef.current;
+    if (!geom) return;
+    const r = qsTick(qsRef.current, {
+      now: performance.now(),
+      x: qsPosRef.current.x,
+      y: qsPosRef.current.y,
+      geom,
+    });
+    qsRef.current = r.g;
+    if (r.effect === "open") {
+      qsOpened("hold");
+    } else if (r.effect === "rest" && r.g.k === "open" && r.g.highlight !== null) {
+      if (qsKindRef.current === "tf") {
+        const row = TF_SLIDE_ROWS[r.g.highlight];
+        if (row) prefetchChart(symbol, row);
+      } else {
+        const row = qsTickerRows(favorites)[r.g.highlight];
+        if (row?.symbol) prefetchChart(row.symbol, tf);
+      }
+    } else if (r.effect === "notice-drawing") {
+      setNotice("Finish or cancel the drawing first.");
+    }
+  }
+  function qsInterruptNow(reason: string) {
+    const r = qsInterrupt(qsRef.current);
+    if (r.effect !== "cancel") return;
+    qsRef.current = r.g;
+    if (r.suppressClick) qsSuppressClickRef.current = qsKindRef.current;
+    qsStopTimer();
+    setQsView(null);
+    debugLog("qs-cancel", reason);
+  }
+  // Second finger anywhere, app hidden, rotation: cancel.
+  // Registered once; refs only, so no stale closures.
+  useEffect(() => {
+    const onDown = (e: PointerEvent) => {
+      const g = qsRef.current;
+      if (g.k !== "idle" && "id" in g && e.pointerId !== g.id)
+        qsInterruptNow("second-finger");
+    };
+    const onHidden = () => {
+      if (document.visibilityState === "hidden") qsInterruptNow("hidden");
+    };
+    const onResize = () => qsInterruptNow("resize");
+    window.addEventListener("pointerdown", onDown, { capture: true });
+    document.addEventListener("visibilitychange", onHidden);
+    window.addEventListener("pagehide", onResize);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("orientationchange", onResize);
+    return () => {
+      window.removeEventListener("pointerdown", onDown, { capture: true });
+      document.removeEventListener("visibilitychange", onHidden);
+      window.removeEventListener("pagehide", onResize);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("orientationchange", onResize);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  function onQsDown(
+    e: ReactPointerEvent<HTMLButtonElement>,
+    kind: "tf" | "ticker",
+  ) {
+    if (e.pointerType !== "touch") return;
+    if (qsSuppressClickRef.current === kind)
+      qsSuppressClickRef.current = null;
+    const guard: QsGuard =
+      exitPickRef.current !== null || pricePickRef.current !== null
+        ? "picking"
+        : S.drawAim
+          ? "drawing"
+          : pointersRef.current.size > 0 || S.touchActive
+            ? "chart-busy"
+            : "none";
+    qsKindRef.current = kind;
+    qsRowsRef.current =
+      kind === "tf"
+        ? TF_SLIDE_ROWS.map((t) => ({ label: t, current: t === tf, all: false }))
+        : qsTickerRows(favorites).map((r) => ({
+            label: r.label,
+            current: r.symbol === symbol,
+            all: r.symbol === null,
+          }));
+    const rect = e.currentTarget.getBoundingClientRect();
+    const left = Math.max(4, rect.left - 8);
+    qsGeomRef.current = {
+      left,
+      right:
+        left +
+        (kind === "tf"
+          ? Math.max(84, rect.width + 16)
+          : Math.max(132, rect.width + 16)),
+      bottom: rect.top - 8,
+      rowH: QS_ROW_H,
+      count: qsRowsRef.current.length,
+    };
+    qsPosRef.current = { x: e.clientX, y: e.clientY };
+    const r = qsDown(qsRef.current, {
+      id: e.pointerId,
+      touch: true,
+      x: e.clientX,
+      y: e.clientY,
+      now: performance.now(),
+      guard,
+    });
+    qsRef.current = r.g;
+    if (r.effect === "ignore") return;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      /* capture is best-effort; window up still lands */
+    }
+    qsStopTimer();
+    qsTimerRef.current = window.setInterval(qsApplyTick, 40);
+    debugLog("qs-down", `${kind} guard=${guard}`);
+  }
+  function onQsMove(e: ReactPointerEvent<HTMLButtonElement>) {
+    const geom = qsGeomRef.current;
+    if (!geom || qsRef.current.k === "idle") return;
+    qsPosRef.current = { x: e.clientX, y: e.clientY };
+    const r = qsMove(qsRef.current, {
+      id: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      now: performance.now(),
+      geom,
+    });
+    qsRef.current = r.g;
+    if (r.effect === "open") {
+      qsOpened("slide");
+    } else if (r.effect === "highlight") {
+      qsSyncView();
+    } else if (r.effect === "notice-drawing") {
+      setNotice("Finish or cancel the drawing first.");
+    }
+  }
+  function onQsUp(
+    e: ReactPointerEvent<HTMLButtonElement>,
+    lost: boolean,
+  ) {
+    const geom = qsGeomRef.current;
+    if (!geom || qsRef.current.k === "idle") return;
+    const kind = qsKindRef.current;
+    const r = qsUp(qsRef.current, {
+      id: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      geom,
+      current:
+        kind === "tf"
+          ? TF_SLIDE_ROWS.indexOf(tf)
+          : favorites.indexOf(symbol),
+      lost,
+    });
+    if (r.effect === "ignore") return;
+    qsRef.current = r.g;
+    if (r.suppressClick) qsSuppressClickRef.current = kind;
+    qsStopTimer();
+    setQsView(null);
+    debugLog(
+      "qs-up",
+      `${kind}:${r.effect}${r.index !== null ? `:${qsRowsRef.current[r.index]?.label ?? r.index}` : ""}`,
+    );
+    if (r.effect === "choose" && r.index !== null) {
+      if (kind === "tf") {
+        const next = TF_SLIDE_ROWS[r.index];
+        if (next) {
+          setTfMenuOpen(false);
+          chooseTf(next);
+        }
+      } else {
+        const row = qsTickerRows(favorites)[r.index];
+        if (row?.symbol) {
+          chooseSymbol(row.symbol);
+        } else if (row) {
+          // All tickers: the existing search, as a tap opens.
+          setTickerHighlight(0);
+          setPaneOpen(true);
+        }
+      }
+    }
+  }
+
   // Picking a favorite actually loads that symbol in the Space
   // (core static HTML only relabels the search bar).
   function chooseSymbol(next: string) {
@@ -9369,7 +9655,7 @@ export function App() {
   // dividers group ticker/timeframe, drawing, indicators/ellipsis.
   // Desktop header/rail, sheets, and ticker pane take the same
   // language. Core render() mirrors the flat no-scroll bar.
-  const shortSymbol = symbol.endsWith("USDT") ? symbol.slice(0, -4) : symbol;
+  const shortSymbol = qsShortSymbol(symbol);
   const barButtonClass = (active: boolean) =>
     `flex h-11 min-h-0 min-w-0 items-center justify-center gap-1 rounded-lg leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] ${
       active
@@ -9381,13 +9667,27 @@ export function App() {
       type="button"
       aria-label={`Search ticker, ${symbol}`}
       title={symbol}
+      onPointerDown={isMobile ? (e) => onQsDown(e, "ticker") : undefined}
+      onPointerMove={isMobile ? onQsMove : undefined}
+      onPointerUp={isMobile ? (e) => onQsUp(e, false) : undefined}
+      onPointerCancel={isMobile ? (e) => onQsUp(e, true) : undefined}
+      onContextMenu={isMobile ? (e) => e.preventDefault() : undefined}
       onClick={() => {
+        if (qsSuppressClickRef.current === "ticker") {
+          qsSuppressClickRef.current = null;
+          return;
+        }
         setTickerHighlight(0);
         setPaneOpen(true);
       }}
+      style={
+        isMobile
+          ? { touchAction: "none", WebkitTouchCallout: "none" }
+          : undefined
+      }
       className={
         isMobile
-          ? `${barButtonClass(false)} flex-[1.5] px-1 text-[15px] font-bold text-white`
+          ? `${barButtonClass(qsView?.kind === "ticker")} flex-[1.5] select-none px-1 text-[15px] font-bold ${qsView?.kind === "ticker" ? "" : "text-white"}`
           : "flex h-8 min-h-0 w-[136px] shrink-0 items-center gap-1.5 rounded-lg border border-[#2a2e39] bg-[#1e222d] px-2.5 text-sm font-bold leading-none text-white transition-colors hover:border-[#434651] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff]"
       }
     >
@@ -9398,8 +9698,17 @@ export function App() {
         </svg>
       )}
       <span className="min-w-0 truncate">{isMobile ? shortSymbol : symbol}</span>
+      {/* Mobile chevron points up: the slide-to-pick hint
+          arrow (Q4). Desktop keeps the dropdown chevron. */}
       <svg width="10" height="10" viewBox="0 0 24 24" aria-hidden="true" className="shrink-0 text-[#787b86]">
-        <path d="M5 9l7 7 7-7" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+        <path
+          d={isMobile ? "M5 15l7-7 7 7" : "M5 9l7 7 7-7"}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="3"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
       </svg>
     </button>
   );
@@ -9994,14 +10303,28 @@ export function App() {
               type="button"
               aria-label={`Timeframe ${tf}, change timeframe`}
               aria-expanded={tfMenuOpen}
-              onClick={() => { setTfMenuOpen((v) => !v); setIndsOpen(false); }}
-              className={`${barButtonClass(tfMenuOpen)} flex-[0.95] px-0.5 text-[13px] font-bold ${
-                tfMenuOpen ? "" : "text-white"
+              onPointerDown={(e) => onQsDown(e, "tf")}
+              onPointerMove={onQsMove}
+              onPointerUp={(e) => onQsUp(e, false)}
+              onPointerCancel={(e) => onQsUp(e, true)}
+              onContextMenu={(e) => e.preventDefault()}
+              onClick={() => {
+                if (qsSuppressClickRef.current === "tf") {
+                  qsSuppressClickRef.current = null;
+                  return;
+                }
+                setTfMenuOpen((v) => !v);
+                setIndsOpen(false);
+              }}
+              style={{ touchAction: "none", WebkitTouchCallout: "none" }}
+              className={`${barButtonClass(tfMenuOpen || qsView?.kind === "tf")} flex-[0.95] select-none px-0.5 text-[13px] font-bold ${
+                tfMenuOpen || qsView?.kind === "tf" ? "" : "text-white"
               }`}
             >
               {tf}
+              {/* Up chevron: slide-to-pick hint arrow (Q4). */}
               <svg width="9" height="9" viewBox="0 0 24 24" aria-hidden="true" className="shrink-0 text-[#787b86]">
-                <path d="M5 9l7 7 7-7" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+                <path d="M5 15l7-7 7 7" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
               </svg>
             </button>
             <span aria-hidden="true" className="mx-0.5 h-6 w-px shrink-0 bg-[#2a2e39]" />
@@ -10049,6 +10372,84 @@ export function App() {
             ))}
           </div>
         </>
+      )}
+      {/* Slide-to-pick column (Q2/Q3): rows bottom-to-top
+          in qsView.rows, rendered top-first. Highlighted
+          row named large beside the column so the thumb
+          never hides it. */}
+      {isMobile && qsView && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed z-[40] select-none"
+          style={{
+            left: qsView.geom.left,
+            bottom: `calc(100dvh - ${qsView.geom.bottom}px)`,
+            width: qsView.geom.right - qsView.geom.left,
+          }}
+        >
+          <div className="overflow-hidden rounded-2xl border border-[#2a2e39] bg-[#131722]/95 shadow-2xl">
+            {[...qsView.rows].reverse().map((row, i) => {
+              const idx = qsView.rows.length - 1 - i;
+              const hot = qsView.highlight === idx;
+              return (
+                <div
+                  key={`${idx}-${row.label}`}
+                  className={`flex items-center justify-between px-3 text-[15px] leading-none ${
+                    hot
+                      ? "bg-[#00e676]/20 font-bold text-white"
+                      : row.current
+                        ? "font-bold text-[#00e676]"
+                        : row.all
+                          ? "text-[#9aa0aa]"
+                          : "text-[#d1d4dc]"
+                  }`}
+                  style={{ height: QS_ROW_H }}
+                >
+                  <span className="flex items-center gap-1.5">
+                    {row.all && (
+                      <svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true" className="shrink-0">
+                        <circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" strokeWidth="2.4" />
+                        <path d="M16.5 16.5L21 21" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" />
+                      </svg>
+                    )}
+                    {row.label}
+                  </span>
+                  {row.current && <span aria-hidden="true">✓</span>}
+                </div>
+              );
+            })}
+          </div>
+          {qsView.highlight !== null && qsView.rows[qsView.highlight] && (
+            <div
+              className={`absolute left-full ml-3 whitespace-nowrap font-bold leading-none text-white ${
+                (qsView.rows[qsView.highlight]?.label.length ?? 0) > 4
+                  ? "text-3xl"
+                  : "text-4xl"
+              }`}
+              style={{
+                bottom:
+                  qsView.highlight * QS_ROW_H + QS_ROW_H / 2 - 18,
+                textShadow: "0 2px 12px rgba(0,0,0,0.9)",
+              }}
+            >
+              {qsView.rows[qsView.highlight]?.label}
+            </div>
+          )}
+        </div>
+      )}
+      {/* Q4 one-time hint pill: above the bar, never
+          intercepts touches, gone after the first slide
+          opens (or a few seconds shown). */}
+      {isMobile && !picking && qsHint && !qsView && !paneOpen && !manageOpen && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed left-2 bottom-safe-offset-16 z-[30] flex select-none items-center gap-1.5 rounded-full border border-[#2a2e39] bg-[#131722]/95 px-3 py-1.5 text-[13px] font-semibold text-[#d1d4dc] shadow-2xl"
+        >
+          <svg width="10" height="10" viewBox="0 0 24 24" aria-hidden="true" className="shrink-0 text-[#00e676]">
+            <path d="M5 15l7-7 7 7" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+          Hold and slide up
+        </div>
       )}
       {isMobile && !picking && indsOpen && (
         <>
