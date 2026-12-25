@@ -7,7 +7,7 @@
 // app_paint.test.ts; module behavior in client/src/*.test.ts.
 // No browser, no network. Run: bun test chart/tests
 import { describe, expect, test } from "bun:test";
-import { APP_SRC, THEME, helpers } from "./app_harness";
+import { APP_SRC, THEME, TICKERPANE_SRC, helpers } from "./app_harness";
 import { DEFAULT_TOGGLES, selectedIndicatorGroups } from "../app/space/client/src/prefs";
 import {
   CURRENT_RIGHT_OFFSET_BARS, RETURN_BUTTON_AFTER_BARS, isScrolledBack,
@@ -20,6 +20,10 @@ import {
 
 const has = (...needles: string[]) => {
   for (const n of needles) expect(APP_SRC).toContain(n);
+};
+// Ticker pane pins (moved out of App.tsx, Epic 3.2).
+const paneHas = (...needles: string[]) => {
+  for (const n of needles) expect(TICKERPANE_SRC).toContain(n);
 };
 const lacks = (...needles: string[]) => {
   for (const n of needles) expect(APP_SRC).not.toContain(n);
@@ -63,8 +67,8 @@ describe("favorites, catalog, precision (was favorites_and_dataset/catalog_searc
     has("Favorites", "MES1!", "#0b0e14", "bg-[#00e676]/15");
   });
   test("search placeholder, futures-only tier, precision price format", () => {
-    has("Search all Bitunix tickers", "futures only",
-      "precision: S.precision", "priceFormat", "tickerResults");
+    paneHas("Search all Bitunix tickers", "futures only", "tickerResults");
+    has("precision: S.precision", "priceFormat");
   });
   test("tiny prices keep decimals through fmtPrice", () => {
     expect(helpers.fmtPrice(0.0000040238, 10)).toBe("0.0000040238");
@@ -206,7 +210,7 @@ describe("trend blue (was test_trend_1d_blue)", () => {
 
 describe("typing search (was test_typing_search/search_favorites_first)", () => {
   test("typing opens search; guards keep keys in modes/fields", () => {
-    has("shouldStartTickerSearch", "tickerResults", "Search tickers");
+    paneHas("shouldStartTickerSearch", "tickerResults", "Search tickers");
   });
 });
 
