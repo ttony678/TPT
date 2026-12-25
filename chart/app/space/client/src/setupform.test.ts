@@ -13,7 +13,7 @@ import {
   type SetupFormFields,
   type SetupFormResult,
   type SetupSpecInput,
-} from "./setupform";
+} from "./setupform.js";
 
 const NOW = new Date(2026, 11, 20, 12, 0).getTime();
 const CREATED = Date.UTC(2026, 11, 20, 20, 0) / 1000;
