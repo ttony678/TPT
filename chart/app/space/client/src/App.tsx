@@ -4284,7 +4284,7 @@ export function App() {
         /* capture is best-effort */
       }
     }
-    if (upOwner === "ray-drag" && S.rayDrag) {
+    if (S.rayDrag && e.pointerId === S.rayDrag.pointerId) {
       if (
         Math.hypot(e.clientX - S.rayDrag.x0, e.clientY - S.rayDrag.y0) > 10
       ) {
