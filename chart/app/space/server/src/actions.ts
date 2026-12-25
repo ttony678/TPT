@@ -35,6 +35,7 @@ import {
   setupSchema,
   chartResponseSchema,
   watchlistSchema,
+  pricesSchema,
 } from "./shapes";
 import { type CacheRow, type ChartArgs, loadChartWith } from "./chartload";
 import { SPACE_USER_ID } from "./user";
@@ -1137,6 +1138,21 @@ export const Actions = {
           error: friendlyUpstreamError(e),
         };
       }
+    },
+  }),
+
+  getPrices: defineAction({
+    description:
+      "Returns last prices for up to 50 symbols, fetched together in one core process (core prices: a few at a time, one overall deadline). A failed, unknown, or futures-only symbol is null and never fails the rest. For the watchlist price column (W4).",
+    privileged: [privileged.corePrices],
+    request: z.object({ symbols: z.array(symbolSchema).min(1).max(50) }),
+    response: pricesSchema,
+    async handler(ctx, args) {
+      const { prices } = await ctx.executePrivileged(
+        privileged.corePrices,
+        args,
+      );
+      return { prices, asOf: new Date().toISOString() };
     },
   }),
 

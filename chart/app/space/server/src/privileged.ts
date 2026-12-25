@@ -144,6 +144,21 @@ export const privileged = definePrivilegedContracts({
     }),
     timeoutMs: 15000,
   },
+  // Many last prices in one core process: core prices() runs a
+  // few fetches at a time under one deadline. null = no price
+  // for that symbol; it never fails the batch.
+  corePrices: {
+    request: z.object({
+      symbols: z
+        .array(z.string().regex(/^[A-Z0-9!]{2,20}$/))
+        .min(1)
+        .max(50),
+    }),
+    response: z.object({
+      prices: z.record(z.string(), z.number().positive().nullable()),
+    }),
+    timeoutMs: 20000,
+  },
   // All Bitunix tickers (Tony Dec 20 2026): core catalog
   // fetch/merge/cache/search/precision; the Space only forwards
   // the query and renders core's ranked results, favorites
@@ -375,6 +390,12 @@ sys.path.insert(0, core)
 import analysis_chart as ac
 if req.get('mode') == 'tick':
     json.dump(ac.live_tick(req['symbol'], req['reconcile']), sys.stdout)
+elif req.get('mode') == 'prices':
+    json.dump({'prices': ac.prices(req['symbols'])}, sys.stdout)
+    # A fetch hung past the core deadline would hold normal
+    # exit (thread join) until runCore kills the whole batch.
+    sys.stdout.flush()
+    os._exit(0)
 elif req.get('mode') == 'search':
     json.dump(ac.search_catalog(req['query']), sys.stdout)
 elif req.get('mode') == 'watchlist':
@@ -823,6 +844,9 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
   },
   coreLivePrice(args) {
     return runCore({ ...args, mode: "tick" }, 12000);
+  },
+  corePrices(args) {
+    return runCore({ ...args, mode: "prices" }, 15000);
   },
   coreSearch(args) {
     return runCore({ ...args, mode: "search" }, 25000);

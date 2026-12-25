@@ -194,6 +194,54 @@ def test_live_tick_minimal():
     finally:
         ac.urllib.request.urlopen,ac.candles=orig_open,orig_candles
 
+def test_prices_batched():
+    # Epic 3.4: many last prices in one process. One bad symbol is
+    # None and never blocks the rest; one overall deadline.
+    import threading,time
+    lock=threading.Lock()
+    syms=[f'S{i}USDT' for i in range(20)]
+    calls=[]
+    def fake(s):
+        with lock: calls.append(s)
+        return float(s[1:-4])+1
+    got=ac.prices(syms+[syms[0]],fetch=fake)
+    assert got=={s:i+1.0 for i,s in enumerate(syms)}
+    assert sorted(calls)==sorted(syms)  # duplicate fetched once
+    assert ac.prices([],fetch=fake)=={}
+    # Raise / zero / negative / NaN / None are None, rest present;
+    # MES1! is not a Bitunix symbol, so it is never fetched.
+    calls.clear()
+    table={'BTCUSDT':46500.5,'ZEROUSDT':0,'NEGUSDT':-1,
+           'NANUSDT':float('nan'),'NULLUSDT':None,'ETHUSDT':2500}
+    def mixed(s):
+        with lock: calls.append(s)
+        return table[s]  # BADUSDT raises
+    got=ac.prices(['BADUSDT','MES1!',*table],fetch=mixed)
+    assert got=={'BADUSDT':None,'MES1!':None,'BTCUSDT':46500.5,
+        'ZEROUSDT':None,'NEGUSDT':None,'NANUSDT':None,
+        'NULLUSDT':None,'ETHUSDT':2500.0}
+    assert 'MES1!' not in calls and len(calls)==7
+    # At most max_workers at once, and really parallel.
+    active=[0,0]
+    def slow(s):
+        with lock:
+            active[0]+=1;active[1]=max(active)
+        time.sleep(0.05)
+        with lock: active[0]-=1
+        return 1.0
+    t=time.monotonic()
+    got=ac.prices(syms,fetch=slow,max_workers=5)
+    assert time.monotonic()-t<0.75  # serial would be 1.0
+    assert set(got.values())=={1.0} and 1<active[1]<=5
+    # Deadline: the hung symbol is None, fast ones still land.
+    def hung(s):
+        if s=='SLOWUSDT': time.sleep(0.5)
+        return 2.0
+    t=time.monotonic()
+    got=ac.prices(['SLOWUSDT','BTCUSDT','ETHUSDT'],fetch=hung,timeout=0.1)
+    assert time.monotonic()-t<0.4
+    assert got=={'SLOWUSDT':None,'BTCUSDT':2.0,'ETHUSDT':2.0}
+
 def test_tpt_setup_overlay_import():
     # Automatic TPT overlay payload (Tony Dec 20 2026): matching
     # active setups only, terminal excluded, missing home
@@ -302,4 +350,4 @@ def test_rsi_warmup():
     finally: ac.candles=orig
 
 if __name__=='__main__':
-    test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_fixture_invariants();test_favorites_and_dataset();test_watchlist_stub();test_catalog_search_precision();test_live_candle_first_30m();test_live_tick_minimal();test_tpt_setup_overlay_import();test_perf_batches_1_to_4();test_get_json_gzip_salvage_challenge();test_trend_1d_blue();test_search_favorites_first();test_rsi_warmup();print('all chart tests pass')
+    test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_fixture_invariants();test_favorites_and_dataset();test_watchlist_stub();test_catalog_search_precision();test_live_candle_first_30m();test_live_tick_minimal();test_prices_batched();test_tpt_setup_overlay_import();test_perf_batches_1_to_4();test_get_json_gzip_salvage_challenge();test_trend_1d_blue();test_search_favorites_first();test_rsi_warmup();print('all chart tests pass')

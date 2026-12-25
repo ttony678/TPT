@@ -173,3 +173,10 @@ export const chartResponseSchema = z.object({
 // One user's watchlist (getWatchlist), separate from the shared
 // chart payload.
 export const watchlistSchema = z.object({ symbols: z.array(z.string()) });
+
+// Batched last prices (getPrices): null = no price for that
+// symbol (failed, unknown, or futures-only).
+export const pricesSchema = z.object({
+  prices: z.record(z.string(), z.number().positive().nullable()),
+  asOf: z.string(),
+});

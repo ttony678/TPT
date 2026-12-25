@@ -103,10 +103,11 @@ source; App.tsx + client modules are the only UI source
 standalone HTML page deleted after Phase 1 test migration).
 A Chart Space is a lightweight wrapper, never a fork:
 
-- Dataset, theme, watchlist, catalog search, live tick, and all
+- Dataset, theme, watchlist, catalog search, live tick, batched
+  last prices (`getPrices`, null per failed symbol), and all
   store business rules come from core functions verbatim
-  (`chart_payload`, `live_tick`, `search_catalog`, `THEME`,
-  `watchlist`, `chart_store.handle`). The wrapper validates
+  (`chart_payload`, `live_tick`, `prices`, `search_catalog`,
+  `THEME`, `watchlist`, `chart_store.handle`). The wrapper validates
   boundary shape and forwards; it re-declares none of it.
 - The watchlist is per user (`getWatchlist`; a stub returning the
   starting five until real lists are saved). Chart responses

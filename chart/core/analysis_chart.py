@@ -282,6 +282,29 @@ def last_price(symbol):
     if p<=0:
         raise ValueError(f'no last price for {symbol} on Bitunix spot yet')
     return p
+def prices(symbols,fetch=None,max_workers=5,timeout=10):
+    """{symbol: last price or None} for many symbols in one
+    process: a few fetches at a time, one overall deadline.
+    A failed/unknown/futures-only symbol is None and never blocks
+    the rest; a non-Bitunix format (MES1!) is None without a
+    fetch. fetch is injectable for tests. A fetch still running
+    at the deadline is abandoned, not killed, and Python joins
+    its thread at exit: a one-shot caller must os._exit."""
+    import math
+    from concurrent.futures import ThreadPoolExecutor,wait
+    fetch=fetch or last_price
+    out=dict.fromkeys(symbols)
+    work=[s for s in out if _SYMBOL_RE.match(s)]
+    pool=ThreadPoolExecutor(max_workers=min(max_workers,len(work)) or 1)
+    try:
+        futures={pool.submit(fetch,s):s for s in work}
+        for f in wait(futures,timeout=timeout).done:
+            try: p=float(f.result())
+            except Exception: continue
+            if math.isfinite(p) and p>0: out[futures[f]]=p
+    finally:
+        pool.shutdown(wait=False,cancel_futures=True)
+    return out
 def live_tick(symbol,reconcile=False):
     """One 5s tick: last price only. reconcile (once per 30m close)
     adds the latest closed 30m bar (1 bar, not 100) so the live

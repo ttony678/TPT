@@ -125,6 +125,21 @@ export const privileged = definePrivilegedContracts({
     }),
     timeoutMs: 15000,
   },
+  // Many last prices in one core process: core prices() runs a
+  // few fetches at a time under one deadline. null = no price
+  // for that symbol; it never fails the batch.
+  corePrices: {
+    request: z.object({
+      symbols: z
+        .array(z.string().regex(/^[A-Z0-9!]{2,20}$/))
+        .min(1)
+        .max(50),
+    }),
+    response: z.object({
+      prices: z.record(z.string(), z.number().positive().nullable()),
+    }),
+    timeoutMs: 20000,
+  },
   // All Bitunix tickers (Tony Dec 20 2026): core catalog
   // fetch/merge/cache/search/precision; the Space only forwards
   // the query and renders core's ranked results, favorites
