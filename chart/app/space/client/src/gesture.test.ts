@@ -12,6 +12,7 @@ import {
   pinchBegin,
   pinchRange,
   resolvePointerUpOwner,
+  shiftPinchByAdded,
   snapToLevels,
 } from "./gesture";
 
@@ -51,6 +52,25 @@ describe("pinch (5.1)", () => {
     const r = pinchRange(p, 100, 190, 400);
     expect(r?.from).toBeCloseTo(190 - 0.6 * 180);
     expect(r?.to).toBeCloseTo(190 - 0.6 * 180 + 180);
+  });
+
+  test("history prepend mid-pinch keeps the same bars in view", () => {
+    // Tony Dec 25 2026: zooming during first load, then the
+    // RSI warmup/deep fetch prepends a chunk. The dataset
+    // effect shifts the visible range by the added count;
+    // the active pinch must shift its anchor with it, or
+    // the next move reapplies old logical indexes and jumps
+    // roughly one chunk into the past.
+    const p = pinchBegin({ x: 100, y: 0 }, { x: 200, y: 0 }, range, 190);
+    const before = pinchRange(p, 160, 165, 400);
+    const shifted = shiftPinchByAdded(p, 180);
+    const after = pinchRange(shifted, 160, 165, 400);
+    expect(before).not.toBeNull();
+    expect(after).toEqual({
+      from: (before?.from ?? 0) + 180,
+      to: (before?.to ?? 0) + 180,
+    });
+    expect(shiftPinchByAdded(p, 0)).toBe(p);
   });
 
   test("zoom clamps at 4 and 500; too-close fingers no-op", () => {

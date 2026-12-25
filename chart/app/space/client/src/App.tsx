@@ -33,6 +33,7 @@ import {
   pinchBegin,
   pinchRange,
   resolvePointerUpOwner,
+  shiftPinchByAdded,
   SNAP_MOUSE_PX,
   SNAP_TOUCH_PX,
   snapToLevels,
@@ -2953,6 +2954,28 @@ export function App() {
       if (S.hoverIdx !== null) S.hoverIdx += historyShift;
       if (!S.sticky && S.glideFrom)
         S.glideFrom.startLogical += historyShift;
+      // Active gestures captured logical indexes before the
+      // prepend. Shift their anchors/start ranges with the
+      // visible range below, or the next pinch/pan move
+      // reapplies old indexes and jumps into the past
+      // (Tony Dec 25 2026, zoom during first-load warmup).
+      if (pinchRef.current)
+        pinchRef.current = shiftPinchByAdded(
+          pinchRef.current,
+          historyShift,
+        );
+      const rsiTouch = rsiTouchRef.current;
+      if (rsiTouch.pinch)
+        rsiTouch.pinch = shiftPinchByAdded(
+          rsiTouch.pinch,
+          historyShift,
+        );
+      if (rsiTouch.startRange)
+        rsiTouch.startRange = shiftRangeByAdded(
+          rsiTouch.startRange,
+          historyShift,
+        );
+      rsiTouch.startStickyIdx += historyShift;
     }
     if (prevKey && prevKey.symbol !== payload.symbol) {
       S.sticky = null;

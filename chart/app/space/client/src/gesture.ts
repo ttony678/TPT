@@ -65,6 +65,24 @@ export function pinchBegin(
   };
 }
 
+// History prepend during an active pinch: every loaded bar's
+// logical index moves right by the added count. The chart
+// range is shifted by the dataset effect, so the pinch's
+// captured anchor/from must shift too; otherwise the next
+// pinch move reapplies pre-prepend logical indexes and the
+// view jumps into the past by roughly the chunk size.
+export function shiftPinchByAdded<T extends PinchState>(
+  pinch: T,
+  added: number,
+): T {
+  if (added === 0) return pinch;
+  return {
+    ...pinch,
+    from: pinch.from + added,
+    anchor: pinch.anchor + added,
+  };
+}
+
 // Visible range for the fingers' current distance/midpoint,
 // or null when the fingers are too close to read (caller
 // keeps the previous range).
