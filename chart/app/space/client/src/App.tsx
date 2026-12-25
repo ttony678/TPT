@@ -87,7 +87,7 @@ import type { AimCursor, DrawG, DrawKind } from "./drawaim";
 import { mergeServerDrawings } from "./drawmerge";
 import { useDrawingState, type Anchor, type LocalDrawing } from "./drawingstate";
 import { DEBUG_LOG_ACTIVE, DebugPanel, useDebugLog } from "./debugpanel";
-import { ManagePane } from "./managepane";
+import { ManagePane, type ManagePaneId } from "./managepane";
 import {
   SETUP_COPIED,
   SETUP_SPEC_FOOTER,
@@ -148,8 +148,9 @@ import {
 import {
 applyTouchedToggles,
 DEFAULT_TOGGLES,
+indicatorToggleDefs,
 mergeToggles,
-TOGGLE_DEFS,
+setupToggleDefs,
 selectedIndicatorGroups,
 type Toggles,
 } from "./prefs";
@@ -172,7 +173,7 @@ import {
   useTickerPaneResolution,
 } from "./tickerpane";
 import { RsiPane, useRsiPane, useRsiPaneChart } from "./rsipane";
-import { Watchlist, WatchlistPane } from "./watchlistview";
+import { Watchlist } from "./watchlistview";
 import { applyWatchlistOp as wlApplyOp } from "./watchlist";
 import {
   paintFvgs,
@@ -605,14 +606,16 @@ export function App() {
   );
   const isMobileRef = useRef(isMobile);
   const [indsOpen, setIndsOpen] = useState(false);
-  const [manageOpen, setManageOpen] = useState(false);
+  // Manage hub (Tony Dec 25 2026, Option A): null = closed;
+  // opening always lands on the hub, sub-panes swap inside the
+  // same shell, back chevron returns to the hub.
+  const [managePane, setManagePane] = useState<ManagePaneId | null>(null);
+  const manageOpen = managePane !== null;
   const manageScrollRef = useRef<HTMLDivElement | null>(null);
-  // Manage opens at the top (this ticker, then all setups):
-  // without this the pane could open scrolled down to the last
-  // setup/Tools, hiding the watching rows (Dec 21 2026, with
-  // ETH/XRP watching above LTC live). Re-assert after paint and
-  // once more shortly after, as the Tools cards expand when
-  // their queries land.
+  // Each Manage pane opens at its top: without this a pane
+  // could open scrolled down (Dec 21 2026, watching rows
+  // hidden below Tools). Re-assert after paint and once more
+  // shortly after, as cards expand when their queries land.
   useEffect(() => {
     if (!manageOpen) return;
     const toTop = () => {
@@ -625,7 +628,7 @@ export function App() {
       cancelAnimationFrame(raf);
       clearTimeout(timer);
     };
-  }, [manageOpen]);
+  }, [managePane]);
   const [tfMenuOpen, setTfMenuOpen] = useState(false);
   // Slide-to-pick state and handlers (quickswitchview.tsx).
   // Callbacks stay arrows: several names they use are declared
@@ -1704,8 +1707,8 @@ export function App() {
   // the previous prices so there is no flicker on refetch.
   // Backoff: interval grows with failureCount, capped at 60s.
   const [panelOpen, setPanelOpen] = useState(false);
-  const [watchlistOpen, setWatchlistOpen] = useState(false);
-  const pricesVisible = paneOpen || panelOpen || watchlistOpen;
+  const pricesVisible =
+    paneOpen || panelOpen || managePane === "watchlist";
   const pricesQuery = useQuery({
     queryKey: ["prices", favorites],
     queryFn: () =>
@@ -1765,7 +1768,28 @@ export function App() {
   // TPT setups for the automatic chart overlay (ADR-0029) and
   // the Manage pane: queries, sync tools, and their markup all
   // live in tptlink.tsx, the seam the hosted chart swaps out.
-  const tpt = useTptLink({ symbol, viewReady, manageOpen });
+  // Positions / P&L-qty live in the Setups pane, not
+  // Indicators (Tony Dec 25 2026). App owns toggle state; the
+  // node rides the TPT seam and renders only there.
+  const overlayToggles = (
+    <div className="mt-2 grid grid-cols-2 gap-x-1.5 text-sm">
+      {setupToggleDefs().map((d) => (
+        <label
+          key={d.key}
+          className="flex min-h-11 cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1 text-[#d1d4dc] active:bg-[#1e222d]"
+        >
+          <input
+            type="checkbox"
+            className="h-[18px] w-[18px] min-h-0 min-w-0 shrink-0 accent-[#00e676]"
+            checked={toggles[d.key]}
+            onChange={(e) => flipToggle(d.key, e.target.checked)}
+          />
+          {d.label}
+        </label>
+      ))}
+    </div>
+  );
+  const tpt = useTptLink({ symbol, viewReady, manageOpen, overlayToggles });
   useEffect(() => {
     if (!tpt.setups) return;
     S.tptSetups = tpt.setups;
@@ -3273,6 +3297,7 @@ export function App() {
         setPaneOpen(false);
         setIndsOpen(false);
         setTfMenuOpen(false);
+        setManagePane(null);
         draw();
       }
       const inField =
@@ -4875,7 +4900,7 @@ export function App() {
     setSymbol(next);
     queueSaveLastView({ symbol: next, tf });
     setPaneOpen(false);
-    setWatchlistOpen(false);
+    setManagePane(null);
     pane.reset();
     setMenu(null);
     setNotice("");
@@ -4995,13 +5020,11 @@ export function App() {
           }
         : null;
 
-  // One def list in prefs.ts (Epic 9.4): label, default and
-  // visibility per checkbox; RSI Avg hides unless RSI is
-  // checked, overlay toggles need the TPT link.
-  const toggleDefs: [keyof Toggles, string][] = TOGGLE_DEFS.filter(
-    (d) =>
-      d.showWhen === undefined ||
-      (d.showWhen === "rsi" ? toggles.rsi : TPT_LINKED),
+  // One def list in prefs.ts (Epic 9.4); Indicators renders
+  // indicator defs only (RSI Avg hides unless RSI is checked).
+  // Positions/P&L-qty render in the Setups pane instead.
+  const toggleDefs: [keyof Toggles, string][] = indicatorToggleDefs(
+    toggles,
   ).map((d) => [d.key, d.label]);
 
   // Desktop header hint only. Mobile gets no drawing hint
@@ -5117,7 +5140,7 @@ export function App() {
       aria-expanded={manageOpen}
       title={MANAGE_LABEL}
       onClick={() => {
-        setManageOpen((v) => !v);
+        setManagePane((v) => (v === null ? "hub" : null));
         setTfMenuOpen(false);
         setIndsOpen(false);
       }}
@@ -5690,29 +5713,43 @@ export function App() {
           className="fixed inset-x-2 bottom-safe-offset-16 z-[30] rounded-2xl border border-[#2a2e39] bg-[#131722] p-2 shadow-2xl"
         >
           {toggleList(true)}
-          {drawingCount > 0 && (
-            <button
-              type="button"
-              onClick={() => { removeAll(); setIndsOpen(false); }}
-              className="mt-1.5 flex min-h-11 w-full items-center gap-2.5 rounded-lg bg-[#1e222d] px-3 text-left text-sm text-[#ff8a80] active:bg-[#2a2e39]"
-            >
-              <TrashIcon />
-              Remove {drawingCount} drawing{drawingCount === 1 ? "" : "s"}
-            </button>
-          )}
         </div>
         </>
       )}
 
-      {/* Ellipsis management pane (managepane.tsx). */}
-      {manageOpen && !picking && (
+      {/* Ellipsis Manage hub + sub-panes (managepane.tsx). */}
+      {managePane !== null && !picking && (
         <ManagePane
           label={MANAGE_LABEL}
-          subtitle={tpt.subtitle}
-          setupsSection={tpt.setupsSection}
-          chartDataCard={tpt.chartDataCard}
+          hubTitle={TPT_LINKED ? "Manage" : "Chart tools"}
+          pane={managePane}
+          onPaneChange={setManagePane}
+          setupsSummary={tpt.setupsSummary}
+          setupsPane={tpt.setupsPane}
+          dataSummary={tpt.dataSummary}
+          chartDataPane={tpt.chartDataPane}
+          watchlistPane={
+            <>
+              <Watchlist
+                symbols={favorites}
+                prices={pricesQuery.data?.prices}
+                currentSymbol={symbol}
+                showPrices
+                onChoose={chooseSymbol}
+                onRemove={(sym) =>
+                  updateWatchlistMut.mutate({ op: "remove", symbol: sym })
+                }
+                onMove={(sym, toIndex) =>
+                  updateWatchlistMut.mutate({ op: "move", symbol: sym, toIndex })
+                }
+              />
+              <p className="mt-2 px-1 text-xs opacity-60">
+                Tap a row to load it. Star removes. Search adds.
+              </p>
+            </>
+          }
           scrollRef={manageScrollRef}
-          onClose={() => setManageOpen(false)}
+          onClose={() => setManagePane(null)}
           onRefreshChart={refreshChart}
           onRefetchTpt={tpt.refetch}
           chartFetching={chartQuery.isFetching}
@@ -5728,7 +5765,6 @@ export function App() {
           debugOn={debugOn}
           onToggleDebugLog={toggleDebugLog}
           watchlistCount={favorites.length}
-          onOpenWatchlist={() => { setManageOpen(false); setWatchlistOpen(true); }}
         />
       )}
       {paneOpen && (
@@ -5750,21 +5786,6 @@ export function App() {
         />
       )}
 
-      {watchlistOpen && (
-        <WatchlistPane
-          symbols={favorites}
-          prices={pricesQuery.data?.prices}
-          currentSymbol={symbol}
-          onChoose={chooseSymbol}
-          onRemove={(sym) =>
-            updateWatchlistMut.mutate({ op: "remove", symbol: sym })
-          }
-          onMove={(sym, toIndex) =>
-            updateWatchlistMut.mutate({ op: "move", symbol: sym, toIndex })
-          }
-          onClose={() => setWatchlistOpen(false)}
-        />
-      )}
       {/* Make setup pane (setupform.tsx). */}
       {setupFor && (
         <SetupFormPane

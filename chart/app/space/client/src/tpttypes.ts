@@ -25,6 +25,10 @@ export interface TptPanelInput {
   symbol: string;
   viewReady: boolean;
   manageOpen: boolean;
+  // Positions / P&L-qty toggles (App owns toggle state); the
+  // Setups pane renders them at its top. Hosted ignores it:
+  // no Setups pane there, so they never render.
+  overlayToggles: ReactNode;
 }
 
 export interface TptPanel {
@@ -33,8 +37,16 @@ export interface TptPanel {
   stale: boolean;
   fetching: boolean;
   refetch: () => void;
-  // Manage pane pieces, null when there is no trading link.
-  subtitle: ReactNode;
-  setupsSection: ReactNode;
-  chartDataCard: ReactNode;
+  // Manage hub pieces (Option A, Tony Dec 25 2026), all null
+  // when there is no trading link: the hub then omits the
+  // Setups and Chart data rows entirely.
+  // Hub row summary: live/watching counts + STALE badge.
+  setupsSummary: ReactNode;
+  // Setups sub-pane: freshness subtitle, overlay toggles,
+  // this-ticker + all-setups rows, sync button.
+  setupsPane: ReactNode;
+  // Hub row summary for Chart data & sync (counts/unreachable).
+  dataSummary: ReactNode;
+  // Chart data & sync sub-pane (the former chart-data card).
+  chartDataPane: ReactNode;
 }

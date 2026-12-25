@@ -1,6 +1,7 @@
 // The one seam between the chart and trading (Dec 23 2026). The
-// Space links TPT: setup overlay data, the Manage pane's setups
-// list, and the mirror/sync tools, moved here from App.tsx
+// Space links TPT: setup overlay data, the Manage hub's Setups
+// and Chart data panes + row summaries, and the mirror/sync
+// tools, moved here from App.tsx
 // unchanged. The hosted chart replaces this file with an empty
 // one (TPT_LINKED false) and shares the rest of the client, so
 // none of this ships there. Every TPT call goes through here.
@@ -14,6 +15,7 @@ import {
   mirrorFreshness,
   mirrorFreshnessLabel,
   setupsForTicker,
+  setupsSummary,
   statusLabel,
 } from "./manage";
 import type { TptPanel, TptPanelInput, TptSetup } from "./tpttypes";
@@ -123,6 +125,7 @@ export function useTptLink({
   symbol,
   viewReady,
   manageOpen,
+  overlayToggles,
 }: TptPanelInput): TptPanel {
   const queryClient = useQueryClient();
   // Explicit migration trigger error (Dec 20 2026): the automatic
@@ -162,7 +165,7 @@ export function useTptLink({
     refetchInterval: 15_000,
     refetchIntervalInBackground: false,
   });
-  // Chart data store status for the pane Tools section: where the
+  // Chart data store status for the Chart data pane + hub row: where the
   // chart user files live ($TPT_HOME/chart) and their counts, so
   // the Space DB cutover is verifiable at a glance.
   const storeStatusQuery = useQuery({
@@ -201,7 +204,7 @@ export function useTptLink({
     onSuccess: ({ requested, error }) => {
       setSetupsSyncMsg(
         requested
-          ? "Sync requested. The agent mirrors the current setup files from the VM; reopen Manage to see them."
+          ? "Sync requested. The agent mirrors the current setup files from the VM; reopen Setups to see them."
           : `Sync not started. ${error ?? ""}`.trim(),
       );
     },
@@ -258,29 +261,46 @@ export function useTptLink({
       void tptSetupsQuery.refetch();
       void storeStatusQuery.refetch();
     },
-    subtitle: (
-      <div className="text-[12px] leading-tight text-[#787b86]">
-        TPT setups, read-only
-        {tptSetupsQuery.data && !tptSetupsQuery.data.error ? (
-          <>
-            {" · "}
-            <span
-              className={
-                mirrorFreshness(tptSetupsQuery.data).stale
-                  ? "font-semibold text-[#ffb74d]"
-                  : undefined
-              }
-            >
-              {mirrorFreshnessLabel(tptSetupsQuery.data)}
-            </span>
-          </>
-        ) : (
-          ""
+    // Hub row: counts answer the glance; STALE rides the row
+    // so staleness never hides behind the tap into the pane.
+    setupsSummary: (
+      <span className="flex shrink-0 items-center gap-1.5">
+        {tptMirrorStale && (
+          <span className="rounded-full bg-[#ffb74d]/15 px-2 py-0.5 text-[11px] font-bold leading-tight text-[#ffb74d]">
+            STALE
+          </span>
         )}
-      </div>
+        <span className="text-[12px] text-[#787b86]">
+          {tptSetupsQuery.data && !tptSetupsQuery.data.error
+            ? setupsSummary(tptSetupsQuery.data.setups).label
+            : tptSetupsQuery.data?.error
+              ? "unreachable"
+              : "…"}
+        </span>
+      </span>
     ),
-    setupsSection: (
+    setupsPane: (
       <>
+        <div className="text-[12px] leading-tight text-[#787b86]">
+          TPT setups, read-only
+          {tptSetupsQuery.data && !tptSetupsQuery.data.error ? (
+            <>
+              {" · "}
+              <span
+                className={
+                  mirrorFreshness(tptSetupsQuery.data).stale
+                    ? "font-semibold text-[#ffb74d]"
+                    : undefined
+                }
+              >
+                {mirrorFreshnessLabel(tptSetupsQuery.data)}
+              </span>
+            </>
+          ) : (
+            ""
+          )}
+        </div>
+        {overlayToggles}
     {tptSetupsQuery.isFetching && !tptSetupsQuery.data ? (
       <p className="py-2 text-sm text-[#b2b5be]">Loading setups…</p>
     ) : tptSetupsQuery.data?.error ? (
@@ -302,7 +322,7 @@ export function useTptLink({
               agent re-mirrors them.
             </p>
           )}
-        <h2 className="text-[13px] font-semibold text-[#787b86]">
+        <h2 className="mt-3 text-[13px] font-semibold text-[#787b86]">
           This ticker · {symbol}
         </h2>
         <div className="mt-1.5 flex flex-col gap-1.5">
@@ -381,7 +401,16 @@ export function useTptLink({
     )}
       </>
     ),
-    chartDataCard: (
+    dataSummary: (
+      <span className="shrink-0 text-[12px] text-[#787b86]">
+        {storeStatusQuery.data?.status
+          ? `${storeStatusQuery.data.status.drawings} drawings · ${storeStatusQuery.data.status.setups} setups`
+          : storeStatusQuery.data?.error
+            ? "unreachable"
+            : "…"}
+      </span>
+    ),
+    chartDataPane: (
       <div className="rounded-xl bg-[#1e222d] px-3 py-2.5">
         <div className="flex items-center gap-2">
           <span className="flex-1 text-sm text-[#d1d4dc]">

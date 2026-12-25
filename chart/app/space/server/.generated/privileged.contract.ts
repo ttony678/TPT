@@ -289,14 +289,12 @@ export const privileged = definePrivilegedContracts({
     }),
     timeoutMs: 15000,
   },
-  // Chart data store (Dec 20 2026 unwind): drawings, chart setup
-  // copies, prefs, and the candle cache live as user files under
-  // $TPT_HOME/chart (drawings.json/setups.json/prefs.json/cache.db),
-  // owned by core chart_store.py. The Space forwards one op plus
-  // boundary-validated args; business rules and file layout are
-  // core's. `seed` is the one-time Space DB snapshot, applied by
-  // the store per absent file only (migration until cutover is
-  // verified, then the seed plumbing comes out).
+  // Chart data store: Epic 7 (Dec 25 2026) the Space DB is the
+  // only truth for drawings/setup copies/prefs/watchlist; core
+  // chart_store.py derives setup values, renders export files
+  // from a DB snapshot, and owns the regenerable candle cache.
+  // Legacy file ops stay in the enum for older wrappers; the
+  // Space actions no longer call them for chart state.
   chartStore: {
     request: z.object({
       op: z.enum([
