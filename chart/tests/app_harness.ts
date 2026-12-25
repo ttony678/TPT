@@ -39,6 +39,7 @@ export const PAINTCURSOR_SRC = read("../app/space/client/src/paint-cursor.ts");
 export const PAINTINDICATORS_SRC = read("../app/space/client/src/paint-indicators.ts");
 export const PAINTSETUPS_SRC = read("../app/space/client/src/paint-setups.ts");
 export const QUICKSWITCHVIEW_SRC = read("../app/space/client/src/quickswitchview.tsx");
+export const RAYPLACING_SRC = read("../app/space/client/src/rayplacing.ts");
 export const RSIPANE_SRC = read("../app/space/client/src/rsipane.tsx");
 export const SETUPFORM_SRC = read("../app/space/client/src/setupform.ts");
 export const SETUPFORM_PANE_SRC = read("../app/space/client/src/setupform.tsx");
