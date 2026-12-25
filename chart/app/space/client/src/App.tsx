@@ -850,6 +850,18 @@ import {
   useTptLink,
 } from "./tptlink";
 import type { TptSetup } from "./tpttypes";
+import {
+  anchorLabel,
+  buildSetupSpecText,
+  candleEpoch,
+  expiryMs,
+  fmtAnchor,
+  fmtExpiry,
+  fmtMaxWait,
+  maxWaitDays,
+  validateSetupForm,
+  type SetupFormResult,
+} from "./setupform";
 import { touchMoveCanScroll, type ScrollBox } from "./pullrefresh";
 import {
 applyTick,
@@ -1015,89 +1027,10 @@ function rgba(theme: Theme, name: string): string {
   const b = parseInt(h.slice(4, 6), 16);
   return `rgba(${r},${g},${b},${c.opacity})`;
 }
-function candleEpoch(c: Candle): number {
-  return typeof c.time === "number" ? c.time : Date.parse(c.time) / 1000;
-}
 // Date formatters are expensive to construct; barLabel runs
 // per paint while the cursor is up (batch 3).
 const barFormatters: Record<string, Intl.DateTimeFormat> = {};
 
-// Make setup helpers, ported from core render() (anchorKind /
-// anchorLabel / fmtAnchor / buildSetupSpec).
-function anchorKind(data: Candle[], an: Anchor): string {
-  // Future anchor (Dec 23 2026 projection): no candle owns
-  // its levels, never borrow the live bar's.
-  const last = data[data.length - 1];
-  if (last && an.time > candleEpoch(last)) return "?";
-  let best: Candle | null = null;
-  let bd = 1e18;
-  for (const r of data) {
-    const dd = Math.abs(candleEpoch(r) - an.time);
-    if (dd < bd) {
-      bd = dd;
-      best = r;
-    }
-  }
-  if (!best) return "?";
-  const levels: [string, number][] = [
-    ["H", best.high],
-    ["L", best.low],
-    ["O", best.open],
-    ["C", best.close],
-    ["M", (best.open + best.close) / 2],
-  ];
-  for (const [lab, pr] of levels) if (Math.abs(pr - an.price) < 1e-9) return lab;
-  return "?";
-}
-function anchorLabel(data: Candle[], d: LocalDrawing): string {
-  if (d.type === "h" || !d.b) return `${anchorKind(data, d.a)} level`;
-  const ka = anchorKind(data, d.a);
-  const kb = anchorKind(data, d.b);
-  const sign = d.b.price > d.a.price ? "+" : d.b.price < d.a.price ? "-" : "";
-  return `${ka === kb ? ka : `${ka}/${kb}`}${sign}`;
-}
-function fmtAnchor(an: Anchor, lineTf: Timeframe): string {
-  const d = new Date(an.time * 1000);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const date = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
-  const time = `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
-  return `${lineTf === "1d" || lineTf === "1w" ? date : `${date} ${time} UTC`} @ ${Number(an.price.toPrecision(8))}`;
-}
-
-// Expiry helpers, ported from core render() (maxWaitDays /
-// fmtMaxWait / expiryMs / fmtExpiry). Space createdAt is epoch
-// seconds from the setups table; core localStorage uses ms.
-function maxWaitDays(mw: string | null, tf: Timeframe): number {
-  if (mw) {
-    const m = /^(\d+)\s*(day|week|month)/.exec(mw);
-    if (m) return Number(m[1]) * (m[2] === "day" ? 1 : m[2] === "week" ? 7 : 30);
-  }
-  return tf === "1w" ? 60 : tf === "1d" ? 14 : 2;
-}
-function fmtMaxWait(days: number): string {
-  if (days % 30 === 0) return `${days / 30}${days === 30 ? " month" : " months"}`;
-  if (days % 7 === 0) return `${days / 7}${days === 7 ? " week" : " weeks"}`;
-  return `${days}${days === 1 ? " day" : " days"}`;
-}
-// Hour/minute precision (core fmtMaxWaitMs): a calendar pick
-// keeps its exact time, so max_wait can be composite
-// ("4 days 17 hours 5 minutes"); chips stay whole units.
-function maxWaitMs(mw: string | null, tf: Timeframe): number {
-  if (mw) {
-    let ms = 0;
-    let hit = false;
-    for (const m of mw.matchAll(/(\d+)\s*(month|week|day|hour|minute)/g)) {
-      hit = true;
-      ms +=
-        Number(m[1]) *
-        ({ month: 2592000000, week: 604800000, day: 86400000, hour: 3600000, minute: 60000 }[
-          m[2] as string
-        ] ?? 0);
-    }
-    if (hit) return ms;
-  }
-  return maxWaitDays(mw, tf) * 86400000;
-}
 function fmtMaxWaitMs(ms: number): string {
   const mins = Math.max(1, Math.round(ms / 60000));
   if (mins % 1440 === 0) return fmtMaxWait(mins / 1440);
@@ -1109,20 +1042,6 @@ function fmtMaxWaitMs(ms: number): string {
   if (h) parts.push(`${h}${h === 1 ? " hour" : " hours"}`);
   if (mi) parts.push(`${mi}${mi === 1 ? " minute" : " minutes"}`);
   return parts.join(" ");
-}
-function expiryMs(createdAtSec: number, mw: string | null, tf: Timeframe): number {
-  return createdAtSec * 1000 + maxWaitMs(mw, tf);
-}
-function fmtExpiry(ms: number): string {
-  return (
-    new Date(ms).toLocaleString("en-US", {
-      timeZone: "America/Los_Angeles",
-      month: "short",
-      day: "numeric",
-      hour: "numeric",
-      minute: "2-digit",
-    }) + " PT"
-  );
 }
 function fmtExpiryShort(ms: number): string {
   return new Date(ms).toLocaleDateString("en-US", {
@@ -7614,72 +7533,39 @@ export function App() {
     draw();
   }
 
-  function readSetupForm(): Omit<Setup, "id" | "symbol"> | null {
+  function readSetupForm(): SetupFormResult | null {
     if (!setupFor) return null;
     const d = S.drawings.find((x) => x.id === setupFor.drawing.id) ?? setupFor.drawing;
-    const tp = suTp.trim();
-    const sl = suSl.trim();
-    const size = suSize.trim();
-    const margin = suMargin.trim();
-    const leverage = suLeverage.trim();
-    const entry = suEntry.trim();
-    const exitPrice = suExitPrice.trim();
-    if (!suDirection) { setSuError("Pick a direction."); return null; }
-    if (!suTrigger) { setSuError("Pick Close, Limit, or Market."); return null; }
-    if (suTrigger === "market" && entry === "") { setSuError("Market means already in position: fill the entry price and time."); return null; }
-    if (!suCategory) { setSuError("Pick a category (thesis or reps)."); return null; }
-    if (!suInstrument) { setSuError("Pick Spot or Futures."); return null; }
-    if (suInstrument === "spot" && !(Number(size) > 0)) { setSuError("Quantity must be a number above 0."); return null; }
-    if (suInstrument === "futures" && !(Number(margin) > 0)) { setSuError("Margin must be a number above 0."); return null; }
-    if (suInstrument === "futures" && !(Number(leverage) > 0)) { setSuError("Leverage must be a number above 0."); return null; }
-    if (tp !== "" && !(Number(tp) > 0)) { setSuError("TP must be a number above 0, or blank for no TP."); return null; }
-    if (sl !== "" && !(Number(sl) > 0)) { setSuError("SL must be a number above 0, or blank for no SL."); return null; }
-    if (entry !== "" && !(Number(entry) > 0)) { setSuError("Entry price must be a number above 0, or blank for watching."); return null; }
-    const entryMs = entry !== "" ? new Date(suEntryTime).getTime() : NaN;
-    if (entry !== "" && !Number.isFinite(entryMs)) { setSuError("Pick the entry time so the fill anchors on the chart."); return null; }
-    if (entry !== "" && entryMs > Date.now() + 3600_000) { setSuError("Entry time is in the future."); return null; }
-    if (suExit === "existing" && !suExitLine) { setSuError("Pick an existing exit ray on the chart."); return null; }
-    if ((suExit === "draw_t" || suExit === "draw_h") && !suExitLine) { setSuError("Draw the exit ray on the chart, or pick another exit."); return null; }
-    if (suExitLine && Number(suExitLine) < 0) { setSuError("Exit ray is still saving; try again in a moment."); return null; }
-    if (suExit === "price" && !(Number(exitPrice) > 0)) { setSuError("Exit price must be a number above 0."); return null; }
-    if (d.id < 0) { setSuError("Drawing is still saving; try again in a moment."); return null; }
+    const result = validateSetupForm(
+      {
+        direction: suDirection,
+        trigger: suTrigger,
+        tf: suTf,
+        tp: suTp,
+        sl: suSl,
+        size: suSize,
+        instrument: suInstrument,
+        margin: suMargin,
+        leverage: suLeverage,
+        category: suCategory,
+        entry: suEntry,
+        entryTime: suEntryTime,
+        exit: suExit,
+        exitLine: suExitLine,
+        exitPrice: suExitPrice,
+        maxWait: suMaxWait,
+      },
+      {
+        drawingId: d.id,
+        lineTf: setupFor.lineTf,
+        setups: S.setups,
+        createdBaseMs: setupCreatedBase,
+        nowMs: Date.now(),
+      },
+    );
+    if (!result.ok) { setSuError(result.error); return null; }
     setSuError("");
-    const existing = S.setups.find((x) => x.drawingId === d.id);
-    return {
-      drawingId: d.id,
-      direction: suDirection as Setup["direction"],
-      trigger: suTrigger as Setup["trigger"],
-      tf: suTf,
-      lineTf: setupFor.lineTf,
-      tp: tp === "" ? null : Number(tp),
-      sl: sl === "" ? null : Number(sl),
-      instrument: suInstrument as Setup["instrument"],
-      size: suInstrument === "spot" ? Number(size) : null,
-      margin: suInstrument === "futures" ? Number(margin) : null,
-      leverage: suInstrument === "futures" ? Number(leverage) : null,
-      category: suCategory as Setup["category"],
-      // No status picker: derived from entry presence (core).
-      status: entry !== "" ? "live" : "watching",
-      entryPrice: entry !== "" ? Number(entry) : null,
-      // Exact fill time from the pane field (live trade v1);
-      // the field is minute-precision, so an unedited reopen
-      // keeps the saved seconds instead of truncating them.
-      // The old candle-start anchor is gone.
-      entryTime:
-        entry === ""
-          ? null
-          : existing?.entryTime &&
-              Math.floor(existing.entryTime / 60) * 60000 === entryMs
-            ? existing.entryTime
-            : Math.round(entryMs / 1000),
-      exitDrawingId:
-        suExit === "existing" || suExit === "draw_t" || suExit === "draw_h"
-          ? Number(suExitLine)
-          : null,
-      exitPrice: suExit === "price" ? Number(exitPrice) : null,
-      maxWait: suMaxWait || null,
-      createdAt: existing ? existing.createdAt : setupCreatedBase / 1000,
-    };
+    return result.setup;
   }
 
   // Unlinked (hosted chart): Make setup stays visible but does
@@ -7711,56 +7597,16 @@ export function App() {
     const su = readSetupForm();
     if (!su) return;
     const d = S.drawings.find((x) => x.id === setupFor.drawing.id) ?? setupFor.drawing;
-    const slope =
-      d.type === "h" || !d.b
-        ? "level"
-        : d.b.price > d.a.price
-          ? "uptrend"
-          : d.b.price < d.a.price
-            ? "downtrend"
-            : "level";
-    const trigger =
-      su.trigger === "line_limit"
-        ? `Limit, resting inside the ${slope} (0.3% buffer)`
-        : su.trigger === "market"
-          ? "Market, already in position"
-          : `Close trigger, ${su.tf} close ${su.direction === "long" ? "over" : "under"} ${slope}`;
-    const feed = symbol.endsWith("USDT")
-      ? `BITUNIX:${symbol} (Bitunix spot)`
-      : "confirm chart feed";
-    const exitD = su.exitDrawingId
-      ? S.drawings.find((x) => x.id === su.exitDrawingId)
-      : undefined;
-    const exitText = exitD
-      ? `close ${su.direction === "long" ? "under" : "over"} exit line (${anchorLabel(S.data, exitD)}) ${exitD.type === "h" || !exitD.b ? fmtAnchor(exitD.a, setupFor.lineTf) : `${fmtAnchor(exitD.a, setupFor.lineTf)} -> ${fmtAnchor(exitD.b, setupFor.lineTf)}`}`
-      : su.exitPrice
-        ? `close ${su.direction === "long" ? "under" : "over"} ${su.exitPrice}`
-        : suExit === "draw_t" || suExit === "draw_h"
-          ? "draw new exit line on chart"
-          : "none";
-    const spec = [
-      "Make setup (confirm before creating):",
-      `${symbol} ${su.direction}, ${su.instrument}, ${su.category}, ${su.status}`,
-      `Trigger: ${trigger} (${anchorLabel(S.data, d)})`,
-      `Max wait: ${su.maxWait ?? `default for ${su.tf} (${fmtMaxWait(maxWaitDays(null, su.tf))})`} from created, expires ${fmtExpiry(expiryMs(su.createdAt, su.maxWait, su.tf))}`,
-      `Line: ${d.type === "h" ? "horizontal ray" : "trend ray"}, log scale, line timeframe ${setupFor.lineTf}`,
-      `Anchors: ${d.type === "h" || !d.b ? fmtAnchor(d.a, setupFor.lineTf) : `${fmtAnchor(d.a, setupFor.lineTf)} -> ${fmtAnchor(d.b, setupFor.lineTf)}`}`,
-      `Chart feed: ${feed}`,
-      ...(su.entryPrice && su.entryTime
-        ? [
-            `Entry: ${su.entryPrice} at ${fmtExpiry(su.entryTime * 1000)} (${new Date(su.entryTime * 1000).toISOString()})`,
-          ]
-        : []),
-      `TP: ${su.tp === null ? "none" : su.tp}`,
-      `Exit: ${exitText}`,
-      su.instrument === "futures"
-        ? `Margin: ${su.margin} USDT, leverage ${su.leverage}x (notional ${(su.margin ?? 0) * (su.leverage ?? 0)} USDT)`
-        : `Quantity: ${su.size}`,
-      `Stop: ${su.sl === null ? "none" : su.sl}`,
-      // TPT_HOME cutover (Dec 20 2026, TPT ADR-0025): name the
-      // create CLI invocation + landing path in the copied spec.
-      SETUP_SPEC_FOOTER,
-    ].join("\n");
+    const spec = buildSetupSpecText({
+      setup: su,
+      symbol,
+      drawing: d,
+      drawings: S.drawings,
+      data: S.data,
+      lineTf: setupFor.lineTf,
+      exit: suExit,
+      footer: SETUP_SPEC_FOOTER,
+    });
     setSuSpec(spec);
     try {
       await navigator.clipboard.writeText(spec);
