@@ -23,6 +23,7 @@ import {
   resolveTickerEnter,
   shouldStartTickerSearch,
 } from "./tickersearch";
+import { StarIcon } from "./watchlistview";
 
 const FIELDS = actionFields<typeof Actions>();
 
@@ -73,6 +74,8 @@ export function useTickerPane({
   // answer or when the catalog returned nothing at all.
   const catalogFallback =
     !searchData || (catalogError !== null && searchData.results.length === 0);
+  // W2: star state from the watchlist, not core's catalog flag.
+  const favSet = new Set(favorites);
   const tickerResults =
     catalogFallback
       ? favorites.map((f) => ({
@@ -85,7 +88,10 @@ export function useTickerPane({
           futures: false,
           favorite: true,
         }))
-      : searchData.results;
+      : searchData.results.map((r) => ({
+          ...r,
+          favorite: favSet.has(r.symbol),
+        }));
   function cancelPending() {
     pendingTickerEnterRef.current = null;
   }
@@ -297,6 +303,7 @@ export function TickerPane({
   onChoose,
   onPrefetch,
   onClose,
+  onToggleStar,
 }: TickerPaneState["view"] & {
   isMobile: boolean;
   // The symbol on the chart now.
@@ -305,6 +312,8 @@ export function TickerPane({
   onPrefetch: (symbol: string) => void;
   // Cancels a waiting Enter and closes the pane.
   onClose: () => void;
+  // W2 star toggle: add/remove from watchlist.
+  onToggleStar?: (symbol: string, inList: boolean) => void;
 }) {
   return (
     <div
@@ -372,7 +381,7 @@ export function TickerPane({
           className={`w-full rounded-lg border border-[#2a2e39] bg-[#1e222d] px-3 py-2.5 text-white outline-none placeholder:text-[#787b86] focus:border-[#2962ff] ${isMobile ? "text-base" : "text-sm"}`}
         />
         <div className="mb-1 mt-3 px-1 text-[13px] font-semibold text-[#787b86]">
-          {favFilter.trim() ? "Results" : "Favorites"}
+          {favFilter.trim() ? "Results" : "Watchlist"}
         </div>
         <div className="max-h-[55vh] overflow-y-auto">
           {tickerResults.map((r, i) => (
@@ -414,19 +423,27 @@ export function TickerPane({
                 </span>
               )}
               <span className="ml-auto flex shrink-0 items-center gap-2">
-                {r.favorite && favFilter.trim() && (
-                  <svg
-                    width="13"
-                    height="13"
-                    viewBox="0 0 24 24"
-                    aria-label="Favorite"
-                    className="text-[#f5c518]"
+                {/* W2 star toggle: filled = in watchlist. Click
+                    adds/removes without loading the symbol or
+                    closing the pane. Shows on search results. */}
+                {favFilter.trim() && onToggleStar && (
+                  <button
+                    type="button"
+                    aria-label={
+                      r.favorite
+                        ? `Remove ${r.symbol} from watchlist`
+                        : `Add ${r.symbol} to watchlist`
+                    }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleStar(r.symbol, r.favorite);
+                    }}
+                    className={`flex items-center justify-center rounded-full p-1 transition-colors hover:bg-[#2a2e39] ${
+                      r.favorite ? "text-[#f5c518]" : "text-[#787b86]"
+                    }`}
                   >
-                    <path
-                      d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.4l-5.9 3.1 1.2-6.5L2.5 9.4l6.6-.9z"
-                      fill="currentColor"
-                    />
-                  </svg>
+                    <StarIcon filled={r.favorite} />
+                  </button>
                 )}
                 {r.futures && !r.spot && (
                   <span className="rounded-full border border-[#2a2e39] px-2 py-0.5 text-[11px] opacity-70">
@@ -451,7 +468,7 @@ export function TickerPane({
         </div>
         <div className="mt-2 px-1 text-xs opacity-60">
           {catalogFallback && catalogError
-            ? "Catalog unavailable, Favorites only."
+            ? "Catalog unavailable, Watchlist only."
             : searchData
               ? `${searchData.count} Bitunix tickers${
                   favFilter.trim() && searchData.total > tickerResults.length

@@ -12,6 +12,7 @@ import {
   QS_HOLD_MS,
   QS_REST_MS,
   QS_ROW_H,
+  QS_TICKER_CAP,
   qsDown,
   qsInterrupt,
   qsMove,
@@ -304,5 +305,25 @@ describe("ticker slide rows (Q3)", () => {
     for (const [y, t] of [[728, 40], [680, 80], [632, 120], [584, 160]] as const)
       g = tMove(g, 60, y, t).g;
     expect(qsTick(g, { now: 200, x: 60, y: 584, geom: tGeom }).effect).toBe("ignore");
+  });
+});
+
+describe("ticker slide column cap (W2)", () => {
+  test("cap at 7 symbols + All tickers", () => {
+    expect(QS_TICKER_CAP).toBe(7);
+    const tenFavs = Array.from({ length: 10 }, (_, i) => `SYM${i}USDT`);
+    const rows = qsTickerRows(tenFavs);
+    expect(rows.length).toBe(8); // 7 + All tickers
+    expect(rows[7]!.symbol).toBeNull();
+    expect(rows[7]!.label).toBe("All tickers");
+    // First 7 symbols preserved in order.
+    for (let i = 0; i < 7; i++) {
+      expect(rows[i]!.symbol).toBe(tenFavs[i]!);
+    }
+  });
+  test("fewer than 7 shows all + All tickers", () => {
+    const favs = ["BTCUSDT", "ETHUSDT", "LTCUSDT", "XRPUSDT", "MES1!"];
+    const rows = qsTickerRows(favs);
+    expect(rows.length).toBe(6); // 5 + All tickers
   });
 });

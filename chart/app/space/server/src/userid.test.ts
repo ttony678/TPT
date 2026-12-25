@@ -59,7 +59,7 @@ test("every user-data query in actions.ts is scoped", () => {
   expect(wheres.length).toBeGreaterThan(15);
   // No unfiltered select/delete/update on a user table.
   const open = src.match(
-    /\.(from|delete)\(schema\.(drawings|setups|lastView|indicatorPrefs|tptSetupsMirror)\)(?!\s*\.where)/g,
+    /\.(from|delete)\(schema\.(drawings|setups|lastView|indicatorPrefs|tptSetupsMirror|watchlists)\)(?!\s*\.where)/g,
   );
   expect(open).toBeNull();
 });
