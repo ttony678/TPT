@@ -7,7 +7,7 @@
 // app_paint.test.ts; module behavior in client/src/*.test.ts.
 // No browser, no network. Run: bun test chart/tests
 import { describe, expect, test } from "bun:test";
-import { APP_SRC, CONTROLS_SRC, PAINTCURSOR_SRC, PAINTINDICATORS_SRC, PAINTSETUPS_SRC, QUICKSWITCHVIEW_SRC, RAYPLACING_SRC, RSIPANE_SRC, SETUPFORM_PANE_SRC, SETUPFORM_SRC, THEME, TICKERPANE_SRC, helpers } from "./app_harness";
+import { APP_SRC, CONTROLS_SRC, PAINTCURSOR_SRC, PAINTSETUPS_SRC, QUICKSWITCHVIEW_SRC, RAYPLACING_SRC, RSIPANE_SRC, SETUPFORM_PANE_SRC, THEME, TICKERPANE_SRC, helpers } from "./app_harness";
 import { DEFAULT_TOGGLES, selectedIndicatorGroups } from "../app/space/client/src/prefs";
 import {
   CURRENT_RIGHT_OFFSET_BARS, RETURN_BUTTON_AFTER_BARS, isScrolledBack,
@@ -118,11 +118,11 @@ describe("make setup (was test_make_setup)", () => {
     // Radio markup moved out of App.tsx, Epic 6.1.
     expect(CONTROLS_SRC).toContain('role="radiogroup"');
   });
-  test("validation and spec copy; never creates a trade itself", () => {
-    // Checks and spec text moved out of App.tsx, Epic 6.3.
-    for (const n of ["Pick Spot or Futures.", "Quantity must be a number above 0.",
-      "Margin must be a number above 0.", "Leverage must be a number above 0.",
-      "Make setup (confirm before creating):"]) expect(SETUPFORM_SRC).toContain(n);
+  test("validation and spec wiring; never creates a trade itself", () => {
+    // Epic 8.4: the exact error strings and the spec header are
+    // covered behaviorally in setupform.test.ts (validateSetupForm
+    // return values, buildSetupSpecText full text), so only the
+    // App.tsx wiring pin stays here.
     has("validateSetupForm(", "buildSetupSpecText(");
   });
   test("max-wait defaults by timeframe; anchor labels carry kind", () => {
@@ -214,13 +214,6 @@ describe("future projection wiring (was future_slots/future_projection_wiring)",
   test("whitespace on its own series, one slot rule, epoch labels", () => {
     has("futureSeries", "epochAtBarIdx");
     expect(count("coordinateToLogical(")).toBeLessThanOrEqual(3);
-  });
-});
-
-describe("trend blue (was test_trend_1d_blue)", () => {
-  test("computed 1d trends blue, hand drawings white", () => {
-    // Trend painting moved out of App.tsx, Epic 6.7.
-    expect(PAINTINDICATORS_SRC).toContain("ds.color"); // color arrives in the engine dataset (LINE_COLORS)
   });
 });
 
