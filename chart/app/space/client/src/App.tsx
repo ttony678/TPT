@@ -98,6 +98,7 @@ import {
 import type { TptSetup } from "./tpttypes";
 import {
   buildSetupSpecText,
+  buildTrendAnchorCopyText,
   candleEpoch,
   expiryMs,
   validateSetupForm,
@@ -158,6 +159,7 @@ overlaySetupsForTicker,
 type TptOverlayLine,
 } from "./manage";
 import {
+  CopyIcon,
   IndicatorsIcon,
   MakeSetupIcon,
   OhlcReadout,
@@ -3587,6 +3589,51 @@ export function App() {
     }
   }
 
+  // Copy trend anchors (Tony Dec 25 2026): selected-drawing
+  // menu only, never the bottom bar. Clipboard API first,
+  // textarea fallback for webviews that refuse it.
+  async function copyTrendAnchors() {
+    const d =
+      S.drawings[
+        resolveDrawingIndex(S.drawings, S.selectedId, S.selectedIdx)
+      ];
+    if (!d) return;
+    const text = buildTrendAnchorCopyText({
+      symbol,
+      tf,
+      drawing: d,
+      data: S.data,
+    });
+    if (!text) return;
+    setMenu(null);
+    try {
+      await navigator.clipboard.writeText(text);
+      setNotice("Trend anchors copied.");
+      debugLog("copy-anchors", `${symbol} ${tf} id=${d.id}`);
+      return;
+    } catch {
+      /* fall through to the textarea path */
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    ta.remove();
+    setNotice(
+      ok ? "Trend anchors copied." : "Couldn't copy trend anchors.",
+    );
+    debugLog("copy-anchors-fallback", `ok=${ok ? 1 : 0} id=${d.id}`);
+  }
+
   // ---- pointer interaction (core mousedown/mousemove, touch included) ----
   // Placement/selection on pointerdown, like core mousedown: the
   // library suppresses click generation on touch, so click never fires.
@@ -5892,7 +5939,7 @@ export function App() {
             left: Math.min(
               menu.x,
               window.innerWidth -
-                (menu.viaContext || menu.hitId === null ? 220 : 92),
+                (menu.viaContext || menu.hitId === null ? 220 : 140),
             ),
             top: Math.min(
               menu.y,
@@ -5929,6 +5976,20 @@ export function App() {
               >
                 <MakeSetupIcon />
               </button>
+              {S.drawings[
+                resolveDrawingIndex(S.drawings, S.selectedId, S.selectedIdx)
+              ]?.type === "t" && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  aria-label="Copy trend anchors"
+                  title="Copy trend anchors"
+                  onClick={copyTrendAnchors}
+                  className="flex h-11 w-11 min-h-0 items-center justify-center rounded-lg text-[#d1d4dc] transition-colors hover:bg-[#1e222d] active:bg-[#2a2e39]"
+                >
+                  <CopyIcon />
+                </button>
+              )}
               <button
                 type="button"
                 role="menuitem"

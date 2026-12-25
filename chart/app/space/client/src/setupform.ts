@@ -110,6 +110,31 @@ export function fmtAnchor(an: SetupAnchor, lineTf: Timeframe): string {
   return `${lineTf === "1d" || lineTf === "1w" ? date : `${date} ${time} UTC`} @ ${Number(an.price.toPrecision(8))}`;
 }
 
+// Trend anchor copy (Tony Dec 25 2026): paste into Trade
+// Assistant instead of screenshotting the line. The drawing
+// itself stores only anchor time+price, so symbol and chart
+// timeframe come from the current view; epoch seconds ride
+// along for exact parsing, anchor kind when it snaps to a
+// loaded candle level.
+export function buildTrendAnchorCopyText(args: {
+  symbol: string;
+  tf: Timeframe;
+  drawing: SetupDrawing;
+  data: Candle[];
+}): string | null {
+  const { symbol, tf, drawing: d, data } = args;
+  if (d.type !== "t" || !d.b) return null;
+  const line = (label: string, an: SetupAnchor) => {
+    const kind = anchorKind(data, an);
+    return `${label}: ${fmtAnchor(an, tf)}${kind === "?" ? "" : ` (${kind})`} [epoch ${Math.round(an.time)}]`;
+  };
+  return [
+    `${symbol} ${tf} trend anchors (log scale)`,
+    line("A", d.a),
+    line("B", d.b),
+  ].join("\n");
+}
+
 // Expiry helpers, ported from core render() (maxWaitDays /
 // fmtMaxWait / expiryMs / fmtExpiry). Space createdAt is epoch
 // seconds from the setups table; core localStorage uses ms.
