@@ -1018,7 +1018,7 @@ export const Actions = {
 
   searchSymbols: defineAction({
     description:
-      "Searches all Bitunix tickers in the core catalog (futures OPEN merged with spot open, ~895 symbols, favorites pinned, spot before futures-only) and returns core-ranked results with name, price precision, and spot/futures flags; empty query returns Favorites, and a catalog failure returns the error with no results so the pane keeps Favorites.",
+      "Searches all Bitunix tickers in the core catalog (futures OPEN merged with spot open, ~895 symbols, favorites ranked first, then exact/prefix matches, spot before futures-only) and returns core-ranked results with name, price precision, and spot/futures flags; empty query returns Favorites, and a catalog failure returns the error with no results so the pane keeps Favorites.",
     privileged: [privileged.coreSearch],
     request: z.object({ query: z.string().max(30) }),
     response: z.object({

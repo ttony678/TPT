@@ -180,6 +180,15 @@ source. A Chart Space is a lightweight wrapper, never a fork:
   snaps. Future anchor times remap by extrapolation, never
   clamping to the live bar. >> shows only 15+ bars back
   in history, never while projecting.
+- RSI pane (Tony Dec 24 2026; `docs/adr/rsi-pane.md`):
+  collapsible quarter-height pane under the price chart,
+  white Wilder 14 plus yellow 14-SMA Avg, dashed guides at
+  20/50/80 with 20 and 80 always in view. Off by default,
+  computed client-side only while on. The static CLI embeds
+  500 older closes per timeframe so values are converged.
+- Ticker search (`docs/adr/ticker-catalog.md`): matching
+  favorites rank first; typing a letter on the chart opens
+  the search with it entered.
 - Setup mirror (Manage pane + overlay, ADR-0028): the Space host cannot
   see VM `$TPT_HOME/setups`, so active setup rows cross via the
   explicit bridge `scripts/tpt_setups_rows.py` (VM) ->

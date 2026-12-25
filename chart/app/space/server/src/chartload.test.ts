@@ -30,6 +30,9 @@ function harness(opts: { fail?: boolean } = {}) {
   return {
     calls,
     state,
+    seed: (payload: string) => {
+      row = { payload, asOfMs: Date.now(), fresh: true };
+    },
     deps: {
       readCache: async () => (row ? { ...row, fresh: state.fresh } : null),
       writeCache: async (_key: string, payload: string) => {
@@ -51,6 +54,33 @@ test("fresh cache serves without a core run", async () => {
   const again = await loadChartWith(h.deps, btc);
   expect(h.calls.length).toBe(1);
   expect(again.stale).toBe(false);
+});
+
+test("pre-theme-rev cache refetches once, then serves fresh", async () => {
+  const h = harness();
+  // Payload cached before the Dec 24 2026 line_1d blue change:
+  // period-fresh, but its theme/color are the old white.
+  h.seed(
+    JSON.stringify({
+      dataset: {
+        data: [{ time: 1, open: 1, high: 2, low: 1, close: 2 }],
+        fvg: [],
+        lines: [],
+        opens: [],
+        color: "rgba(255,255,255,0.9)",
+        computedIndicators: ["fvg", "trends", "opens"],
+        barKey: "k1",
+      },
+      theme: { line_1d: { hex: "#ffffff", opacity: 0.9 } },
+      favorites: ["BTCUSDT"],
+      precision: 2,
+    }),
+  );
+  const got = await loadChartWith(h.deps, btc);
+  expect(h.calls.length).toBe(1);
+  expect(got.stale).toBe(false);
+  await loadChartWith(h.deps, btc);
+  expect(h.calls.length).toBe(1);
 });
 
 test("toggle-on computes only the missing group from cached bars", async () => {

@@ -99,6 +99,11 @@ export const togglesSchema = z.object({
   invalidatedTrends: z.boolean(),
   positions: z.boolean(),
   pnlQty: z.boolean(),
+  // RSI pane + average (Dec 24 2026): client-computed, saved
+  // with the set like every toggle; absent on older saves,
+  // whose partial parse falls back to client defaults.
+  rsi: z.boolean(),
+  rsiAvg: z.boolean(),
   // One-time trends-off default migration marker (Dec 21
   // 2026): absent on pre-change saves, whose trend toggles
   // reset off once; set on the next flip save.
