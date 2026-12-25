@@ -73,7 +73,7 @@
     "drizzle/0009_user_id.sql": "91f927a29dda21630ad9f79e643caaf473c0be129f183be80e13d21403ece0de",
     "drizzle/meta/_journal.json": "4d9f541bfdd8a7a23371b61009516f014979577d796252c8098ef3a91d5d358b",
     "package.template.json": "2e728fe50101d350200a9938a98132c54a27d07bfc7b29b0fbf8e7bb3de9fde2",
-    "scripts/sync-core.sh": "a3c168af0725a28e3de93e253f38f87f477243f5a5c16d3d1dbd252a375ed841",
+    "scripts/sync-core.sh": "9622bcb107428a9e47829934aaaa4a0dbd5988c65c98b285ef5b904e2c81ba38",
     "scripts/tpt_setups_rows.py": "e97cb60934af3a4790b60a1ddd41c7bc19245c79d377bfbbf40407a39c0726c5",
     "server/.generated/privileged.contract.ts": "fbdcdc7359964b1e6ecc38e2735ee9e3af68bdef320452655fab7dd77cf86701",
     "server/src/actions.ts": "6d9214e742e33fbeb663d9289a3b042bd5e14a59fff073c2c3e952b50415d3b6",

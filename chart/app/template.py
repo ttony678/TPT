@@ -173,13 +173,49 @@ def _space_template_json(space_dir):
     space.pop("platformVersion", None)  # platform-owned, scaffold sets it
     return json.dumps(space, indent=2) + "\n"
 
+def _known_subdirs():
+    """Subdirectory names inside ALLOWLIST_DIRS that are parents of ALLOWLIST_EXTRA entries."""
+    known = set()
+    for extra in ALLOWLIST_EXTRA:
+        parts = extra.split("/")
+        for subdir, _ in ALLOWLIST_DIRS:
+            sp = subdir.split("/")
+            if parts[:len(sp)] == sp and len(parts) > len(sp) + 1:
+                known.add(os.path.join(subdir, parts[len(sp)]))
+    return known
+
+
+def _collect_dir_entries(space_dir):
+    """Collect allowlisted-suffix files from ALLOWLIST_DIRS, refusing unexpected folders."""
+    relpaths = []
+    problems = []
+    known = _known_subdirs()
+    for subdir, suffixes in ALLOWLIST_DIRS:
+        dirpath = os.path.join(space_dir, subdir)
+        if not os.path.isdir(dirpath):
+            continue
+        for name in sorted(os.listdir(dirpath)):
+            full = os.path.join(dirpath, name)
+            if os.path.isdir(full):
+                reldir = os.path.join(subdir, name)
+                if reldir not in known:
+                    problems.append(
+                        "%s/%s is a directory; only files allowed" % (subdir, name)
+                    )
+            elif name.endswith(suffixes):
+                relpaths.append(os.path.join(subdir, name))
+    return relpaths, problems
+
+
 def package(space_dir):
     space_dir = os.path.abspath(os.path.expanduser(space_dir))
     relpaths = list(ALLOWLIST_FILES) + list(ALLOWLIST_EXTRA)
-    for subdir, suffixes in ALLOWLIST_DIRS:
-        for name in sorted(os.listdir(os.path.join(space_dir, subdir))):
-            if name.endswith(suffixes):
-                relpaths.append(os.path.join(subdir, name))
+    dir_entries, dir_problems = _collect_dir_entries(space_dir)
+    if dir_problems:
+        for problem in dir_problems:
+            print("PROBLEM: " + problem, file=sys.stderr)
+        return 1
+    relpaths += dir_entries
     contents = {}
     problems = []
     for relpath in sorted(relpaths):
@@ -266,6 +302,73 @@ def check():
     )
     return 0
 
+def check_live(space_dir):
+    """Compare a live Space against the template. Returns 0 if clean, 1 if differences."""
+    space_dir = os.path.abspath(os.path.expanduser(space_dir))
+    if not os.path.exists(MANIFEST_PATH):
+        print("PROBLEM: chart/app/TEMPLATE.json missing; run package", file=sys.stderr)
+        return 1
+    with open(MANIFEST_PATH) as f:
+        manifest = json.load(f)
+    differences = []
+    template_relpaths = set(manifest["files"])
+    # Collect what package() would collect from the live tree.
+    live_relpaths = list(ALLOWLIST_FILES) + list(ALLOWLIST_EXTRA)
+    known = _known_subdirs()
+    for subdir, suffixes in ALLOWLIST_DIRS:
+        dirpath = os.path.join(space_dir, subdir)
+        if not os.path.isdir(dirpath):
+            continue
+        for name in sorted(os.listdir(dirpath)):
+            full = os.path.join(dirpath, name)
+            if os.path.isdir(full):
+                reldir = os.path.join(subdir, name)
+                if reldir not in known:
+                    differences.append("%s/%s: directory inside allowlisted dir" % (subdir, name))
+            elif name.endswith(suffixes):
+                live_relpaths.append(os.path.join(subdir, name))
+    # Compare each template file against scrubbed live file.
+    for relpath in sorted(template_relpaths):
+        if relpath in ("package.template.json", "space.template.json"):
+            continue  # handled below
+        live_path = os.path.join(space_dir, relpath)
+        if not os.path.exists(live_path):
+            differences.append("%s: missing in live Space" % relpath)
+            continue
+        template_path = os.path.join(SPACE_TEMPLATE_DIR, relpath)
+        with open(template_path, "rb") as f:
+            template_data = f.read()
+        with open(live_path, encoding="utf-8") as f:
+            live_text = _scrub(f.read())
+        if live_text.encode() != template_data:
+            differences.append("%s: content differs" % relpath)
+    # package.template.json / space.template.json: compare generated versions.
+    for gen_name, src_name, gen_func in (
+        ("package.template.json", "package.json", _package_template_json),
+        ("space.template.json", "space.json", _space_template_json),
+    ):
+        src_path = os.path.join(space_dir, src_name)
+        if not os.path.exists(src_path):
+            differences.append("%s: missing in live Space (needed for %s)" % (src_name, gen_name))
+            continue
+        template_path = os.path.join(SPACE_TEMPLATE_DIR, gen_name)
+        with open(template_path, "rb") as f:
+            template_data = f.read()
+        generated = gen_func(space_dir)
+        if generated.encode() != template_data:
+            differences.append("%s: content differs" % gen_name)
+    # Extra files: in live allowlisted dirs but not in template.
+    for relpath in sorted(live_relpaths):
+        if relpath not in template_relpaths and relpath not in ALLOWLIST_FILES and relpath not in ALLOWLIST_EXTRA:
+            differences.append("%s: extra file in live Space (not in template)" % relpath)
+    if differences:
+        for d in differences:
+            print(d)
+        return 1
+    print("live Space clean: matches template")
+    return 0
+
+
 def install(target, tpt_dir, tpt_home, space_dir, name, slug, force):
     target = os.path.abspath(os.path.expanduser(target))
     values = {
@@ -309,7 +412,9 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     pkg = sub.add_parser("package", help="refresh template from a live Space source")
     pkg.add_argument("--space-dir", required=True)
-    sub.add_parser("check", help="verify manifest byte-identity and placeholders")
+    chk = sub.add_parser("check", help="verify manifest byte-identity and placeholders")
+    chk.add_argument("--live", metavar="PATH", default=None,
+                     help="compare a live Space dir against the template")
     inst = sub.add_parser("install", help="materialize template into a Space source")
     inst.add_argument("--target", required=True)
     inst.add_argument("--tpt-dir", default=os.path.join("~", "workspace", "tpt"))
@@ -323,6 +428,8 @@ def main(argv=None):
     if args.command == "package":
         return package(args.space_dir)
     if args.command == "check":
+        if args.live:
+            return check_live(args.live)
         return check()
     return install(
         args.target,
