@@ -7,7 +7,7 @@
 // app_paint.test.ts; module behavior in client/src/*.test.ts.
 // No browser, no network. Run: bun test chart/tests
 import { describe, expect, test } from "bun:test";
-import { APP_SRC, CONTROLS_SRC, PAINTINDICATORS_SRC, QUICKSWITCHVIEW_SRC, RSIPANE_SRC, SETUPFORM_PANE_SRC, SETUPFORM_SRC, THEME, TICKERPANE_SRC, helpers } from "./app_harness";
+import { APP_SRC, CONTROLS_SRC, PAINTINDICATORS_SRC, PAINTSETUPS_SRC, QUICKSWITCHVIEW_SRC, RSIPANE_SRC, SETUPFORM_PANE_SRC, SETUPFORM_SRC, THEME, TICKERPANE_SRC, helpers } from "./app_harness";
 import { DEFAULT_TOGGLES, selectedIndicatorGroups } from "../app/space/client/src/prefs";
 import {
   CURRENT_RIGHT_OFFSET_BARS, RETURN_BUTTON_AFTER_BARS, isScrolledBack,
@@ -141,8 +141,9 @@ describe("setup overlay toggles (was test_setup_overlay)", () => {
 
 describe("TPT overlay + countdown (was test_tpt_setup_overlay_import)", () => {
   test("stale label, countdown, axis box, solid exit badge", () => {
-    has("STALE", "candleCountdownText", "minimumWidth",
-      "lastValueVisible: false", "exitBadge");
+    has("candleCountdownText", "minimumWidth", "lastValueVisible: false");
+    // Setup overlay painting moved out of App.tsx, Epic 6.7.
+    for (const n of ['badge("STALE"', "exitBadge"]) expect(PAINTSETUPS_SRC).toContain(n);
     expect(THEME.setup_exit.hex).toBe("#7d8797");
     expect(THEME.setup_live_line.opacity).toBe(0.65);
   });
