@@ -30,7 +30,12 @@ import type {
   useDrawingState,
 } from "./drawingstate";
 import { TF_SECS } from "./live";
-import { clampToPaneCoords, snapLevel } from "./pick";
+import { clampToPaneCoords } from "./pick";
+import {
+  CHART_LOCK_OPTIONS,
+  ohlcLevelsAtY,
+  snapToLevels,
+} from "./gesture";
 import { nextTempDrawingId } from "./undo";
 
 type ChartPayload = ApiResponse<typeof api, "getChart">;
@@ -265,21 +270,10 @@ export function useRayPlacing({
     const raw = candles.coordinateToPrice(pt.y) as number | null;
     const r = S.data[idx];
     if (raw === null || !(raw > 0)) return null;
-    const levels = (
-      r
-        ? ([
-            ["O", r.open],
-            ["H", r.high],
-            ["L", r.low],
-            ["C", r.close],
-            ["M", (r.open + r.close) / 2],
-          ] as [string, number][])
-        : []
-    ).flatMap(([label, price]) => {
-      const ly = candles.priceToCoordinate(price);
-      return ly === null ? [] : [{ label, price, y: ly }];
-    });
-    const snap = snapLevel(levels, pt.y, touch ? 24 : 14, S.ctrl || S.shift);
+    const levels = r
+      ? ohlcLevelsAtY(r, (price) => candles.priceToCoordinate(price))
+      : [];
+    const snap = snapToLevels(levels, pt.y, touch, S.ctrl || S.shift);
     showOhlc(r ?? null);
     return {
       idx,
@@ -394,7 +388,7 @@ export function useRayPlacing({
     // nor compat mouse events compete with the gesture.
     e.preventDefault();
     e.stopPropagation();
-    S.chart?.applyOptions({ handleScroll: false, handleScale: false });
+    S.chart?.applyOptions(CHART_LOCK_OPTIONS);
     try {
       chartWrapRef.current?.setPointerCapture(e.pointerId);
     } catch {

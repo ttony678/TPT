@@ -26,9 +26,13 @@ import {
   pickDownTransition,
   pickMoveTransition,
   pickUpTransition,
-  snapLevel,
   type PickG,
 } from "./pick";
+import {
+  CHART_LOCK_OPTIONS,
+  ohlcLevelsAtY,
+  snapToLevels,
+} from "./gesture";
 import { candleEpoch } from "./setupform.js";
 import { dropDrawingOps, removeOneDrawing } from "./undo";
 
@@ -583,21 +587,10 @@ export function usePricePick({
     const r = S.data[idx];
     if (raw === null || !(raw > 0)) return null;
     const free = S.ctrl || S.shift || S.snapOverride;
-    const levels = (
-      r
-        ? ([
-            ["O", r.open],
-            ["H", r.high],
-            ["L", r.low],
-            ["C", r.close],
-            ["M", (r.open + r.close) / 2],
-          ] as [string, number][])
-        : []
-    ).flatMap(([label, price]) => {
-      const ly = candles.priceToCoordinate(price);
-      return ly === null ? [] : [{ label, price, y: ly }];
-    });
-    const snap = snapLevel(levels, pt.y, touch ? 24 : 14, free);
+    const levels = r
+      ? ohlcLevelsAtY(r, (price) => candles.priceToCoordinate(price))
+      : [];
+    const snap = snapToLevels(levels, pt.y, touch, free);
     showOhlc(r ?? null);
     return {
       x: pt.x,
@@ -643,7 +636,7 @@ export function usePricePick({
     // nor compat mouse events compete with the gesture.
     e.preventDefault();
     e.stopPropagation();
-    S.chart?.applyOptions({ handleScroll: false, handleScale: false });
+    S.chart?.applyOptions(CHART_LOCK_OPTIONS);
     try {
       chartWrapRef.current?.setPointerCapture(e.pointerId);
     } catch {

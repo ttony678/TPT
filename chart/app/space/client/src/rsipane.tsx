@@ -24,6 +24,7 @@ import {
 } from "lightweight-charts";
 import type { api, ApiResponse } from "./api";
 import { epochAtBarIdx, futureBarTimes, snapBarIdx } from "./cursor";
+import { LONG_PRESS_MS, pinchBegin, pinchRange } from "./gesture";
 import { fmtDebugXY } from "./debuglog";
 import { TF_SECS } from "./live";
 import type { Toggles } from "./prefs";
@@ -894,14 +895,7 @@ export function useRsiPaneChart({
           const anchor =
             fractionalLogicalAt(midX - rect.left) ??
             (range.from + range.to) / 2;
-          rt.pinch = {
-            dist: Math.max(24, Math.hypot(p1.x - p0.x, p1.y - p0.y)),
-            midX,
-            from: range.from,
-            width: range.to - range.from,
-            anchor,
-            frac: (anchor - range.from) / (range.to - range.from),
-          };
+          rt.pinch = pinchBegin(p0, p1, range, anchor);
           rt.mode = "pinch";
         }
         return;
@@ -937,7 +931,7 @@ export function useRsiPaneChart({
             `xy=${fmtDebugXY(at.x, at.y)}`,
           );
           rsiCursorAtPoint(at.x, at.y);
-        }, 450);
+        }, LONG_PRESS_MS);
       }
     };
     const onRsiPointerMove = (e: PointerEvent) => {
@@ -951,17 +945,12 @@ export function useRsiPaneChart({
         const p0 = pts[0] as { x: number; y: number };
         const p1 = pts[1] as { x: number; y: number };
         const dist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
-        if (dist < 24) return;
         const midX = (p0.x + p1.x) / 2;
         const paneW = Math.max(1, el.clientWidth - S.axisW);
-        const nw = Math.max(
-          4,
-          Math.min(500, (rt.pinch.width * rt.pinch.dist) / dist),
-        );
-        const frac = rt.pinch.frac + (midX - rt.pinch.midX) / paneW;
-        const from = rt.pinch.anchor - frac * nw;
+        const next = pinchRange(rt.pinch, dist, midX, paneW);
+        if (!next) return;
         e.preventDefault();
-        S.chart.timeScale().setVisibleLogicalRange({ from, to: from + nw });
+        S.chart.timeScale().setVisibleLogicalRange(next);
         scheduleDraw();
         return;
       }
@@ -1044,7 +1033,7 @@ export function useRsiPaneChart({
       if (
         e.type === "pointerup" &&
         !rt.moved &&
-        Date.now() - rt.downAt < 450 &&
+        Date.now() - rt.downAt < LONG_PRESS_MS &&
         wasMode === "glide" &&
         S.sticky
       ) {

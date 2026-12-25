@@ -24,6 +24,18 @@ type UTCTimestamp,
 } from "lightweight-charts";
 import { api, type ApiResponse } from "./api";
 import type { PickG } from "./pick";
+import {
+  CHART_LOCK_OPTIONS,
+  clampZoomWidth,
+  LONG_PRESS_MS,
+  ohlcLevels,
+  ohlcLevelsAtY,
+  pinchBegin,
+  pinchRange,
+  SNAP_MOUSE_PX,
+  SNAP_TOUCH_PX,
+  snapToLevels,
+} from "./gesture";
 import { qsShortSymbol } from "./quickswitch";
 import {
 QuickSwitchColumn,
@@ -2396,18 +2408,14 @@ export function App() {
     let price: number | null = candles.coordinateToPrice(y) as number | null;
     if (price === null) return null;
     const r = S.data[idx];
-    if (!ctrl && r) {
-      const levels = [r.open, r.high, r.low, r.close, (r.open + r.close) / 2];
-      let best: number | null = null;
-      let bd = 1e9;
-      for (const pr of levels) {
-        const py = candles.priceToCoordinate(pr);
-        if (py !== null && Math.abs(py - y) < bd) {
-          bd = Math.abs(py - y);
-          best = pr;
-        }
-      }
-      if (best !== null && bd < (touch ? 24 : 14)) price = best;
+    if (r) {
+      const snap = snapToLevels(
+        ohlcLevelsAtY(r, (pr) => candles.priceToCoordinate(pr)),
+        y,
+        touch,
+        ctrl,
+      );
+      if (snap.snapPrice !== null) price = snap.snapPrice;
     }
     return {
       idx,
@@ -2506,7 +2514,7 @@ export function App() {
       chart.timeScale().setVisibleLogicalRange({ from: r.from + pan, to: r.to + pan });
       return;
     }
-    const nw = Math.max(4, Math.min(500, wdt * Math.pow(1.1, px / 100)));
+    const nw = clampZoomWidth(wdt * Math.pow(1.1, px / 100));
     if (e.ctrlKey || S.ctrl) {
       const rect = el.getBoundingClientRect();
       // True fractional anchor, future slots included
@@ -2637,7 +2645,7 @@ export function App() {
       if (!range || clamping) return;
       const wdt = range.to - range.from;
       if (wdt >= 4 && wdt <= 500) return;
-      const nw = Math.max(4, Math.min(500, wdt));
+      const nw = clampZoomWidth(wdt);
       const center = (range.from + range.to) / 2;
       clamping = true;
       chart.timeScale().setVisibleLogicalRange({ from: center - nw / 2, to: center + nw / 2 });
@@ -2990,7 +2998,7 @@ export function App() {
       ) {
         // TF switch preserves visible bar count + right offset
         // (Tony Dec 18, core loadTf).
-        const wdt = Math.max(4, Math.min(500, range.to - range.from));
+        const wdt = clampZoomWidth(range.to - range.from);
         const to = S.data.length + (range.to - prevN);
         S.chart.timeScale().setVisibleLogicalRange({ from: to - wdt, to });
       } else if (S.data.length > 0) {
@@ -3282,9 +3290,8 @@ export function App() {
         if (r) {
           e.preventDefault();
           const wdt = r.to - r.from;
-          const nw = Math.max(
-            4,
-            Math.min(500, wdt * (e.key === "ArrowUp" ? 1 / 1.1 : 1.1)),
+          const nw = clampZoomWidth(
+            wdt * (e.key === "ArrowUp" ? 1 / 1.1 : 1.1),
           );
           S.chart.timeScale().setVisibleLogicalRange({ from: r.to - nw, to: r.to });
         }
@@ -3597,28 +3604,14 @@ export function App() {
     S.snapPrice = null;
     S.snapLabel = "";
     if (r) {
-      if (!free) {
-        const levels: [string, number][] = [
-          ["O", r.open],
-          ["H", r.high],
-          ["L", r.low],
-          ["C", r.close],
-          ["M", (r.open + r.close) / 2],
-        ];
-        let best: [string, number] | null = null;
-        let bd = 1e9;
-        for (const [lab, pr] of levels) {
-          const y = S.series?.priceToCoordinate(pr);
-          if (y != null && Math.abs(y - a.y) < bd) {
-            bd = Math.abs(y - a.y);
-            best = [lab, pr];
-          }
-        }
-        if (best && bd < (touch ? 24 : 14)) {
-          S.snapLabel = best[0];
-          S.snapPrice = best[1];
-        }
-      }
+      const snap = snapToLevels(
+        ohlcLevelsAtY(r, (pr) => S.series?.priceToCoordinate(pr) ?? null),
+        a.y,
+        touch,
+        free,
+      );
+      S.snapLabel = snap.snapLabel;
+      S.snapPrice = snap.snapPrice;
     }
     return a;
   }
@@ -3737,16 +3730,8 @@ export function App() {
     const midX = (p0.x + p1.x) / 2;
     const anchor =
       fractionalLogicalAt(midX - rect.left) ?? (r.from + r.to) / 2;
-    pinchRef.current = {
-      ids,
-      dist: Math.max(24, Math.hypot(p1.x - p0.x, p1.y - p0.y)),
-      midX,
-      from: r.from,
-      width: r.to - r.from,
-      anchor,
-      frac: (anchor - r.from) / (r.to - r.from),
-    };
-    S.chart.applyOptions({ handleScroll: false, handleScale: false });
+    pinchRef.current = { ids, ...pinchBegin(p0, p1, r, anchor) };
+    S.chart.applyOptions(CHART_LOCK_OPTIONS);
     debugLog("pinch-begin", `ids=${pinchRef.current.ids.join("+")} dist=${fmtDebugNum(pinchRef.current.dist, 0)} width=${fmtDebugNum(pinchRef.current.width, 1)}`);
   }
   function pinchMove(e: PointerEvent) {
@@ -3757,14 +3742,12 @@ export function App() {
     const rect = chartElRef.current?.getBoundingClientRect();
     if (!p0 || !p1 || !rect) return;
     const dist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
-    if (dist < 24) return;
     const midX = (p0.x + p1.x) / 2;
     const paneW = Math.max(1, rect.width - S.axisW);
-    const nw = Math.max(4, Math.min(500, (pinch.width * pinch.dist) / dist));
-    const frac = pinch.frac + (midX - pinch.midX) / paneW;
-    const from = pinch.anchor - frac * nw;
+    const next = pinchRange(pinch, dist, midX, paneW);
+    if (!next) return;
     e.preventDefault();
-    S.chart.timeScale().setVisibleLogicalRange({ from, to: from + nw });
+    S.chart.timeScale().setVisibleLogicalRange(next);
     scheduleDraw();
   }
   // Ray-body drag (raydrag.ts): press the selected white ray
@@ -3810,7 +3793,7 @@ export function App() {
     debugLog("ray-drag-arm", `${debugEventDetail(e)} drawing=${hit.id}`);
     e.preventDefault();
     e.stopPropagation();
-    S.chart?.applyOptions({ handleScroll: false, handleScale: false });
+    S.chart?.applyOptions(CHART_LOCK_OPTIONS);
     try {
       chartWrapRef.current?.setPointerCapture(e.pointerId);
     } catch {
@@ -3840,12 +3823,12 @@ export function App() {
       const a = anchorAt(e.clientX, e.clientY, true, rd.touch);
       const r = a ? S.data[a.idx] : undefined;
       if (r) {
-        const levels = [r.open, r.high, r.low, r.close, (r.open + r.close) / 2];
+        const levels = ohlcLevels(r).map(([, pr]) => pr);
         snap = snapRayPrice(
           levels.map((pr) => candles.priceToCoordinate(pr)),
           levels,
           candles.priceToCoordinate(rd.before.a.price * ratio),
-          rd.touch ? 24 : 14,
+          rd.touch ? SNAP_TOUCH_PX : SNAP_MOUSE_PX,
         );
       }
     }
@@ -4103,7 +4086,7 @@ export function App() {
             // scroll/scale off for the drag.
             e.preventDefault();
             e.stopPropagation();
-            S.chart.applyOptions({ handleScroll: false, handleScale: false });
+            S.chart.applyOptions(CHART_LOCK_OPTIONS);
             try {
               chartWrapRef.current?.setPointerCapture(e.pointerId);
             } catch {
@@ -4136,7 +4119,7 @@ export function App() {
           startLogical: S.sticky.logical,
         };
         // Lock now so the first pixels of glide don't scroll.
-        S.chart.applyOptions({ handleScroll: false, handleScale: false });
+        S.chart.applyOptions(CHART_LOCK_OPTIONS);
       }
       if (!S.sticky) clearCursorToLive();
       draw();
@@ -4182,7 +4165,7 @@ export function App() {
           S.glideDrag = false;
           S.glideFrom = null;
           setMenu(null);
-          S.chart?.applyOptions({ handleScroll: false, handleScale: false });
+          S.chart?.applyOptions(CHART_LOCK_OPTIONS);
           try {
             chartWrapRef.current?.setPointerCapture(pointerId);
           } catch {
@@ -4196,7 +4179,7 @@ export function App() {
           const a = updateCursorAt(at.x, at.y, true);
           if (a) setStickyFrom(a);
           draw();
-        }, 450);
+        }, LONG_PRESS_MS);
       }
       return;
     }
@@ -4293,7 +4276,7 @@ export function App() {
         S.glideFrom.y = e.clientY;
       }
       clearLongPress();
-      S.chart?.applyOptions({ handleScroll: false, handleScale: false });
+      S.chart?.applyOptions(CHART_LOCK_OPTIONS);
       try {
         chartWrapRef.current?.setPointerCapture(e.pointerId);
       } catch {
@@ -4421,7 +4404,7 @@ export function App() {
         !rd.moved &&
         touch &&
         e.type === "pointerup" &&
-        Date.now() - rd.at < 450
+        Date.now() - rd.at < LONG_PRESS_MS
       ) {
         placeAt(e, true);
       }
@@ -4485,7 +4468,7 @@ export function App() {
         if (S.sticky && !S.exitPick) {
           debugLog("tap-clear", debugEventDetail(e));
           dismissSticky();
-        } else if (Date.now() - downRef.current.at < 450) {
+        } else if (Date.now() - downRef.current.at < LONG_PRESS_MS) {
           placeAt(e, true);
         }
       }
