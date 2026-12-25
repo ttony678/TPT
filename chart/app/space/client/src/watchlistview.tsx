@@ -254,3 +254,30 @@ export function Watchlist({
     </div>
   );
 }
+
+// Dedicated watchlist pane (Tony Dec 25 2026: "Watchlist gets
+// its own pane", quick-select the existing watchlist). Overlay
+// like the ticker search pane; search stays its own pane with
+// star-to-add. Rows: price, filled star removes, Edit reorder,
+// sort, tap loads and closes.
+export function WatchlistPane({
+  onClose,
+  ...props
+}: WatchlistProps & { onClose: () => void }) {
+  return (
+    <div className="fixed inset-0 z-[100] bg-black/70" onClick={onClose}>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Watchlist"
+        className="mx-auto mt-[12vh] w-[min(520px,90vw)] rounded-2xl border border-[#2a2e39] bg-[#131722] p-3 shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <Watchlist {...props} showPrices />
+        <p className="mt-2 px-1 text-xs opacity-60">
+          Tap a row to load it. Star removes. Search adds.
+        </p>
+      </div>
+    </div>
+  );
+}
