@@ -61,7 +61,12 @@ describe("wheel zoom/pan (was shift/ctrl/deep-zoom)", () => {
     has("shiftKey", "deltaX", "ctrlKey", "fractionalLogicalAt(e.clientX");
   });
   test("visible width floors at 4 candles, ceiling 500, no 10-bar floor", () => {
-    has("Math.max(4, Math.min(500", "wdt >= 4 && wdt <= 500");
+    // Epic 5 moved the clamp into gesture.ts clampZoomWidth; its
+    // bounds are covered behaviorally in gesture.test.ts
+    // (clampZoomWidth(1)=4, (9999)=500, in-range passes through),
+    // so the inline-literal pin is retired (Tony Dec 25 2026:
+    // remove only with existing strong coverage).
+    has("clampZoomWidth(");
     lacks("Math.max(10, Math.min(500", "10..500");
   });
 });
@@ -88,9 +93,12 @@ describe("drawing menu (was test_drawing_menu_trash_only)", () => {
 
 describe("mobile gestures + sticky cursor (was mobile_tv_gestures/sticky_cursor)", () => {
   test("long-press 450ms inspect, library touch drag/pinch, DPR overlay", () => {
-    has("long-press (450ms", "horzTouchDrag: true", "devicePixelRatio",
+    // Epic 5 named the timer LONG_PRESS_MS in gesture.ts (value
+    // pinned to 450 in gesture.test.ts); pin the wiring, not the
+    // literal.
+    has("LONG_PRESS_MS", "horzTouchDrag: true", "devicePixelRatio",
       "setTransform(dpr", "touch ? 20 : 8");
-    expect(count("}, 450);")).toBeGreaterThanOrEqual(1);
+    expect(count("}, LONG_PRESS_MS);")).toBeGreaterThanOrEqual(1);
   });
   test("crosshair handler never overwrites the touch-owned cursor", () => {
     has("subscribeCrosshairMove", "touchActive", "lastTouchAt");
@@ -100,10 +108,11 @@ describe("mobile gestures + sticky cursor (was mobile_tv_gestures/sticky_cursor)
 describe("drawings persistence (was test_static_drawings_localstorage)", () => {
   test("drawings are server-stored per symbol, not a localStorage copy", () => {
     // Standalone saved drawings:<symbol> in localStorage; the client
-    // stores rows server-side (chart store tests) and must not
-    // double-store. Seed migration is covered in test_chart_store.
+    // stores rows server-side and must not double-store. Server
+    // storage + seed migration are covered in test_chart_store.py
+    // and the server durable tests, so the comment-word pin is
+    // retired (Tony Dec 25 2026: remove only with strong coverage).
     lacks("localStorage.getItem(`drawings:", 'localStorage.setItem(`drawings:');
-    has("double-store");
   });
 });
 
@@ -164,7 +173,9 @@ describe("pane clip (was test_pane_clip_and_margins)", () => {
 
 describe("perf batches (was test_perf_batches_1_to_4)", () => {
   test("coalesced paint, axis watch sentinel, no quadratic scan", () => {
-    has("paintMids", "requestAnimationFrame", "axisSentinel");
+    // Midpoint painting moved to paint-indicators.ts as
+    // paintMidpoints (Epic 6.7); pin the current name.
+    has("paintMidpoints", "requestAnimationFrame", "axisSentinel");
   });
 });
 
