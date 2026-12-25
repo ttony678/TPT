@@ -7,7 +7,7 @@
 // app_paint.test.ts; module behavior in client/src/*.test.ts.
 // No browser, no network. Run: bun test chart/tests
 import { describe, expect, test } from "bun:test";
-import { APP_SRC, CONTROLS_SRC, QUICKSWITCHVIEW_SRC, RSIPANE_SRC, SETUPFORM_PANE_SRC, SETUPFORM_SRC, THEME, TICKERPANE_SRC, helpers } from "./app_harness";
+import { APP_SRC, CONTROLS_SRC, PAINTINDICATORS_SRC, QUICKSWITCHVIEW_SRC, RSIPANE_SRC, SETUPFORM_PANE_SRC, SETUPFORM_SRC, THEME, TICKERPANE_SRC, helpers } from "./app_harness";
 import { DEFAULT_TOGGLES, selectedIndicatorGroups } from "../app/space/client/src/prefs";
 import {
   CURRENT_RIGHT_OFFSET_BARS, RETURN_BUTTON_AFTER_BARS, isScrolledBack,
@@ -214,7 +214,8 @@ describe("future projection wiring (was future_slots/future_projection_wiring)",
 
 describe("trend blue (was test_trend_1d_blue)", () => {
   test("computed 1d trends blue, hand drawings white", () => {
-    has("ds.color"); // color arrives in the engine dataset (LINE_COLORS)
+    // Trend painting moved out of App.tsx, Epic 6.7.
+    expect(PAINTINDICATORS_SRC).toContain("ds.color"); // color arrives in the engine dataset (LINE_COLORS)
   });
 });
 
