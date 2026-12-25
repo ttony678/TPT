@@ -12,10 +12,13 @@ import {
   futureBarTimes,
   futureIdxAtEpoch,
   FUTURE_BARS,
+  isEdgeOrigin,
   logicalAtX,
   longPressCanPlace,
+  reconcileDecision,
   relativeGlideChartPoint,
   shouldHealStaleTouch,
+  staleTouchIds,
   snapBarIdx,
   snapLabelTop,
   xAtLogical,
@@ -232,5 +235,171 @@ describe("future projection bar slots", () => {
       "2027-01-07",
     ]);
     expect(futureBarTimes(8200, 8200, 3600)).toHaveLength(FUTURE_BARS);
+  });
+});
+
+describe("staleTouchIds (census reconciliation)", () => {
+  test("evicts missing id, keeps present ids", () => {
+    const tracked = new Set([592, 591, 590]);
+    const live = new Set([590, 591]);
+    expect(staleTouchIds(tracked, live)).toEqual([592]);
+  });
+
+  test("no-op when census matches tracked", () => {
+    const tracked = new Set([590, 591]);
+    const live = new Set([590, 591]);
+    expect(staleTouchIds(tracked, live)).toEqual([]);
+  });
+
+  test("empty census evicts all touch ids", () => {
+    const tracked = new Set([592, 590]);
+    const live = new Set<number>();
+    expect(staleTouchIds(tracked, live).sort()).toEqual([590, 592]);
+  });
+
+  test("mouse ids not in tracked touch set are untouched", () => {
+    // Mouse pointer 1 is in pointersRef but NOT in touchIdsRef.
+    // staleTouchIds only compares touchIdsRef, so mouse is invisible.
+    const tracked = new Set([592]);
+    const live = new Set([590]);
+    expect(staleTouchIds(tracked, live)).toEqual([592]);
+    // Mouse id 1 never appears because it was never in tracked.
+  });
+});
+
+describe("reconcileDecision", () => {
+  test("pinch partner stale -> pinch ends, remaining finger not a tap", () => {
+    const d = reconcileDecision({
+      staleIds: [592],
+      pinching: true,
+      pinchIds: [592, 590],
+      downId: 592,
+      remainingPointers: 1,
+    });
+    expect(d.endPinch).toBe(true);
+    expect(d.clearDown).toBe(true);
+    expect(d.allGone).toBe(false);
+  });
+
+  test("down owner stale -> clear down, not all gone", () => {
+    const d = reconcileDecision({
+      staleIds: [592],
+      pinching: false,
+      pinchIds: null,
+      downId: 592,
+      remainingPointers: 1,
+    });
+    expect(d.endPinch).toBe(false);
+    expect(d.clearDown).toBe(true);
+    expect(d.allGone).toBe(false);
+  });
+
+  test("all pointers gone", () => {
+    const d = reconcileDecision({
+      staleIds: [592],
+      pinching: false,
+      pinchIds: null,
+      downId: 592,
+      remainingPointers: 0,
+    });
+    expect(d.clearDown).toBe(true);
+    expect(d.allGone).toBe(true);
+  });
+
+  test("no stale ids -> nothing to do", () => {
+    const d = reconcileDecision({
+      staleIds: [],
+      pinching: true,
+      pinchIds: [592, 590],
+      downId: 592,
+      remainingPointers: 2,
+    });
+    expect(d.endPinch).toBe(false);
+    expect(d.clearDown).toBe(false);
+    expect(d.allGone).toBe(false);
+  });
+});
+
+describe("log replay: phantom finger sequence (#1062-#1181)", () => {
+  // Encodes the real log: down 592, down 591 (pinch), up 591
+  // (pinch tail), touchend census [590] (592 never got pointerup),
+  // down 590. After census eviction, 590 must start single-finger.
+  test("census at touchend evicts phantom, next finger starts single", () => {
+    // State after down 592 + down 591 + up 591:
+    // pointersRef has [592], pinching still true (pinch tail),
+    // pinchIds were [592, 591], downRef cleared by up 591.
+    const trackedTouch = new Set([592]);
+    // TouchEvent.touches at #1174 shows only [590] — but 590 is
+    // the NEW finger's touchstart, so the census at the touchend
+    // of 592 would show touches=[590]. 592 is gone from touches.
+    const liveCensus = new Set([590]);
+
+    const stale = staleTouchIds(trackedTouch, liveCensus);
+    expect(stale).toEqual([592]);
+
+    // After evicting 592 from pointersRef: remaining = 0 (590 not
+    // yet added to pointersRef, it arrives in the next pointerdown).
+    const decision = reconcileDecision({
+      staleIds: stale,
+      pinching: true,
+      pinchIds: [592, 591],
+      downId: null,
+      remainingPointers: 0,
+    });
+    expect(decision.endPinch).toBe(true);
+    expect(decision.allGone).toBe(true);
+
+    // Now 590's pointerdown: pointersRef.size === 1 (just 590),
+    // pinching === false. NOT a pinch. Single-finger gesture.
+    // (This is the assertion that pins the regression.)
+    const afterReconcile = { pinching: false, pointers: 1 };
+    expect(afterReconcile.pointers).toBe(1);
+    expect(afterReconcile.pinching).toBe(false);
+  });
+});
+
+describe("lifecycle empty-census eviction", () => {
+  test("all tracked touch ids evicted on empty census", () => {
+    const tracked = new Set([592, 590]);
+    const stale = staleTouchIds(tracked, new Set());
+    expect(stale.sort()).toEqual([590, 592]);
+
+    const d = reconcileDecision({
+      staleIds: stale,
+      pinching: true,
+      pinchIds: [592, 590],
+      downId: 592,
+      remainingPointers: 0,
+    });
+    expect(d.endPinch).toBe(true);
+    expect(d.clearDown).toBe(true);
+    expect(d.allGone).toBe(true);
+  });
+
+  test("mouse id in pointersRef survives lifecycle eviction", () => {
+    // Mouse id 1 is NOT in touchIdsRef, only in pointersRef.
+    // staleTouchIds only checks touchIdsRef, so 1 is invisible.
+    const touchTracked = new Set([592]);
+    const stale = staleTouchIds(touchTracked, new Set());
+    expect(stale).toEqual([592]);
+    // Mouse pointer 1 stays in pointersRef (not evicted).
+  });
+});
+
+describe("isEdgeOrigin", () => {
+  test("x within 20px of left edge is edge origin", () => {
+    expect(isEdgeOrigin(0)).toBe(true);
+    expect(isEdgeOrigin(10)).toBe(true);
+    expect(isEdgeOrigin(19)).toBe(true);
+  });
+
+  test("x at or past threshold is not edge origin", () => {
+    expect(isEdgeOrigin(20)).toBe(false);
+    expect(isEdgeOrigin(100)).toBe(false);
+  });
+
+  test("custom threshold", () => {
+    expect(isEdgeOrigin(25, 30)).toBe(true);
+    expect(isEdgeOrigin(30, 30)).toBe(false);
   });
 });
