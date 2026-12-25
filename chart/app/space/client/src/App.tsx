@@ -1,15 +1,13 @@
-// Chart Space client: lightweight wrapper over the core chart engine.
-// All calculations and theme come from core itself, consumed live via
-// the privileged host handler (server/src/privileged.ts). The overlay
-// + drawing layer below is the synced rendering snapshot of the JS
-// inside core render() ({{TPT_DIR}}/chart/core/analysis_chart.py v11).
-// Do not fork logic here: land changes in core first, then re-sync
-// rendering. See SYNC.md. Wrapper-only: symbol/timeframe selection,
-// server-persisted drawings, touch placement.
-// PORTED_FROM: render() sha256 ed2f0013e8a07a380c818d5e962fa22a9d46e64717bdab3e3c43fd1fca22baa5
-// (sha256 of the render() source segment in core analysis_chart.py,
-// checked by scripts/sync-core.sh; update only after porting/reviewing
-// the render diff. Dec 18 2026: midpoint dots plain chosen color,
+// Chart client: the one UI source (App.tsx + client modules),
+// shared byte-identical by template, Space, and hosted; the
+// TEMPLATE.json manifest hashes are the sync proof
+// (chart/docs/adr/render-removal.md). All calculations and theme
+// come from the core engine ({{TPT_DIR}}/chart/core/), consumed
+// live via the privileged host handler (server/src/privileged.ts);
+// never fork calculation logic here. Wrapper concerns:
+// symbol/timeframe selection, server-persisted drawings, touch
+// placement.
+// Dec 18 2026: midpoint dots plain chosen color,
 // white ring removed in core and ported here; defended-open tick
 // lineWidth 2 -> 4 in core and ported here; ticker UI borrowed from
 // TradingView in core and ported here: single ticker in a search bar
@@ -331,8 +329,8 @@
 // Dot radius halved 6 -> 3 (Tony Dec 20 2026: "make the
 // anchor dot half as big"), all three paints alike.
 // Synced into core render() Dec 20 2026 (labels, center
-// drawing, blue cursor/dot; Tony: "1. Then 3"), PORTED_FROM
-// below is that core render(). ADR setup-visuals.
+// drawing, blue cursor/dot; Tony: "1. Then 3"). ADR
+// setup-visuals.
 // Drawing edit polish (Tony Dec 20 2026, item 3, core +
 // Space): drag the selected white ray by its body
 // (raydrag.ts: horizontal price only, trend translates both
@@ -362,8 +360,8 @@
 // green with check), drawing menu, setup dialog border. Core
 // render() mirrors the flat no-scroll bar (timeframe buttons
 // shrink, Indicators becomes the grid icon, short ticker) and
-// the tint active state; synced byte-identical, PORTED_FROM
-// updated. No behavior change: same controls, same order.
+// the tint active state; synced byte-identical. No behavior
+// change: same controls, same order.
 // Ellipsis management pane (Tony Dec 20 2026, read-only v1):
 // ellipsis replaces Refresh in the bar/header (bar stays fitted
 // no-scroll), Refresh moves inside the pane as a tool row. Pane:

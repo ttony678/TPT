@@ -29,14 +29,11 @@ def test_trends_off_by_default():
     ds = ac.dataset("1d", rows(181), None, "ETHUSDT")
     assert ds["computedIndicators"] == ["fvg", "opens"]
     assert ds["lines"] == []
-    html = ac.render("ETHUSDT", "1d", rows(181))
-    assert 'id="lineToggle" disabled' in html
-    assert '"computedIndicators": ["fvg", "opens"]' in html
-    # Explicit trends still computes, toggles start unchecked.
-    html = ac.render("ETHUSDT", "1d", rows(181),
-                     indicators=["fvg", "trends", "opens"])
-    assert 'id="lineToggle">' in html
-    assert '"computedIndicators": ["fvg", "trends", "opens"]' in html
+    # Explicit trends still computes (client toggle behavior:
+    # prefs.test.ts + app_client.test.ts).
+    ds = ac.dataset("1d", rows(181), ["fvg", "trends", "opens"],
+                    "ETHUSDT")
+    assert ds["computedIndicators"] == ["fvg", "trends", "opens"]
 
 
 def test_merge_dedupe_existing_wins_and_cap():

@@ -629,7 +629,7 @@ The roles the assistant plays, kept separate: the Trade Assistant chat writes se
   - `docs/trading-skill-reference.md`
   - `docs/trading-journal-design-round1.md`, `docs/journal-mockup-b.html`
   - `docs/prompts/` — the build prompts, one per change.
-- `chart/` — the analysis chart core (ADR-0026): `chart/core/` engine + `render()` (the one render source), user-data store, host/VM sync bridge, theme, vendored Lightweight Charts; `chart/bootstrap.py init|doctor` for a fresh clone; `chart/tests/`, `chart/docs/adr/`. A Chart Space is a lightweight wrapper over this core (verbatim sync, checked JS port of `render()`), never a fork; chart user files live under `$TPT_HOME/chart/`, never `chart/data/` in the repo. See `chart/README.md`.
+- `chart/` — the analysis chart (ADR-0026): `chart/core/` engine (the one calculation source), user-data store, host/VM sync bridge, theme, vendored Lightweight Charts; App.tsx + client modules are the one UI source, shared byte-identical by template, Space, and hosted (`chart/docs/adr/render-removal.md`); `chart/bootstrap.py init|doctor` for a fresh clone; `chart/tests/`, `chart/docs/adr/`. A Chart Space is a lightweight wrapper over this core (verbatim sync), never a fork; chart user files live under `$TPT_HOME/chart/`, never `chart/data/` in the repo. See `chart/README.md`.
 - `journal/` — the read-only journal web app.
   - `journal/app.py` — the stdlib-only HTTP server (Trades, Trade detail, Messages, Stats, images).
   - `journal/render.py` — server-side views matching the Direction B mockup.
@@ -660,7 +660,7 @@ All user files resolve through one home, `lib/paths.py` (ADR-0025): the `TPT_HOM
 ```text
 $TPT_HOME/
   setups/<venue>/   setup files (+ completed/, chart images beside them)
-  chart/            chart user files (drawings, setup copies, prefs, caches, renders)
+  chart/            chart user files (drawings, setup copies, prefs, caches)
   journal/          local journal mirror / sync staging payload
   state/            last-run.json, handoffs/, run logs, locks, outbox.db,
                     setup-mirror.json (last announced mirror hash)
@@ -696,7 +696,7 @@ A friend who wants their own copy needs these, and nothing else. Their assistant
 5. **A scheduler.** Cron or the equivalent, running the monitor every 30 minutes and the digest at 20:00. The monitor is a script; the scheduler is what makes it a system.
 6. **Publishing channels, if they want them.** A Discord webhook URL and/or a Telegram bot token plus chat ID, stored as secrets on their VM. Optional; the journal and the monitor work without them.
 7. **A deploy habit.** Updates are pulled with `execution/deploy_pull.py`, which takes the monitor run lock before `git pull --ff-only`, so a deploy can never land mid-run and create a mixed-version run; no lock, no pull. Git calls are time-bounded with terminal prompts disabled, and the clone must be on `main` with a clean tree before the pull and verified again after.
-8. **The chart, if they want it.** The core ships in the repo (`chart/core/`); set `TPT_HOME`, run `python3 chart/bootstrap.py init` and `doctor`, then render standalone HTML from the CLI or build a Space wrapper over the core per `chart/README.md` (verbatim sync, one render source). Drawings and prefs accumulate under their own `$TPT_HOME/chart/`. A Space is a separate host/container with its own filesystem and DB: identical paths there are shadow copies, symlinks never reach VM user files, and chart files cross only via the explicit hash/conflict-checked export/import bridge until a shared mount or hosted server exists.
+8. **The chart, if they want it.** The core ships in the repo (`chart/core/`); set `TPT_HOME`, run `python3 chart/bootstrap.py init` and `doctor`, then build a Space wrapper over the core per `chart/README.md` (verbatim sync; core is the one calculation source, App.tsx + client modules the one UI source; no standalone HTML). Drawings and prefs accumulate under their own `$TPT_HOME/chart/`. A Space is a separate host/container with its own filesystem and DB: identical paths there are shadow copies, symlinks never reach VM user files, and chart files cross only via the explicit hash/conflict-checked export/import bridge until a shared mount or hosted server exists.
 9. **The journal, if they want it.** Deploy the journal app on the VM, or another host, and configure their own domain (nginx + DNS on the journal host). Optional; the trading system works without it.
 
 What a mirror does not need: access to the user's VM, the user's exchange accounts, the user's setup files, or the user's journal host. Each copy is fully separate. No one's assistant can touch another person's money or setups, because the credentials and the state live on that person's own VM.

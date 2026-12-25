@@ -16,12 +16,14 @@ template's scripts/sync-core.sh copies it into the Space verbatim.
         --tpt-dir ~/workspace/tpt --tpt-home ~/workspace/tpt_user_files \
         --space-dir ~/workspace/ts-spaces/chart --name Chart --slug chart
 
-    # Verify manifest hashes, placeholders, PORTED_FROM vs core
+    # Verify manifest hashes (byte-identity) and placeholders
     python3 chart/app/template.py check
 
 package copies an allowlist of wrapper files, replaces
 deployment-specific paths with {{PLACEHOLDERS}}, and writes
-TEMPLATE.json (per-file sha256, PORTED_FROM stamp, placeholders).
+TEMPLATE.json (per-file sha256 manifest, placeholders).
+The manifest hashes are the sync proof: template == Space ==
+hosted, byte-identical (chart/docs/adr/render-removal.md).
 It refuses to package if a secret-shaped string or an unscrubbed
 deployment path survives. install substitutes the placeholders for
 the new deployment, refuses to overwrite existing files without
@@ -127,10 +129,8 @@ FORBIDDEN = (
     re.compile(r"space-deps/"),
 )
 
-
 def _sha256(data):
     return hashlib.sha256(data).hexdigest()
-
 
 def _template_files(root=SPACE_TEMPLATE_DIR):
     out = []
@@ -140,23 +140,10 @@ def _template_files(root=SPACE_TEMPLATE_DIR):
     return sorted(out)
 
 
-def _ported_from(app_tsx_text):
-    match = re.search(r"PORTED_FROM: render\(\) sha256 ([0-9a-f]{64})", app_tsx_text)
-    return match.group(1) if match else None
-
-
-def _core_render_sha():
-    sys.path.insert(0, CHART_DIR)
-    import bootstrap as chart_bootstrap
-
-    return chart_bootstrap.render_sha()
-
-
 def _scrub(text):
     for old, new in SCRUB:
         text = text.replace(old, new)
     return text
-
 
 def _check_forbidden(relpath, text):
     problems = []
@@ -166,7 +153,6 @@ def _check_forbidden(relpath, text):
                 "%s: forbidden pattern %r survives scrubbing" % (relpath, pattern.pattern)
             )
     return problems
-
 
 def _package_template_json(space_dir):
     """Reference package.json with deployment file: specs replaced."""
@@ -179,7 +165,6 @@ def _package_template_json(space_dir):
                 pkg[section][name] = "{{PLATFORM_SPEC:%s}}" % name
     return json.dumps(pkg, indent=2) + "\n"
 
-
 def _space_template_json(space_dir):
     with open(os.path.join(space_dir, "space.json")) as f:
         space = json.load(f)
@@ -187,7 +172,6 @@ def _space_template_json(space_dir):
     space["slug"] = "{{SPACE_SLUG}}"
     space.pop("platformVersion", None)  # platform-owned, scaffold sets it
     return json.dumps(space, indent=2) + "\n"
-
 
 def package(space_dir):
     space_dir = os.path.abspath(os.path.expanduser(space_dir))
@@ -207,9 +191,6 @@ def package(space_dir):
     contents["space.template.json"] = _space_template_json(space_dir)
     for relpath in ("package.template.json", "space.template.json"):
         problems += _check_forbidden(relpath, contents[relpath])
-    ported = _ported_from(contents["client/src/App.tsx"])
-    if not ported:
-        problems.append("client/src/App.tsx: no PORTED_FROM stamp")
     if problems:
         for problem in problems:
             print("PROBLEM: " + problem, file=sys.stderr)
@@ -229,7 +210,6 @@ def package(space_dir):
     manifest = {
         "template": "chart-app",
         "version": 1,
-        "ported_from_render_sha256": ported,
         "placeholders": PLACEHOLDERS,
         "excluded": {
             "server/src/core/": "verbatim synced copy of chart/core/, "
@@ -246,9 +226,7 @@ def package(space_dir):
         json.dump(manifest, f, indent=2)
         f.write("\n")
     print("packaged %d files into chart/app/space/" % len(contents))
-    print("PORTED_FROM render() sha256 %s" % ported)
     return 0
-
 
 def check():
     problems = []
@@ -278,28 +256,15 @@ def check():
         problems += _check_forbidden(relpath, data.decode("utf-8"))
     if os.path.exists(os.path.join(SPACE_TEMPLATE_DIR, "server/src/core")):
         problems.append("server/src/core/ must not be templated (sync-core.sh owns it)")
-    app_tsx = os.path.join(SPACE_TEMPLATE_DIR, "client/src/App.tsx")
-    if os.path.exists(app_tsx):
-        with open(app_tsx, encoding="utf-8") as f:
-            ported = _ported_from(f.read())
-        if ported != manifest["ported_from_render_sha256"]:
-            problems.append("App.tsx PORTED_FROM != manifest stamp")
-        core_sha = _core_render_sha()
-        if ported != core_sha:
-            problems.append(
-                "App.tsx PORTED_FROM %s != core render() %s; "
-                "port/review the render change, then re-package" % (ported, core_sha)
-            )
     if problems:
         for problem in problems:
             print("PROBLEM: " + problem, file=sys.stderr)
         return 1
     print(
-        "template ok: %d files, PORTED_FROM matches core render() %s"
-        % (len(manifest["files"]), manifest["ported_from_render_sha256"])
+        "template ok: %d files, manifest hashes byte-identical"
+        % len(manifest["files"])
     )
     return 0
-
 
 def install(target, tpt_dir, tpt_home, space_dir, name, slug, force):
     target = os.path.abspath(os.path.expanduser(target))
@@ -339,13 +304,12 @@ def install(target, tpt_dir, tpt_home, space_dir, name, slug, force):
     )
     return 0
 
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     pkg = sub.add_parser("package", help="refresh template from a live Space source")
     pkg.add_argument("--space-dir", required=True)
-    sub.add_parser("check", help="verify manifest, placeholders, PORTED_FROM")
+    sub.add_parser("check", help="verify manifest byte-identity and placeholders")
     inst = sub.add_parser("install", help="materialize template into a Space source")
     inst.add_argument("--target", required=True)
     inst.add_argument("--tpt-dir", default=os.path.join("~", "workspace", "tpt"))

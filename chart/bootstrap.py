@@ -4,7 +4,7 @@
     python3 chart/bootstrap.py init    # create $TPT_HOME/chart dirs
     python3 chart/bootstrap.py doctor  # read-only health report
 
-init creates only directories ($TPT_HOME/chart and renders/). It
+init creates only the $TPT_HOME/chart directory. It
 never creates drawings.json/setups.json/prefs.json: the store
 creates them on demand, and an empty file would block the Space
 seed migration, which applies per file only while absent. It never
@@ -13,18 +13,18 @@ overwrites or deletes anything, so re-running is a no-op.
 TPT_REPO, when set, must validate as this clone (ADR-0041);
 unset derives from this file. doctor is read-only. It verifies the packaged core (files present,
 theme parses, vendored library non-empty) and the chart/app
-wrapper template (manifest present, PORTED_FROM matches core
-render()), reports the resolved
-TPT_HOME (lib/paths.py, ADR-0025) and the state of $TPT_HOME/chart
-user files, refuses a repo chart/data dir (user files never live
-in the repo), and prints sha256 fingerprints of the core files
-plus render() so a Space wrapper sync can prove its verbatim copy
-and its PORTED_FROM stamp match this core. Exit 0 healthy,
+wrapper template (manifest present and every manifest sha256
+byte-identical to the file on disk: template == Space == hosted
+is proven by those hashes, chart/docs/adr/render-removal.md),
+reports the resolved TPT_HOME (lib/paths.py, ADR-0025) and the
+state of $TPT_HOME/chart user files, refuses a repo chart/data
+dir (user files never live in the repo), and prints sha256
+fingerprints of the core files so a Space wrapper sync can prove
+its verbatim copy matches this core. Exit 0 healthy,
 1 problems found (each named), 2 usage error. --json for machines,
 --home to check a specific TPT_HOME (testing / another deployment).
 """
 
-import ast
 import importlib.util
 import hashlib
 import json
@@ -44,24 +44,43 @@ CORE_FILES = (
 USER_JSON = ("drawings.json", "setups.json", "prefs.json")
 USER_OPTIONAL = ("cache.db", "catalog.json", ".sync-manifest.json")
 
-
 def _sha256(path):
     with open(path, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
 
 
-def render_sha(core_dir=CORE_DIR):
-    """sha256 of render()'s source segment: the PORTED_FROM stamp a
-    Space wrapper's JS port is checked against (one render source)."""
-    path = os.path.join(core_dir, "analysis_chart.py")
-    with open(path) as f:
-        src = f.read()
-    for node in ast.parse(src).body:
-        if isinstance(node, ast.FunctionDef) and node.name == "render":
-            segment = ast.get_source_segment(src, node)
-            return hashlib.sha256(segment.encode()).hexdigest()
-    raise ValueError("render() not found in " + path)
-
+def manifest_problems(repo_root=REPO_ROOT):
+    """(file count, problems): every chart/app/TEMPLATE.json
+    per-file sha256 verified against the bytes on disk. This
+    manifest byte-identity is the sync proof for template ==
+    Space == hosted now that render() and its PORTED_FROM stamp
+    are gone (chart/docs/adr/render-removal.md)."""
+    manifest_path = os.path.join(
+        repo_root, "chart", "app", "TEMPLATE.json")
+    if not os.path.isfile(manifest_path):
+        return 0, [
+            "chart/app/TEMPLATE.json missing: the Space wrapper "
+            "template is how a fresh clone recreates the Chart "
+            "Space (chart/app/README.md)"]
+    try:
+        with open(manifest_path) as f:
+            manifest = json.load(f)
+    except Exception as e:
+        return 0, ["chart/app/TEMPLATE.json unreadable: %s" % e]
+    files = manifest.get("files", {})
+    problems = []
+    space_dir = os.path.join(repo_root, "chart", "app", "space")
+    for relpath, expected in sorted(files.items()):
+        path = os.path.join(space_dir, relpath)
+        if not os.path.isfile(path):
+            problems.append(
+                "chart/app template file missing: " + relpath)
+        elif _sha256(path) != expected:
+            problems.append(
+                "chart/app template %s sha256 differs from "
+                "TEMPLATE.json manifest: re-package "
+                "(chart/app/template.py package)" % relpath)
+    return len(files), problems
 
 def resolve_home(home=None):
     if home:
@@ -71,18 +90,14 @@ def resolve_home(home=None):
     from lib import paths
     return paths.tpt_home()
 
-
 def init(home=None):
-    """Create $TPT_HOME/chart (+ renders/). Dirs only, idempotent."""
+    """Create $TPT_HOME/chart. Dirs only, idempotent."""
     chart = os.path.join(resolve_home(home), "chart")
     created = []
-    for sub in ("", "renders"):
-        path = os.path.join(chart, sub) if sub else chart
-        if not os.path.isdir(path):
-            os.makedirs(path)
-            created.append(path)
+    if not os.path.isdir(chart):
+        os.makedirs(chart)
+        created.append(chart)
     return {"ok": True, "chart_dir": chart, "created": created}
-
 
 def _tpt_repo_problems(repo_root):
     """Explicit TPT_REPO must be a clone and be this clone;
@@ -105,7 +120,6 @@ def _tpt_repo_problems(repo_root):
                 % (resolved, os.path.abspath(repo_root))]
     return []
 
-
 def doctor(home=None, repo_root=REPO_ROOT):
     problems = _tpt_repo_problems(repo_root)
     app_template_files = 0
@@ -124,32 +138,8 @@ def doctor(home=None, repo_root=REPO_ROOT):
                 json.load(f)
         except Exception as e:
             problems.append("theme.json does not parse: %s" % e)
-    try:
-        fingerprints["render()"] = render_sha(core_dir)
-    except Exception as e:
-        problems.append(str(e))
-    manifest_path = os.path.join(
-        repo_root, "chart", "app", "TEMPLATE.json")
-    if not os.path.isfile(manifest_path):
-        problems.append(
-            "chart/app/TEMPLATE.json missing: the Space wrapper "
-            "template is how a fresh clone recreates the Chart "
-            "Space (chart/app/README.md)")
-    else:
-        try:
-            with open(manifest_path) as f:
-                manifest = json.load(f)
-            app_template_files = len(manifest.get("files", {}))
-            if manifest.get("ported_from_render_sha256") != \
-                    fingerprints.get("render()"):
-                problems.append(
-                    "chart/app template PORTED_FROM %s != core "
-                    "render() %s: port/review, then re-package "
-                    "(chart/app/template.py package)"
-                    % (manifest.get("ported_from_render_sha256"),
-                       fingerprints.get("render()")))
-        except Exception as e:
-            problems.append("chart/app/TEMPLATE.json unreadable: %s" % e)
+    app_template_files, manifest_issues = manifest_problems(repo_root)
+    problems += manifest_issues
     if os.path.isdir(os.path.join(repo_root, "chart", "data")):
         problems.append(
             "chart/data exists in the repo: user files belong under "
@@ -185,7 +175,6 @@ def doctor(home=None, repo_root=REPO_ROOT):
         "app_template_files": app_template_files,
         "problems": problems,
     }
-
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)

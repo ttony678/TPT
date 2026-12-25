@@ -1,6 +1,6 @@
 """Chart bootstrap/doctor tests (ADR-0026): fresh-clone init is
 dirs-only and idempotent, doctor is read-only and names problems,
-render fingerprint is a sha256 a Space sync can stamp against.
+manifest byte-identity is the template sync proof.
 
 Run: python3 chart/tests/test_bootstrap.py
 """
@@ -28,7 +28,8 @@ class BootstrapTest(unittest.TestCase):
         result = bootstrap.init(self.home)
         chart = os.path.join(self.home, 'chart')
         self.assertEqual(result['chart_dir'], chart)
-        self.assertTrue(os.path.isdir(os.path.join(chart, 'renders')))
+        # No renders/ dir: standalone HTML is gone (render-removal ADR).
+        self.assertFalse(os.path.exists(os.path.join(chart, 'renders')))
         # No user JSON: an empty file would block the Space seed,
         # which applies per file only while absent.
         for name in bootstrap.USER_JSON:
@@ -65,14 +66,36 @@ class BootstrapTest(unittest.TestCase):
         self.assertTrue(any('chart/data' in p
                             for p in result['problems']))
 
-    def test_render_fingerprint(self):
-        sha = bootstrap.render_sha()
-        self.assertEqual(len(sha), 64)
-        int(sha, 16)  # hex
+    def test_manifest_byte_identity_fingerprint(self):
+        # Obsolete item 5: no render() fingerprint; doctor proves
+        # template byte-identity from the manifest hashes instead.
+        count, problems = bootstrap.manifest_problems()
+        self.assertGreater(count, 0)
+        self.assertEqual(problems, [])
+        bootstrap.init(self.home)
         result = bootstrap.doctor(self.home)
-        self.assertEqual(result['core_sha256']['render()'], sha)
+        self.assertTrue(result['ok'], result['problems'])
+        self.assertEqual(result['app_template_files'], count)
+        self.assertNotIn('render()', result['core_sha256'])
         for rel in bootstrap.CORE_FILES:
             self.assertIn(rel, result['core_sha256'])
+        # A tampered template file is named, never silent.
+        fake_repo = os.path.join(self.tmp.name, 'repo')
+        space = os.path.join(fake_repo, 'chart', 'app', 'space')
+        os.makedirs(space)
+        with open(os.path.join(space, 'App.tsx'), 'w') as f:
+            f.write('tampered')
+        manifest = {'files': {'App.tsx': '0' * 64,
+                              'gone.ts': '1' * 64}}
+        with open(os.path.join(fake_repo, 'chart', 'app',
+                               'TEMPLATE.json'), 'w') as f:
+            json.dump(manifest, f)
+        count, problems = bootstrap.manifest_problems(fake_repo)
+        self.assertEqual(count, 2)
+        self.assertTrue(any('App.tsx' in p and 'differs' in p
+                            for p in problems), problems)
+        self.assertTrue(any('gone.ts' in p and 'missing' in p
+                            for p in problems), problems)
 
     def test_main_exit_codes(self):
         self.assertEqual(

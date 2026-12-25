@@ -1,4 +1,4 @@
-"""Chart app template tests: manifest integrity, PORTED_FROM gate,
+"""Chart app template tests: manifest byte-identity,
 install placeholder substitution, package round-trip.
 
 The template is how a fresh clone recreates the reference Chart
@@ -13,7 +13,6 @@ Run: python3 chart/tests/test_app_template.py
 
 import hashlib
 import json
-import re
 import os
 import sys
 import tempfile
@@ -29,22 +28,19 @@ class AppTemplateTest(unittest.TestCase):
         self.assertEqual(template.check(), 0)
 
     def test_manifest_hashes_are_byte_identity(self):
-        # Phase 1 render() migration (class c): after render() goes,
-        # template == Space == hosted is proven by these hashes, not
-        # by the PORTED_FROM stamp. Pin both while they coexist.
+        # render() removal (Dec 25 2026): template == Space ==
+        # hosted is proven by these manifest hashes, not by a
+        # PORTED_FROM stamp (obsolete item 5, deleted with it).
         with open(template.MANIFEST_PATH) as f:
             manifest = json.load(f)
+        self.assertNotIn('ported_from_render_sha256', manifest)
         space = os.path.join(CHART_DIR, 'app', 'space')
         for name, want in manifest['files'].items():
             with open(os.path.join(space, name), 'rb') as f:
                 got = hashlib.sha256(f.read()).hexdigest()
             self.assertEqual(got, want, name)
         with open(os.path.join(space, 'client/src/App.tsx')) as f:
-            stamp = re.search(r'PORTED_FROM: render\(\) sha256 ([0-9a-f]{64})',
-                              f.read())
-        self.assertIsNotNone(stamp)
-        self.assertEqual(stamp.group(1),
-                         manifest['ported_from_render_sha256'])
+            self.assertNotIn('PORTED_FROM', f.read())
 
     def test_manifest_covers_wrapper_and_excludes_core(self):
         with open(template.MANIFEST_PATH) as f:
@@ -113,7 +109,7 @@ class AppTemplateTest(unittest.TestCase):
                 target, tmp, tmp, target, 'Chart', 'chart', force=True,
             )
             with open(app) as f:
-                self.assertIn('PORTED_FROM', f.read())
+                self.assertIn('the one UI source', f.read())
 
     def test_package_round_trip_reproduces_template(self):
         # Install with the reference deployment's path shapes, then
@@ -168,10 +164,7 @@ class AppTemplateTest(unittest.TestCase):
             with open(scratch_manifest) as f:
                 repackaged = json.load(f)
             self.assertEqual(repackaged['files'], committed['files'])
-            self.assertEqual(
-                repackaged['ported_from_render_sha256'],
-                committed['ported_from_render_sha256'],
-            )
+            self.assertNotIn('ported_from_render_sha256', repackaged)
 
 
 if __name__ == '__main__':

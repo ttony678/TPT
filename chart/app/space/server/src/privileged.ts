@@ -327,8 +327,7 @@ export const privileged = definePrivilegedContracts({
 });
 
 // Core resolution: the verbatim synced copy in server/src/core/
-// wins (scripts/sync-core.sh, byte-identical to the core this
-// build was ported against, PORTED_FROM in App.tsx). The
+// wins (scripts/sync-core.sh, byte-identical to chart/core/). The
 // workspace core is only a fallback: it can lag the synced
 // copy while a core change is uncommitted (chunked history
 // prepend, Dec 21 2026: history_payload exists in the synced
