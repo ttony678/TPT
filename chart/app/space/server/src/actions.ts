@@ -4,9 +4,9 @@
 // $TPT_HOME/chart) come from core itself via the privileged host
 // handler (./privileged.ts); nothing is ported or duplicated here.
 // Wrapper concerns only: boundary validation, query invalidation,
-// stale-while-error serving, and the one-time Space DB seed +
-// read-only DB fallback until the file cutover is verified
-// (Dec 20 2026 unwind, core ADR chart-data-home). See SYNC.md.
+// stale-while-error serving, and the durable DB-first writes
+// (Dec 21 2026 one-truth; shadow files mirror the DB, see
+// ./durable.ts and chart/README.md).
 import {
 defineAction,
 z,
