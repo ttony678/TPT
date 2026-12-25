@@ -71,6 +71,7 @@ ALLOWLIST_FILES = (
     "server/src/chartcache.test.ts",
     "server/src/schema.ts",
     "server/src/shapes.ts",
+    "server/src/shapes.test.ts",
     "server/src/chartload.ts",
     "server/src/chartload.test.ts",
     "server/src/user.ts",

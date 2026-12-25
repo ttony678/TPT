@@ -306,7 +306,7 @@ def prices(symbols,fetch=None,max_workers=5,timeout=10):
         pool.shutdown(wait=False,cancel_futures=True)
     return out
 def live_tick(symbol,reconcile=False):
-    """One 5s tick: last price only. reconcile (once per 30m close)
+    """One 1s tick: last price only. reconcile (once per 30m close)
     adds the latest closed 30m bar (1 bar, not 100) so the live
     candle's high/low stay exact at the old 30m cadence instead of
     only tick-sampled. Computed lines never move on a tick: FVG /

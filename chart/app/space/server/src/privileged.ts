@@ -8,7 +8,7 @@
 // Chart user data (drawings/setups/prefs/cache) likewise lives in
 // core chart_store.py over $TPT_HOME/chart files (Dec 20 2026
 // unwind, ADR chart-data-home); this glue only forwards ops.
-// See SYNC.md at the artifact root.
+// Storage/sync rules: chart/README.md in the TPT repo.
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";

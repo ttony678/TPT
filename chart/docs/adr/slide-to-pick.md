@@ -1,5 +1,11 @@
 # Slide to pick
 
+> Dec 25 2026 note (Epic 9.2): the hold threshold below (250ms)
+> matches QS_HOLD_MS in quickswitch.ts. Sections describing the
+> standalone/core render() copy are historical: render() was
+> removed Dec 25 2026 (chart/docs/adr/render-removal.md); the
+> Space/hosted client is the only implementation now.
+
 Tony Dec 24 2026, after using it on an iPhone in the Chart Space:
 "Winner! ... let's lock this down."
 

@@ -4,7 +4,9 @@ import {
   DEFAULT_TOGGLES,
   mergeToggles,
   selectedIndicatorGroups,
+  TOGGLE_DEFS,
 } from "./prefs";
+import { TOGGLE_KEYS } from "../../server/src/shapes";
 
 describe("mergeToggles", () => {
   test("no saved prefs = core defaults", () => {
@@ -113,5 +115,16 @@ describe("selectedIndicatorGroups (lazy indicators)", () => {
       midpoints: true,
     };
     expect(selectedIndicatorGroups(none)).toEqual([]);
+  });
+});
+
+describe("toggle defs one place (Epic 9.4)", () => {
+  test("client def keys match server TOGGLE_KEYS", () => {
+    expect(TOGGLE_DEFS.map((d) => d.key).sort()).toEqual(
+      [...TOGGLE_KEYS].sort(),
+    );
+  });
+  test("defaults derive from defs", () => {
+    for (const d of TOGGLE_DEFS) expect(DEFAULT_TOGGLES[d.key]).toBe(d.default);
   });
 });

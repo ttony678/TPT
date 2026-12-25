@@ -1,14 +1,12 @@
-// Chart Space schema: MIGRATION SOURCE + READ-ONLY FALLBACK only
-// since the Dec 20 2026 unwind. Chart user data now lives in
-// $TPT_HOME/chart/{drawings,setups,prefs}.json + cache.db, owned
-// by core chart_store.py (ADR chart-data-home). These tables seed
-// the files once (ids preserved). Since Dec 21 2026 (Tony:
-// "one truth, no shadow races") these tables ARE the truth
-// for drawings, setups, indicator_prefs, and last_view:
-// every mutation writes through, reads trust the DB and
-// repair the shadow files (server/src/durable.ts). Only
-// tpt_setups_mirror (below) is a live bridge copy,
-// written by importTptSetups. See SYNC.md at the artifact root.
+// Chart Space schema. Since Dec 21 2026 (Tony: "one truth, no
+// shadow races") these tables ARE the truth for drawings,
+// setups, indicator_prefs, and last_view: every mutation
+// writes the DB first, reads trust the DB, and the
+// $TPT_HOME/chart/*.json shadow files are mirror copies
+// repaired from the DB (server/src/durable.ts; core
+// chart_store.py owns the file format, ADR chart-data-home).
+// Only tpt_setups_mirror (below) is a live bridge copy,
+// written by importTptSetups. Storage rules: chart/README.md.
 import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { SPACE_USER_ID } from "./user";
 
