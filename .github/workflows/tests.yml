@@ -16,7 +16,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      # Explicit head ref: the default PR merge ref is not
+      # fetchable by this repo's Actions token (checkout fails
+      # with "couldn't find remote ref <merge sha>"), so CI
+      # tests the branch tip instead of the merge result.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref || github.ref }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
