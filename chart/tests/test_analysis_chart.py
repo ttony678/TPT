@@ -995,5 +995,149 @@ def test_future_projection_wiring():
     # Unmitigated FVG reaches the axis, mitigated keeps its end.
     assert 'const boxRight=b.mitigated?x2+spacing:PW;' in src
 
+def _render_js(**kwargs):
+    h=ac.render('ETHUSDT','1d',rows,**kwargs)
+    return h,re.findall(r'<script>(.*?)</script>',h,re.S)[-1]
+
+def _cut(js,start,end):
+    i=js.index(start);return js[i:js.index(end,i)]
+
+def test_trend_1d_blue():
+    # Tony Dec 24 2026: computed 1d trends blue, drawings white.
+    assert ac.LINE_COLORS['1d']=='rgba(33,150,243,0.9)'
+    h,js=_render_js()
+    assert '"color": "rgba(33,150,243,0.9)"' in js
+    assert "'rgba(209,212,220,0.65)':'#ffffff')" in js  # hand drawings
+
+def test_search_favorites_first():
+    # Tony Dec 24 2026: "b" is BTCUSDT, although BUSDT is the exact
+    # bare-base match. The render mirror must agree with core.
+    import json
+    entries=[{'symbol':b+'USDT','base':b,'quote':'USDT','name':n,
+              'precision':2,'spot':True,'futures':True}
+             for b,n in (('B','BUILDon'),('BTC','Bitcoin'),('BNB','BNB'),
+                         ('ETH','Ethereum'),('ETC','Ethereum Classic'),('SOL','Solana'))]
+    cat={'entries':entries,'asOf':None,'stale':False,'error':None,'count':len(entries)}
+    core=lambda q:[r['symbol'] for r in ac.search_catalog(q,cat=cat)['results']]
+    assert core('b')[:2]==['BTCUSDT','BUSDT']
+    assert core('et')==['ETHUSDT','ETCUSDT']
+    assert core('sol')==['SOLUSDT']
+    assert core('')==ac.FAVORITES
+    _,js=_render_js(catalog_entries=entries)
+    want={q:core(q) for q in ('','b','bnb','et','sol','bitcoin','zzz')}
+    subprocess.run(['node','-e','\n'.join([
+        "const assert=require('assert');",
+        _cut(js,'const FAVORITES=','// Price precision'),
+        _cut(js,'const CATALOG=','const pane='),
+        _cut(js,'function tickerTier','function renderTickerList'),
+        'const want='+json.dumps(want)+';',
+        'for(const q in want)assert.deepStrictEqual(tickerResults(q).map(e=>e.symbol),want[q],q);'])],check=True)
+
+def test_typing_search():
+    # Typing a letter/digit opens the search with it already typed;
+    # text fields, shortcuts, and active modes keep their keys.
+    _,js=_render_js()
+    key=_cut(js,"addEventListener('keydown',e=>{if(e.key==='Control')","addEventListener('keyup'")
+    assert 'openTickerPane(e.key.toUpperCase())' in key
+    for guard in ('!e.ctrlKey','!e.metaKey','!e.altKey','!e.repeat','!e.isComposing',
+                  '!paneOpen','!exitPick','!drawAim',"pane.style.display!=='block'"):
+        assert guard in key, guard
+    assert 'tickerInput.value=query;renderTickerList(query)' in js
+    assert "getElementById('tickerSearch').onclick=()=>openTickerPane('')" in js
+
+def test_rsi_math():
+    # Rendered JS vs an independent Wilder RSI, warmup included.
+    import json,math
+    def wilder(closes,n=14):
+        out=[None]*len(closes);g=l=0.0
+        for i in range(1,len(closes)):
+            up=max(closes[i]-closes[i-1],0);dn=max(closes[i-1]-closes[i],0)
+            if i<=n: g+=up/n;l+=dn/n
+            else: g=(g*(n-1)+up)/n;l=(l*(n-1)+dn)/n
+            if i>=n: out[i]=100-100/(1+g/l)
+        return out
+    closes=[100+10*math.sin(i*0.7)+i*0.1 for i in range(120)]
+    want=wilder(closes);avg=sum(want[-14:])/14
+    _,js=_render_js()
+    math_js=_cut(js,'const RSI_PERIOD=','const rsiPane=')
+    subprocess.run(['node','-e','\n'.join([
+        "const assert=require('assert');",math_js,
+        'const closes='+json.dumps(closes)+',want='+json.dumps(want)+';',
+        """const near=(a,b)=>assert.ok(Math.abs(a-b)<1e-6,a+' vs '+b);
+        const got=wilderRsi(closes,RSI_PERIOD);
+        assert.strictEqual(got.length,closes.length);
+        want.forEach((v,i)=>v===null?assert.strictEqual(got[i],null):near(got[i],v));
+        const avg=smaOf(got,RSI_AVG_PERIOD);
+        assert.strictEqual(avg[26],null);assert.ok(avg[27]!==null);
+        near(avg[avg.length-1],"""+repr(avg)+""");
+        // Short history stays blank; one-way and flat series are defined.
+        assert.deepStrictEqual(wilderRsi([1,2,3],14),[null,null,null]);
+        assert.strictEqual(wilderRsi(Array.from({length:20},(_,i)=>i+1),14)[19],100);
+        assert.strictEqual(wilderRsi(new Array(20).fill(5),14)[19],50);
+        // Autoscale: 18-82 minimum, grows only when data leaves it.
+        assert.deepStrictEqual(rsiScale([]),{lo:18,hi:82});
+        assert.deepStrictEqual(rsiScale([45,55,null]),{lo:18,hi:82});
+        assert.deepStrictEqual(rsiScale([10,50]),{lo:8,hi:82});
+        assert.deepStrictEqual(rsiScale([50,99.5]),{lo:18,hi:100});
+        assert.deepStrictEqual(RSI_GUIDES.map(g=>g[0]),[20,50,80]);
+        """])],check=True)
+
+def test_rsi_warmup_render():
+    # Older closes converge the first drawn bar; none are drawn.
+    warm=[100+(i%5) for i in range(60)]
+    h,js=_render_js(rsi_warm={'1d':warm})
+    ensure=_cut(js,'let rsiVals=','// Cursor in this pane')
+    import json
+    subprocess.run(['node','-e','\n'.join([
+        "const assert=require('assert');const curTf='1d',datasetBarKey=()=>'k';",
+        'const data='+json.dumps(rows)+';',
+        _cut(js,'const RSI_WARMUP=','// Automatic TPT'),
+        _cut(js,'const RSI_PERIOD=','const rsiPane='),ensure,
+        """ensureRsi();
+        assert.strictEqual(rsiVals.length,3);assert.strictEqual(rsiAvgVals.length,3);
+        assert.ok(rsiVals.every(v=>v!==null)&&rsiAvgVals.every(v=>v!==null));
+        const before=rsiVals[2];data[2].close=90;ensureRsi();  // live candle moves
+        assert.ok(rsiVals[2]<before);"""])],check=True)
+    # Fetch walks backward in chunks, oldest first, and stops.
+    orig=ac.candles;calls=[]
+    def fake(symbol,tf,limit,end_time=None,allow_empty=False):
+        calls.append((limit,end_time))
+        return [{'time':t,'close':float(t)} for t in range(max(1,end_time-limit),end_time)]
+    try:
+        ac.candles=fake
+        assert ac.rsi_warmup('X','1h',[{'time':1000}])==[float(t) for t in range(500,1000)]
+        assert calls==[(180,1000),(180,820),(140,640)]
+        assert ac.rsi_warmup('X','1h',[{'time':11}])==[float(t) for t in range(1,11)]
+    finally: ac.candles=orig
+
+def test_rsi_pane_wiring():
+    h,js=_render_js()
+    open('/tmp/chart-rsi.js','w').write(js)
+    subprocess.run(['node','--check','/tmp/chart-rsi.js'],check=True)
+    # Off by default; Avg hidden until RSI is on, then remembered.
+    assert '<input type="checkbox" id="rsiToggle"> RSI' in h
+    assert 'id="rsiAvgLabel" style="display:none"' in h
+    assert "getElementById('rsiAvgLabel').style.display=rsiOn?'':'none'" in js
+    assert "localStorage.setItem('rsiPrefs'" in js
+    # Quarter-height pane that collapses; the price chart gives way.
+    assert '--rsiH:calc((100vh - 96px)*.25)' in h
+    assert 'body.rsi.rsiCollapsed{--rsiH:28px}' in h
+    assert 'innerHeight-96-rsiPane.offsetHeight' in js
+    pane=_cut(js,'// RSI lower pane','// Make setup')
+    # 20/50/80 only, dashed, no 30/70 and no shaded band.
+    assert not re.search(r'\b(30|70)\b',pane)
+    paint=_cut(pane,'function paintRsi','function syncRsi')
+    assert 'setLineDash([4,4])' in paint and 'ctx.fill()' not in paint
+    # Labels only with a cursor up; pills always show current values.
+    assert "style.display=cursorUp?'block':'none'" in paint
+    assert 'rsiAxisPill(ctx,p.y,p.v.toFixed(2),p.color' in paint
+    # The RSI cursor stands on bar slots like every other cursor.
+    assert 'hoverIdx=snapBarIdx(fractionalLogicalAt(' in pane
+    # Gestures here never select or draw; wheel is the shared one.
+    for call in ('selectAt(','drawDown(','confirmAimAnchor(','drawings.push('):
+        assert call not in pane, call
+    assert "for(const el of [chartEl2,rsiPane])el.addEventListener('wheel'" in js
+
 if __name__=='__main__':
+    test_trend_1d_blue();test_search_favorites_first();test_typing_search();test_rsi_math();test_rsi_warmup_render();test_rsi_pane_wiring()
     test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_render_invariants();test_fixture_invariants();test_symbols();test_favorites_and_dataset();test_catalog_search_precision();test_shift_wheel_pan();test_deep_zoom_four_candles();test_ctrl_wheel_anchored_zoom();test_live_candle_first_30m();test_drawing_menu_trash_only();test_mobile_tv_gestures();test_sticky_cursor();test_static_drawings_localstorage();test_make_setup();test_setup_overlay();test_tpt_setup_overlay_import();test_exit_pick_on_chart();test_pane_clip_and_margins();test_perf_batches_1_to_4();test_labels_center_drawing_undo();test_no_loading_text_fade_only_pinned();test_to_current_and_reset_view();test_tp_sl_percent_label_pinned();test_future_slots_and_horizontal_snap();test_return_button_history_only();test_future_projection_wiring();print('all chart tests pass')

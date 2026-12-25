@@ -182,11 +182,12 @@ def _favorite_entry(sym,by_symbol):
             'name':'Micro E-mini S&P 500' if sym=='MES1!' else None,
             'precision':2,'spot':False,'futures':False,'favorite':True}
 def search_catalog(query,limit=50,cat=None):
-    """Ticker search, core-owned ranking: exact symbol (or bare
-    base + USDT), exact base, base/symbol prefix, name word
-    prefix, then contains. Favorites first within a tier, spot
-    before futures-only, USDT before USDC/USD. Empty query is
-    the pinned Favorites list."""
+    """Ticker search, core-owned ranking: matching Favorites
+    first (Tony Dec 24 2026: "b" is BTCUSDT, not BUSDT), then
+    exact symbol (or bare base + USDT), exact base, base/symbol
+    prefix, name word prefix, then contains. Spot before
+    futures-only, USDT before USDC/USD. Empty query is the
+    pinned Favorites list."""
     cat=cat or catalog()
     entries=cat['entries']
     by={e['symbol']:e for e in entries}
@@ -216,7 +217,7 @@ def search_catalog(query,limit=50,cat=None):
     for e in pool:
         t=tier(e)
         if t is None: continue
-        scored.append((t,0 if e['symbol'] in FAVORITES else 1,
+        scored.append((0 if e['symbol'] in FAVORITES else 1,t,
                        0 if e['spot'] else 1,
                        quote_rank.get(e['quote'],3),
                        len(e['symbol']),e['symbol'],e))
@@ -632,6 +633,21 @@ def history_payload(symbol,tf,before,existing_rows,indicators=None,
                 'exhausted':added==0 and not capped,
                 'capped':capped or len(rows)>=HISTORY_MAX_BARS}}
 
+# RSI warmup for the static render (Tony Dec 24 2026): Wilder
+# smoothing only converges after a few hundred bars. The Space
+# deep-fetches in the background; a standalone file cannot fetch,
+# so the CLI embeds the closes older than the first drawn bar.
+RSI_WARMUP_BARS=500
+def rsi_warmup(symbol,tf,rows,limit=RSI_WARMUP_BARS):
+    """Closes older than rows[0], oldest first, up to limit."""
+    closes=[];before=candle_epoch(rows[0])
+    while len(closes)<limit:
+        take=min(HISTORY_CHUNK_BARS,limit-len(closes))
+        older=candles(symbol,tf,take,end_time=before,allow_empty=True)
+        if not older or candle_epoch(older[0])>=before: break
+        closes=[r['close'] for r in older]+closes
+        before=candle_epoch(older[0])
+    return closes
 def tpt_overlay_payload(symbol,setups_root=None):
     """Automatic TPT setup overlay for a static core render.
 
@@ -680,7 +696,7 @@ def tpt_overlay_payload(symbol,setups_root=None):
     except Exception:
         return {'setups':[],'stale':True,'label':label,
                 'unreadable':unreadable}
-def render(symbol,tf,rows,datasets=None,catalog_entries=None,precision=None,tpt_overlay=None,indicators=None):
+def render(symbol,tf,rows,datasets=None,catalog_entries=None,precision=None,tpt_overlay=None,indicators=None,rsi_warm=None):
     if precision is None:
         precision=derive_precision(rows[-1]['close'] if rows else None)
     if datasets is None: datasets={tf:rows}
@@ -705,10 +721,10 @@ def render(symbol,tf,rows,datasets=None,catalog_entries=None,precision=None,tpt_
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>{symbol} {tf} analysis chart</title><script>{lib}</script>
 <style>body{{margin:0;background:{THEME['background']['hex']};color:{THEME['text']['hex']};font-family:system-ui}}
-#bar{{padding:10px 14px;font-size:14px;background:#0b0e14;border-bottom:1px solid #1e222d}}@media (prefers-reduced-motion: reduce){{#chart{{transition:none!important}}}}#chart{{height:calc(100vh - 96px);position:relative;z-index:2;cursor:crosshair;margin-left:48px;touch-action:none;-webkit-touch-callout:none;user-select:none;-webkit-user-select:none}}#tools{{position:absolute;left:0;top:124px;width:48px;display:flex;flex-direction:column;gap:6px;padding:8px 6px;z-index:10}}#tools button{{margin:0;padding:8px 0;display:flex;justify-content:center}}#tools button.active,.tfBtn.active{{background:rgba(0,230,118,.15);color:#00e676;box-shadow:inset 0 0 0 1px rgba(0,230,118,.5)}}#ctxMenu{{position:fixed;z-index:99;background:#131722;border:1px solid #2a2e39;border-radius:12px;padding:4px;display:none;box-shadow:0 12px 32px rgba(0,0,0,.55)}}#ctxMenu button{{margin:0;display:block;width:100%;text-align:left}}#ctxMakeSetup,#ctxDelete{{width:auto;padding:8px;justify-content:center}}#ctxResetView{{padding:8px 10px;white-space:nowrap}}#toCurrentBtn{{display:none;position:absolute;right:86px;bottom:34px;z-index:8;margin:0;width:44px;height:32px;padding:0;border:1px solid #363a45;border-radius:999px;background:rgba(30,34,45,.95);color:#d1d4dc;line-height:0;box-shadow:0 4px 14px rgba(0,0,0,.5);align-items:center;justify-content:center}}#toCurrentBtn:hover{{background:#2a2e39}}body.m #toCurrentBtn{{height:40px}}
+#bar{{padding:10px 14px;font-size:14px;background:#0b0e14;border-bottom:1px solid #1e222d}}@media (prefers-reduced-motion: reduce){{#chart{{transition:none!important}}}}#chart{{height:calc(100vh - 96px - var(--rsiH));position:relative;z-index:2;cursor:crosshair;margin-left:48px;touch-action:none;-webkit-touch-callout:none;user-select:none;-webkit-user-select:none}}#tools{{position:absolute;left:0;top:124px;width:48px;display:flex;flex-direction:column;gap:6px;padding:8px 6px;z-index:10}}#tools button{{margin:0;padding:8px 0;display:flex;justify-content:center}}#tools button.active,.tfBtn.active{{background:rgba(0,230,118,.15);color:#00e676;box-shadow:inset 0 0 0 1px rgba(0,230,118,.5)}}#ctxMenu{{position:fixed;z-index:99;background:#131722;border:1px solid #2a2e39;border-radius:12px;padding:4px;display:none;box-shadow:0 12px 32px rgba(0,0,0,.55)}}#ctxMenu button{{margin:0;display:block;width:100%;text-align:left}}#ctxMakeSetup,#ctxDelete{{width:auto;padding:8px;justify-content:center}}#ctxResetView{{padding:8px 10px;white-space:nowrap}}#toCurrentBtn{{display:none;position:absolute;right:86px;bottom:34px;z-index:8;margin:0;width:44px;height:32px;padding:0;border:1px solid #363a45;border-radius:999px;background:rgba(30,34,45,.95);color:#d1d4dc;line-height:0;box-shadow:0 4px 14px rgba(0,0,0,.5);align-items:center;justify-content:center}}#toCurrentBtn:hover{{background:#2a2e39}}body.m #toCurrentBtn{{height:40px}}
 body.m{{height:100dvh;overflow:hidden;overscroll-behavior:none}}
 body.m #ohlc{{box-sizing:border-box;position:fixed;top:0;left:0;right:0;height:22px;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;z-index:20;padding:4px 8px}}
-body.m #ohlc{{background:#0b0e14;border-bottom:1px solid #1e222d}}body.m #chart{{position:fixed;top:22px;left:0;right:0;margin-left:0;height:auto;bottom:calc(57px + env(safe-area-inset-bottom))}}
+body.m #ohlc{{background:#0b0e14;border-bottom:1px solid #1e222d}}body.m #chart{{position:fixed;top:22px;left:0;right:0;margin-left:0;height:auto;bottom:calc(57px + env(safe-area-inset-bottom) + var(--rsiH))}}
 body.m #bar{{position:fixed;bottom:0;left:0;right:0;display:flex;align-items:center;gap:2px;padding:6px;padding-bottom:calc(6px + env(safe-area-inset-bottom));z-index:20;overflow:hidden;background:#0b0e14;border-top:1px solid #1e222d}}
 body.m #tools{{position:static;flex-direction:row;width:auto;padding:0;flex:4;display:flex;gap:2px}}body.m #tools button{{flex:1}}
 body.m #inds{{display:none}}body.m #inds.open{{display:block;position:fixed;bottom:calc(65px + env(safe-area-inset-bottom));left:8px;right:8px;background:#131722;border:1px solid #2a2e39;padding:8px;border-radius:16px;z-index:30;box-shadow:0 12px 32px rgba(0,0,0,.55)}}
@@ -720,6 +736,21 @@ button{{background:transparent;color:{THEME['text']['hex']};border:0;border-radi
    limited UI is obvious, chart takes the whole screen. */
 body.pickExit #bar,body.pickExit #tools,body.pickExit #ohlc{{display:none}}
 body.pickExit #chart{{margin-left:0;height:100dvh}}
+/* RSI lower pane (Tony Dec 24 2026, ADR rsi-pane): a quarter of
+   the chart area, a 28px strip when collapsed, 0 when off. */
+body{{--rsiH:0px}}
+body.rsi{{--rsiH:calc((100vh - 96px)*.25)}}
+body.m.rsi{{--rsiH:calc((100dvh - 79px - env(safe-area-inset-bottom))*.25)}}
+body.rsi.rsiCollapsed{{--rsiH:28px}}
+#rsiPane{{display:none;position:relative;z-index:2;box-sizing:border-box;height:var(--rsiH);margin-left:48px;border-top:1px solid #1e222d;overflow:hidden;cursor:crosshair;touch-action:none;-webkit-touch-callout:none;user-select:none;-webkit-user-select:none}}
+body.m #rsiPane{{position:fixed;left:0;right:0;margin-left:0;bottom:calc(57px + env(safe-area-inset-bottom))}}
+body.rsi #rsiPane{{display:block}}
+body.pickExit #rsiPane{{display:none}}
+#rsiCanvas{{position:absolute;left:0;top:0;pointer-events:none}}
+body.rsiCollapsed #rsiCanvas{{display:none}}
+#rsiFold{{position:absolute;left:0;top:0;z-index:1;margin:0;padding:0;width:44px;height:27px;min-height:0;display:inline-flex;align-items:center;justify-content:center}}
+body.rsiCollapsed #rsiFold svg{{transform:rotate(180deg)}}
+#rsiLabels{{display:none;position:absolute;left:46px;top:5px;z-index:1;pointer-events:none;font-size:12px;line-height:17px;white-space:nowrap;font-variant-numeric:tabular-nums}}
 body.m.pickExit #chart{{top:0;bottom:0}}
 #exitPickBar{{display:none;position:fixed;left:50%;transform:translateX(-50%);bottom:calc(16px + env(safe-area-inset-bottom));z-index:100;align-items:center;gap:8px;background:#131722;border:1px solid #2a2e39;border-radius:999px;padding:8px 10px 8px 16px;box-shadow:0 8px 28px rgba(0,0,0,.55);white-space:nowrap}}
 #exitPickBar button{{margin:0;width:44px;height:44px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;padding:0}}
@@ -756,6 +787,8 @@ style="background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:6px;
 <label><input type="checkbox" id="lineToggle"{toggle_attrs('trends',False)}> Trends</label>
 <label><input type="checkbox" id="brokenToggle"{toggle_attrs('trends',False)}> Trends 💥</label>
 <label><input type="checkbox" id="invToggle"{toggle_attrs('trends',False)}> Trends 🚫</label>
+<label><input type="checkbox" id="rsiToggle"> RSI</label>
+<label id="rsiAvgLabel" style="display:none"><input type="checkbox" id="rsiAvgToggle" checked> RSI Avg</label>
 <label><input type="checkbox" id="positionsToggle" checked> Positions</label>
 <label><input type="checkbox" id="pnlToggle"> P&amp;L / qty</label>
 </div></div><div id="tools">
@@ -825,6 +858,7 @@ style="background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:6px;
 <button id="suCopy" style="flex:1;margin:0;padding:8px 12px">Copy</button></div>
 <div id="suDone" style="opacity:.75;font-size:13px;margin-top:8px"></div></div>
 </div></div><div id="exitPickBar" role="dialog" aria-label="Pick exit ray"><span id="exitPickLabel" style="font-size:14px">Tap exit ray</span><button id="exitPickCancel" title="Cancel" aria-label="Cancel exit pick"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button><button id="exitPickConfirm" title="Confirm exit ray" aria-label="Confirm exit ray" style="display:none"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5" fill="none" stroke="#05070a" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div><div id="chart"><button id="toCurrentBtn" title="Go to current bars" aria-label="Go to current bars"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5l7 7-7 7M13 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button><div id="lastPriceLabel" role="timer" aria-label="Current price and time until the candle closes"><span id="lastPriceText"></span><span id="candleCountdown"></span></div></div>
+<div id="rsiPane"><canvas id="rsiCanvas"></canvas><button id="rsiFold" type="button" aria-label="Collapse RSI" aria-expanded="true"><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9l7 7 7-7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button><span id="rsiLabels"><span id="rsiLabelRsi"></span> <span id="rsiLabelAvg"></span></span></div>
 <div id="aimBar" role="dialog" aria-label="Draw ray"><span id="aimLabel"></span><button id="aimCancel" title="Cancel" aria-label="Cancel drawing"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button></div>
 <script>
 const FAVORITES={json.dumps(FAVORITES)};
@@ -839,8 +873,10 @@ const fmtPrice=p=>Number(p).toFixed(PRECISION);
 const CATALOG={json.dumps(catalog_entries or [])};
 const pane=document.getElementById('tickerPane');
 const tickerInput=document.getElementById('tickerInput');
-document.getElementById('tickerSearch').onclick=()=>{{pane.style.display='block';
-tickerInput.value='';renderTickerList('');tickerInput.focus();}};
+function openTickerPane(query){{pane.style.display='block';
+tickerInput.value=query;renderTickerList(query);tickerInput.focus();
+tickerInput.setSelectionRange(query.length,query.length);}}
+document.getElementById('tickerSearch').onclick=()=>openTickerPane('');
 pane.onclick=e=>{{if(e.target===pane)pane.style.display='none';}};
 const favList=document.getElementById('favList');
 function tickerTier(q,e){{const sym=e.symbol,base=(e.base||'').toUpperCase(),name=(e.name||'').toUpperCase();
@@ -860,7 +896,7 @@ if(!q)return FAVORITES.map(f=>({{...favEntry(f),favorite:true}}));
 const pool=CATALOG.concat(FAVORITES.filter(f=>!by[f]).map(favEntry));
 const qr={{USDT:0,USDC:1,USD:2}};
 return pool.map(e=>({{e:e,t:tickerTier(q,e)}})).filter(x=>x.t>=0)
-.sort((a,b)=>a.t-b.t||(FAVORITES.includes(b.e.symbol)-FAVORITES.includes(a.e.symbol))
+.sort((a,b)=>(FAVORITES.includes(b.e.symbol)-FAVORITES.includes(a.e.symbol))||a.t-b.t
 ||(b.e.spot-a.e.spot)||((qr[a.e.quote]??3)-(qr[b.e.quote]??3))
 ||a.e.symbol.length-b.e.symbol.length||a.e.symbol.localeCompare(b.e.symbol))
 .slice(0,50).map(x=>({{...x.e,favorite:FAVORITES.includes(x.e.symbol)}}));}}
@@ -903,6 +939,9 @@ const ib=document.getElementById('indsBtn');ib.style.display='flex';ib.setAttrib
 bar.appendChild(ib);bar.appendChild(document.getElementById('inds'));
 ib.onclick=()=>document.getElementById('inds').classList.toggle('open');}}
 const DATASETS={json.dumps(payload)};
+// Closes older than the first drawn bar, per timeframe (RSI
+// convergence only, never drawn).
+const RSI_WARMUP={json.dumps(rsi_warm or {})};
 // Automatic TPT setup overlay (Tony Dec 20 2026): active
 // setup files project entry/TP/SL/exit here; no P&L/qty.
 // Space wrapper feeds the same shape from its mirror.
@@ -1512,7 +1551,7 @@ parts.push((pnl>=0?'+':'')+pnl.toFixed(2)+'%');}}}}
 if(parts.length)setupBadge(ctx,parts.join(' · '),pts[0],pts[1],expired?'#b0bec5':dirColor,expired?'#b0bec5':dirColor);}}drawTptSetups(ctx);}}
 let paintRaf=0;
 function drawMids(){{if(paintRaf)return;
-paintRaf=requestAnimationFrame(()=>{{paintRaf=0;paintMids();}});}}
+paintRaf=requestAnimationFrame(()=>{{paintRaf=0;applyRsiCursor();paintMids();paintRsi();}});}}
 // Price-axis watch (batch 1): dragging the axis (or vertical
 // pan) rescales price with no library event, so overlays used
 // to lag/jump until the next redraw. While a pointer is down
@@ -1752,7 +1791,7 @@ if(y!==null&&Math.abs(y-a.y)<bd){{bd=Math.abs(y-a.y);best=[lab,pr];}}}}
 if(best&&bd<(touch?24:14)){{snapLabel=best[0];snapPrice=best[1];}}}}}}
 function resizeChart(){{const el=document.getElementById('chart');
 if(MOBILE||exitPick)chart.resize(el.clientWidth,el.clientHeight);
-else chart.resize(innerWidth-48,innerHeight-96);}}
+else chart.resize(innerWidth-48,innerHeight-96-rsiPane.offsetHeight);}}
 // Ray drawing (synced from the Chart Space drawaim.ts).
 // Mobile (Tony Dec 20 2026): arm Horizontal/Trend Ray, the
 // aim cursor seeds in the pane center snapped OHLC+M, tap+drag
@@ -2150,7 +2189,7 @@ drawMids();}}
 // touch-drag previews the anchor, release places it. Tap selects a
 // drawing (trash menu); a moved touch is a scroll, never a tap.
 chartEl2.addEventListener('pointerdown',e=>{{
-startAxisWatch(e.pointerId);
+startAxisWatch(e.pointerId);rsiSticky=null;
 // Drawing aim owns the gesture: first, return (isolation).
 if(drawAim){{drawDown(e);return;}}
 const touch=e.pointerType==='touch';
@@ -2256,6 +2295,185 @@ m.style.left=e.clientX+'px';m.style.top=e.clientY+'px';}});
 document.getElementById('ctxRemoveAll').onclick=()=>removeAllDrawings();
 document.getElementById('ctxDelete').onclick=()=>deleteSelectedDrawing();
 document.getElementById('ctxResetView').onclick=resetView;
+// RSI lower pane (Tony Dec 24 2026, ADR rsi-pane). White Wilder
+// RSI 14, yellow 14-bar SMA of it (Avg), no shading. Guides at
+// 20/80 (grey dashed) and 50 (fainter) only. Its own canvas under
+// the price chart, sharing that chart's time scale, so bars and
+// cursor line up by construction. Gestures here pan, zoom and
+// move the cursor; none of them selects or draws.
+const RSI_PERIOD=14,RSI_AVG_PERIOD=14,RSI_MIN_LO=18,RSI_MAX_HI=82;
+const RSI_COLOR='#ffffff',RSI_AVG_COLOR='#ffeb3b';
+const RSI_GUIDES=[[20,'rgba(120,123,134,0.9)'],[50,'rgba(120,123,134,0.35)'],[80,'rgba(120,123,134,0.9)']];
+// Wilder: simple-average seed over the first period, then
+// avg=(avg*(period-1)+x)/period. Null until seeded.
+function wilderRsi(closes,period){{const out=new Array(closes.length).fill(null);
+if(closes.length<=period)return out;
+let gain=0,loss=0;
+const value=()=>loss===0?(gain===0?50:100):100-100/(1+gain/loss);
+for(let i=1;i<=period;i++){{const ch=closes[i]-closes[i-1];
+gain+=Math.max(ch,0)/period;loss+=Math.max(-ch,0)/period;}}
+out[period]=value();
+for(let i=period+1;i<closes.length;i++){{const ch=closes[i]-closes[i-1];
+gain=(gain*(period-1)+Math.max(ch,0))/period;
+loss=(loss*(period-1)+Math.max(-ch,0))/period;out[i]=value();}}
+return out;}}
+function smaOf(values,period){{const out=new Array(values.length).fill(null);
+for(let i=period-1;i<values.length;i++){{let sum=0;
+for(let k=i-period+1;k<=i;k++)sum=values[k]===null||sum===null?null:sum+values[k];
+if(sum!==null)out[i]=sum/period;}}
+return out;}}
+// Autoscale always spans 18-82, so 20 and 80 stay on screen; it
+// grows past them only when the visible lines do.
+function rsiScale(values){{let lo=RSI_MIN_LO,hi=RSI_MAX_HI;
+for(const v of values)if(v!==null&&v!==undefined){{lo=Math.min(lo,v-2);hi=Math.max(hi,v+2);}}
+return{{lo:Math.max(0,lo),hi:Math.min(100,hi)}};}}
+const rsiPane=document.getElementById('rsiPane'),rsiCanvas=document.getElementById('rsiCanvas');
+let rsiOn=false,rsiAvgOn=true,rsiCollapsed=false;
+// RSI / Avg / collapsed are remembered in this browser (the Space
+// saves them server-side). Avg keeps its choice while RSI is off.
+try{{const p=JSON.parse(localStorage.getItem('rsiPrefs')||'{{}}');
+rsiOn=p.on===true;rsiAvgOn=p.avg!==false;rsiCollapsed=p.collapsed===true;}}catch(_){{}}
+// Computed only while on. The live close is part of the key, so
+// the forming candle's RSI follows any change to it.
+let rsiVals=[],rsiAvgVals=[],rsiKey=null;
+function ensureRsi(){{const n=data.length,key=datasetBarKey()+':'+(n?data[n-1].close:'');
+if(rsiKey===key)return;rsiKey=key;
+const warm=RSI_WARMUP[curTf]||[];
+const full=wilderRsi(warm.concat(data.map(r=>r.close)),RSI_PERIOD);
+rsiVals=full.slice(warm.length);rsiAvgVals=smaOf(full,RSI_AVG_PERIOD).slice(warm.length);}}
+// Cursor in this pane: x on the bar slot like every cursor, y
+// free. rsiPoint is the live pointer (client coords), rsiSticky
+// the spot a touch cursor was left at (bar time + RSI value).
+let rsiPoint=null,rsiSticky=null,rsiG={{k:'idle'}},rsiLp=null,rsiView=null;
+const RSI_PAD=4;
+function rsiY(v){{return RSI_PAD+(rsiView.hi-v)/(rsiView.hi-rsiView.lo)*(rsiView.h-2*RSI_PAD);}}
+function rsiAtY(y){{return rsiView.hi-(y-RSI_PAD)/(rsiView.h-2*RSI_PAD)*(rsiView.hi-rsiView.lo);}}
+function clearRsiCursor(){{rsiPoint=null;rsiSticky=null;cursorX=cursorY=snapPrice=null;hoverIdx=null;
+lastOhlcT=null;showOhlc(sticky?data[sticky.idx]:data[data.length-1]);drawMids();}}
+// Runs before the price pane paints, so its vertical line and date
+// pill follow the RSI cursor; the price cursor row stays hidden.
+function applyRsiCursor(){{if(!rsiOn||exitPick||drawAim)return;
+if(rsiPoint){{const x=Math.max(0,rsiPoint.x-rsiPane.getBoundingClientRect().left);
+hoverIdx=snapBarIdx(fractionalLogicalAt(Math.min(x,PW))??0);cursorX=slotX(x,hoverIdx);}}
+else if(rsiSticky&&!mouseCursor&&!sticky){{hoverIdx=idxForTime(rsiSticky.time);cursorX=xAtLogical(hoverIdx);}}
+else return;
+cursorY=snapPrice=null;snapLabel='';showOhlc(data[hoverIdx]);}}
+function rsiAxisPill(ctx,y,text,bg,fg){{ctx.font='12px system-ui';
+ctx.fillStyle=bg;ctx.fillRect(PW,y-8.5,Math.ceil(ctx.measureText(text).width)+16,17);
+ctx.fillStyle=fg;ctx.textAlign='left';ctx.textBaseline='middle';ctx.fillText(text,PW+10,y);}}
+function paintRsi(){{if(!rsiOn||exitPick)return;ensureRsi();
+const cursorUp=!drawAim&&cursorX!==null&&hoverIdx!==null;
+// Values by the collapse icon only while a cursor is up.
+document.getElementById('rsiLabels').style.display=cursorUp?'block':'none';
+if(cursorUp){{const read=v=>v===null||v===undefined?'-':v.toFixed(2);
+const a=document.getElementById('rsiLabelRsi'),b=document.getElementById('rsiLabelAvg');
+a.style.color=RSI_COLOR;a.textContent='RSI '+read(rsiVals[hoverIdx]);
+b.style.color=RSI_AVG_COLOR;b.textContent=rsiAvgOn?'Avg '+read(rsiAvgVals[hoverIdx]):'';}}
+if(rsiCollapsed)return;
+const dpr=window.devicePixelRatio||1,w=rsiPane.clientWidth,h=rsiPane.clientHeight;
+const cw=Math.round(w*dpr),ch=Math.round(h*dpr);
+if(rsiCanvas.width!==cw||rsiCanvas.height!==ch){{rsiCanvas.width=cw;rsiCanvas.height=ch;}}
+rsiCanvas.style.width=w+'px';rsiCanvas.style.height=h+'px';
+const ctx=rsiCanvas.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);
+const range=chart.timeScale().getVisibleLogicalRange();if(!range||h<=2*RSI_PAD)return;
+const from=Math.max(0,Math.floor(range.from)-1),to=Math.min(data.length-1,Math.ceil(range.to)+1);
+const lines=[[rsiVals,RSI_COLOR]];if(rsiAvgOn)lines.push([rsiAvgVals,RSI_AVG_COLOR]);
+const visible=[];for(const [vals] of lines)for(let i=from;i<=to;i++)visible.push(vals[i]);
+rsiView={{...rsiScale(visible),h:h}};
+ctx.save();ctx.beginPath();ctx.rect(0,0,PW,h);ctx.clip();
+ctx.lineWidth=1;ctx.setLineDash([4,4]);
+for(const [level,color] of RSI_GUIDES){{const y=rsiY(level);
+ctx.strokeStyle=color;ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(PW,y);ctx.stroke();}}
+ctx.setLineDash([]);ctx.lineWidth=1.5;
+for(const [vals,color] of lines.slice().reverse()){{ctx.strokeStyle=color;ctx.beginPath();let pen=false;
+for(let i=from;i<=to;i++){{const v=vals[i],x=v===null||v===undefined?null:chart.timeScale().logicalToCoordinate(i);
+if(x===null){{pen=false;continue;}}
+if(pen)ctx.lineTo(x,rsiY(v));else ctx.moveTo(x,rsiY(v));pen=true;}}
+ctx.stroke();}}
+let cy=null;
+if(cursorUp){{ctx.lineWidth=1;ctx.setLineDash([4,4]);ctx.strokeStyle='rgba(255,255,255,0.35)';
+ctx.beginPath();ctx.moveTo(cursorX,0);ctx.lineTo(cursorX,h);ctx.stroke();
+if(rsiPoint)cy=rsiPoint.y-rsiPane.getBoundingClientRect().top-1;
+else if(rsiSticky&&!mouseCursor&&!sticky)cy=rsiY(rsiSticky.value);
+if(cy!==null){{cy=Math.max(0,Math.min(h,cy));
+ctx.beginPath();ctx.moveTo(0,cy);ctx.lineTo(PW,cy);ctx.stroke();}}
+ctx.setLineDash([]);}}
+ctx.restore();
+ctx.font='12px system-ui';ctx.textAlign='left';ctx.textBaseline='middle';ctx.fillStyle='#787b86';
+for(const [level] of RSI_GUIDES)ctx.fillText(String(level),PW+10,Math.max(9,Math.min(h-9,rsiY(level))));
+// Current values as axis pills, nudged apart when they collide.
+const last=data.length-1,clampY=y=>Math.max(9,Math.min(h-9,y));
+const pills=lines.filter(([vals])=>last>=0&&vals[last]!==null&&vals[last]!==undefined)
+.map(([vals,color])=>({{v:vals[last],color:color,y:clampY(rsiY(vals[last]))}})).sort((a,b)=>a.y-b.y);
+if(pills.length===2&&pills[1].y-pills[0].y<18){{
+const mid=Math.max(18,Math.min(h-18,(pills[0].y+pills[1].y)/2));pills[0].y=mid-9;pills[1].y=mid+9;}}
+for(const p of pills)rsiAxisPill(ctx,p.y,p.v.toFixed(2),p.color,'#000000');
+if(cy!==null)rsiAxisPill(ctx,clampY(cy),rsiAtY(cy).toFixed(2),'{THEME['border']['hex']}','#ffffff');}}
+function syncRsi(){{document.body.classList.toggle('rsi',rsiOn);
+document.body.classList.toggle('rsiCollapsed',rsiOn&&rsiCollapsed);
+document.getElementById('rsiToggle').checked=rsiOn;
+document.getElementById('rsiAvgToggle').checked=rsiAvgOn;
+document.getElementById('rsiAvgLabel').style.display=rsiOn?'':'none';
+const fold=document.getElementById('rsiFold');
+fold.setAttribute('aria-label',rsiCollapsed?'Expand RSI':'Collapse RSI');
+fold.setAttribute('aria-expanded',String(!rsiCollapsed));
+if(!rsiOn&&(rsiPoint||rsiSticky))clearRsiCursor();
+try{{localStorage.setItem('rsiPrefs',JSON.stringify({{on:rsiOn,avg:rsiAvgOn,collapsed:rsiCollapsed}}));}}catch(_){{}}
+resizeChart();drawMids();}}
+document.getElementById('rsiToggle').onchange=e=>{{rsiOn=e.target.checked;syncRsi();}};
+document.getElementById('rsiAvgToggle').onchange=e=>{{rsiAvgOn=e.target.checked;syncRsi();}};
+document.getElementById('rsiFold').onclick=()=>{{rsiCollapsed=!rsiCollapsed;syncRsi();}};
+// One gesture owner: drag pans, two fingers pinch (the aim-pinch
+// math), long-press raises the cursor, dragging with it up glides
+// it from where it was left, a still tap only dismisses it.
+function rsiPanStart(e){{const r=chart.timeScale().getVisibleLogicalRange();
+return r?{{k:'pan',id:e.pointerId,x0:e.clientX,from:r.from,to:r.to}}:{{k:'idle'}};}}
+function rsiStopPress(){{if(rsiLp){{clearTimeout(rsiLp);rsiLp=null;}}}}
+rsiPane.addEventListener('pointerdown',e=>{{if(e.target.closest('#rsiFold'))return;
+const touch=e.pointerType==='touch';
+if(!touch){{if(e.button===0){{rsiG=rsiPanStart(e);try{{rsiPane.setPointerCapture(e.pointerId);}}catch(_){{}}}}return;}}
+pointers.set(e.pointerId,{{x:e.clientX,y:e.clientY}});touchActive=true;lastTouchAt=Date.now();
+rsiStopPress();
+if(pointers.size===2&&rsiG.k!=='idle'){{rsiKeepCursor();rsiG={{k:'pinch'}};beginAimPinch();return;}}
+if(pointers.size>1)return;
+rsiG={{k:'press',id:e.pointerId,x0:e.clientX,y0:e.clientY}};
+const x=e.clientX,y=e.clientY;
+if(!rsiSticky&&!rsiCollapsed&&!drawAim)rsiLp=setTimeout(()=>{{rsiLp=null;if(rsiG.k!=='press')return;
+sticky=null;glide=null;rsiG={{k:'cursor',id:rsiG.id,dx:0,dy:0}};rsiPoint={{x:x,y:y}};drawMids();}},450);}});
+rsiPane.addEventListener('pointermove',e=>{{const touch=e.pointerType==='touch';
+if(touch){{if(!pointers.has(e.pointerId))return;
+pointers.set(e.pointerId,{{x:e.clientX,y:e.clientY}});}}
+else{{rsiPoint={{x:e.clientX,y:e.clientY}};mouseCursor=true;drawMids();}}
+if(rsiG.k==='pinch'){{aimPinchMove(e);return;}}
+if(e.pointerId!==rsiG.id)return;
+if(rsiG.k==='press'){{if(Math.hypot(e.clientX-rsiG.x0,e.clientY-rsiG.y0)<=10)return;
+rsiStopPress();
+if(rsiSticky&&rsiView&&!rsiCollapsed&&!drawAim){{const rect=rsiPane.getBoundingClientRect();
+const sx=xAtLogical(idxForTime(rsiSticky.time));
+rsiG={{k:'cursor',id:e.pointerId,dx:rect.left+(sx??0)-e.clientX,dy:rect.top+1+rsiY(rsiSticky.value)-e.clientY}};}}
+else rsiG=rsiPanStart(e);}}
+if(rsiG.k==='cursor'){{const rect=rsiPane.getBoundingClientRect();
+rsiPoint={{x:Math.max(rect.left,Math.min(rect.left+PW,e.clientX+rsiG.dx)),
+y:Math.max(rect.top+1,Math.min(rect.bottom,e.clientY+rsiG.dy))}};drawMids();return;}}
+if(rsiG.k==='pan'){{const shift=(rsiG.x0-e.clientX)/Math.max(1,PW)*(rsiG.to-rsiG.from);
+chart.timeScale().setVisibleLogicalRange({{from:rsiG.from+shift,to:rsiG.to+shift}});drawMids();}}}});
+// Leave a touch cursor where it is, as bar time + RSI value.
+function rsiKeepCursor(){{if(rsiG.k!=='cursor'||!rsiPoint||!rsiView)return;
+const rect=rsiPane.getBoundingClientRect();
+const idx=snapBarIdx(fractionalLogicalAt(Math.max(0,Math.min(rsiPoint.x-rect.left,PW)))??0);
+rsiSticky={{time:epochAtBarIdx(idx),value:rsiAtY(rsiPoint.y-rect.top-1)}};rsiPoint=null;}}
+function rsiPointerEnd(e){{const touch=e.pointerType==='touch';rsiStopPress();
+if(touch)pointers.delete(e.pointerId);
+if(rsiG.k==='pinch'){{if(pointers.size===0){{rsiG={{k:'idle'}};aimPinch=null;}}return;}}
+if(e.pointerId!==rsiG.id)return;
+const g=rsiG;rsiKeepCursor();rsiG={{k:'idle'}};
+if(g.k==='press'&&e.type==='pointerup'&&(rsiSticky||sticky)){{sticky=null;clearRsiCursor();}}
+drawMids();}}
+rsiPane.addEventListener('pointerup',rsiPointerEnd);
+rsiPane.addEventListener('pointercancel',rsiPointerEnd);
+rsiPane.addEventListener('pointerleave',e=>{{if(e.pointerType==='touch')return;
+mouseCursor=false;clearRsiCursor();}});
+rsiPane.addEventListener('contextmenu',e=>e.preventDefault());
 // Make setup (Tony Dec 18): right-click/tap a drawing -> form ->
 // copyable spec for Trade Assistant confirmation. Never creates a
 // trade or setup itself; category/direction never default silently.
@@ -2541,6 +2759,14 @@ const paneOpen=document.getElementById('setupPane').style.display==='block';
 if(e.key==='Escape'&&exitPick)cancelExitPick();
 else if(e.key==='Escape'&&drawAim)endDrawAim();
 else if(e.key==='Escape'&&sticky)dismissSticky();
+else if(e.key==='Escape'&&rsiSticky)clearRsiCursor();
+// Typing search (Tony Dec 24 2026): with no text field focused and
+// no pane open, a letter or digit opens the ticker search with it
+// already typed; Enter takes the first result, Escape closes.
+else if(/^[a-z0-9]$/i.test(e.key)&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!e.repeat&&!e.isComposing
+&&!(inField&&!e.target.readOnly&&e.target.type!=='checkbox'&&e.target.type!=='radio')
+&&!paneOpen&&!exitPick&&!drawAim&&pane.style.display!=='block'){{
+e.preventDefault();openTickerPane(e.key.toUpperCase());}}
 else if(!inField&&!paneOpen&&(e.key==='Delete'||e.key==='Backspace')&&selected>=0){{
 e.preventDefault();deleteSelectedDrawing();}}
 else if(!inField&&!paneOpen&&(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){{
@@ -2548,7 +2774,7 @@ e.preventDefault();if(!e.repeat){{if(e.shiftKey)redoDrawings();else undoDrawings
 else if(!inField&&!paneOpen&&(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='y'){{
 e.preventDefault();if(!e.repeat)redoDrawings();}}}});
 addEventListener('keyup',e=>{{if(e.key==='Control')ctrlDown=false;}});
-document.getElementById('chart').addEventListener('wheel',e=>{{
+for(const el of [chartEl2,rsiPane])el.addEventListener('wheel',e=>{{
 e.preventDefault();e.stopPropagation();const r=chart.timeScale().getVisibleLogicalRange();if(!r||!data.length)return;
 const w=r.to-r.from;
 const clampRange=(from,to)=>{{return{{from:from,to:to}};}};
@@ -2574,7 +2800,7 @@ const v=x=>'<span style="color:'+col+'">'+x+'</span>';
 document.getElementById('ohlc').innerHTML=
 'O'+v(fmtPrice(r.open))+' H'+v(fmtPrice(r.high))+' L'+v(fmtPrice(r.low))+' C'+v(fmtPrice(r.close))+' '+v(sign+fmtPrice(ch)+' ('+sign+pct+'%)');}}
 showOhlc(data[data.length-1]);
-chart.subscribeCrosshairMove(p=>{{if(drawAim)return;if(touchActive||Date.now()-lastTouchAt<800)return;mouseCursor=!!(p&&p.point);if(sticky&&!touchActive&&!(p&&p.point)){{hoverIdx=sticky.idx;lastOhlcT=null;showOhlc(data[sticky.idx]);drawMids();return;}}drawMids();
+chart.subscribeCrosshairMove(p=>{{if(drawAim)return;if(touchActive||Date.now()-lastTouchAt<800)return;if(rsiPoint&&!(p&&p.point))return;mouseCursor=!!(p&&p.point);if(sticky&&!touchActive&&!(p&&p.point)){{hoverIdx=sticky.idx;lastOhlcT=null;showOhlc(data[sticky.idx]);drawMids();return;}}drawMids();
 // Hover slot from the true fractional logical (p.logical is the
 // library's ceil index), future slots included.
 const pt=p&&p.point?p.point:null;
@@ -2634,7 +2860,7 @@ chart.timeScale().setVisibleLogicalRange({{from:to-w,to:to}});}}
 else initialRange();drawMids();}}
 document.querySelectorAll('.tfBtn').forEach(b=>{{b.classList.toggle('active',b.dataset.tf===curTf);b.onclick=()=>loadTf(b.dataset.tf);}});
 function initialRange(){{chart.timeScale().setVisibleLogicalRange(resetViewRange());updateToCurrentBtn();}}
-initialRange();
+syncRsi();initialRange();
 chartEl2.ondblclick=()=>startAxisWatch();
 new ResizeObserver(()=>{{resizeChart();drawMids();}}).observe(document.body);
 drawMids();
@@ -2654,8 +2880,14 @@ if __name__=='__main__':
     except Exception as e:
         print('catalog unavailable, Favorites-only pane:',e,file=sys.stderr)
         entries=None;precision=None
+    rsi_warm={}
+    for t in tfs:
+        try: rsi_warm[t]=rsi_warmup(symbol,t,datasets[t])
+        except Exception as e:
+            print(f'RSI warmup unavailable for {t}, seeding from drawn bars:',e,file=sys.stderr)
     os.makedirs(os.path.dirname(out),exist_ok=True)
     open(out,'w').write(render(symbol,tfs[0],rows,datasets,
                                catalog_entries=entries,precision=precision,
-                               tpt_overlay=tpt_overlay_payload(symbol)))
+                               tpt_overlay=tpt_overlay_payload(symbol),
+                               rsi_warm=rsi_warm))
     print(out,len(rows),'candles',rows[0]['time'],'to',rows[-1]['time'])

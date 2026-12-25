@@ -14,6 +14,14 @@ export interface Toggles {
   invalidatedTrends: boolean;
   positions: boolean;
   pnlQty: boolean;
+  // RSI lower pane + its 14-period average (Tony Dec 24
+  // 2026, backlog R2/R3): RSI off by default; Avg defaults
+  // on so turning RSI on shows both lines, its checkbox is
+  // hidden unless RSI is checked, and its state remembers
+  // across RSI off/on. Both compute client-side (rsi.ts),
+  // never a server indicator group.
+  rsi: boolean;
+  rsiAvg: boolean;
   // One-time trends-off default migration marker (Dec 21
   // 2026), saved with the set on the next flip.
   trendsDefaultOffV1: boolean;
@@ -29,6 +37,8 @@ export const DEFAULT_TOGGLES: Toggles = {
   invalidatedTrends: false,
   positions: true,
   pnlQty: false, // emotional control: P&L/qty hidden by default
+  rsi: false, // RSI pane off by default (backlog R2)
+  rsiAvg: true, // Avg shows with RSI until unchecked (R3)
   trendsDefaultOffV1: true,
 };
 

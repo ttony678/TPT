@@ -30,6 +30,20 @@ pinned (empty query = Favorites, MES1! synthetic CME entry),
 favorites first within a tier, spot before futures-only,
 USDT before USDC/USD. Cap 50 results, total reported.
 
+Favorites first across tiers (Tony Dec 24 2026; supersedes
+"favorites first within a tier" above): a matching favorite
+outranks every non-favorite, so "b" gives BTCUSDT before BUSDT
+even though BUSDT is the exact bare-base match. Tier order is
+unchanged among favorites and among the rest.
+
+Typing search (Tony Dec 24 2026): with no text field focused and
+no pane, exit pick, or drawing active, typing a letter or digit
+opens the ticker search with that character entered. Enter takes
+the first result, Escape closes. Ctrl/Cmd/Alt shortcuts are
+untouched. In standalone `render()` a pick of another ticker
+still only says it loads in Chart Space: the file embeds one
+symbol's candles.
+
 Cache: $TPT_HOME/chart/catalog.json, 24h TTL, regenerable like
 cache.db (never mirrored host/VM). Failed refresh serves stale
 labeled stale; partial fetch (one venue down, Bitunix 403s

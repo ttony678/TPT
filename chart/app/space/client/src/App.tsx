@@ -6,7 +6,7 @@
 // Do not fork logic here: land changes in core first, then re-sync
 // rendering. See SYNC.md. Wrapper-only: symbol/timeframe selection,
 // server-persisted drawings, touch placement.
-// PORTED_FROM: render() sha256 93abd98559b40cab29ea121ec6afcbbe8f6f589a803e0e349fbe0d50e83fe971
+// PORTED_FROM: render() sha256 366fe6ddaae265b3f890416e7c325c0ef6da16b748f6d890bc976d3481ed4bfe
 // (sha256 of the render() source segment in core analysis_chart.py,
 // checked by scripts/sync-core.sh; update only after porting/reviewing
 // the render diff. Dec 18 2026: midpoint dots plain chosen color,
@@ -21,7 +21,51 @@
 // first; the pane searches core via searchSymbols (Favorites
 // pinned, futures-only badged, honest no-spot-candles error) and
 // every price label uses core precision via fmtPrice, ported
-// from render(). Principle:
+// from render(). Typing search (Dec 24 2026, backlog T1-T4,
+// Space-first, core parity pending): desktop type-anywhere
+// opens the pane with the typed character, Enter waits for
+// results matching the typed text and loads the highlighted
+// row (Up/Down move it, no hover preload), and core ranking
+// puts Favorites before exact matches ("b" -> BTCUSDT first).
+// RSI pane (Dec 24 2026, backlog R1-R5, Space-first, core
+// parity R6 pending): white Wilder-14 RSI + yellow 14-period
+// average in a collapsible lower pane (second synced chart,
+// ~1/4 height, dates at the bottom, faint 30/70 guides, no
+// shading), Avg checkbox hidden unless RSI is checked and
+// remembered, collapsed state per device, live-candle
+// updates, cursor reads RSI/Avg at the cursor bar in both
+// panes, drag/pinch/wheel on the pane, taps there never
+// draw. Math client-side (rsi.ts, like midpoints); history
+// warmup eventually consistent (Tony approved): first paint
+// normal window, background chunks to ~500 bars recompute.
+// Free RSI cursor (Dec 24 2026, Tony: "more free cursor in
+// rsi, no need to snap there, horizontal still candle
+// aligned"): driven from the RSI pane (mouse hover, touch
+// long-press inspect, sticky glide) the cursor's vertical
+// position is the pointer/finger's own RSI-scale value,
+// horizontal line + axis label there, no snap to RSI/Avg or
+// OHLC and no on-line marker; horizontal still snaps to the
+// bar-slot center (future slots included) and the legend
+// still reads the cursor bar's RSI/Avg. A main-pane cursor
+// keeps the old RSI readout (vertical + axis label at the
+// bar's RSI, no horizontal line); main pane unchanged.
+// Guides + scale (same day, Tony): 20/80 grey dashed and
+// more visible, 30/70 faint as built, 50 transparent grey
+// dashed; the pane autoscales vertically to the visible
+// bars' RSI/Avg with padding (fixed 0-100 smushed the line
+// mid-pane), axis labels and current-value pills still
+// true RSI values. 30/70 guides then removed (Tony same
+// day); 20/80 grey dashed and 50 transparent grey dashed
+// remain. The 20/80 guides are always visible (Tony same
+// day): the autoscale range always spans at least 20-80
+// plus a small margin, expanding past a guide only when
+// the visible RSI/Avg does, so the line spreads as much
+// as that allows. The RSI/Avg labels by the collapse icon
+// are gone at rest (Tony same day; they only duplicated
+// the right-axis current-value pills): they appear only
+// while the cursor is up, reading the cursor bar.
+// Space-first, core parity with R6 pending.
+// Principle:
 // minimum logic outside core, pass into core wherever possible.
 // Favorites, dataset construction, theme, and the no-candles error
 // all live in core and arrive in the getChart payload; the Space
@@ -700,6 +744,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { OneScreen } from "@hatch/space-sdk/client";
 import {
 createChart,
+CrosshairMode,
+LineStyle,
 PriceScaleMode,
 TrackingModeExitMode,
 type IChartApi,
@@ -859,6 +905,26 @@ overlaySetupsForTicker,
 setupBadgeX,
 type TptOverlayLine,
 } from "./manage";
+import {
+clampHighlight,
+isTextEntryTarget,
+moveHighlight,
+resolveTickerEnter,
+shouldStartTickerSearch,
+} from "./tickersearch";
+import {
+clampRsiCursorValue,
+computeRsi,
+computeRsiAvg,
+formatRsi,
+glideRsiCursorValue,
+lastRsiValue,
+parseRsiCollapsed,
+rsiCursorTarget,
+rsiVisibleScaleRange,
+RSI_COLLAPSED_KEY,
+shouldWarmupRsi,
+} from "./rsi";
 
 const FIELDS = actionFields<typeof Actions>();
 const MANAGE_LABEL = TPT_LINKED ? "Manage setups and tools" : "Chart tools";
@@ -1071,6 +1137,25 @@ interface Store {
   // candle series, whose 1s tick update(live) would throw
   // if a later point existed on it.
   futureSeries: ISeriesApi<"Line"> | null;
+  // RSI lower pane (Dec 24 2026, backlog R2): a second small
+  // chart under the candles, time-synced to the main chart
+  // (same logical range, same bar slots incl. future
+  // whitespace, same right-axis width so panes align).
+  // Mounted only while RSI is on, expanded, and not picking;
+  // null otherwise. Values align 1:1 with S.data (null =
+  // warmup prefix, painted as whitespace).
+  rsiChart: IChartApi | null;
+  rsiSeries: ISeriesApi<"Line"> | null;
+  rsiAvgSeries: ISeriesApi<"Line"> | null;
+  // Future whitespace on its own invisible series, like the
+  // main chart: the 1s tick update(live) on the RSI series
+  // would throw if a later whitespace point existed on it.
+  rsiFutureSeries: ISeriesApi<"Line"> | null;
+  rsiValues: (number | null)[];
+  rsiAvgValues: (number | null)[];
+  // Last axis width pushed to the RSI chart (paint syncs it
+  // to the main price axis; applyOptions only on change).
+  rsiAxisW: number;
   // Library price lines carrying the horizontal-ray (white),
   // live-entry (blue), and TP/SL (green/red) axis labels,
   // keyed ray:<drawingId> / entry:<setupId> / tp:<setupId> /
@@ -1183,6 +1268,14 @@ interface Store {
   snapLabel: string;
   cursorX: number | null;
   cursorY: number | null;
+  // Free RSI-pane cursor value (Tony Dec 24 2026): the
+  // pointer's own RSI-scale position while mouse-hovering
+  // the RSI pane, null whenever the cursor is driven from
+  // the main pane (its RSI readout stays the bar's RSI).
+  // Touch inspect/glide store theirs on sticky.rsiValue so
+  // release keeps the horizontal line where the finger left
+  // it. Pure target math in rsi.ts (rsiCursorTarget).
+  rsiCursorValue: number | null;
   ctrl: boolean;
   inspecting: boolean;
   sticky: {
@@ -1192,6 +1285,10 @@ interface Store {
     price: number;
     snapLabel: string;
     snapPrice: number | null;
+    // Free vertical position in the RSI pane when this
+    // cursor was placed/glided from there; null for a
+    // main-pane cursor (RSI pane then reads the bar's RSI).
+    rsiValue: number | null;
   } | null;
   mouseCursor: boolean;
   glideDrag: boolean;
@@ -1241,6 +1338,17 @@ export function App() {
     return () => window.clearTimeout(id);
   }, [favFilter]);
   const tickerInputRef = useRef<HTMLInputElement | null>(null);
+  // Typing search (Tony Dec 24 2026, backlog T1-T3): the
+  // highlighted result row (Up/Down move it, Enter loads it,
+  // typing resets it to the first row) and a pending Enter:
+  // Enter pressed before results for the typed text arrived
+  // waits for exactly those results instead of loading the
+  // stale first row on screen. Editing the text, Escape, or
+  // closing the pane cancels the wait; the chart never
+  // switches on a cancelled or unmatched Enter.
+  const [tickerHighlight, setTickerHighlight] = useState(0);
+  const pendingTickerEnterRef = useRef<string | null>(null);
+  const tickerRowRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const [tf, setTf] = useState<Timeframe>("1d");
   // Switch fade (Tony Dec 21 2026): instant cache-hit
   // switches felt jarring, and the first fade cleared in
@@ -1418,6 +1526,100 @@ export function App() {
   );
   const isMobileRef = useRef(isMobile);
   const [indsOpen, setIndsOpen] = useState(false);
+  // RSI pane collapsed to a strip (Tony Dec 24 2026, backlog
+  // R5): remembered per device in localStorage, never the
+  // server toggle set, so desktop can stay open while the
+  // phone stays collapsed. The strip still shows the current
+  // RSI (and Avg) value; one tap reopens.
+  const [rsiCollapsed, setRsiCollapsed] = useState(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return parseRsiCollapsed(
+        window.localStorage.getItem(RSI_COLLAPSED_KEY),
+      );
+    } catch {
+      return false;
+    }
+  });
+  function toggleRsiCollapsed() {
+    setRsiCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(RSI_COLLAPSED_KEY, next ? "1" : "0");
+      } catch {
+        /* per-device memory is best-effort */
+      }
+      debugLog("rsi-collapse", `collapsed=${next ? 1 : 0}`);
+      return next;
+    });
+  }
+  const rsiElRef = useRef<HTMLDivElement | null>(null);
+  // Legend labels by the collapse icon: hidden at rest,
+  // shown by paint only while the cursor is up (Tony
+  // Dec 24 2026; at rest they duplicated the axis pills).
+  const rsiLegendRef = useRef<HTMLSpanElement | null>(null);
+  const rsiLegendValueRef = useRef<HTMLSpanElement | null>(null);
+  const rsiLegendAvgRef = useRef<HTMLSpanElement | null>(null);
+  const rsiStripValueRef = useRef<HTMLSpanElement | null>(null);
+  const rsiStripAvgRef = useRef<HTMLSpanElement | null>(null);
+  // Last painted readout, so a collapse/expand re-render
+  // shows the current values immediately instead of a dash
+  // until the next paint.
+  const rsiReadoutRef = useRef<{ rsi: number | null; avg: number | null }>({
+    rsi: null,
+    avg: null,
+  });
+  // Range-sync guard: main <-> RSI logical range mirroring
+  // must not echo back and forth.
+  const rsiSyncingRef = useRef(false);
+  const rsiExpandedRef = useRef(false);
+  // Last crosshair position pushed to the RSI pane: paint
+  // syncs only on change, or setCrosshairPosition's own
+  // crosshair event schedules the next paint forever.
+  const rsiCrosshairKeyRef = useRef("");
+  // Last free/snap crosshair style pushed to the RSI pane
+  // (free cursor Dec 24 2026): horizontal line visible +
+  // on-line marker hidden only while the cursor is driven
+  // from the RSI pane; applyOptions only on origin flips.
+  const rsiCrosshairFreeRef = useRef<boolean | null>(null);
+  // RSI pane touch gesture owner (backlog R4): separate from
+  // the main pane's pointers/down state so a touch there can
+  // never place/select a drawing or poison the main gesture.
+  const rsiTouchRef = useRef<{
+    pointers: Map<number, { x: number; y: number }>;
+    mode: "idle" | "pan" | "inspect" | "glide" | "pinch";
+    startX: number;
+    startY: number;
+    startRange: { from: number; to: number } | null;
+    startStickyIdx: number;
+    // Cursor RSI value at glide start (stored free value, or
+    // the bar's RSI for a main-pane cursor, or null on a
+    // warmup/future bar where the finger's own value seeds).
+    startStickyRsiValue: number | null;
+    moved: boolean;
+    downAt: number;
+    lpTimer: number | null;
+    pinch: {
+      dist: number;
+      midX: number;
+      from: number;
+      width: number;
+      anchor: number;
+      frac: number;
+    } | null;
+  }>({
+    pointers: new Map(),
+    mode: "idle",
+    startX: 0,
+    startY: 0,
+    startRange: null,
+    startStickyIdx: 0,
+    startStickyRsiValue: null,
+    moved: false,
+    downAt: 0,
+    lpTimer: null,
+    pinch: null,
+  });
   const [manageOpen, setManageOpen] = useState(false);
   const manageScrollRef = useRef<HTMLDivElement | null>(null);
   // Manage opens at the top (this ticker, then all setups):
@@ -1554,6 +1756,13 @@ export function App() {
     chart: null,
     series: null,
     futureSeries: null,
+    rsiChart: null,
+    rsiSeries: null,
+    rsiAvgSeries: null,
+    rsiFutureSeries: null,
+    rsiValues: [],
+    rsiAvgValues: [],
+    rsiAxisW: 0,
     priceLines: new Map(),
     data: [],
     dataset: null,
@@ -1587,6 +1796,7 @@ export function App() {
     snapLabel: "",
     cursorX: null,
     cursorY: null,
+    rsiCursorValue: null,
     ctrl: false,
     inspecting: false,
     sticky: null,
@@ -1640,7 +1850,7 @@ export function App() {
       );
       return [
         `st[aim=${S.drawAim ? `${S.drawAim.kind}${S.drawAim.stage}` : "-"} dg=${S.drawG.k}${"id" in S.drawG ? `:${S.drawG.id}` : ""} pick=${S.pricePick ? S.pricePick.field : "-"} g=${g.k}${"id" in g ? `:${g.id}` : ""} insp=${S.inspecting ? 1 : 0} glide=${S.glideDrag ? 1 : 0}${S.glideFrom ? `@${fmtDebugXY(S.glideFrom.x, S.glideFrom.y)}/${fmtDebugNum(S.glideFrom.startPrice)}/${fmtDebugNum(S.glideFrom.startLogical, 2)}` : ""} pinch=${S.pinching ? 1 : 0} drag=${S.drag ? `${S.drag.id}${S.drag.key}` : "-"} sel=${S.selectedId ?? "-"} exit=${S.exitPick ? `${S.exitPick.kind}:${S.exitPick.candidateId ?? "-"}` : "-"} touch=${S.touchActive ? 1 : 0} guard=${S.touchCrosshairGuard ? 1 : 0}${S.pricePick ? ` snapOff=${S.snapOverride ? 1 : 0}` : ""}]`,
-        `cur[${fmtDebugXY(S.cursorX, S.cursorY)} snap=${S.snapPrice !== null ? `${S.snapLabel}${fmtDebugNum(S.snapPrice)}` : "-"} hover=${S.hoverIdx ?? "-"}]`,
+        `cur[${fmtDebugXY(S.cursorX, S.cursorY)} snap=${S.snapPrice !== null ? `${S.snapLabel}${fmtDebugNum(S.snapPrice)}` : "-"} hover=${S.hoverIdx ?? "-"} rsi=${fmtDebugNum(S.rsiCursorValue ?? S.sticky?.rsiValue, 2)}]`,
         sticky
           ? `stk[idx=${sticky.idx} log=${fmtDebugNum(sticky.logical, 2)} px=${fmtDebugNum(sticky.price)} snap=${sticky.snapPrice !== null ? `${sticky.snapLabel}${fmtDebugNum(sticky.snapPrice)}` : "-"}]`
           : "stk[-]",
@@ -2623,6 +2833,8 @@ export function App() {
       `${symbol} ${tf} price=${fmtDebugNum(tick.price)} sub=${tick.sub ? 1 : 0}`,
       5000,
     );
+    // RSI/Avg update on the live candle (Tony Dec 24 2026).
+    updateRsiLive();
     draw();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveQuery.data]);
@@ -3238,6 +3450,14 @@ export function App() {
       axisW = 84;
     }
     S.axisW = axisW;
+    // RSI pane axis matches the main price axis width so the
+    // two panes' bar slots align exactly (backlog R2).
+    if (S.rsiChart && S.rsiAxisW !== axisW) {
+      S.rsiAxisW = axisW;
+      S.rsiChart.applyOptions({
+        rightPriceScale: { minimumWidth: axisW },
+      });
+    }
     const dpr = window.devicePixelRatio || 1;
     for (const cv of [overlay, fvgCanvas]) {
       const cw = Math.round(w * dpr);
@@ -3289,6 +3509,7 @@ export function App() {
     if (!ds || data.length === 0) {
       if (lastPriceLabelRef.current)
         lastPriceLabelRef.current.style.display = "none";
+      paintRsiReadout(false);
       return;
     }
     // Pane clip (Tony Dec 19 2026, core drawMids): chart content
@@ -4547,7 +4768,10 @@ export function App() {
       ctx.lineTo(S.cursorX, paneH);
       ctx.stroke();
       ctx.setLineDash([]);
-      if (S.hoverIdx !== null) {
+      // With the RSI pane expanded the dates live on its
+      // time axis (crosshair label there); the main-pane
+      // date pill would duplicate them above the pane seam.
+      if (S.hoverIdx !== null && !rsiExpandedRef.current) {
         // Date pill floats above the time axis inside the
         // pane (cursor.ts dateLabelTop): in the axis row it
         // half-covered the tick labels at its edges. Label
@@ -4869,6 +5093,7 @@ export function App() {
     // defended only, body >= 6px. (ADR 2, 5) Defended check excludes
     // the live candle: only a closed candle past the midpoint
     // undefends it (core v11).
+    paintRsiReadout(showCursor);
     if (!t.midpoints || limited) {
       ctx.restore();
       return;
@@ -5096,6 +5321,262 @@ export function App() {
     }
   }
 
+  // ---- RSI pane (Dec 24 2026, backlog R1-R5) ----
+  // White Wilder-14 RSI + yellow 14-period average, computed
+  // client-side from the loaded closes (rsi.ts). The pane is
+  // a second small chart time-synced to the main chart: same
+  // logical range, same bar slots (warmup prefix and future
+  // projection ride as whitespace), same right-axis width,
+  // autoscaled range, 20/50/80 guides, normal background
+  // (no shading, Tony Dec 24). Dates move to the RSI pane's
+  // time axis while it is expanded; the main time axis hides.
+  const RSI_COLOR = "#ffffff";
+  const RSI_AVG_COLOR = "#ffeb3b";
+  function rsiPoints(values: (number | null)[]) {
+    return S.data.map((c, i) => {
+      const value = values[i];
+      return value === null || value === undefined
+        ? { time: c.time as unknown as UTCTimestamp }
+        : { time: c.time as unknown as UTCTimestamp, value };
+    });
+  }
+  function rsiFuturePoints() {
+    const liveBar = S.data[S.data.length - 1];
+    if (!liveBar) return [];
+    return futureBarTimes(
+      liveBar.time,
+      candleEpoch(liveBar),
+      TF_SECS[S.tf],
+    ).map((time) => ({ time: time as unknown as UTCTimestamp }));
+  }
+  // Recompute both lines from the loaded closes and push
+  // them to the pane chart when it exists. Called on dataset
+  // apply, pane mount, and toggle flips; the 1s tick uses
+  // updateRsiLive instead (last point only).
+  function syncRsiSeries() {
+    if (!S.toggles.rsi) return;
+    const closes = S.data.map((c) => c.close);
+    S.rsiValues = computeRsi(closes);
+    S.rsiAvgValues = computeRsiAvg(S.rsiValues);
+    if (S.rsiFutureSeries) S.rsiFutureSeries.setData([]);
+    if (S.rsiSeries) S.rsiSeries.setData(rsiPoints(S.rsiValues));
+    if (S.rsiAvgSeries) {
+      S.rsiAvgSeries.setData(rsiPoints(S.rsiAvgValues));
+      S.rsiAvgSeries.applyOptions({ visible: S.toggles.rsiAvg });
+    }
+    if (S.rsiFutureSeries)
+      S.rsiFutureSeries.setData(rsiFuturePoints());
+  }
+  // Live candle: RSI/Avg move with the tick (backlog
+  // decision 2, Tony picked live). Recompute is O(bars) on
+  // ~500 closes, nothing; only the last point pushes.
+  function updateRsiLive() {
+    if (!S.toggles.rsi || S.data.length === 0) return;
+    const closes = S.data.map((c) => c.close);
+    S.rsiValues = computeRsi(closes);
+    S.rsiAvgValues = computeRsiAvg(S.rsiValues);
+    const liveBar = S.data[S.data.length - 1];
+    if (!liveBar) return;
+    const time = liveBar.time as unknown as UTCTimestamp;
+    const rsi = lastRsiValue(S.rsiValues);
+    const avg = lastRsiValue(S.rsiAvgValues);
+    try {
+      if (S.rsiSeries)
+        S.rsiSeries.update(rsi === null ? { time } : { time, value: rsi });
+      if (S.rsiAvgSeries)
+        S.rsiAvgSeries.update(avg === null ? { time } : { time, value: avg });
+    } catch {
+      // A dataset swap mid-tick can leave the series a bar
+      // behind; the dataset effect re-syncs with setData.
+      debugLog("rsi-live-update-skipped", `${S.symbol} ${S.tf}`);
+    }
+  }
+  function syncRsiRange(range: { from: number; to: number } | null) {
+    if (!range || !S.rsiChart || rsiSyncingRef.current) return;
+    const current = S.rsiChart.timeScale().getVisibleLogicalRange();
+    if (
+      current &&
+      Math.abs(current.from - range.from) < 1e-6 &&
+      Math.abs(current.to - range.to) < 1e-6
+    )
+      return;
+    rsiSyncingRef.current = true;
+    try {
+      S.rsiChart.timeScale().setVisibleLogicalRange(range);
+    } catch {
+      /* pane mid-mount; create effect re-syncs */
+    }
+    rsiSyncingRef.current = false;
+  }
+  // Legend + collapsed-strip readout + RSI crosshair, driven
+  // from paint() so cursor, tick, and dataset changes all
+  // land in one place. The legend by the collapse icon
+  // shows only while the cursor is up, reading the cursor
+  // bar (both panes); at rest it is hidden and the
+  // right-axis pills carry the live values (Tony Dec 24
+  // 2026). The collapsed strip always shows the live
+  // value. DOM text/display only, never a re-render per
+  // cursor move.
+  function paintRsiReadout(showCursor: boolean) {
+    if (!S.toggles.rsi) return;
+    const current = lastRsiValue(S.rsiValues);
+    const currentAvg = lastRsiValue(S.rsiAvgValues);
+    rsiReadoutRef.current = { rsi: current, avg: currentAvg };
+    // Free RSI cursor (Tony Dec 24 2026): a cursor driven
+    // from the RSI pane carries its own vertical value
+    // (mouse hover transient, touch sticky stored); a
+    // main-pane cursor carries none and the RSI pane keeps
+    // reading the cursor bar's RSI. Horizontal is the
+    // snapped bar slot either way (rsi.ts rsiCursorTarget).
+    const freeValue =
+      S.rsiCursorValue ??
+      (!S.mouseCursor ? (S.sticky?.rsiValue ?? null) : null);
+    const target = rsiCursorTarget({
+      showCursor,
+      hoverIdx: S.hoverIdx,
+      barCount: S.data.length,
+      rsiValues: S.rsiValues,
+      rsiAvgValues: S.rsiAvgValues,
+      freeValue,
+      currentRsi: current,
+      currentAvg,
+    });
+    if (rsiLegendRef.current)
+      rsiLegendRef.current.style.display =
+        target.idx !== null ? "flex" : "none";
+    if (rsiLegendValueRef.current)
+      rsiLegendValueRef.current.textContent = formatRsi(target.legendRsi);
+    if (rsiLegendAvgRef.current)
+      rsiLegendAvgRef.current.textContent = formatRsi(target.legendAvg);
+    if (rsiStripValueRef.current)
+      rsiStripValueRef.current.textContent = formatRsi(current);
+    if (rsiStripAvgRef.current)
+      rsiStripAvgRef.current.textContent = formatRsi(currentAvg);
+    // Vertical cursor line through the RSI pane at the same
+    // bar; horizontal line + axis label at the free value
+    // when driven from the RSI pane, axis label at the
+    // bar's RSI (no horizontal line, on-line marker) when
+    // driven from the main pane. Change-only:
+    // setCrosshairPosition fires a crosshair event, and
+    // pushing it every paint would loop
+    // paint -> event -> scheduleDraw -> paint forever.
+    if (S.rsiChart && S.rsiSeries) {
+      const bar = target.idx !== null ? S.data[target.idx] : undefined;
+      const last = S.data[S.data.length - 1];
+      // Future slot: date it by extrapolation in the live
+      // bar's time format, like the future whitespace, so
+      // the free cursor stands there too (legend blanks).
+      const time =
+        bar?.time ??
+        (target.idx !== null && last
+          ? futureBarTimes(
+              last.time,
+              epochAtBarIdx(S.dataEpochs, S.data.length - 1, TF_SECS[S.tf]),
+              TF_SECS[S.tf],
+              target.idx - (S.data.length - 1),
+            ).at(-1)
+          : undefined);
+      const key =
+        time !== undefined && target.crosshairValue !== null
+          ? `${target.idx}:${String(time)}:${target.crosshairValue.toFixed(4)}:${target.free ? 1 : 0}`
+          : "";
+      if (target.free !== rsiCrosshairFreeRef.current) {
+        rsiCrosshairFreeRef.current = target.free;
+        try {
+          S.rsiChart.applyOptions({
+            crosshair: {
+              vertLine: {
+                visible: true,
+                labelVisible: true,
+                color: "rgba(255,255,255,0.35)",
+                style: LineStyle.Dashed,
+                width: 1,
+              },
+              horzLine: {
+                visible: target.free,
+                labelVisible: true,
+                color: "rgba(255,255,255,0.35)",
+                style: LineStyle.Dashed,
+                width: 1,
+              },
+            },
+          });
+          S.rsiSeries.applyOptions({
+            crosshairMarkerVisible: !target.free,
+          });
+        } catch {
+          /* pane mid-mount */
+        }
+      }
+      if (key !== rsiCrosshairKeyRef.current) {
+        rsiCrosshairKeyRef.current = key;
+        rsiSyncingRef.current = true;
+        try {
+          if (time !== undefined && target.crosshairValue !== null) {
+            S.rsiChart.setCrosshairPosition(
+              target.crosshairValue,
+              time as unknown as UTCTimestamp,
+              S.rsiSeries,
+            );
+          } else {
+            S.rsiChart.clearCrosshairPosition();
+          }
+        } catch {
+          /* pane mid-mount */
+        }
+        rsiSyncingRef.current = false;
+      }
+    } else {
+      rsiCrosshairKeyRef.current = "";
+      rsiCrosshairFreeRef.current = null;
+    }
+  }
+  // Wheel zoom/pan shared by the main chart and the RSI pane
+  // (backlog R4): right-anchored zoom, shift+wheel pans,
+  // ctrl+wheel anchors on the bar under the cursor, TV
+  // magnitude, 4..500 bar caps. x is relative to the pane's
+  // left edge; both panes share that edge, so the anchor
+  // math is identical. Always drives the main chart; the RSI
+  // pane follows through range sync.
+  function wheelZoom(e: WheelEvent, el: HTMLElement) {
+    const chart = S.chart;
+    if (!chart) return;
+    debugLog("wheel", `xy=${fmtDebugXY(e.clientX, e.clientY)} d=${fmtDebugXY(e.deltaX, e.deltaY)} mode=${e.deltaMode} ctrl=${e.ctrlKey ? 1 : 0} shift=${e.shiftKey ? 1 : 0}`);
+    e.preventDefault();
+    e.stopPropagation();
+    const r = chart.timeScale().getVisibleLogicalRange();
+    if (!r || S.data.length === 0) return;
+    const wdt = r.to - r.from;
+    const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 120 : 1;
+    const px = Math.max(-100, Math.min(100, (e.deltaY || e.deltaX) * unit));
+    if (px === 0) return;
+    if (e.shiftKey) {
+      const pan = (-wdt * 0.1 * px) / 100;
+      chart.timeScale().setVisibleLogicalRange({ from: r.from + pan, to: r.to + pan });
+      return;
+    }
+    const nw = Math.max(4, Math.min(500, wdt * Math.pow(1.1, px / 100)));
+    if (e.ctrlKey || S.ctrl) {
+      const rect = el.getBoundingClientRect();
+      // True fractional anchor, future slots included
+      // (Dec 23 2026): zooming while projected keeps the
+      // future bar under the cursor.
+      const logical = fractionalLogicalAt(e.clientX - rect.left);
+      const anchor =
+        logical === null
+          ? r.to
+          : Math.max(
+              -0.5,
+              Math.min(S.data.length - 1 + FUTURE_BARS + 0.5, logical),
+            );
+      const frac = (anchor - r.from) / wdt;
+      const from = anchor - frac * nw;
+      chart.timeScale().setVisibleLogicalRange({ from, to: from + nw });
+      return;
+    }
+    chart.timeScale().setVisibleLogicalRange({ from: r.to - nw, to: r.to });
+  }
+
   // ---- chart init (core createChart options) ----
   useEffect(() => {
     const el = chartElRef.current;
@@ -5195,6 +5676,9 @@ export function App() {
           120,
         );
       setScrolledBack(isScrolledBack(range, S.data.length));
+      // RSI pane follows the main chart's time position
+      // exactly (backlog R2), future projection included.
+      syncRsiRange(range);
       scheduleDraw();
       scheduleHistoryRef.current(range);
       // Pinch cap, same bounds as wheel zoom: 4..500 bars wide
@@ -5242,6 +5726,9 @@ export function App() {
         `point=${p && p.point ? fmtDebugXY(p.point.x, p.point.y) : "-"} logical=${p && p.logical != null ? fmtDebugNum(p.logical, 2) : "-"}`,
         250,
       );
+      // Cursor driven from the main pane now: the RSI pane
+      // drops any free value and reads the bar's RSI again.
+      S.rsiCursorValue = null;
       S.mouseCursor = Boolean(p && p.point);
       if (S.sticky && !S.touchActive && !(p && p.point)) {
         S.hoverIdx = S.sticky.idx;
@@ -5355,60 +5842,10 @@ export function App() {
       scheduleDraw();
     });
     ro.observe(el);
-    // Wheel zoom right-anchored (ADR 8); shift+wheel pans instead
-    // (downscroll left, upscroll right), zoom unchanged; ctrl+wheel
-    // zooms anchored on the bar under the cursor, anchor fraction of
-    // the visible range preserved so that bar stays under the cursor
-    // either direction. Visible width caps at 500 bars; no
-    // data-extent boundary clamp, so zooming/panning past the data
-    // shows empty space instead of bars pushing against the
-    // boundary and moving the anchor bar (core wheel-navigation
-    // ADR). deltaX fallback: Chromium maps shift+wheel to
-    // horizontal delta. Ctrl fallback: tracked key state (S.ctrl),
-    // because the panel can drop ctrlKey from the wheel event.
-    // Magnitude is TV's: 100 wheel px change bar spacing by a
-    // tenth, anything beyond 100 in one event counts as 100,
-    // fewer count in proportion (deltaMode line x32, page
-    // x120, the library's own adjustments). A mouse notch
-    // (100px) is the old fixed 10%; trackpad pinch/scroll
-    // (small deltas, many events) now tracks travel instead
-    // of jumping 10% per event.
-    const onWheel = (e: WheelEvent) => {
-      debugLog("wheel", `xy=${fmtDebugXY(e.clientX, e.clientY)} d=${fmtDebugXY(e.deltaX, e.deltaY)} mode=${e.deltaMode} ctrl=${e.ctrlKey ? 1 : 0} shift=${e.shiftKey ? 1 : 0}`);
-      e.preventDefault();
-      e.stopPropagation();
-      const r = chart.timeScale().getVisibleLogicalRange();
-      if (!r || S.data.length === 0) return;
-      const wdt = r.to - r.from;
-      const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 120 : 1;
-      const px = Math.max(-100, Math.min(100, (e.deltaY || e.deltaX) * unit));
-      if (px === 0) return;
-      if (e.shiftKey) {
-        const pan = (-wdt * 0.1 * px) / 100;
-        chart.timeScale().setVisibleLogicalRange({ from: r.from + pan, to: r.to + pan });
-        return;
-      }
-      const nw = Math.max(4, Math.min(500, wdt * Math.pow(1.1, px / 100)));
-      if (e.ctrlKey || S.ctrl) {
-        const rect = el.getBoundingClientRect();
-        // True fractional anchor, future slots included
-        // (Dec 23 2026): zooming while projected keeps the
-        // future bar under the cursor.
-        const logical = fractionalLogicalAt(e.clientX - rect.left);
-        const anchor =
-          logical === null
-            ? r.to
-            : Math.max(
-                -0.5,
-                Math.min(S.data.length - 1 + FUTURE_BARS + 0.5, logical),
-              );
-        const frac = (anchor - r.from) / wdt;
-        const from = anchor - frac * nw;
-        chart.timeScale().setVisibleLogicalRange({ from, to: from + nw });
-        return;
-      }
-      chart.timeScale().setVisibleLogicalRange({ from: r.to - nw, to: r.to });
-    };
+    // Wheel zoom/pan (ADR 8, core wheel-navigation): shared
+    // with the RSI pane through wheelZoom above; behavior
+    // unchanged from the inline handler it replaces.
+    const onWheel = (e: WheelEvent) => wheelZoom(e, el);
     el.addEventListener("wheel", onWheel, { passive: false, capture: true });
     return () => {
       el.removeEventListener("wheel", onWheel, { capture: true });
@@ -5548,6 +5985,9 @@ export function App() {
         ).map((time) => ({ time: time as unknown as UTCTimestamp })),
       );
     }
+    // RSI recomputes over the full loaded window (history
+    // prepends included: the warmup convergence lands here).
+    syncRsiSeries();
     for (const d of S.drawings) remapIdx(d);
     if (historyShift > 0) {
       if (S.hoverIdx !== null) S.hoverIdx += historyShift;
@@ -5715,14 +6155,657 @@ export function App() {
         S.data,
       );
     }
+    // RSI/Avg flips compute from bars already loaded; no
+    // refetch (client-side like midpoints).
+    syncRsiSeries();
     draw();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [toggles]);
 
-  // Core focuses the pane search box when the ticker pane opens.
+  // RSI pane expanded = RSI on, not collapsed, not picking
+  // (backlog R2: the pane hides during TP/SL and exit-ray
+  // picking, then returns). Dates sit at the bottom: the
+  // main time axis hides while the RSI pane owns them.
+  const rsiExpanded =
+    toggles.rsi && !rsiCollapsed && exitPick === null && pricePick === null;
+  rsiExpandedRef.current = rsiExpanded;
   useEffect(() => {
-    if (paneOpen) tickerInputRef.current?.focus();
+    S.chart?.applyOptions({ timeScale: { visible: !rsiExpanded } });
+    scheduleDraw();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rsiExpanded]);
+
+  // RSI history warmup, eventually consistent (Tony Dec 24
+  // 2026): first paint uses the normal window; once it has
+  // settled, background history chunks (the existing
+  // left-edge loader, cached, one at a time) deepen the
+  // window to ~500 bars and RSI recomputes over all of it,
+  // converging to TradingView's value. Only while RSI is on,
+  // so startup with RSI off is untouched. Each landed chunk
+  // re-runs this effect for the next; exhausted/capped or a
+  // failed chunk (loader backoff + notice) stops the chain.
+  useEffect(() => {
+    if (!pageVisible) return;
+    const payload = chartQuery.data;
+    if (!payload || payload.symbol !== symbol || payload.tf !== tf) return;
+    if (S.symbol !== symbol || S.tf !== tf) return;
+    const hist = historyRef.current;
+    const exhausted = Boolean(
+      hist?.key === `${symbol}:${tf}` && (hist.exhausted || hist.capped),
+    );
+    if (
+      !shouldWarmupRsi({
+        enabled: toggles.rsi,
+        loaded: S.data.length,
+        exhausted,
+      })
+    )
+      return;
+    const timer = window.setTimeout(() => {
+      debugLog("rsi-warmup", `${symbol} ${tf} loaded=${S.data.length}`);
+      void loadOlderHistory();
+    }, 700);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [toggles.rsi, chartQuery.data, symbol, tf, pageVisible]);
+
+  // RSI pane chart mount (backlog R2/R4): created only while
+  // expanded, destroyed on collapse/pick/off. Library handles
+  // the 0-100 scale, axis labels, current-value pills, and
+  // mouse-drag pan (range syncs back to the main chart);
+  // wheel, touch pan/pinch/inspect are ours below so taps
+  // there never draw and pinch tracks 1:1 like the main pane.
+  useEffect(() => {
+    if (!rsiExpanded) return;
+    const el = rsiElRef.current;
+    if (!el) return;
+    const theme = S.theme;
+    const chart = createChart(el, {
+      layout: {
+        background: { color: "transparent" },
+        textColor: hex(theme, "text"),
+      },
+      grid: {
+        vertLines: { color: hex(theme, "grid") },
+        horzLines: { visible: false },
+      },
+      rightPriceScale: {
+        mode: PriceScaleMode.Normal,
+        // Matched to the main price axis in paint() so bar
+        // slots align; 78 is the main axis minimum.
+        minimumWidth: Math.max(78, S.axisW),
+        scaleMargins: { top: 0.08, bottom: 0.08 },
+        // Autoscaled to the visible bars (provider below,
+        // Tony Dec 24 2026: fixed 0-100 smushed the line);
+        // axis drag must not rescale it by hand.
+        autoScale: true,
+      },
+      crosshair: {
+        // Normal, never Magnet (the library default): Magnet
+        // snaps the horizontal line/label to the series
+        // value at the cursor bar, which is exactly the
+        // snap Tony asked to drop in this pane. Normal keeps
+        // it at the free pointer/finger value paint pushes.
+        mode: CrosshairMode.Normal,
+        // Vertical line + date label on the RSI time axis.
+        // Horizontal line + axis label at the free cursor
+        // value while driven from this pane; paint flips
+        // horzLine visible on origin change (free cursor),
+        // main-pane cursor keeps label-only at the bar RSI.
+        vertLine: {
+          visible: true,
+          labelVisible: true,
+          color: "rgba(255,255,255,0.35)",
+          style: LineStyle.Dashed,
+          width: 1,
+        },
+        horzLine: {
+          visible: false,
+          labelVisible: true,
+          color: "rgba(255,255,255,0.35)",
+          style: LineStyle.Dashed,
+          width: 1,
+        },
+      },
+      trackingMode: { exitMode: TrackingModeExitMode.OnTouchEnd },
+      handleScroll: {
+        mouseWheel: false,
+        pressedMouseMove: true,
+        // Touch pan/pinch/inspect are ours (below); the
+        // library must not fight them or track a ghost cursor.
+        horzTouchDrag: false,
+        vertTouchDrag: false,
+      },
+      handleScale: {
+        mouseWheel: false,
+        pinch: false,
+        axisPressedMouseMove: false,
+        axisDoubleClickReset: false,
+      },
+    });
+    // Vertical autoscale (Tony Dec 24 2026): visible bars'
+    // RSI/Avg range with padding, always spanning at least
+    // the 20-80 guides plus a small margin so both guides
+    // stay visible, expanding past a guide only when the
+    // data does (rsi.ts). The line spreads as much as that
+    // allows instead of smushing mid-pane on a fixed 0-100
+    // axis. Axis labels and last-value pills stay true RSI
+    // values; the provider re-runs on pan/zoom/tick like
+    // any autoscale.
+    const autoScale = {
+      autoscaleInfoProvider: () => {
+        const range =
+          chart.timeScale().getVisibleLogicalRange() ??
+          S.chart?.timeScale().getVisibleLogicalRange() ??
+          null;
+        return {
+          priceRange: rsiVisibleScaleRange(
+            S.rsiValues,
+            S.toggles.rsiAvg ? S.rsiAvgValues : null,
+            range?.from ?? 0,
+            range?.to ?? S.rsiValues.length - 1,
+          ),
+        };
+      },
+    };
+    const avgSeries = chart.addLineSeries({
+      color: RSI_AVG_COLOR,
+      lineWidth: 1,
+      priceLineVisible: false,
+      crosshairMarkerVisible: false,
+      priceFormat: { type: "price", precision: 2, minMove: 0.01 },
+      ...autoScale,
+    });
+    const series = chart.addLineSeries({
+      color: RSI_COLOR,
+      lineWidth: 1,
+      priceLineVisible: false,
+      crosshairMarkerVisible: true,
+      crosshairMarkerRadius: 3,
+      priceFormat: { type: "price", precision: 2, minMove: 0.01 },
+      ...autoScale,
+    });
+    // Guides at their true values, no shading, normal
+    // background (Tony Dec 24 2026): 20/80 grey dashed and
+    // more visible (special), 50 transparent grey dashed.
+    // 30/70 removed same day (Tony: "I don't care for the
+    // 30/70"). The autoscale range always includes 20 and
+    // 80, so both guides are always on-pane.
+    for (const [guide, color] of [
+      [20, "rgba(120,123,134,0.85)"],
+      [50, "rgba(120,123,134,0.22)"],
+      [80, "rgba(120,123,134,0.85)"],
+    ] as [number, string][]) {
+      series.createPriceLine({
+        price: guide,
+        color,
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: false,
+        title: "",
+      });
+    }
+    const futureSeries = chart.addLineSeries({
+      priceScaleId: "rsi-future",
+      lastValueVisible: false,
+      priceLineVisible: false,
+      crosshairMarkerVisible: false,
+    });
+    S.rsiChart = chart;
+    S.rsiSeries = series;
+    S.rsiAvgSeries = avgSeries;
+    S.rsiFutureSeries = futureSeries;
+    S.rsiAxisW = Math.max(78, S.axisW);
+    // Fresh chart has no crosshair: force paint to re-push
+    // position + free/snap style instead of trusting the
+    // previous mount's change-only keys.
+    rsiCrosshairKeyRef.current = "";
+    rsiCrosshairFreeRef.current = null;
+    syncRsiSeries();
+    const mainRange = S.chart?.timeScale().getVisibleLogicalRange();
+    if (mainRange) syncRsiRange(mainRange);
+    chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      // Mouse-drag pan on the RSI pane drives the main chart
+      // (backlog R4); echoes of main->RSI sync are guarded
+      // and equal ranges never re-push (sync loop guard).
+      if (!range || rsiSyncingRef.current || !S.chart) return;
+      const mainRange = S.chart.timeScale().getVisibleLogicalRange();
+      if (
+        mainRange &&
+        Math.abs(mainRange.from - range.from) < 1e-6 &&
+        Math.abs(mainRange.to - range.to) < 1e-6
+      )
+        return;
+      rsiSyncingRef.current = true;
+      S.chart.timeScale().setVisibleLogicalRange(range);
+      rsiSyncingRef.current = false;
+      scheduleDraw();
+    });
+    chart.subscribeCrosshairMove((p) => {
+      // Mouse hover in the RSI pane moves the shared cursor:
+      // vertical line snapped to the bar center + OHLC +
+      // legend read that bar in both panes (TV), vertical
+      // position free at the pointer's own RSI value, no
+      // snap to RSI/Avg (Tony Dec 24 2026). Touch/
+      // programmatic sync never writes it: touch inspect is
+      // ours below, paint sync is guarded.
+      if (rsiSyncingRef.current || S.touchActive || S.touchCrosshairGuard)
+        return;
+      if (S.pricePick || S.drawAim) return;
+      if (!p || !p.point) {
+        // Left the pane: back to the sticky cursor (its
+        // stored free value included) or the live bar, like
+        // leaving the main pane.
+        S.rsiCursorValue = null;
+        if (S.mouseCursor) {
+          S.mouseCursor = false;
+          if (S.sticky) {
+            S.hoverIdx = S.sticky.idx;
+            showOhlc(S.data[S.sticky.idx] ?? null);
+          } else {
+            clearCursorToLive();
+          }
+          scheduleDraw();
+        }
+        return;
+      }
+      const paneW = Math.max(0, el.clientWidth - S.axisW);
+      const frac = fractionalLogicalAt(Math.min(p.point.x, paneW));
+      if (frac === null || S.data.length === 0) return;
+      const idx = snapBarIdx(frac, S.data.length);
+      const value = clampRsiCursorValue(series.coordinateToPrice(p.point.y));
+      // Same bar + same free value as the last event (incl.
+      // the echo of paint's setCrosshairPosition): nothing
+      // to move, no repaint. Vertical-only moves repaint.
+      if (
+        S.mouseCursor &&
+        S.hoverIdx === idx &&
+        S.cursorY === null &&
+        value !== null &&
+        S.rsiCursorValue !== null &&
+        Math.abs(S.rsiCursorValue - value) < 0.001
+      )
+        return;
+      S.mouseCursor = true;
+      S.rsiCursorValue = value;
+      S.hoverIdx = idx;
+      S.cursorX =
+        p.point.x > paneW
+          ? p.point.x
+          : (xAtFractionalLogical(S.hoverIdx) ?? p.point.x);
+      // Horizontal line belongs to the hovered pane: the
+      // main pane shows vertical only while hovering RSI.
+      S.cursorY = null;
+      S.snapPrice = null;
+      S.snapLabel = "";
+      const row = S.data[S.hoverIdx];
+      showOhlc(row ?? null);
+      scheduleDraw();
+    });
+    // Touch on the RSI pane (backlog R4): one finger drags
+    // time (both panes), pinch zooms 1:1, long-press inspect
+    // cursor reads RSI/Avg at the finger bar, sticky-up drag
+    // glides the cursor relative like the main pane, still
+    // tap clears a sticky cursor and otherwise does nothing.
+    // Taps there never place or select a drawing. Vertical
+    // is free at the finger's RSI value, horizontal snaps
+    // to the bar center (Tony Dec 24 2026 free cursor).
+    const rt = rsiTouchRef.current;
+    const clearRsiLp = () => {
+      if (rt.lpTimer !== null) {
+        window.clearTimeout(rt.lpTimer);
+        rt.lpTimer = null;
+      }
+    };
+    const rsiValueAtClientY = (clientY: number): number | null => {
+      const rect = el.getBoundingClientRect();
+      const y = Math.max(
+        0,
+        Math.min(el.clientHeight, clientY - rect.top),
+      );
+      return clampRsiCursorValue(series.coordinateToPrice(y));
+    };
+    const setRsiStickyCursor = (idx: number, rsiValue: number) => {
+      const live = S.data[S.data.length - 1];
+      S.sticky = {
+        idx,
+        logical: idx,
+        time: epochAtBarIdx(S.dataEpochs, idx, TF_SECS[S.tf]),
+        price: S.sticky?.price ?? live?.close ?? 0,
+        snapLabel: "",
+        snapPrice: null,
+        rsiValue,
+      };
+      S.rsiCursorValue = null;
+      S.hoverIdx = idx;
+      S.cursorX = xAtFractionalLogical(idx);
+      S.cursorY = S.series
+        ? S.series.priceToCoordinate(S.sticky.price)
+        : null;
+      S.snapPrice = null;
+      S.snapLabel = "";
+      showOhlc(S.data[idx] ?? null);
+      scheduleDraw();
+    };
+    const rsiCursorAtPoint = (clientX: number, clientY: number) => {
+      const rect = el.getBoundingClientRect();
+      const paneW = Math.max(0, el.clientWidth - S.axisW);
+      const frac = fractionalLogicalAt(
+        Math.min(clientX - rect.left, paneW),
+      );
+      if (frac === null || S.data.length === 0) return;
+      const idx = snapBarIdx(frac, S.data.length);
+      const value =
+        rsiValueAtClientY(clientY) ?? S.sticky?.rsiValue ?? 50;
+      setRsiStickyCursor(idx, value);
+    };
+    const onRsiPointerDown = (e: PointerEvent) => {
+      if (e.pointerType !== "touch") return;
+      debugLog("rsi-pointerdown", debugEventDetail(e));
+      S.touchActive = true;
+      S.touchCrosshairGuard = true;
+      S.mouseCursor = false;
+      lastTouchAtRef.current = Date.now();
+      rt.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (rt.pointers.size === 2) {
+        clearRsiLp();
+        const pts = [...rt.pointers.values()];
+        const p0 = pts[0] as { x: number; y: number };
+        const p1 = pts[1] as { x: number; y: number };
+        const range = S.chart?.timeScale().getVisibleLogicalRange();
+        const rect = el.getBoundingClientRect();
+        if (range) {
+          const midX = (p0.x + p1.x) / 2;
+          const anchor =
+            fractionalLogicalAt(midX - rect.left) ??
+            (range.from + range.to) / 2;
+          rt.pinch = {
+            dist: Math.max(24, Math.hypot(p1.x - p0.x, p1.y - p0.y)),
+            midX,
+            from: range.from,
+            width: range.to - range.from,
+            anchor,
+            frac: (anchor - range.from) / (range.to - range.from),
+          };
+          rt.mode = "pinch";
+        }
+        return;
+      }
+      if (rt.pointers.size > 2) return;
+      rt.startX = e.clientX;
+      rt.startY = e.clientY;
+      rt.moved = false;
+      rt.downAt = Date.now();
+      rt.startRange =
+        S.chart?.timeScale().getVisibleLogicalRange() ?? null;
+      rt.mode = S.sticky ? "glide" : "pan";
+      rt.startStickyIdx = S.sticky?.idx ?? 0;
+      rt.startStickyRsiValue = S.sticky
+        ? (S.sticky.rsiValue ?? S.rsiValues[S.sticky.idx] ?? null)
+        : null;
+      if (!S.sticky) {
+        clearRsiLp();
+        const { clientX, clientY } = e;
+        rt.lpTimer = window.setTimeout(() => {
+          rt.lpTimer = null;
+          if (rt.mode !== "pan" || rt.moved || rt.pointers.size !== 1)
+            return;
+          rt.mode = "inspect";
+          // Place at the finger's current point, not the
+          // touch-down point it may have drifted from.
+          const at = [...rt.pointers.values()][0] ?? {
+            x: clientX,
+            y: clientY,
+          };
+          debugLog(
+            "rsi-longpress",
+            `xy=${fmtDebugXY(at.x, at.y)}`,
+          );
+          rsiCursorAtPoint(at.x, at.y);
+        }, 450);
+      }
+    };
+    const onRsiPointerMove = (e: PointerEvent) => {
+      if (e.pointerType !== "touch" || !rt.pointers.has(e.pointerId))
+        return;
+      rt.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      lastTouchAtRef.current = Date.now();
+      if (rt.mode === "pinch" && rt.pinch && S.chart) {
+        const pts = [...rt.pointers.values()];
+        if (pts.length < 2) return;
+        const p0 = pts[0] as { x: number; y: number };
+        const p1 = pts[1] as { x: number; y: number };
+        const dist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+        if (dist < 24) return;
+        const midX = (p0.x + p1.x) / 2;
+        const paneW = Math.max(1, el.clientWidth - S.axisW);
+        const nw = Math.max(
+          4,
+          Math.min(500, (rt.pinch.width * rt.pinch.dist) / dist),
+        );
+        const frac = rt.pinch.frac + (midX - rt.pinch.midX) / paneW;
+        const from = rt.pinch.anchor - frac * nw;
+        e.preventDefault();
+        S.chart.timeScale().setVisibleLogicalRange({ from, to: from + nw });
+        scheduleDraw();
+        return;
+      }
+      if (
+        !rt.moved &&
+        Math.hypot(e.clientX - rt.startX, e.clientY - rt.startY) > 10
+      ) {
+        rt.moved = true;
+        clearRsiLp();
+        if (rt.mode === "glide") {
+          // Resume exact like the main pane: origin resets
+          // at the threshold crossing, so the cursor glides
+          // from where it was left instead of teleporting by
+          // the threshold distance on either axis.
+          rt.startX = e.clientX;
+          rt.startY = e.clientY;
+          rt.startStickyIdx = S.sticky?.idx ?? rt.startStickyIdx;
+        }
+      }
+      if (rt.mode === "inspect") {
+        rsiCursorAtPoint(e.clientX, e.clientY);
+        return;
+      }
+      if (rt.mode === "glide" && rt.moved) {
+        const spacing = barSpacingPx() ?? 10;
+        const idx = snapBarIdx(
+          rt.startStickyIdx + (e.clientX - rt.startX) / spacing,
+          S.data.length,
+        );
+        // Vertical glide relative from the value the cursor
+        // showed at touch-down (stored free value, else the
+        // bar's RSI, else the finger's own value), through
+        // the pane's current pixels-per-RSI-unit so the
+        // horizontal line tracks the finger 1:1 at any
+        // autoscale.
+        const y0 = series.priceToCoordinate(0);
+        const y100 = series.priceToCoordinate(100);
+        const pxPerUnit =
+          y0 !== null && y100 !== null && y0 > y100
+            ? (y0 - y100) / 100
+            : el.clientHeight / 100;
+        const base =
+          rt.startStickyRsiValue ??
+          rsiValueAtClientY(rt.startY) ??
+          50;
+        const value = glideRsiCursorValue(
+          base,
+          e.clientY - rt.startY,
+          pxPerUnit,
+        );
+        setRsiStickyCursor(idx, value);
+        return;
+      }
+      if (rt.mode === "pan" && rt.moved && rt.startRange && S.chart) {
+        const spacing = barSpacingPx() ?? 10;
+        const shift = -(e.clientX - rt.startX) / spacing;
+        S.chart.timeScale().setVisibleLogicalRange({
+          from: rt.startRange.from + shift,
+          to: rt.startRange.to + shift,
+        });
+        scheduleDraw();
+      }
+    };
+    const onRsiPointerUp = (e: PointerEvent) => {
+      if (e.pointerType !== "touch") return;
+      debugLog("rsi-pointerup", debugEventDetail(e));
+      rt.pointers.delete(e.pointerId);
+      lastTouchAtRef.current = Date.now();
+      S.touchCrosshairGuard = true;
+      if (rt.pointers.size > 0) return;
+      clearRsiLp();
+      S.touchActive = false;
+      const wasMode = rt.mode;
+      rt.mode = "idle";
+      rt.pinch = null;
+      rt.startRange = null;
+      // Still tap: clears a sticky cursor (main-pane rule),
+      // otherwise nothing. Never a drawing tap.
+      if (
+        e.type === "pointerup" &&
+        !rt.moved &&
+        Date.now() - rt.downAt < 450 &&
+        wasMode === "glide" &&
+        S.sticky
+      ) {
+        dismissSticky();
+        return;
+      }
+      scheduleDraw();
+    };
+    // Raw touch never reaches the library (its tracking mode
+    // would replay a ghost crosshair); compat mouse after a
+    // touch must not hover-place the cursor either.
+    const blockRsiTouch = (e: TouchEvent) => {
+      e.stopPropagation();
+      if (e.type === "touchend" || e.type === "touchcancel")
+        e.preventDefault();
+    };
+    const touchOpts = { capture: true, passive: false } as const;
+    el.addEventListener("pointerdown", onRsiPointerDown, { capture: true });
+    window.addEventListener("pointermove", onRsiPointerMove);
+    window.addEventListener("pointerup", onRsiPointerUp);
+    window.addEventListener("pointercancel", onRsiPointerUp);
+    el.addEventListener("touchstart", blockRsiTouch, touchOpts);
+    el.addEventListener("touchmove", blockRsiTouch, touchOpts);
+    el.addEventListener("touchend", blockRsiTouch, touchOpts);
+    el.addEventListener("touchcancel", blockRsiTouch, touchOpts);
+    const ro = new ResizeObserver(() => {
+      chart.resize(el.clientWidth, el.clientHeight);
+      scheduleDraw();
+    });
+    ro.observe(el);
+    const onWheel = (e: WheelEvent) => wheelZoom(e, el);
+    el.addEventListener("wheel", onWheel, { passive: false, capture: true });
+    scheduleDraw();
+    return () => {
+      el.removeEventListener("wheel", onWheel, { capture: true });
+      el.removeEventListener("pointerdown", onRsiPointerDown, {
+        capture: true,
+      });
+      window.removeEventListener("pointermove", onRsiPointerMove);
+      window.removeEventListener("pointerup", onRsiPointerUp);
+      window.removeEventListener("pointercancel", onRsiPointerUp);
+      el.removeEventListener("touchstart", blockRsiTouch, touchOpts);
+      el.removeEventListener("touchmove", blockRsiTouch, touchOpts);
+      el.removeEventListener("touchend", blockRsiTouch, touchOpts);
+      el.removeEventListener("touchcancel", blockRsiTouch, touchOpts);
+      clearRsiLp();
+      rt.pointers.clear();
+      rt.mode = "idle";
+      ro.disconnect();
+      chart.remove();
+      if (S.rsiChart === chart) {
+        S.rsiChart = null;
+        S.rsiSeries = null;
+        S.rsiAvgSeries = null;
+        S.rsiFutureSeries = null;
+        S.rsiAxisW = 0;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rsiExpanded]);
+
+  // Core focuses the pane search box when the ticker pane opens.
+  // Caret to the end so a pane opened by typing keeps appending
+  // ("b" then "tc" is "btc", never "tcb").
+  useEffect(() => {
+    if (!paneOpen) return;
+    const el = tickerInputRef.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
   }, [paneOpen]);
+
+  // Type-anywhere search (T2): on desktop a plain letter/number
+  // opens the ticker pane with that character in the box, so
+  // typing "b" starts suggesting BTC and the other B tickers.
+  // Guarded against phone layout, text fields (a checkbox or
+  // timeframe button holding focus does not block it), open
+  // dialogs/sheets/menus, and drawing/picking. With the pane
+  // already open but focus elsewhere (a result row clicked),
+  // typing appends and refocuses instead of dropping letters.
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => {
+      if (
+        !shouldStartTickerSearch(e, {
+          isMobile,
+          dialogOpen:
+            setupFor !== null ||
+            manageOpen ||
+            indsOpen ||
+            tfMenuOpen ||
+            menu !== null,
+          drawing:
+            mode !== null ||
+            pending ||
+            aimDragging ||
+            S.drawAim !== null ||
+            S.pricePick !== null ||
+            S.exitPick !== null ||
+            S.drag !== null ||
+            S.rayDrag !== null,
+          targetIsTextEntry: isTextEntryTarget(e.target),
+        })
+      ) {
+        return;
+      }
+      e.preventDefault();
+      debugLog("type-search", `key=${e.key} pane=${paneOpen ? "open" : "closed"}`);
+      pendingTickerEnterRef.current = null;
+      setTickerHighlight(0);
+      if (paneOpen) {
+        setFavFilter((prev) => (prev + e.key).slice(0, 30));
+      } else {
+        setFavFilter(e.key);
+        setPaneOpen(true);
+      }
+      requestAnimationFrame(() => {
+        const el = tickerInputRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      });
+    };
+    window.addEventListener("keydown", down);
+    return () => window.removeEventListener("keydown", down);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    isMobile,
+    paneOpen,
+    setupFor,
+    manageOpen,
+    indsOpen,
+    tfMenuOpen,
+    menu,
+    mode,
+    pending,
+    aimDragging,
+  ]);
 
   const firstMobileRef = useRef(true);
   useEffect(() => {
@@ -5782,6 +6865,7 @@ export function App() {
         endDrawAim();
         selectDrawingIndex(null);
         setMenu(null);
+        pendingTickerEnterRef.current = null;
         setPaneOpen(false);
         setIndsOpen(false);
         setTfMenuOpen(false);
@@ -6262,6 +7346,7 @@ export function App() {
     S.sticky = null;
     S.cursorX = null;
     S.cursorY = null;
+    S.rsiCursorValue = null;
     S.snapPrice = null;
     setMenu(null);
     setIndsOpen(false);
@@ -6367,6 +7452,7 @@ export function App() {
       price: seedPrice,
       snapLabel: "",
       snapPrice: null,
+      rsiValue: null,
     };
   }
   function stickyCursorPrice(): number | null {
@@ -6467,6 +7553,7 @@ export function App() {
     seedPickCursor(seeded);
     S.cursorX = null;
     S.cursorY = null;
+    S.rsiCursorValue = null;
     S.snapPrice = null;
     setMenu(null);
     setIndsOpen(false);
@@ -6491,6 +7578,7 @@ export function App() {
     S.glideFrom = null;
     S.cursorX = null;
     S.cursorY = null;
+    S.rsiCursorValue = null;
     S.snapPrice = null;
     endDrawAim();
     draw();
@@ -6544,6 +7632,7 @@ export function App() {
     }
     S.cursorX = null;
     S.cursorY = null;
+    S.rsiCursorValue = null;
     S.snapPrice = null;
     setPricePick((prev) => (prev ? { ...prev, text } : prev));
     draw();
@@ -6617,6 +7706,7 @@ export function App() {
         price: raw,
         snapLabel: snap.snapLabel,
         snapPrice: snap.snapPrice,
+        rsiValue: null,
       },
     };
   }
@@ -6924,6 +8014,8 @@ export function App() {
   }
   // Core updateCursor(): cursor + OHLC + OHLC+M snap at a point.
   function updateCursorAt(clientX: number, clientY: number, touch: boolean) {
+    // Main-pane point: RSI pane drops any free value.
+    S.rsiCursorValue = null;
     const free = S.ctrl;
     const a = anchorAt(clientX, clientY, free, touch);
     if (!a) return null;
@@ -7018,6 +8110,7 @@ export function App() {
   function clearCursorToLive() {
     S.cursorX = null;
     S.cursorY = null;
+    S.rsiCursorValue = null;
     S.snapPrice = null;
     S.hoverIdx = null;
     const last = S.data[S.data.length - 1];
@@ -7051,6 +8144,8 @@ export function App() {
       price: S.series?.coordinateToPrice(a.y) ?? a.price,
       snapLabel: S.snapLabel,
       snapPrice: S.snapPrice,
+      // Main-pane cursor: RSI pane reads the bar's RSI.
+      rsiValue: null,
     };
     if (!wasUp)
       debugLog("sticky-placed", `xy=${fmtDebugXY(a.x, a.y)} idx=${a.idx} px=${fmtDebugNum(S.sticky.price)}`);
@@ -7879,6 +8974,7 @@ export function App() {
       if (last) { ohlcTimeRef.current = null; showOhlc(last); }
       S.cursorX = null;
       S.cursorY = null;
+      S.rsiCursorValue = null;
       S.snapPrice = null;
       S.hoverIdx = null;
       scheduleDraw();
@@ -8042,8 +9138,10 @@ export function App() {
     beginSwitchFade(next, tf);
     setSymbol(next);
     queueSaveLastView({ symbol: next, tf });
+    pendingTickerEnterRef.current = null;
     setPaneOpen(false);
     setFavFilter("");
+    setTickerHighlight(0);
     setMenu(null);
     setNotice("");
     selectDrawingIndex(null);
@@ -8094,6 +9192,47 @@ export function App() {
           favorite: true,
         }))
       : searchData.results;
+  // Pending Enter (T1): resolve only against results fetched
+  // for the exact typed text. A failed search request clears
+  // the wait and leaves the chart where it is, like a
+  // no-match result.
+  useEffect(() => {
+    const typed = pendingTickerEnterRef.current;
+    if (typed === null || !paneOpen) return;
+    if (tickerSearchQuery.isError && tickerQuery === typed) {
+      pendingTickerEnterRef.current = null;
+      return;
+    }
+    const resolution = resolveTickerEnter({
+      typed,
+      resultsFor: tickerQuery,
+      placeholder: tickerSearchQuery.isPlaceholderData,
+      catalogFallback,
+      results: tickerResults,
+      highlight: tickerHighlight,
+    });
+    if (resolution.action === "wait") return;
+    pendingTickerEnterRef.current = null;
+    if (resolution.action === "choose") chooseSymbol(resolution.symbol);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    paneOpen,
+    tickerQuery,
+    tickerSearchQuery.data,
+    tickerSearchQuery.isPlaceholderData,
+    tickerSearchQuery.isError,
+    catalogFallback,
+    tickerHighlight,
+  ]);
+  // Highlight follows into view (T3): arrowing past the visible
+  // rows scrolls the list, never the page (locked shell).
+  useEffect(() => {
+    if (!paneOpen) return;
+    tickerRowRefs.current[
+      clampHighlight(tickerHighlight, tickerResults.length)
+    ]?.scrollIntoView({ block: "nearest" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [paneOpen, tickerHighlight, tickerResults.length]);
   // As-of tracks the 1s tick when it is live for this symbol;
   // the full payload time is the fallback (and stale still
   // labels the computed lines, not the ticking close).
@@ -8192,6 +9331,10 @@ export function App() {
     ["activeTrends", "Trends"],
     ["brokenTrends", "Trends 💥"],
     ["invalidatedTrends", "Trends 🚫"],
+    ["rsi", "RSI"],
+    // RSI Avg is hidden unless RSI is checked (Tony Dec 24
+    // 2026); its state remembers across RSI off/on.
+    ...(toggles.rsi ? ([["rsiAvg", "RSI Avg"]] as [keyof Toggles, string][]) : []),
     // These two draw the TPT overlay, so they need the link.
     ...(TPT_LINKED
       ? ([
@@ -8238,7 +9381,10 @@ export function App() {
       type="button"
       aria-label={`Search ticker, ${symbol}`}
       title={symbol}
-      onClick={() => setPaneOpen(true)}
+      onClick={() => {
+        setTickerHighlight(0);
+        setPaneOpen(true);
+      }}
       className={
         isMobile
           ? `${barButtonClass(false)} flex-[1.5] px-1 text-[15px] font-bold text-white`
@@ -8542,11 +9688,15 @@ export function App() {
             </div>
           )}
 
+          {/* Chart column: candles over the RSI pane/strip, so
+              both panes share the same left edge and width and
+              their bar slots align (backlog R2). */}
+          <div className="flex min-w-0 flex-1 flex-col">
           {/* touch-action:none (core #chart): touch drags move
               anchors / pan the chart, never scroll-shift the page. */}
           <div
             ref={chartWrapRef}
-            className="relative min-w-0 flex-1 touch-none select-none [-webkit-touch-callout:none]"
+            className="relative min-h-0 min-w-0 flex-1 touch-none select-none [-webkit-touch-callout:none]"
           >
             {/* Switch fade dims only the chart layers; the
                 price-axis label, banner, and >> button stay
@@ -8661,6 +9811,94 @@ export function App() {
               <span ref={lastPriceTextRef} className="block" />
               <span ref={countdownTextRef} className="block" />
             </div>
+          </div>
+
+          {/* RSI lower pane (Tony Dec 24 2026, backlog R2/R5):
+              about 1/4 of the chart height, dates on its time
+              axis at the bottom, white RSI + yellow Avg, axis
+              scale + current-value pills from the library.
+              Collapses to the strip below; hides while picking. */}
+          {rsiExpanded ? (
+            <div
+              className="relative shrink-0 border-t border-[#1e222d] bg-[#05070a]"
+              style={{ flexBasis: "25%", minHeight: 84 }}
+            >
+              <div
+                ref={rsiElRef}
+                className="absolute inset-0 cursor-crosshair touch-none select-none [-webkit-touch-callout:none]"
+                style={chartLayerFadeStyle}
+                role="img"
+                aria-label={`${symbol} ${tf} RSI 14 pane${toggles.rsiAvg ? " with 14-period average" : ""}`}
+              />
+              <div className="pointer-events-none absolute left-1 top-1 z-[6] flex items-center gap-1.5 text-[12px] leading-none">
+                <button
+                  type="button"
+                  aria-label="Collapse RSI pane"
+                  title="Collapse RSI pane"
+                  onClick={toggleRsiCollapsed}
+                  className="pointer-events-auto flex h-6 w-6 min-h-0 items-center justify-center rounded text-[#787b86] transition-colors hover:bg-[#1e222d] hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff]"
+                >
+                  <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M5 9l7 7 7-7" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                </button>
+                {/* Cursor legend only: hidden at rest, paint
+                    shows it while the cursor is up. */}
+                <span
+                  ref={rsiLegendRef}
+                  className="hidden items-center gap-1.5"
+                >
+                  <span className="font-semibold text-white">RSI 14</span>
+                  <span
+                    ref={rsiLegendValueRef}
+                    className="tabular-nums text-white"
+                  >
+                    {formatRsi(rsiReadoutRef.current.rsi)}
+                  </span>
+                  {toggles.rsiAvg && (
+                    <>
+                      <span style={{ color: RSI_AVG_COLOR }}>Avg</span>
+                      <span
+                        ref={rsiLegendAvgRef}
+                        className="tabular-nums"
+                        style={{ color: RSI_AVG_COLOR }}
+                      >
+                        {formatRsi(rsiReadoutRef.current.avg)}
+                      </span>
+                    </>
+                  )}
+                </span>
+              </div>
+            </div>
+          ) : toggles.rsi && rsiCollapsed && !picking ? (
+            <button
+              type="button"
+              aria-label="Expand RSI pane"
+              title="Expand RSI pane"
+              onClick={toggleRsiCollapsed}
+              className="flex h-[30px] min-h-0 shrink-0 items-center gap-2 border-t border-[#1e222d] bg-[#0b0e14] px-2 text-left text-[12px] leading-none transition-colors hover:bg-[#131722] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff]"
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true" className="shrink-0 text-[#787b86]">
+                <path d="M5 15l7-7 7 7" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+              <span className="font-semibold text-white">RSI 14</span>
+              <span ref={rsiStripValueRef} className="tabular-nums text-white">
+                {formatRsi(rsiReadoutRef.current.rsi)}
+              </span>
+              {toggles.rsiAvg && (
+                <>
+                  <span style={{ color: RSI_AVG_COLOR }}>Avg</span>
+                  <span
+                    ref={rsiStripAvgRef}
+                    className="tabular-nums"
+                    style={{ color: RSI_AVG_COLOR }}
+                  >
+                    {formatRsi(rsiReadoutRef.current.avg)}
+                  </span>
+                </>
+              )}
+            </button>
+          ) : null}
           </div>
         </div>
         {!DEBUG_LOG_ACTIVE ? null : debugOn ? (
@@ -8989,11 +10227,18 @@ export function App() {
       {/* Centered ticker pane (core render()): search box on top,
           Favorites pinned on empty query, core catalog results
           while typing (all Bitunix tickers, futures-only badged).
-          Enter picks the first result, Escape closes. */}
+          Typing anywhere on desktop opens it (T2); Up/Down move
+          the highlight (T3); Enter loads the highlighted row of
+          the results for the typed text, waiting for them if
+          they are still in flight (T1); Escape closes and
+          cancels a waiting Enter. */}
       {paneOpen && (
         <div
           className="fixed inset-0 z-[100] bg-black/70"
-          onClick={() => setPaneOpen(false)}
+          onClick={() => {
+            pendingTickerEnterRef.current = null;
+            setPaneOpen(false);
+          }}
         >
           <div
             role="dialog"
@@ -9008,12 +10253,47 @@ export function App() {
               aria-label="Search tickers"
               placeholder="Search all Bitunix tickers"
               value={favFilter}
-              onChange={(e) => setFavFilter(e.target.value)}
+              onChange={(e) => {
+                // Editing supersedes a waiting Enter and puts
+                // the highlight back on the first result.
+                pendingTickerEnterRef.current = null;
+                setTickerHighlight(0);
+                setFavFilter(e.target.value);
+              }}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && tickerResults.length > 0) {
-                  const first = tickerResults[0];
-                  if (first) chooseSymbol(first.symbol);
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  const typed = favFilter.trim();
+                  const resolution = resolveTickerEnter({
+                    typed,
+                    resultsFor: tickerQuery,
+                    placeholder: tickerSearchQuery.isPlaceholderData,
+                    catalogFallback,
+                    results: tickerResults,
+                    highlight: tickerHighlight,
+                  });
+                  if (resolution.action === "choose") {
+                    pendingTickerEnterRef.current = null;
+                    chooseSymbol(resolution.symbol);
+                  } else if (resolution.action === "wait") {
+                    // Flush the debounce: fetch the typed text
+                    // now, pick from its results when they land.
+                    pendingTickerEnterRef.current = typed;
+                    setTickerQuery(typed);
+                  } else {
+                    pendingTickerEnterRef.current = null;
+                  }
+                } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setTickerHighlight((h) =>
+                    moveHighlight(
+                      h,
+                      e.key === "ArrowDown" ? 1 : -1,
+                      tickerResults.length,
+                    ),
+                  );
                 } else if (e.key === "Escape") {
+                  pendingTickerEnterRef.current = null;
                   setPaneOpen(false);
                 }
               }}
@@ -9025,20 +10305,36 @@ export function App() {
               {favFilter.trim() ? "Results" : "Favorites"}
             </div>
             <div className="max-h-[55vh] overflow-y-auto">
-              {tickerResults.map((r) => (
+              {tickerResults.map((r, i) => (
                 <button
                   key={r.symbol}
+                  ref={(el) => {
+                    tickerRowRefs.current[i] = el;
+                  }}
                   type="button"
                   aria-label={`Show ${r.symbol}`}
                   aria-pressed={symbol === r.symbol}
+                  data-highlighted={
+                    i ===
+                    clampHighlight(tickerHighlight, tickerResults.length)
+                      ? "true"
+                      : undefined
+                  }
+                  // Pointerdown is click intent; hover/focus no
+                  // longer preload, so sweeping the mouse or
+                  // arrowing the highlight (T3) never bursts
+                  // chart fetches down the list.
                   onPointerDown={() => prefetchChart(r.symbol, tf)}
-                  onMouseEnter={() => prefetchChart(r.symbol, tf)}
-                  onFocus={() => prefetchChart(r.symbol, tf)}
                   onClick={() => chooseSymbol(r.symbol)}
                   className={`flex min-h-11 w-full items-center gap-2 rounded-lg px-3 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2962ff] ${
-                    symbol === r.symbol
-                      ? "bg-[#00e676]/15 font-bold text-[#00e676]"
-                      : "text-[#d1d4dc] hover:bg-[#1e222d] active:bg-[#2a2e39]"
+                    i ===
+                    clampHighlight(tickerHighlight, tickerResults.length)
+                      ? symbol === r.symbol
+                        ? "bg-[#00e676]/25 font-bold text-[#00e676] ring-1 ring-inset ring-[#00e676]/60"
+                        : "bg-[#2a2e39] text-white ring-1 ring-inset ring-[#434651]"
+                      : symbol === r.symbol
+                        ? "bg-[#00e676]/15 font-bold text-[#00e676]"
+                        : "text-[#d1d4dc] hover:bg-[#1e222d] active:bg-[#2a2e39]"
                   }`}
                 >
                   <span className="shrink-0">{r.symbol}</span>

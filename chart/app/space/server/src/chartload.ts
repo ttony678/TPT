@@ -31,6 +31,13 @@ export type ChartLoadDeps = {
   runCore: (args: CoreChartArgs) => Promise<CoreChartResult>;
 };
 
+// Cached payloads carry the theme + dataset color from fetch
+// time, so a theme change (Dec 24 2026: line_1d white -> blue)
+// would keep serving the old color until the bar rolls. Bump
+// this on any theme.json change: pre-bump payloads read as
+// legacy, refetch once, and rewrite at the new rev.
+const CACHE_THEME_REV = 1;
+
 export type ChartArgs = {
   symbol: string;
   tf: z.infer<typeof tfSchema>;
@@ -93,6 +100,7 @@ export async function loadChartWith(
         theme?: z.infer<typeof themeSchema>;
         favorites?: string[];
         precision?: number;
+        themeRev?: number;
       };
       if (!parsed.dataset || !parsed.theme) return null;
       const lastClose =
@@ -111,7 +119,9 @@ export async function loadChartWith(
         theme: parsed.theme,
         favorites: parsed.favorites ?? [],
         precision,
-        legacy: typeof parsed.precision !== "number",
+        legacy:
+          typeof parsed.precision !== "number" ||
+          parsed.themeRev !== CACHE_THEME_REV,
         asOf: new Date(cached.asOfMs).toISOString(),
       };
     } catch {
@@ -125,7 +135,10 @@ export async function loadChartWith(
     precision: number;
   }) => {
     try {
-      await deps.writeCache(key, JSON.stringify(payload));
+      await deps.writeCache(
+        key,
+        JSON.stringify({ ...payload, themeRev: CACHE_THEME_REV }),
+      );
     } catch {
       // Cache is regenerable; a failed write never fails the
       // chart on screen.
