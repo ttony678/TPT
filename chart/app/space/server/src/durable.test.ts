@@ -96,3 +96,21 @@ describe("durable chart state (DB truth, shadow reset)", () => {
     ]);
   });
 });
+
+describe("known risk pinned for Epic 7 (today's behavior)", () => {
+  test("stale file-only row resurrects via union backfill", () => {
+    // Today: a drawing deleted from the DB whose stale file
+    // copy still carries it comes back as fileOnly and is
+    // backfilled. Epic 7.2-7.4 (DB allocates ids, files
+    // become export-only) removes this path; the live switch
+    // needs Tony's approval with before/after counts.
+    const db = [{ id: 28, aPrice: 100 }];
+    const staleFile = [
+      { id: 28, aPrice: 100 },
+      { id: 29, aPrice: 200 }, // deleted in DB, stale in file
+    ];
+    const { rows, fileOnly } = mergeDurableRows(staleFile, db);
+    expect(rows.map((r) => r.id)).toEqual([28, 29]);
+    expect(fileOnly.map((r) => r.id)).toEqual([29]);
+  });
+});
