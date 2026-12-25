@@ -11,7 +11,9 @@ re-packaging reproduces the template byte for byte.
 Run: python3 chart/tests/test_app_template.py
 """
 
+import hashlib
 import json
+import re
 import os
 import sys
 import tempfile
@@ -25,6 +27,24 @@ import template
 class AppTemplateTest(unittest.TestCase):
     def test_check_passes_on_committed_template(self):
         self.assertEqual(template.check(), 0)
+
+    def test_manifest_hashes_are_byte_identity(self):
+        # Phase 1 render() migration (class c): after render() goes,
+        # template == Space == hosted is proven by these hashes, not
+        # by the PORTED_FROM stamp. Pin both while they coexist.
+        with open(template.MANIFEST_PATH) as f:
+            manifest = json.load(f)
+        space = os.path.join(CHART_DIR, 'app', 'space')
+        for name, want in manifest['files'].items():
+            with open(os.path.join(space, name), 'rb') as f:
+                got = hashlib.sha256(f.read()).hexdigest()
+            self.assertEqual(got, want, name)
+        with open(os.path.join(space, 'client/src/App.tsx')) as f:
+            stamp = re.search(r'PORTED_FROM: render\(\) sha256 ([0-9a-f]{64})',
+                              f.read())
+        self.assertIsNotNone(stamp)
+        self.assertEqual(stamp.group(1),
+                         manifest['ported_from_render_sha256'])
 
     def test_manifest_covers_wrapper_and_excludes_core(self):
         with open(template.MANIFEST_PATH) as f:
