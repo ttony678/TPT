@@ -271,10 +271,12 @@ def last_price(symbol):
     # minimal data needed). Spot history is closed bars only, so
     # the forming candle's close cannot come from candles(); this
     # endpoint returns just the last trade price (61 bytes vs
-    # ~39KB for the full 180+100 bar dataset fetch).
+    # ~39KB for the full 180+100 bar dataset fetch). Via
+    # _get_json (Epic 4 W4): gzip + salvage + Cloudflare retry;
+    # the bare urlopen dropped valid symbols to null. live_tick
+    # shares this path; its client backs off on a slow tick.
     u=f"https://openapi.bitunix.com/api/spot/v1/market/last_price?symbol={symbol}"
-    req=urllib.request.Request(u,headers={'User-Agent':'Mozilla/5.0'})
-    d=json.load(urllib.request.urlopen(req,timeout=10))
+    d=_get_json(u)
     try:
         p=float(d.get('data'))
     except (TypeError,ValueError):
@@ -296,12 +298,23 @@ def prices(symbols,fetch=None,max_workers=5,timeout=10):
     out=dict.fromkeys(symbols)
     work=[s for s in out if _SYMBOL_RE.match(s)]
     pool=ThreadPoolExecutor(max_workers=min(max_workers,len(work)) or 1)
-    try:
-        futures={pool.submit(fetch,s):s for s in work}
-        for f in wait(futures,timeout=timeout).done:
+    t0=time.monotonic()
+    def run(syms,deadline):
+        failed=[]
+        futures={pool.submit(fetch,s):s for s in syms}
+        for f in wait(futures,timeout=max(0,deadline-time.monotonic())).done:
             try: p=float(f.result())
-            except Exception: continue
+            except Exception: failed.append(futures[f]);continue
             if math.isfinite(p) and p>0: out[futures[f]]=p
+            elif p!=p or p<=0: pass  # answered, just no price: no retry
+        return failed
+    try:
+        # One retry pass for dropped fetches (Epic 4 W4: Bitunix
+        # drops single-attempt last_price for valid symbols),
+        # only while >0.5s of the deadline remains.
+        failed=run(work,t0+timeout)
+        if failed and t0+timeout-time.monotonic()>0.5:
+            run(failed,t0+timeout)
     finally:
         pool.shutdown(wait=False,cancel_futures=True)
     return out
