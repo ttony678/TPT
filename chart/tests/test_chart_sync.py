@@ -131,6 +131,30 @@ class SyncTest(unittest.TestCase):
         result, code = sync.import_payload(self.vm.name)
         self.assertEqual((result["status"], code), ("error", 2))
 
+    def test_watchlist_export_syncs_and_older_export_leaves_it(self):
+        # Epic 7.5: 4-file export mirrors watchlist.json; a
+        # later older 3-file export leaves the VM list alone.
+        sync.apply_export(export_of(self.host.name), self.vm.name)
+        snap = {"drawings": [], "setups": [], "lastView": None,
+                "indicators": None, "watchlist": ["BTCUSDT"]}
+        export = cs.handle({"op": "renderExport", "args": snap},
+                           home=self.host.name)
+        result, code = sync.apply_export(export, self.vm.name)
+        self.assertEqual((result["status"], code), ("synced", 0))
+        kept = json.loads(self.vm_file("watchlist.json"))
+        self.assertEqual(kept["symbols"], ["BTCUSDT"])
+        # Older export (no watchlist entry) syncs the rest and
+        # must not delete or clear the VM watchlist.
+        older = export_of(self.host.name)
+        self.assertNotIn("watchlist.json", older["files"])
+        result, code = sync.apply_export(older, self.vm.name)
+        self.assertIn(result["status"], ("synced", "up-to-date"))
+        kept = json.loads(self.vm_file("watchlist.json"))
+        self.assertEqual(kept["symbols"], ["BTCUSDT"])
+        payload, code = sync.import_payload(self.vm.name)
+        self.assertEqual(code, 0)
+        self.assertIn("watchlist.json", payload["files"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

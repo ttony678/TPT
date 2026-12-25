@@ -136,3 +136,32 @@ only, never read back as truth over the DB.
   durable.test.ts (prefs flip, legacy backfill, setup clash,
   drawing delete/create across reseed). End state unchanged:
   hosted chart deletes the shadow/bridge entirely.
+
+Epic 7 storage, one home (Dec 25 2026, Tony: "Merge
+watchlists, deploy prod, continue"; live switch gated on his
+approval with before/after counts + backup location): the
+Space DB is the only truth and files become an export. This
+supersedes the file-first allocation and two-way repair above:
+- Drawings/setup copies save DB-first; the DB allocates ids
+  (autoincrement). Core still derives setup status/sizing
+  (`deriveSetup`, no file touched) and renders export files
+  from a DB snapshot (`renderExport`, ids preserved).
+- Lists/reads are DB rows only. `mergeDurableRows` union +
+  file-only backfill is retired, so a stale file cannot
+  resurrect a deleted drawing or overwrite another drawing
+  by reusing its id (the 7.1 pinned risk, now closed by test).
+- Live-trade import/close plan against DB rows
+  (`server/src/storage.ts`): same fill twice = one copy,
+  close idempotent, exit drawing kept.
+- Export includes `watchlist.json` (symbols null = no
+  persisted row, core seed). Import/backup payloads without
+  it leave the current list alone; present-null clears to
+  seed. `backup_chart.py --restore` verifies manifest hashes
+  before writing and writes only carried files.
+- Legacy core file ops remain for older wrappers/tests; Space
+  actions no longer call them for chart state. Candle cache
+  stays regenerable in both homes.
+- Live-switch gate: before counts (old merged export) and
+  after counts (DB export) plus backup location shown to
+  Tony; any file-only legacy row is imported explicitly
+  first, never silently adopted or dropped.

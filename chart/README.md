@@ -33,11 +33,12 @@ There is no `chart/data/` in the repo, ever. User files live
 under `$TPT_HOME/chart/` (ADR-0025):
 
 ```text
-$TPT_HOME/chart/
+$TPT_HOME/chart/   (export mirror; the Space DB is truth, Epic 7)
   drawings.json   hand-drawn rays, all symbols, stable ids
   setups.json     chart-local setup copies (overlay; the TPT
                   setup files under $TPT_HOME/setups stay truth)
   prefs.json      last view + indicator toggles
+  watchlist.json  persisted watchlist (symbols null = core seed)
   cache.db        candle cache, regenerable, capped
   catalog.json    ticker catalog cache, regenerable
   .sync-manifest.json  host/VM bridge hashes (when bridged)
@@ -132,13 +133,22 @@ A Chart Space is a lightweight wrapper, never a fork:
   mirrors `lib/paths.py` semantics inline there. A `TPT_HOME`
   value in the Space host only names the Space-local shadow
   tree; it never points at VM files.
-- Host/VM bridge: until the chart is hosted from TPT itself, the
-  Space-host store is operational truth for the UI and the VM
-  `$TPT_HOME/chart` files are a hash-guarded mirror
-  (`chart_sync.py apply-export | import-payload | check`;
-  conflict overwrites nothing). When hosting moves out of the
-  Space, the app reads/writes `$TPT_HOME/chart` directly and the
-  bridge + seed plumbing delete. See `docs/adr/chart-data-home.md`.
+- Storage, one home (Epic 7, Dec 25 2026): the Space DB is the
+  only truth for drawings, setup copies, prefs, last view and
+  the watchlist; the DB allocates ids. Files are an export
+  rendered from the DB when asked (core `renderExport`), never
+  read back as truth: a stale file cannot resurrect a deleted
+  drawing or overwrite another by id, and the two-way
+  union/backfill repair is retired. The only way file contents
+  enter the DB is the explicit hash-guarded `importChartFiles`
+  restore (ids preserved; an older payload without
+  `watchlist.json` leaves the current list alone). Host/VM
+  bridge: the VM `$TPT_HOME/chart` files are that export's
+  hash-guarded mirror (`chart_sync.py apply-export |
+  import-payload | check`; conflict overwrites nothing).
+  Backup/restore: `chart/backup_chart.py` (watchlist included;
+  restore verifies manifest hashes and writes only carried
+  files). See `docs/adr/chart-data-home.md` (Epic 7 section).
 - Automatic TPT overlay (ADR-0029): active setups paint
   entry/TP/SL/exit on the chart without a hand-saved copy.
   `lib/setup_overlay.py` is the one extractor (geometry only,

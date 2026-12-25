@@ -397,11 +397,11 @@ export function useTptLink({
         </div>
         {storeStatusQuery.data?.status ? (
           <p className="mt-1 break-all text-[12px] leading-snug text-[#787b86]">
-            Space host store, mirrored to{" "}
-            {"{{TPT_HOME}}"}/chart by sync (host
+            Space DB is the truth; files are an export
+            mirrored to {"{{TPT_HOME}}"}/chart by sync (host
             and VM filesystems are separate)
             {storeStatusQuery.data.status.migratedFromSpaceDb
-              ? ` · seeded ${storeStatusQuery.data.status.migratedFromSpaceDb.drawings} drawings, ${storeStatusQuery.data.status.migratedFromSpaceDb.setups} setups from Space DB`
+              ? ` · ${storeStatusQuery.data.status.migratedFromSpaceDb.drawings} drawings, ${storeStatusQuery.data.status.migratedFromSpaceDb.setups} setups in Space DB`
               : ""}
             {` · drawings ${storeStatusQuery.data.status.hashes["drawings.json"]?.slice(0, 8) ?? "none"} · setups ${storeStatusQuery.data.status.hashes["setups.json"]?.slice(0, 8) ?? "none"} · prefs ${storeStatusQuery.data.status.hashes["prefs.json"]?.slice(0, 8) ?? "none"}`}
           </p>

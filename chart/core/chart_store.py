@@ -47,6 +47,13 @@ the current host hashes still match the caller's base hashes (the
 last synced manifest), refusing on divergence instead of
 overwriting. See ADR chart-data-home.
 
+Epic 7 (Dec 25 2026): the Space DB is the only truth; this
+module derives setup values (deriveSetup) and renders export
+files from a DB snapshot (renderExport, watchlist.json
+included). The file ops below remain for older wrappers and
+the explicit hash-guarded import; Space actions no longer
+allocate ids or read chart state from files.
+
 CLI: JSON request on stdin {op, args, seed?}, JSON response on
 stdout {ok, result} or {ok: false, error}. Never places a trade.
 """
@@ -68,7 +75,12 @@ TF_SECS = {"30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800}
 CACHE_MAX_ROWS = 50
 # Files the host/VM bridge mirrors. cache.db stays host-local:
 # regenerable candle cache, never user data worth syncing.
-EXPORT_FILES = ("drawings.json", "setups.json", "prefs.json")
+EXPORT_FILES = ("drawings.json", "setups.json", "prefs.json",
+                "watchlist.json")
+# Pre-Epic-7 exports/imports carry only these three; a missing
+# watchlist.json means "leave the current list alone", never
+# "clear it" (Epic 7.5 older-backup rule).
+LEGACY_EXPORT_FILES = EXPORT_FILES[:3]
 
 
 _paths_module = None
@@ -433,11 +445,17 @@ class Store:
             raise ValueError("Futures setup needs margin and leverage "
                              "above 0.")
 
-    def save_setup(self, args):
-        self._validate_setup(args)
-        data = self._setups()
-        now = _now_iso()
-        values = {
+    @classmethod
+    def derive_setup(cls, args):
+        """Validate + derive setup-copy values, no file touched
+        (Epic 7.3: the Space DB allocates the id and saves
+        first; core still owns status/sizing derivation)."""
+        cls._validate_setup(args)
+        return {"values": cls._setup_values(args, _now_iso())}
+
+    @staticmethod
+    def _setup_values(args, now):
+        return {
             "symbol": args["symbol"], "drawingId": args["drawingId"],
             "direction": args["direction"], "trigger": args["trigger"],
             "tf": args["tf"], "lineTf": args["lineTf"],
@@ -461,6 +479,12 @@ class Store:
             "maxWait": args.get("maxWait"),
             "updatedAt": now,
         }
+
+    def save_setup(self, args):
+        self._validate_setup(args)
+        data = self._setups()
+        now = _now_iso()
+        values = self._setup_values(args, now)
         for row in data["setups"]:
             if row["symbol"] == args["symbol"] and \
                     row["drawingId"] == args["drawingId"]:
@@ -749,6 +773,10 @@ class Store:
         files = {}
         for name in EXPORT_FILES:
             raw = self._file_bytes(name)
+            if name == "watchlist.json" and raw is None:
+                # Legacy export shape: no watchlist file, no
+                # entry. render_export always emits one.
+                continue
             files[name] = {
                 "content": raw.decode("utf-8") if raw is not None else None,
                 "sha256": self._sha256(raw),
@@ -765,6 +793,71 @@ class Store:
             "setups": len(self._setups()["setups"]),
             "migratedFromSpaceDb":
                 self._prefs().get("migratedFromSpaceDb"),
+        }
+
+    @staticmethod
+    def render_export(snapshot):
+        """Render export files from a DB snapshot (Epic 7.4:
+        Space DB is truth, files are copies written when
+        asked). Pure: reads/writes no file, so a stale shadow
+        file can neither resurrect a deleted row nor overwrite
+        another row. Snapshot rows carry ids + createdAtMs /
+        updatedAtMs; ids are preserved verbatim. watchlist:
+        list = persisted list, None = no row (seed applies),
+        absent key = older snapshot, file omitted so a restore
+        leaves the current list alone."""
+        drawings = [Store._seed_drawing(r)
+                    for r in snapshot.get("drawings") or []]
+        setups = [Store._seed_setup(r)
+                  for r in snapshot.get("setups") or []]
+        payloads = {
+            "drawings.json": {
+                "version": VERSION,
+                "nextId": max([r["id"] for r in drawings],
+                              default=0) + 1,
+                "drawings": drawings,
+            },
+            "setups.json": {
+                "version": VERSION,
+                "nextId": max([r["id"] for r in setups],
+                              default=0) + 1,
+                "setups": setups,
+            },
+            "prefs.json": {
+                "version": VERSION,
+                "lastView": snapshot.get("lastView"),
+                "indicators": snapshot.get("indicators"),
+                "migratedFromSpaceDb": {
+                    "drawings": len(drawings),
+                    "setups": len(setups),
+                },
+            },
+        }
+        if "watchlist" in snapshot:
+            payloads["watchlist.json"] = {
+                "version": VERSION,
+                "symbols": snapshot.get("watchlist"),
+            }
+        files = {}
+        for name, payload in payloads.items():
+            raw = (json.dumps(payload, indent=2) + "\n").encode()
+            files[name] = {
+                "content": raw.decode("utf-8"),
+                "sha256": Store._sha256(raw),
+                "bytes": len(raw),
+            }
+        return {
+            "store": "space-db",
+            "chartDir": "space-db",
+            "exportedAt": _now_iso(),
+            "files": files,
+            "drawings": len(drawings),
+            "setups": len(setups),
+            "watchlist": (len(snapshot["watchlist"])
+                          if snapshot.get("watchlist") is not None
+                          else None),
+            "migratedFromSpaceDb": {
+                "drawings": len(drawings), "setups": len(setups)},
         }
 
     @staticmethod
@@ -792,6 +885,14 @@ class Store:
                 raise ValueError(
                     f"{name} nextId must exceed every row id; "
                     "import refused.")
+        if name == "watchlist.json":
+            symbols = data.get("symbols")
+            if symbols is not None and (
+                    not isinstance(symbols, list) or
+                    any(not isinstance(x, str) for x in symbols)):
+                raise ValueError(
+                    "watchlist.json symbols must be a list of "
+                    "strings or null; import refused.")
         return data
 
     def _write_bytes(self, name, raw):
@@ -816,13 +917,18 @@ class Store:
         the files, never silently overwrite either home."""
         files = args.get("files") or {}
         base = args.get("baseHashes") or {}
-        if set(files) != set(EXPORT_FILES) or \
-                set(base) != set(EXPORT_FILES):
+        # watchlist.json optional (older payload): absent means
+        # leave the current list/file alone, never clear it.
+        names = [n for n in EXPORT_FILES if n in files]
+        if set(files) not in (set(EXPORT_FILES),
+                              set(LEGACY_EXPORT_FILES)) or \
+                set(base) != set(files):
             raise ValueError(
-                "Import needs exactly drawings.json, setups.json, "
-                "prefs.json contents and base hashes.")
+                "Import needs drawings.json, setups.json, "
+                "prefs.json (watchlist.json optional) contents "
+                "and matching base hashes.")
         current = self.file_hashes()
-        diverged = [name for name in EXPORT_FILES
+        diverged = [name for name in names
                     if current[name] != base[name]]
         if diverged:
             raise ValueError(
@@ -830,15 +936,15 @@ class Store:
                 f"sync ({', '.join(diverged)}); import refused, "
                 "nothing overwritten. Export and reconcile first.")
         raw = {}
-        for name in EXPORT_FILES:
+        for name in names:
             content = files[name]
             if not isinstance(content, str):
                 raise ValueError(f"{name} content must be text.")
             self._validate_import_file(name, content)
             raw[name] = content.encode("utf-8")
-        for name in EXPORT_FILES:
+        for name in names:
             self._write_bytes(name, raw[name])
-        return {"hashes": self.file_hashes(),
+        return {"hashes": {n: self.file_hashes()[n] for n in names},
                 "drawings": len(self._drawings()["drawings"]),
                 "setups": len(self._setups()["setups"])}
 
@@ -863,11 +969,13 @@ class Store:
             "migratedFromSpaceDb": prefs.get("migratedFromSpaceDb"),
             "files": {name: os.path.isfile(self._path(name)) for name in
                       ("drawings.json", "setups.json", "prefs.json",
-                       "cache.db")},
+                       "watchlist.json", "cache.db")},
             # Mirror fingerprints: compare against the VM sync
             # manifest to see at a glance whether the exported
             # mirror is current (host/VM bridge, Dec 20 2026).
-            "hashes": self.file_hashes(),
+            # Legacy shape until a watchlist file exists.
+            "hashes": {n: h for n, h in self.file_hashes().items()
+                       if n != "watchlist.json" or h is not None},
         }
 
 
@@ -912,6 +1020,10 @@ def handle(request, home=None):
             return store.cache_put(args)
         if op == "status":
             return store.status()
+        if op == "deriveSetup":
+            return Store.derive_setup(args)
+        if op == "renderExport":
+            return Store.render_export(args)
         if op == "exportFiles":
             return store.export_files()
         if op == "importFiles":

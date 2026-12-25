@@ -408,6 +408,54 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(
             self.call("listSetups", {"symbol": "ETHUSDT"})["setups"], [])
 
+    def test_derive_setup_no_file_and_validation(self):
+        # Epic 7.3: derivation without touching files; DB saves.
+        got = self.call("deriveSetup", setup_args(
+            entryPrice=40000.0, entryTime=1000.0))["values"]
+        self.assertEqual(got["status"], "live")
+        self.assertEqual(got["size"], 0.5)
+        self.assertIsNone(got["margin"])
+        self.assertFalse(os.path.exists(
+            os.path.join(self.home, "chart", "setups.json")))
+        with self.assertRaises(ValueError):
+            self.call("deriveSetup", setup_args(size=None))
+
+    def test_render_export_from_db_snapshot_ids_preserved(self):
+        # Epic 7.4/7.5: files rendered from the DB snapshot,
+        # ids verbatim, watchlist included; a stale shadow
+        # file on disk cannot leak a deleted row back in.
+        self.call("createDrawing", {
+            "symbol": "BTCUSDT", "type": "h",
+            "a": {"time": 1000, "price": 1.0}, "b": None})
+        snap = {
+            "drawings": [{
+                "id": 28, "symbol": "BTCUSDT", "type": "h",
+                "aTime": 1000, "aPrice": 40000.0,
+                "bTime": None, "bPrice": None,
+                "createdAtMs": 0, "updatedAtMs": 0}],
+            "setups": [], "lastView": {"symbol": "BTCUSDT",
+                                       "tf": "1d"},
+            "indicators": None, "watchlist": ["BTCUSDT"]}
+        export = self.call("renderExport", snap)
+        drawings = json.loads(
+            export["files"]["drawings.json"]["content"])
+        self.assertEqual([d["id"] for d in drawings["drawings"]],
+                         [28])
+        self.assertEqual(drawings["nextId"], 29)
+        watch = json.loads(
+            export["files"]["watchlist.json"]["content"])
+        self.assertEqual(watch["symbols"], ["BTCUSDT"])
+        self.assertEqual(export["watchlist"], 1)
+        # No watchlist key (older snapshot): file omitted.
+        snap2 = {k: v for k, v in snap.items() if k != "watchlist"}
+        export2 = self.call("renderExport", snap2)
+        self.assertNotIn("watchlist.json", export2["files"])
+        # watchlist None = no DB row (seed), distinct from absent.
+        export3 = self.call("renderExport",
+                            dict(snap, watchlist=None))
+        self.assertIsNone(json.loads(
+            export3["files"]["watchlist.json"]["content"])["symbols"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

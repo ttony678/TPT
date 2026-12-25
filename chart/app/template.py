@@ -78,6 +78,8 @@ ALLOWLIST_FILES = (
     "server/src/userid.test.ts",
     "server/src/watchlist.ts",
     "server/src/watchlist.test.ts",
+    "server/src/storage.ts",
+    "server/src/storage.test.ts",
     "server/.generated/privileged.contract.ts",
     "scripts/sync-core.sh",
     "scripts/tpt_setups_rows.py",
@@ -244,8 +246,9 @@ def package(space_dir):
     # Replace the template tree wholesale so removed wrapper files
     # do not linger; screenshots/ and README.md live outside space/.
     for relpath in _template_files():
-        if relpath not in contents:
-            os.remove(os.path.join(SPACE_TEMPLATE_DIR, relpath))
+        dest = os.path.join(SPACE_TEMPLATE_DIR, relpath)
+        if relpath not in contents and os.path.isfile(dest):
+            os.remove(dest)
     manifest_files = {}
     for relpath, text in sorted(contents.items()):
         dest = os.path.join(SPACE_TEMPLATE_DIR, relpath)
