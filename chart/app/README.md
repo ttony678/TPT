@@ -170,7 +170,31 @@ python3 chart/tests/test_app_template.py
 
 `package` copies the allowlist, scrubs deployment paths to
 placeholders, refuses secret-shaped strings or unscrubbed paths
-(this repo is public), and rewrites `TEMPLATE.json`. Refresh the
-reference screenshots when the chrome changes. A template that
-lags the live Space is the bug this directory exists to prevent:
-the next fresh clone would silently get the old UI.
+(this repo is public), and rewrites `TEMPLATE.json`. It also
+refuses to proceed if any directory appears inside an allowlisted
+directory (`client/src`, `drizzle`): only files belong there.
+Refresh the reference screenshots when the chrome changes. A
+template that lags the live Space is the bug this directory
+exists to prevent: the next fresh clone would silently get the
+old UI.
+
+### Compare a live Space against the template
+
+```bash
+python3 chart/app/template.py check --live <space source dir>
+```
+
+Reports every file that differs after scrubbing path placeholders,
+files missing from the live tree, extra files in allowlisted dirs
+that are not in the template, and directories inside allowlisted
+dirs. Path-placeholder differences alone report clean.
+
+### Core sync hand-edit protection
+
+`scripts/sync-core.sh` writes `.core-sync-manifest` after each
+successful sync. On the next run, it verifies every synced file
+still matches its recorded hash; if any file was hand-edited, the
+script refuses to overwrite and names the offending file(s). Use
+`--force` to override (re-syncs and rewrites the manifest).
+Editor backup files (`*.orig`, `*.rej`) are cleaned from the
+dest tree on each successful sync.

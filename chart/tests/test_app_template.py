@@ -167,5 +167,181 @@ class AppTemplateTest(unittest.TestCase):
             self.assertNotIn('ported_from_render_sha256', repackaged)
 
 
+    # -- Item 1.2: check_live tests --
+
+    def _make_installed_space(self, tmp):
+        """Install template into a scratch Space, rewrite paths to tilde form,
+        and synthesize package.json/space.json. Returns the space dir."""
+        space = os.path.join(tmp, 'home', 'workspace', 'ts-spaces', 'chart')
+        tpt_dir = os.path.join(tmp, 'home', 'workspace', 'tpt')
+        tpt_home = os.path.join(tmp, 'home', 'workspace', 'tpt_user_files')
+        template.install(
+            space, tpt_dir, tpt_home, space, 'Chart', 'chart', force=False,
+        )
+        for ref, real in (
+            ('package.template.json', 'package.json'),
+            ('space.template.json', 'space.json'),
+        ):
+            with open(os.path.join(space, ref)) as f:
+                data = json.load(f)
+            with open(os.path.join(space, real), 'w') as f:
+                json.dump(data, f)
+        for relpath in template._template_files():
+            path = os.path.join(space, relpath)
+            with open(path) as f:
+                text = f.read()
+            text = text.replace(space, '~/workspace/ts-spaces/chart')
+            text = text.replace(tpt_home, '~/workspace/tpt_user_files')
+            text = text.replace(tpt_dir, '~/workspace/tpt')
+            text = text.replace(os.path.join(tmp, 'home'), '/home/hatch')
+            with open(path, 'w') as f:
+                f.write(text)
+        return space
+
+    def test_check_live_clean_on_installed_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            space = self._make_installed_space(tmp)
+            self.assertEqual(template.check_live(space), 0)
+
+    def test_check_live_names_modified_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            space = self._make_installed_space(tmp)
+            app = os.path.join(space, 'client/src/App.tsx')
+            with open(app, 'a') as f:
+                f.write('// extra line\n')
+            rc = template.check_live(space)
+            self.assertEqual(rc, 1)
+            # Captured stdout should name App.tsx.
+            import io
+            import contextlib
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                template.check_live(space)
+            self.assertIn('App.tsx', buf.getvalue())
+
+    def test_check_live_extra_file_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            space = self._make_installed_space(tmp)
+            extra = os.path.join(space, 'client/src/sneaky.ts')
+            with open(extra, 'w') as f:
+                f.write('export {};\n')
+            import io, contextlib
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = template.check_live(space)
+            self.assertEqual(rc, 1)
+            self.assertIn('sneaky.ts', buf.getvalue())
+
+    def test_check_live_folder_in_allowlisted_dir_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            space = self._make_installed_space(tmp)
+            os.makedirs(os.path.join(space, 'client/src/subdir'))
+            import io, contextlib
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = template.check_live(space)
+            self.assertEqual(rc, 1)
+            self.assertIn('subdir', buf.getvalue())
+            self.assertIn('directory', buf.getvalue())
+
+    # -- Item 1.4: package refuses folders --
+
+    def test_package_refuses_folder_in_allowlisted_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            space = os.path.join(tmp, 'home', 'workspace', 'ts-spaces', 'chart')
+            tpt_dir = os.path.join(tmp, 'home', 'workspace', 'tpt')
+            tpt_home = os.path.join(tmp, 'home', 'workspace', 'tpt_user_files')
+            template.install(
+                space, tpt_dir, tpt_home, space, 'Chart', 'chart', force=False,
+            )
+            os.makedirs(os.path.join(space, 'client/src/components'))
+            scratch_space = os.path.join(tmp, 'template-out')
+            scratch_manifest = os.path.join(tmp, 'TEMPLATE-out.json')
+            old_space = template.SPACE_TEMPLATE_DIR
+            old_manifest = template.MANIFEST_PATH
+            template.SPACE_TEMPLATE_DIR = scratch_space
+            template.MANIFEST_PATH = scratch_manifest
+            try:
+                rc = template.package(space)
+            finally:
+                template.SPACE_TEMPLATE_DIR = old_space
+                template.MANIFEST_PATH = old_manifest
+            self.assertEqual(rc, 1)
+            self.assertFalse(os.path.isdir(scratch_space),
+                             'template tree must not be written on folder refusal')
+
+    # -- Item 1.3: sync-core.sh tests --
+
+    def test_sync_core_manifest_and_hand_edit_protection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            core_dir = os.path.join(tmp, 'core')
+            space_dir = os.path.join(tmp, 'space')
+            scripts_dir = os.path.join(space_dir, 'scripts')
+            dest_dir = os.path.join(space_dir, 'server', 'src', 'core')
+            os.makedirs(core_dir)
+            os.makedirs(os.path.join(core_dir, 'vendor'))
+            os.makedirs(scripts_dir)
+            os.makedirs(dest_dir, exist_ok=True)
+            # Create the 4 core files.
+            for name in ('analysis_chart.py', 'theme.json', 'chart_store.py'):
+                with open(os.path.join(core_dir, name), 'w') as f:
+                    f.write('core content of %s\n' % name)
+            vendor_dir = os.path.join(core_dir, 'vendor')
+            with open(os.path.join(vendor_dir,
+                      'lightweight-charts-4.2.0.standalone.js'), 'w') as f:
+                f.write('// vendor lib\n')
+            # Copy the template sync-core.sh, replace {{TPT_DIR}} placeholder.
+            src_script = os.path.join(
+                CHART_DIR, 'app', 'space', 'scripts', 'sync-core.sh')
+            with open(src_script) as f:
+                script = f.read()
+            script = script.replace('{{TPT_DIR}}', tmp)
+            with open(os.path.join(scripts_dir, 'sync-core.sh'), 'w') as f:
+                f.write(script)
+            os.chmod(os.path.join(scripts_dir, 'sync-core.sh'), 0o755)
+            env = dict(os.environ, TPT_CORE_DIR=core_dir)
+            import subprocess
+            # First sync: should succeed and create manifest.
+            r = subprocess.run(
+                ['bash', os.path.join(scripts_dir, 'sync-core.sh')],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            manifest = os.path.join(dest_dir, '.core-sync-manifest')
+            self.assertTrue(os.path.exists(manifest))
+            # Plant .orig file, run again: .orig should be cleaned.
+            orig_file = os.path.join(dest_dir, 'analysis_chart.py.orig')
+            with open(orig_file, 'w') as f:
+                f.write('leftover\n')
+            r = subprocess.run(
+                ['bash', os.path.join(scripts_dir, 'sync-core.sh')],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertFalse(os.path.exists(orig_file))
+            self.assertIn('cleaned', r.stdout)
+            # Hand-edit a synced file: next sync should fail.
+            edited = os.path.join(dest_dir, 'analysis_chart.py')
+            with open(edited, 'w') as f:
+                f.write('hand-edited content\n')
+            r = subprocess.run(
+                ['bash', os.path.join(scripts_dir, 'sync-core.sh')],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn('hand-edited', r.stderr)
+            # Dest file must still be the hand-edited content.
+            with open(edited) as f:
+                self.assertEqual(f.read(), 'hand-edited content\n')
+            # --force overrides: sync succeeds and restores byte-identical.
+            r = subprocess.run(
+                ['bash', os.path.join(scripts_dir, 'sync-core.sh'), '--force'],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(edited) as f:
+                self.assertEqual(f.read(), 'core content of analysis_chart.py\n')
+
+
 if __name__ == '__main__':
     unittest.main()
