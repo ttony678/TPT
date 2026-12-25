@@ -5567,17 +5567,6 @@ export function App() {
                 <path d="M5 15l7-7 7 7" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
               </svg>
             </button>
-            <button
-              type="button"
-              aria-label="Watchlist"
-              aria-expanded={watchlistOpen}
-              onClick={() => { setWatchlistOpen(true); setTfMenuOpen(false); setIndsOpen(false); }}
-              className={`${barButtonClass(watchlistOpen)} flex-[0.7] text-[#f5c518]`}
-            >
-              <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.4l-5.9 3.1 1.2-6.5L2.5 9.4l6.6-.9z" fill="currentColor" />
-              </svg>
-            </button>
             <span aria-hidden="true" className="mx-0.5 h-6 w-px shrink-0 bg-[#2a2e39]" />
             {toolButtons}
             <span aria-hidden="true" className="mx-0.5 h-6 w-px shrink-0 bg-[#2a2e39]" />
@@ -5637,6 +5626,20 @@ export function App() {
           className="fixed inset-x-2 bottom-safe-offset-16 z-[30] rounded-2xl border border-[#2a2e39] bg-[#131722] p-2 shadow-2xl"
         >
           {toggleList(true)}
+          {/* Watchlist access lives in settings popover
+              (Tony Dec 25 2026): bottom bar too crowded
+              with a dedicated star button. */}
+          <button
+            type="button"
+            aria-label="Watchlist"
+            onClick={() => { setWatchlistOpen(true); setIndsOpen(false); setTfMenuOpen(false); }}
+            className="mt-1.5 flex min-h-11 w-full items-center gap-2.5 rounded-lg bg-[#1e222d] px-3 text-left text-sm text-[#d1d4dc] active:bg-[#2a2e39]"
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true" className="shrink-0 text-[#f5c518]">
+              <path d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.4l-5.9 3.1 1.2-6.5L2.5 9.4l6.6-.9z" fill="currentColor" />
+            </svg>
+            Watchlist
+          </button>
           {drawingCount > 0 && (
             <button
               type="button"
