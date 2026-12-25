@@ -1,6 +1,7 @@
 // Watchlist UI component (Epic 4 W2-W6, Dec 25 2026): reused
-// by the ticker pane (empty-query section) and the desktop
-// panel. Rows: symbol, price (W4), star/remove, tap loads.
+// by the ticker pane (empty-query section), the desktop
+// panel, and the Manage hub Watchlist sub-pane (the separate
+// watchlist dialog retired into the hub the same day). Rows: symbol, price (W4), star/remove, tap loads.
 // Edit mode (W3): drag handle, live reorder, remove (x).
 // Sort (W5): cycles Saved/A-Z/Z-A, view-only.
 import { useCallback, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
@@ -250,33 +251,6 @@ export function Watchlist({
             </div>
           );
         })}
-      </div>
-    </div>
-  );
-}
-
-// Dedicated watchlist pane (Tony Dec 25 2026: "Watchlist gets
-// its own pane", quick-select the existing watchlist). Overlay
-// like the ticker search pane; search stays its own pane with
-// star-to-add. Rows: price, filled star removes, Edit reorder,
-// sort, tap loads and closes.
-export function WatchlistPane({
-  onClose,
-  ...props
-}: WatchlistProps & { onClose: () => void }) {
-  return (
-    <div className="fixed inset-0 z-[100] bg-black/70" onClick={onClose}>
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="Watchlist"
-        className="mx-auto mt-[12vh] w-[min(520px,90vw)] rounded-2xl border border-[#2a2e39] bg-[#131722] p-3 shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <Watchlist {...props} showPrices />
-        <p className="mt-2 px-1 text-xs opacity-60">
-          Tap a row to load it. Star removes. Search adds.
-        </p>
       </div>
     </div>
   );

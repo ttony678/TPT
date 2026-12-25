@@ -501,3 +501,31 @@ export function setupBadgeX(
 ): number {
   return Math.max(4, Math.min(anchorX - badgeW, plotRight - badgeW - 2));
 }
+
+// Manage hub Setups row summary (Tony Dec 25 2026, Option A
+// hub): live/watching counts answer the glance without opening
+// the Setups pane. Retry is named when present so a stuck
+// trigger never hides inside "watching". Unknown statuses count
+// as watching (they are not live), matching the overlay paint.
+export interface SetupsSummary {
+  live: number;
+  watching: number;
+  retry: number;
+  label: string;
+}
+
+export function setupsSummary(
+  setups: readonly Pick<TptSetupRow, "status">[],
+): SetupsSummary {
+  let live = 0;
+  let watching = 0;
+  let retry = 0;
+  for (const s of setups) {
+    if (s.status === "in_trade") live++;
+    else if (s.status === "trigger_retry") retry++;
+    else watching++;
+  }
+  const parts = [`${live} live`, `${watching} watching`];
+  if (retry > 0) parts.push(`${retry} retry`);
+  return { live, watching, retry, label: parts.join(" · ") };
+}

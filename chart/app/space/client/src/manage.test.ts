@@ -12,6 +12,7 @@ linePriceAtEpoch,
 logicalEpoch,
 overlaySetupsForTicker,
 setupsForTicker,
+setupsSummary,
 setupBadgeX,
 setupMatchesTicker,
 statusLabel,
@@ -537,5 +538,24 @@ describe("setupBadgeX", () => {
     expect(setupBadgeX(800, 160, 800)).toBe(638);
     expect(setupBadgeX(1200, 160, 800)).toBe(638);
     expect(setupBadgeX(1200, 160, 800) + 160).toBe(798);
+  });
+});
+
+describe("setupsSummary (Manage hub row)", () => {
+  test("live/watching counts, retry named, unknown counts watching", () => {
+    expect(setupsSummary([])).toEqual({
+      live: 0, watching: 0, retry: 0, label: "0 live · 0 watching",
+    });
+    const sum = setupsSummary([
+      row({ status: "in_trade" }),
+      row({ status: "watching" }),
+      row({ status: "watching" }),
+      row({ status: "trigger_retry" }),
+      row({ status: "something_new" }),
+    ]);
+    expect(sum).toEqual({
+      live: 1, watching: 3, retry: 1,
+      label: "1 live · 3 watching · 1 retry",
+    });
   });
 });

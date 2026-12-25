@@ -110,6 +110,13 @@ SCRUB = (
     ("~/workspace/ts-spaces/chart", "{{SPACE_DIR}}"),
     ("~/workspace/tpt_user_files", "{{TPT_HOME}}"),
     ("~/workspace/tpt", "{{TPT_DIR}}"),
+    # Absolute spellings of the same paths (install substitutes
+    # placeholders with absolute paths, so the live tree carries
+    # these; without them package rewrote {{TPT_HOME}} to
+    # {{HOME}}/workspace/... and drifted from the template).
+    ("/home/hatch/workspace/ts-spaces/chart", "{{SPACE_DIR}}"),
+    ("/home/hatch/workspace/tpt_user_files", "{{TPT_HOME}}"),
+    ("/home/hatch/workspace/tpt", "{{TPT_DIR}}"),
     ("~/workspace/", "{{HOME}}/workspace/"),
     ("/home/hatch", "{{HOME}}"),
 )

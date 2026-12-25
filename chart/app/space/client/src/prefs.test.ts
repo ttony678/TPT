@@ -5,6 +5,8 @@ import {
   mergeToggles,
   selectedIndicatorGroups,
   TOGGLE_DEFS,
+  indicatorToggleDefs,
+  setupToggleDefs,
 } from "./prefs";
 import { TOGGLE_KEYS } from "../../server/src/shapes";
 
@@ -126,5 +128,18 @@ describe("toggle defs one place (Epic 9.4)", () => {
   });
   test("defaults derive from defs", () => {
     for (const d of TOGGLE_DEFS) expect(DEFAULT_TOGGLES[d.key]).toBe(d.default);
+  });
+});
+
+describe("toggle placement (indicators only, Dec 25 2026)", () => {
+  test("Indicators never carries Positions/P&L; Setups carries exactly them", () => {
+    const indKeys = indicatorToggleDefs({ ...DEFAULT_TOGGLES, rsi: true }).map((d) => d.key);
+    expect(indKeys).not.toContain("positions");
+    expect(indKeys).not.toContain("pnlQty");
+    expect(indKeys).toContain("rsiAvg");
+    expect(
+      indicatorToggleDefs(DEFAULT_TOGGLES).map((d) => d.key),
+    ).not.toContain("rsiAvg");
+    expect(setupToggleDefs().map((d) => d.key)).toEqual(["positions", "pnlQty"]);
   });
 });

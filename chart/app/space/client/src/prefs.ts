@@ -32,13 +32,15 @@ export interface Toggles {
 // TOGGLE_KEYS; shapes.test.ts pins the two lists equal, and
 // the save endpoints accept partial sets so a tab opened
 // before the new checkbox shipped can still save.
-// showWhen: "rsi" = only while RSI is checked; "tpt" = only
-// when the TPT link is present (overlay toggles).
+// showWhen: "rsi" = only while RSI is checked; "setups" =
+// trading-overlay visibility, rendered in the Manage Setups
+// pane, never in Indicators (Tony Dec 25 2026: the indicators
+// popover is indicators only).
 export interface ToggleDef {
   key: Exclude<keyof Toggles, "trendsDefaultOffV1">;
   label: string;
   default: boolean;
-  showWhen?: "rsi" | "tpt";
+  showWhen?: "rsi" | "setups";
 }
 export const TOGGLE_DEFS: ToggleDef[] = [
   { key: "midpoints", label: "Midpoints", default: true },
@@ -53,9 +55,9 @@ export const TOGGLE_DEFS: ToggleDef[] = [
   // turning RSI on shows both lines (R3).
   { key: "rsi", label: "RSI", default: false },
   { key: "rsiAvg", label: "RSI Avg", default: true, showWhen: "rsi" },
-  { key: "positions", label: "Positions", default: true, showWhen: "tpt" },
+  { key: "positions", label: "Positions", default: true, showWhen: "setups" },
   // Emotional control: P&L/qty hidden by default.
-  { key: "pnlQty", label: "P&L / qty", default: false, showWhen: "tpt" },
+  { key: "pnlQty", label: "P&L / qty", default: false, showWhen: "setups" },
 ];
 
 export const DEFAULT_TOGGLES: Toggles = {
@@ -121,4 +123,17 @@ export function selectedIndicatorGroups(t: Toggles): IndicatorGroup[] {
     selected.push("trends");
   if (t.opens) selected.push("opens");
   return selected;
+}
+
+// Toggle placement (Tony Dec 25 2026): Indicators renders
+// indicatorToggleDefs only; the Setups pane renders
+// setupToggleDefs. One def list, two homes, no overlap.
+export function indicatorToggleDefs(t: Toggles): ToggleDef[] {
+  return TOGGLE_DEFS.filter(
+    (d) => d.showWhen === undefined || (d.showWhen === "rsi" && t.rsi),
+  );
+}
+
+export function setupToggleDefs(): ToggleDef[] {
+  return TOGGLE_DEFS.filter((d) => d.showWhen === "setups");
 }
