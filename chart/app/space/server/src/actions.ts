@@ -392,7 +392,10 @@ async function readDbLastView(ctx: Ctx) {
 // DB is truth, shadow files are working copy + mirror
 // export only, mutations ack only after the DB write.
 type TogglesShape = z.infer<typeof togglesSchema>;
-async function writeThroughIndicatorPrefs(ctx: Ctx, toggles: TogglesShape) {
+async function writeThroughIndicatorPrefs(
+  ctx: Ctx,
+  toggles: Partial<TogglesShape>,
+) {
   const now = new Date();
   await ctx
     .db<typeof schema>()
@@ -942,13 +945,17 @@ export const Actions = {
     description:
       "Saves the full indicator toggle set Tony just flipped to, durable Space DB first then $TPT_HOME/chart/prefs.json, so it restores on the next open even if the shadow file vanishes.",
     privileged: [privileged.chartStore],
-    request: togglesSchema,
-    response: z.object({ toggles: togglesSchema }),
+    // Partial accepted (Epic 9.4): a tab opened before a new
+    // checkbox shipped saves without that key; merging over
+    // the stored set keeps the new toggle's saved value.
+    request: togglesSchema.partial(),
+    response: z.object({ toggles: togglesSchema.partial() }),
     async handler(ctx, args) {
       // No push, like saveLastView: another open chart keeps
       // its toggles until reopened, never yanked mid-view.
       // Client saves serialize latest-wins (App.tsx).
-      const toggles = await saveDurable(args, {
+      const stored = await readDbIndicatorPrefs(ctx);
+      const toggles = await saveDurable({ ...stored, ...args }, {
         writeDb: (t) => writeThroughIndicatorPrefs(ctx, t),
         writeFile: (t) => store(ctx, "saveIndicatorPrefs", t),
       });

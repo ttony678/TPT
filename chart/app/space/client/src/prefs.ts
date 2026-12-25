@@ -27,18 +27,41 @@ export interface Toggles {
   trendsDefaultOffV1: boolean;
 }
 
+// Epic 9.4: adding an indicator checkbox is one entry here
+// (key + label + default) plus the key in server shapes.ts
+// TOGGLE_KEYS; shapes.test.ts pins the two lists equal, and
+// the save endpoints accept partial sets so a tab opened
+// before the new checkbox shipped can still save.
+// showWhen: "rsi" = only while RSI is checked; "tpt" = only
+// when the TPT link is present (overlay toggles).
+export interface ToggleDef {
+  key: Exclude<keyof Toggles, "trendsDefaultOffV1">;
+  label: string;
+  default: boolean;
+  showWhen?: "rsi" | "tpt";
+}
+export const TOGGLE_DEFS: ToggleDef[] = [
+  { key: "midpoints", label: "Midpoints", default: true },
+  { key: "opens", label: "Opens", default: true },
+  { key: "fvg", label: "FVG", default: true },
+  { key: "fvgInvalidated", label: "FVG \u{1F6AB}", default: true },
+  // Trends off by default (Dec 21 2026).
+  { key: "activeTrends", label: "Trends", default: false },
+  { key: "brokenTrends", label: "Trends \u{1F4A5}", default: false },
+  { key: "invalidatedTrends", label: "Trends \u{1F6AB}", default: false },
+  // RSI pane off by default (backlog R2); Avg defaults on so
+  // turning RSI on shows both lines (R3).
+  { key: "rsi", label: "RSI", default: false },
+  { key: "rsiAvg", label: "RSI Avg", default: true, showWhen: "rsi" },
+  { key: "positions", label: "Positions", default: true, showWhen: "tpt" },
+  // Emotional control: P&L/qty hidden by default.
+  { key: "pnlQty", label: "P&L / qty", default: false, showWhen: "tpt" },
+];
+
 export const DEFAULT_TOGGLES: Toggles = {
-  midpoints: true,
-  opens: true,
-  fvg: true,
-  fvgInvalidated: true,
-  activeTrends: false, // trends off by default (Dec 21 2026)
-  brokenTrends: false,
-  invalidatedTrends: false,
-  positions: true,
-  pnlQty: false, // emotional control: P&L/qty hidden by default
-  rsi: false, // RSI pane off by default (backlog R2)
-  rsiAvg: true, // Avg shows with RSI until unchecked (R3)
+  ...(Object.fromEntries(
+    TOGGLE_DEFS.map((d) => [d.key, d.default]),
+  ) as Omit<Toggles, "trendsDefaultOffV1">),
   trendsDefaultOffV1: true,
 };
 

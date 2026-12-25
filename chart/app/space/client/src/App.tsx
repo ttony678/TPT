@@ -134,6 +134,7 @@ import {
 applyTouchedToggles,
 DEFAULT_TOGGLES,
 mergeToggles,
+TOGGLE_DEFS,
 selectedIndicatorGroups,
 type Toggles,
 } from "./prefs";
@@ -4874,26 +4875,14 @@ export function App() {
           }
         : null;
 
-  const toggleDefs: [keyof Toggles, string][] = [
-    ["midpoints", "Midpoints"],
-    ["opens", "Opens"],
-    ["fvg", "FVG"],
-    ["fvgInvalidated", "FVG 🚫"],
-    ["activeTrends", "Trends"],
-    ["brokenTrends", "Trends 💥"],
-    ["invalidatedTrends", "Trends 🚫"],
-    ["rsi", "RSI"],
-    // RSI Avg is hidden unless RSI is checked (Tony Dec 24
-    // 2026); its state remembers across RSI off/on.
-    ...(toggles.rsi ? ([["rsiAvg", "RSI Avg"]] as [keyof Toggles, string][]) : []),
-    // These two draw the TPT overlay, so they need the link.
-    ...(TPT_LINKED
-      ? ([
-          ["positions", "Positions"],
-          ["pnlQty", "P&L / qty"],
-        ] as [keyof Toggles, string][])
-      : []),
-  ];
+  // One def list in prefs.ts (Epic 9.4): label, default and
+  // visibility per checkbox; RSI Avg hides unless RSI is
+  // checked, overlay toggles need the TPT link.
+  const toggleDefs: [keyof Toggles, string][] = TOGGLE_DEFS.filter(
+    (d) =>
+      d.showWhen === undefined ||
+      (d.showWhen === "rsi" ? toggles.rsi : TPT_LINKED),
+  ).map((d) => [d.key, d.label]);
 
   // Desktop header hint only. Mobile gets no drawing hint
   // text over the chart (Tony Dec 22 2026: the text and the

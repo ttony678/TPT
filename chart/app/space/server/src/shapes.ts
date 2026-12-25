@@ -2,6 +2,12 @@
 // (actions.ts) and the hosted app (NomsOps apps/chart, which
 // syncs this file verbatim). No storage, no TPT, no host glue
 // here, so one client can talk to either server.
+// Epic 9.3: each data shape is defined once, here. The one
+// deliberate exception is privileged.ts, whose inline copy of
+// the core chart response must stay inline because the Space
+// platform AST-copies definePrivilegedContracts into
+// .generated/privileged.contract.ts (imported identifiers
+// would not resolve there); change both together.
 import { z } from "@hatch/space-sdk";
 
 // "!" allowed for futures favorites like MES1! (core FAVORITES).
@@ -89,25 +95,36 @@ export const drawingSchema = z.object({
 // every flip; defaults live client-side (core defaults), so
 // get returns null until the first flip and partial for a
 // set saved before a toggle existed.
-export const togglesSchema = z.object({
-  midpoints: z.boolean(),
-  opens: z.boolean(),
-  fvg: z.boolean(),
-  fvgInvalidated: z.boolean(),
-  activeTrends: z.boolean(),
-  brokenTrends: z.boolean(),
-  invalidatedTrends: z.boolean(),
-  positions: z.boolean(),
-  pnlQty: z.boolean(),
+// Epic 9.4: one key list. Adding a checkbox = one entry here
+// plus one TOGGLE_DEFS entry in client prefs.ts (label +
+// default); shapes.test.ts pins the lists equal. Saves accept
+// partial sets merged over the stored set, so a tab opened
+// before a new checkbox shipped can still save its choices
+// without resetting the new toggle.
+export const TOGGLE_KEYS = [
+  "midpoints",
+  "opens",
+  "fvg",
+  "fvgInvalidated",
+  "activeTrends",
+  "brokenTrends",
+  "invalidatedTrends",
+  "positions",
+  "pnlQty",
   // RSI pane + average (Dec 24 2026): client-computed, saved
   // with the set like every toggle; absent on older saves,
   // whose partial parse falls back to client defaults.
-  rsi: z.boolean(),
-  rsiAvg: z.boolean(),
+  "rsi",
+  "rsiAvg",
+] as const;
+export const togglesSchema = z.object({
+  ...Object.fromEntries(TOGGLE_KEYS.map((k) => [k, z.boolean()])),
   // One-time trends-off default migration marker (Dec 21
   // 2026): absent on pre-change saves, whose trend toggles
   // reset off once; set on the next flip save.
   trendsDefaultOffV1: z.boolean().optional(),
+} as Record<(typeof TOGGLE_KEYS)[number], z.ZodBoolean> & {
+  trendsDefaultOffV1: z.ZodOptional<z.ZodBoolean>;
 });
 // One Bitunix catalog entry (core search_catalog): futures OPEN
 // merged with spot open; futures-only entries load into the
