@@ -143,6 +143,13 @@ def _template_files(root=SPACE_TEMPLATE_DIR):
 def _scrub(text):
     for old, new in SCRUB:
         text = text.replace(old, new)
+    # The installing machine's own home (CI runner, another VM)
+    # scrubs to {{HOME}} too; SCRUB only names the agent VM's.
+    home = os.path.expanduser("~")
+    if home and home != "/home/hatch":
+        text = text.replace(home + "/workspace/tpt_user_files", "{{TPT_HOME}}")
+        text = text.replace(home + "/workspace/tpt", "{{TPT_DIR}}")
+        text = text.replace(home, "{{HOME}}")
     return text
 
 def _check_forbidden(relpath, text):
