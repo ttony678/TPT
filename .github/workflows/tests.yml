@@ -1,0 +1,31 @@
+# Epic 8.2: run the Python test suites on every PR.
+# Python only: the chart client tests need the Space platform
+# packages, so they run in NomsOps (which carries them), not here.
+# Each tests/ directory runs as its own pytest invocation because
+# test module basenames repeat across directories (test_bootstrap.py
+# exists twice) and a single root run fails collection.
+name: tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest
+      - name: chart tests (offline; network guard in conftest)
+        run: python -m pytest chart/tests -q -p no:cacheprovider
+      - name: execution tests
+        run: python -m pytest execution/tests -q -p no:cacheprovider
+      # journal/tests and outbox/tests are script-style suites
+      # (python3 tests/test_journal.py) that render real setup
+      # files; pytest collects nothing from them, so they are not
+      # in CI until they run against fixtures alone.
