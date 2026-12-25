@@ -117,6 +117,8 @@ nothing.
    toggles, ray tools with undo/redo, make-setup pane, ellipsis
    Manage pane, phone bottom bar with no horizontal scroll.
    Functional checks: search a ticker, switch timeframe,
+   on a phone slide up from the ticker and timeframe buttons
+   to switch (`docs/adr/slide-to-pick.md`),
    flip Trends off/on (lazy indicators: trends off by
    default, off computes nothing, on computes just that
    group from cached bars), pan left past the loaded edge

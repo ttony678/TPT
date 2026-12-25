@@ -186,6 +186,11 @@ source. A Chart Space is a lightweight wrapper, never a fork:
   20/50/80 with 20 and 80 always in view. Off by default,
   computed client-side only while on. The static CLI embeds
   500 older closes per timeframe so values are converged.
+- Slide to pick (Tony Dec 24 2026; `docs/adr/slide-to-pick.md`):
+  on phones, press the ticker or a timeframe control, slide up
+  the column, release to switch once. 1w and favorite #1 sit
+  nearest the thumb, "All tickers" on top opens the search.
+  Sliding away cancels; taps and desktop are unchanged.
 - Ticker search (`docs/adr/ticker-catalog.md`): matching
   favorites rank first; typing a letter on the chart opens
   the search with it entered.

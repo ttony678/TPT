@@ -775,6 +775,19 @@ body.m #aimBar{{bottom:calc(80px + env(safe-area-inset-bottom))}}
    weekly "6d 23:59:59" shrinks a font step to fit. */
 #lastPriceLabel{{display:none;position:absolute;z-index:6;pointer-events:none;overflow:hidden;box-sizing:border-box;border-radius:0 2px 2px 0;padding-left:10px;font-family:-apple-system,BlinkMacSystemFont,'Trebuchet MS',Roboto,Ubuntu,sans-serif;font-size:12px;line-height:17px;font-variant-numeric:tabular-nums}}
 #lastPriceLabel span{{display:block}}
+/* Slide-to-pick (Tony Dec 24 2026, ADR slide-to-pick): up
+   chevrons mark the slide controls, the column rises above the
+   pressed one, the pill shows once. Phone layout only. */
+body.m #tickerSearch,body.m .tfBtn{{touch-action:none;-webkit-touch-callout:none;user-select:none;-webkit-user-select:none}}
+body.m #tickerSearch,body.m .tfBtn.active{{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M5 15l7-7 7 7' fill='none' stroke='%23787b86' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")!important;background-repeat:no-repeat!important;background-position:center 2px!important;background-size:9px 9px!important}}
+#qsCol{{display:none;position:fixed;z-index:40;pointer-events:none;user-select:none;-webkit-user-select:none}}
+#qsRows{{overflow:hidden;background:rgba(19,23,34,.95);border-radius:16px;box-shadow:0 0 0 1px #2a2e39,0 12px 32px rgba(0,0,0,.55)}}
+.qsRow{{box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;padding:0 12px;font-size:15px;line-height:1;white-space:nowrap;color:#d1d4dc}}
+.qsRow.all{{color:#9aa0aa}}.qsRow.current{{color:#00e676;font-weight:700}}.qsRow.hot{{background:rgba(0,230,118,.2);color:#fff;font-weight:700}}
+.qsRow.current::after{{content:'✓'}}
+#qsName{{position:absolute;left:100%;margin-left:12px;font-size:32px;line-height:36px;font-weight:700;white-space:nowrap;color:#fff;text-shadow:0 2px 12px rgba(0,0,0,.9)}}
+#qsHint{{display:none;position:fixed;left:8px;bottom:calc(65px + env(safe-area-inset-bottom));z-index:25;align-items:center;gap:6px;pointer-events:none;user-select:none;-webkit-user-select:none;background:rgba(19,23,34,.95);border:1px solid #2a2e39;border-radius:999px;padding:6px 12px;font-size:13px;font-weight:600;color:#d1d4dc}}
+body.pickExit #qsHint{{display:none!important}}
 </style></head>
 <body><div id="bar"><input id="tickerSearch" value="{symbol}" readonly
 style="background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:6px;padding:6px 10px;font-weight:700;width:110px;cursor:pointer">{tf_buttons} <span style="opacity:.6">Bitunix spot, log</span>
@@ -859,6 +872,8 @@ style="background:#1e222d;color:#fff;border:1px solid #2a2e39;border-radius:6px;
 <div id="suDone" style="opacity:.75;font-size:13px;margin-top:8px"></div></div>
 </div></div><div id="exitPickBar" role="dialog" aria-label="Pick exit ray"><span id="exitPickLabel" style="font-size:14px">Tap exit ray</span><button id="exitPickCancel" title="Cancel" aria-label="Cancel exit pick"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button><button id="exitPickConfirm" title="Confirm exit ray" aria-label="Confirm exit ray" style="display:none"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6.5" fill="none" stroke="#05070a" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button></div><div id="chart"><button id="toCurrentBtn" title="Go to current bars" aria-label="Go to current bars"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5l7 7-7 7M13 5l7 7-7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button><div id="lastPriceLabel" role="timer" aria-label="Current price and time until the candle closes"><span id="lastPriceText"></span><span id="candleCountdown"></span></div></div>
 <div id="rsiPane"><canvas id="rsiCanvas"></canvas><button id="rsiFold" type="button" aria-label="Collapse RSI" aria-expanded="true"><svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9l7 7 7-7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></button><span id="rsiLabels"><span id="rsiLabelRsi"></span> <span id="rsiLabelAvg"></span></span></div>
+<div id="qsCol" aria-hidden="true"><div id="qsRows"></div><div id="qsName"></div></div>
+<div id="qsHint" aria-hidden="true"><svg width="10" height="10" viewBox="0 0 24 24"><path d="M5 15l7-7 7 7" fill="none" stroke="#00e676" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>Hold and slide up</div>
 <div id="aimBar" role="dialog" aria-label="Draw ray"><span id="aimLabel"></span><button id="aimCancel" title="Cancel" aria-label="Cancel drawing"><svg width="18" height="18" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></button></div>
 <script>
 const FAVORITES={json.dumps(FAVORITES)};
@@ -921,9 +936,14 @@ st.style.cssText='margin-left:auto;color:#f5c518;font-size:12px';b.appendChild(s
 if(e.futures&&!e.spot){{const bd=document.createElement('span');bd.textContent='futures only';
 bd.style.cssText='margin-left:'+(e.favorite?'0':'auto')+';opacity:.65;font-size:11px;border:1px solid #2a2e39;border-radius:999px;padding:2px 7px;white-space:nowrap';
 b.appendChild(bd);}}
-b.onclick=()=>{{document.getElementById('tickerSearch').value=e.symbol;pane.style.display='none';
-if(e.symbol!=='{symbol}')document.getElementById('ohlc').textContent=e.symbol+' loads in Chart Space';}};
+b.onclick=()=>chooseTicker(e.symbol);
 favList.appendChild(b);}}}}
+// The one ticker switch: search results and the slide both land
+// here. A static file embeds one symbol, so it only relabels.
+let shownTicker='{symbol}';
+function chooseTicker(sym){{shownTicker=sym;
+document.getElementById('tickerSearch').value=sym;pane.style.display='none';
+if(sym!=='{symbol}')document.getElementById('ohlc').textContent=sym+' loads in Chart Space';}}
 tickerInput.addEventListener('input',()=>renderTickerList(tickerInput.value));
 tickerInput.addEventListener('keydown',e=>{{if(e.key==='Enter'){{const first=favList.querySelector('button');if(first)first.click();}}
 else if(e.key==='Escape')pane.style.display='none';}});
@@ -2859,6 +2879,118 @@ const to=data.length+(prevRange.to-prevN);
 chart.timeScale().setVisibleLogicalRange({{from:to-w,to:to}});}}
 else initialRange();drawMids();}}
 document.querySelectorAll('.tfBtn').forEach(b=>{{b.classList.toggle('active',b.dataset.tf===curTf);b.onclick=()=>loadTf(b.dataset.tf);}});
+// Slide-to-pick (Tony Dec 24 2026, ADR slide-to-pick; port of the
+// Space quickswitch.ts). Press the ticker or a timeframe button,
+// a column rises above the thumb, slide to a row, release to
+// switch once. A tap stays a tap, sliding away cancels, release on
+// the current row changes nothing. Rows are bottom-to-top, index 0
+// nearest the thumb. The qs* functions are pure transitions; the
+// wiring below them owns geometry, painting, and effects.
+const QS_SLIDE_PX=10,QS_HOLD_MS=250,QS_ROW_H=48,QS_X_SLACK_PX=28,QS_TOP_OVERSHOOT_PX=28;
+const qsTfRows=tfs=>['1w','1d','4h','1h','30m'].filter(t=>tfs.includes(t))
+.map(t=>({{value:t,label:t}}));
+// Favorite #1 nearest the thumb, All tickers (search) on top.
+const qsTickerRows=favs=>favs.map(f=>({{value:f,label:f.replace(/USDT$/,'')}}))
+.concat({{value:null,label:'All tickers'}});
+function qsRowAt(geom,x,y){{if(!Number.isFinite(x)||!Number.isFinite(y))return null;
+if(x<geom.left-QS_X_SLACK_PX||x>geom.right+QS_X_SLACK_PX)return null;
+const up=geom.bottom-y;if(up<0)return null;
+const idx=Math.floor(up/geom.rowH);if(idx<geom.count)return idx;
+return up<=geom.count*geom.rowH+QS_TOP_OVERSHOOT_PX?geom.count-1:null;}}
+function qsDown(g,ev){{if(!ev.touch||g.k!=='idle')return{{g:g,effect:'ignore'}};
+const at={{id:ev.id,y0:ev.y,t0:ev.now}};
+return ev.guard!=='none'?{{g:{{k:'blocked',...at,guard:ev.guard,attempted:false}},effect:'blocked'}}
+:{{g:{{k:'pressed',...at}},effect:'pressed'}};}}
+// A slide attempted under a guard: only drawing says why, once.
+function qsAttempt(g){{if(g.attempted)return{{g:g,effect:'ignore'}};
+return{{g:{{...g,attempted:true}},effect:g.guard==='drawing'?'notice-drawing':'ignore'}};}}
+function qsMove(g,ev){{if(g.k==='idle'||ev.id!==g.id)return{{g:g,effect:'ignore'}};
+const slid=g.y0-ev.y>=QS_SLIDE_PX;
+if(g.k==='blocked')return slid?qsAttempt(g):{{g:g,effect:'ignore'}};
+if(g.k==='pressed'&&!slid)return{{g:g,effect:'ignore'}};
+const highlight=qsRowAt(ev.geom,ev.x,ev.y);
+if(g.k==='pressed')return{{g:{{k:'open',id:g.id,y0:g.y0,highlight:highlight,slid:true}},effect:'open'}};
+const latched=g.slid||slid||highlight!==null;
+if(highlight===g.highlight&&latched===g.slid)return{{g:g,effect:'ignore'}};
+return{{g:{{...g,highlight:highlight,slid:latched}},effect:'highlight'}};}}
+// Holding opens too. While drawing it is a slide attempt, but only
+// after the full hold, so a plain tap still works mid-drawing.
+function qsHold(g,ev){{if((g.k!=='pressed'&&g.k!=='blocked')||ev.now-g.t0<QS_HOLD_MS)return{{g:g,effect:'ignore'}};
+if(g.k==='blocked')return g.guard==='drawing'?qsAttempt(g):{{g:g,effect:'ignore'}};
+const highlight=qsRowAt(ev.geom,ev.x,ev.y);
+return{{g:{{k:'open',id:g.id,y0:g.y0,highlight:highlight,slid:highlight!==null}},effect:'open'}};}}
+// tap: the control's own click runs. choose: switch once. keep and
+// cancel change nothing. The release point decides, not the last move.
+function qsUp(g,ev){{if(g.k==='idle'||ev.id!==g.id)return{{g:g,effect:'ignore',index:null,suppressClick:false}};
+const done=(effect,index)=>({{g:{{k:'idle'}},effect:effect,index:index,suppressClick:effect!=='tap'}});
+if(ev.lost)return done('cancel',null);
+if(g.k==='pressed')return done('tap',null);
+if(g.k==='blocked')return done(g.attempted?'cancel':'tap',null);
+const index=qsRowAt(ev.geom,ev.x,ev.y);
+if(index!==null)return done(index===ev.current?'keep':'choose',index);
+return done(g.slid?'cancel':'tap',null);}}
+// Slide wiring, phone layout only. Exit picking hides the bar; the
+// guard covers a press that lands anyway.
+if(MOBILE){{let qsG={{k:'idle'}},qsKind='tf',qsRows=[],qsGeom=null,qsPos={{x:0,y:0}},qsTimer=null,qsSwallow=null;
+const col=document.getElementById('qsCol'),rowsEl=document.getElementById('qsRows'),
+nameEl=document.getElementById('qsName'),hint=document.getElementById('qsHint');
+const currentRow=()=>qsRows.findIndex(r=>r.value===(qsKind==='tf'?curTf:shownTicker));
+const dismissHint=()=>{{if(hint.style.display!=='flex')return;hint.style.display='none';
+try{{localStorage.setItem('chart.qsHintSeen','1');}}catch(_){{}}}};
+const paint=()=>{{if(qsG.k!=='open'){{col.style.display='none';return;}}
+const cur=currentRow(),n=qsRows.length;
+rowsEl.textContent='';
+for(let i=n-1;i>=0;i--){{const r=document.createElement('div');
+r.className='qsRow'+(qsRows[i].value===null?' all':'')+(i===cur?' current':'')+(i===qsG.highlight?' hot':'');
+r.style.height=QS_ROW_H+'px';r.textContent=qsRows[i].label;rowsEl.appendChild(r);}}
+nameEl.textContent=qsG.highlight===null?'':qsRows[qsG.highlight].label;
+if(qsG.highlight!==null)nameEl.style.top=(n-1-qsG.highlight)*QS_ROW_H+QS_ROW_H/2-18+'px';
+col.style.left=qsGeom.left+'px';col.style.width=qsGeom.right-qsGeom.left+'px';
+col.style.top=qsGeom.bottom-n*QS_ROW_H+'px';col.style.display='block';}};
+const apply=r=>{{qsG=r.g;
+if(r.effect==='open'){{document.getElementById('inds').classList.remove('open');dismissHint();}}
+if(r.effect==='open'||r.effect==='highlight')paint();
+else if(r.effect==='notice-drawing'){{lastOhlcT=null;
+document.getElementById('ohlc').textContent='Finish or cancel the drawing first.';}}}};
+const finish=swallow=>{{qsG={{k:'idle'}};clearTimeout(qsTimer);paint();if(swallow)qsSwallow=qsKind;}};
+const interrupt=()=>{{if(qsG.k!=='idle')finish(true);}};
+const down=(e,kind)=>{{if(qsSwallow===kind)qsSwallow=null;
+if(e.pointerType!=='touch'||qsG.k!=='idle')return;
+const guard=exitPick?'picking':drawAim?'drawing':pointers.size>0||touchActive?'chart-busy':'none';
+qsKind=kind;qsRows=kind==='tf'?qsTfRows(Object.keys(DATASETS)):qsTickerRows(FAVORITES);
+const rect=e.currentTarget.getBoundingClientRect(),left=Math.max(4,rect.left-8);
+qsGeom={{left:left,right:left+Math.max(kind==='tf'?84:132,rect.width+16),
+bottom:rect.top-8,rowH:QS_ROW_H,count:qsRows.length}};
+qsPos={{x:e.clientX,y:e.clientY}};
+apply(qsDown(qsG,{{id:e.pointerId,touch:true,...qsPos,now:performance.now(),guard:guard}}));
+try{{e.currentTarget.setPointerCapture(e.pointerId);}}catch(_){{}}
+clearTimeout(qsTimer);
+qsTimer=setTimeout(()=>apply(qsHold(qsG,{{...qsPos,now:performance.now(),geom:qsGeom}})),QS_HOLD_MS+5);}};
+const up=e=>{{if(qsG.k==='idle')return;
+const r=qsUp(qsG,{{id:e.pointerId,x:e.clientX,y:e.clientY,geom:qsGeom,current:currentRow(),lost:e.type==='pointercancel'}});
+if(r.effect==='ignore')return;
+finish(r.suppressClick);
+if(r.effect!=='choose')return;
+const v=qsRows[r.index].value;
+if(qsKind==='tf')loadTf(v);else if(v===null)openTickerPane('');else chooseTicker(v);}};
+const controls=[[document.getElementById('tickerSearch'),'ticker'],
+...[...document.querySelectorAll('.tfBtn')].map(b=>[b,'tf'])];
+for(const [el,kind] of controls){{el.addEventListener('pointerdown',e=>down(e,kind));
+el.addEventListener('contextmenu',e=>e.preventDefault());}}
+addEventListener('pointermove',e=>{{if(qsG.k==='idle'||e.pointerId!==qsG.id)return;
+qsPos={{x:e.clientX,y:e.clientY}};apply(qsMove(qsG,{{id:e.pointerId,...qsPos,geom:qsGeom}}));}});
+addEventListener('pointerup',up);addEventListener('pointercancel',up);
+// The click that follows a slide never reaches the control.
+document.getElementById('bar').addEventListener('click',e=>{{
+const kind=e.target.id==='tickerSearch'?'ticker':e.target.closest('.tfBtn')?'tf':null;
+if(kind&&kind===qsSwallow){{qsSwallow=null;e.preventDefault();e.stopPropagation();}}}},true);
+// Second finger anywhere, app hidden, rotation: cancel.
+addEventListener('pointerdown',e=>{{if(qsG.k!=='idle'&&e.pointerId!==qsG.id)interrupt();}},true);
+document.addEventListener('visibilitychange',()=>{{if(document.visibilityState==='hidden')interrupt();}});
+for(const t of ['pagehide','resize','orientationchange'])addEventListener(t,interrupt);
+// One-time hint: until the first slide opens, or 8s shown.
+let seen=false;try{{seen=localStorage.getItem('chart.qsHintSeen')==='1';}}catch(_){{}}
+if(!seen){{hint.style.display='flex';setTimeout(dismissHint,8000);}}}}
 function initialRange(){{chart.timeScale().setVisibleLogicalRange(resetViewRange());updateToCurrentBtn();}}
 syncRsi();initialRange();
 chartEl2.ondblclick=()=>startAxisWatch();
