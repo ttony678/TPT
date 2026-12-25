@@ -82,7 +82,10 @@ export const privileged = definePrivilegedContracts({
 }), theme: z.record(
   z.string(),
   z.object({ hex: z.string(), opacity: z.number() }),
-), favorites: z.array(z.string()),
+),
+    // Legacy core only: current core sends no favorites here
+    // (coreWatchlist serves them), and nothing reads this.
+    favorites: z.array(z.string()).optional(),
     // Catalog quotePrecision for this symbol (spot wins), so
     // tiny prices never render as 0.00. Core-owned.
     precision: z.number().int().min(0).max(12),
@@ -150,6 +153,14 @@ export const privileged = definePrivilegedContracts({
       asOf: z.string().nullable(),
     }),
     timeoutMs: 30000,
+  },
+  // One user's watchlist symbols, core-owned. Separate from
+  // coreChart because chart payloads are cached for everyone.
+  // Stub until W1: core returns the starting five to any user.
+  coreWatchlist: {
+    request: z.object({ user: z.string().min(1) }),
+    response: z.object({ symbols: z.array(z.string()) }),
+    timeoutMs: 15000,
   },
   // Ellipsis management pane, read-only v1 (Tony Dec 20 2026):
   // active setups read straight from the TPT setup files (truth,

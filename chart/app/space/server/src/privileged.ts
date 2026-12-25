@@ -101,7 +101,10 @@ export const privileged = definePrivilegedContracts({
 }), theme: z.record(
   z.string(),
   z.object({ hex: z.string(), opacity: z.number() }),
-), favorites: z.array(z.string()),
+),
+    // Legacy core only: current core sends no favorites here
+    // (coreWatchlist serves them), and nothing reads this.
+    favorites: z.array(z.string()).optional(),
     // Catalog quotePrecision for this symbol (spot wins), so
     // tiny prices never render as 0.00. Core-owned.
     precision: z.number().int().min(0).max(12),
@@ -169,6 +172,14 @@ export const privileged = definePrivilegedContracts({
       asOf: z.string().nullable(),
     }),
     timeoutMs: 30000,
+  },
+  // One user's watchlist symbols, core-owned. Separate from
+  // coreChart because chart payloads are cached for everyone.
+  // Stub until W1: core returns the starting five to any user.
+  coreWatchlist: {
+    request: z.object({ user: z.string().min(1) }),
+    response: z.object({ symbols: z.array(z.string()) }),
+    timeoutMs: 15000,
   },
   // Ellipsis management pane, read-only v1 (Tony Dec 20 2026):
   // active setups read straight from the TPT setup files (truth,
@@ -350,10 +361,10 @@ function coreDir(): string {
 }
 
 // Glue only, minimum logic outside core: pass symbol/tf/limit into
-// core and return core's own dataset(), THEME, and FAVORITES. No
-// payload construction, favorites list, or error judgment is
-// mirrored here; core owns all three. The tick mode likewise
-// returns core live_tick() verbatim.
+// core and return core's own dataset() and THEME. No payload
+// construction, watchlist, or error judgment is mirrored here;
+// core owns all three. The tick and watchlist modes likewise
+// return core live_tick() and watchlist() verbatim.
 const CORE_SCRIPT = `
 import sys, os, json
 req = json.load(sys.stdin)
@@ -366,6 +377,8 @@ if req.get('mode') == 'tick':
     json.dump(ac.live_tick(req['symbol'], req['reconcile']), sys.stdout)
 elif req.get('mode') == 'search':
     json.dump(ac.search_catalog(req['query']), sys.stdout)
+elif req.get('mode') == 'watchlist':
+    json.dump({'symbols': ac.watchlist(req.get('user'))}, sys.stdout)
 elif req.get('rows') and req.get('before'):
     # History prepend: older chunk + merge + selected groups
     # over the merged rows, all core-owned.
@@ -376,13 +389,13 @@ elif req.get('rows') and req.get('before'):
               sys.stdout)
 elif req.get('rows'):
     # Toggle-on: compute only the missing selected group(s)
-    # from the cached bars; candles/theme/favorites/precision
-    # ride along so the response shape is unchanged.
+    # from the cached bars; candles/theme/precision ride
+    # along so the response shape is unchanged.
     rows = req['rows']
     json.dump({'dataset': ac.dataset(req['tf'], rows,
                                      req.get('indicators'),
                                      req['symbol']),
-               'theme': ac.THEME, 'favorites': ac.FAVORITES,
+               'theme': ac.THEME,
                # actions keeps the cached catalog precision;
                # this derived value only fills the shape.
                'precision': ac.derive_precision(
@@ -813,6 +826,9 @@ export const privilegedHandlers = definePrivilegedHandlers(privileged, {
   },
   coreSearch(args) {
     return runCore({ ...args, mode: "search" }, 25000);
+  },
+  coreWatchlist(args) {
+    return runCore({ ...args, mode: "watchlist" }, 12000);
   },
   tptSetups() {
     return runTpt(12000);

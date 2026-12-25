@@ -34,6 +34,7 @@ import {
   anchorSchema,
   setupSchema,
   chartResponseSchema,
+  watchlistSchema,
 } from "./shapes";
 import { type CacheRow, type ChartArgs, loadChartWith } from "./chartload";
 import { SPACE_USER_ID } from "./user";
@@ -684,8 +685,35 @@ async function writeChartCache(ctx: Ctx, key: string, text: string) {
   }
 }
 
-function loadChart(ctx: Ctx, args: ChartArgs) {
-  return loadChartWith(
+// The watchlist is a constant stub, so one core call per server
+// process is enough. W1 replaces this memo with a per-user DB
+// read. A failure clears it so a later call retries.
+let watchlistMemo: Promise<string[]> | null = null;
+function watchlistSymbols(ctx: Ctx): Promise<string[]> {
+  if (!watchlistMemo) {
+    watchlistMemo = ctx
+      .executePrivileged(privileged.coreWatchlist, { user: SPACE_USER_ID })
+      .then((r) => r.symbols)
+      .catch((e) => {
+        watchlistMemo = null;
+        throw e;
+      });
+  }
+  return watchlistMemo;
+}
+
+// Old tabs still read favorites off chart responses. Added after
+// the shared cache, never in it; a failure means an empty pane
+// there, never a failed chart.
+function legacyFavorites(ctx: Ctx): Promise<string[]> {
+  return watchlistSymbols(ctx).catch(() => []);
+}
+
+async function loadChart(ctx: Ctx, args: ChartArgs) {
+  // Start the (memoized) watchlist call beside the chart load so
+  // the first load of a process does not wait for it serially.
+  const favorites = legacyFavorites(ctx);
+  const chart = await loadChartWith(
     {
       readCache: (key, tf) => readChartCache(ctx, key, tf),
       writeCache: (key, payload) => writeChartCache(ctx, key, payload),
@@ -693,6 +721,7 @@ function loadChart(ctx: Ctx, args: ChartArgs) {
     },
     args,
   );
+  return { ...chart, favorites: await favorites };
 }
 
 async function loadTptSetups(ctx: Ctx) {
@@ -856,6 +885,7 @@ export const Actions = {
       "One-round-trip cold start: last ticker/timeframe, indicator prefs, that view's chart payload, its drawings and setup copies, and the TPT setup overlay, loaded server-side in parallel so the chart paints once with overlays instead of waterfalling through six actions. A failed piece comes back null and the client falls back to that piece's own action.",
     privileged: [
       privileged.coreChart,
+      privileged.coreWatchlist,
       privileged.chartStore,
       privileged.tptSetups,
     ],
@@ -928,7 +958,11 @@ export const Actions = {
   getChart: defineAction({
     description:
       "Runs the core chart engine ({{TPT_DIR}}/chart/core/analysis_chart.py) for a symbol/timeframe and returns its dataset (candles with live bar, only the selected indicator groups computed: FVGs, trend candidates, defended opens, theme), serving the last good cache from $TPT_HOME/chart/cache.db labeled stale if the engine or Bitunix fails. A toggle-on computes just the missing group from cached bars.",
-    privileged: [privileged.coreChart, privileged.chartStore],
+    privileged: [
+      privileged.coreChart,
+      privileged.coreWatchlist,
+      privileged.chartStore,
+    ],
     request: z.object({
       symbol: symbolSchema,
       tf: tfSchema,
@@ -948,7 +982,7 @@ export const Actions = {
   getChartHistory: defineAction({
     description:
       "Chunked history prepend (Tony Dec 21 2026): fetches the older 180-bar chunk before the oldest loaded bar via core history_payload (Bitunix endTime), merges/dedupes with the loaded rows, computes only the selected indicator groups over the merged set (trends over the latest core window, debounced client-side), and returns the merged dataset plus added/exhausted/capped metadata. before=null recomputes the loaded rows only (toggle/bar-close with history loaded, no fetch).",
-    privileged: [privileged.coreChart],
+    privileged: [privileged.coreChart, privileged.coreWatchlist],
     request: z.object({
       symbol: symbolSchema,
       tf: tfSchema,
@@ -961,7 +995,8 @@ export const Actions = {
       tf: tfSchema,
       dataset: datasetSchema,
       theme: themeSchema,
-      favorites: z.array(z.string()),
+      // Old tabs only, same as chartResponseSchema.
+      favorites: z.array(z.string()).optional(),
       precision: z.number().int().min(0).max(12),
       asOf: z.string(),
       stale: z.boolean(),
@@ -991,7 +1026,7 @@ export const Actions = {
           tf: args.tf,
           dataset: result.dataset,
           theme: result.theme,
-          favorites: result.favorites,
+          favorites: await legacyFavorites(ctx),
           precision: result.precision,
           asOf: new Date().toISOString(),
           stale: false,
@@ -1013,6 +1048,17 @@ export const Actions = {
           ),
         );
       }
+    },
+  }),
+
+  getWatchlist: defineAction({
+    description:
+      "Returns the current user's watchlist symbols in display order. Per-user stub: returns core's starting five until W1 saves real lists.",
+    privileged: [privileged.coreWatchlist],
+    request: z.object({}),
+    response: watchlistSchema,
+    async handler(ctx) {
+      return { symbols: await watchlistSymbols(ctx) };
     },
   }),
 

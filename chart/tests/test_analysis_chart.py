@@ -57,6 +57,27 @@ def test_favorites_and_dataset():
         'computedIndicators','barKey'} and ds['data'] is rows
     assert ds['computedIndicators']==['fvg','opens']  # trends off by default
 
+def test_watchlist_stub():
+    # Per-user stub until W1: everyone gets the starting five, as
+    # a copy. Shared chart payloads never carry the list.
+    five=['BTCUSDT','ETHUSDT','LTCUSDT','XRPUSDT','MES1!']
+    assert ac.watchlist()==five and ac.watchlist('someone')==five
+    ac.watchlist().append('SOLUSDT')
+    assert ac.watchlist()==five and ac.FAVORITES==five
+    orig=(ac.candles,ac.with_live,ac.price_precision)
+    older=[{'time':'2026-11-30','open':99,'high':101,'low':98,'close':100}]
+    try:
+        ac.with_live=lambda symbol,tf,r: r
+        ac.price_precision=lambda *a,**k: 2
+        ac.candles=lambda *a,**k: rows
+        chart=ac.chart_payload('BTCUSDT','1d',180)
+        ac.candles=lambda *a,**k: older
+        hist=ac.history_payload('BTCUSDT','1d',ac.candle_epoch(rows[0]),rows)
+    finally: ac.candles,ac.with_live,ac.price_precision=orig
+    assert set(chart)=={'dataset','theme','precision'}
+    assert set(hist)=={'dataset','theme','precision','history'}
+    assert hist['history']['added']==1
+
 def test_catalog_search_precision():
     # All Bitunix tickers (Dec 20 2026): futures OPEN + spot open
     # merge, spot precision wins, futures-only stays honest,
@@ -281,4 +302,4 @@ def test_rsi_warmup():
     finally: ac.candles=orig
 
 if __name__=='__main__':
-    test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_fixture_invariants();test_favorites_and_dataset();test_catalog_search_precision();test_live_candle_first_30m();test_live_tick_minimal();test_tpt_setup_overlay_import();test_perf_batches_1_to_4();test_get_json_gzip_salvage_challenge();test_trend_1d_blue();test_search_favorites_first();test_rsi_warmup();print('all chart tests pass')
+    test_theme_objects();test_fvg_after_third();test_open_idx();test_open_levels_equal_open_engulf();test_fixture_invariants();test_favorites_and_dataset();test_watchlist_stub();test_catalog_search_precision();test_live_candle_first_30m();test_live_tick_minimal();test_tpt_setup_overlay_import();test_perf_batches_1_to_4();test_get_json_gzip_salvage_challenge();test_trend_1d_blue();test_search_favorites_first();test_rsi_warmup();print('all chart tests pass')

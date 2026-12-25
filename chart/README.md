@@ -103,11 +103,15 @@ source; App.tsx + client modules are the only UI source
 standalone HTML page deleted after Phase 1 test migration).
 A Chart Space is a lightweight wrapper, never a fork:
 
-- Dataset, theme, favorites, catalog search, live tick, and all
+- Dataset, theme, watchlist, catalog search, live tick, and all
   store business rules come from core functions verbatim
   (`chart_payload`, `live_tick`, `search_catalog`, `THEME`,
-  `FAVORITES`, `chart_store.handle`). The wrapper validates
+  `watchlist`, `chart_store.handle`). The wrapper validates
   boundary shape and forwards; it re-declares none of it.
+- The watchlist is per user (`getWatchlist`; a stub returning the
+  starting five until real lists are saved). Chart responses
+  still carry an optional `favorites` for old tabs, added after
+  the cache: the shared saved chart data never holds it.
 - The client is shared byte-identical by template, Space, and
   hosted; the `TEMPLATE.json` per-file sha256 manifest is the
   sync proof (`template.py check` and `bootstrap.py doctor` both
