@@ -11,6 +11,7 @@ import {
   ohlcLevelsAtY,
   pinchBegin,
   pinchRange,
+  resolvePointerUpOwner,
   snapToLevels,
 } from "./gesture";
 
@@ -126,5 +127,50 @@ describe("lock + timing (5.3)", () => {
       handleScale: false,
     });
     expect(LONG_PRESS_MS).toBe(450);
+  });
+});
+
+describe("touch owner priority (5.5)", () => {
+  const none = {
+    pricePick: false,
+    drawAim: false,
+    inspectingRelease: false,
+    rayDragRelease: false,
+    anchorDragRelease: false,
+    pinching: false,
+  };
+  test("generic when nothing owns the touch", () => {
+    expect(resolvePointerUpOwner(none)).toBe("generic");
+  });
+  test("picking beats drawing beats inspecting beats drags beats pinch", () => {
+    expect(
+      resolvePointerUpOwner({ ...none, pricePick: true, drawAim: true }),
+    ).toBe("picking");
+    expect(
+      resolvePointerUpOwner({ ...none, drawAim: true, inspectingRelease: true }),
+    ).toBe("drawing");
+    expect(
+      resolvePointerUpOwner({
+        ...none,
+        inspectingRelease: true,
+        rayDragRelease: true,
+      }),
+    ).toBe("inspecting");
+    expect(
+      resolvePointerUpOwner({
+        ...none,
+        rayDragRelease: true,
+        anchorDragRelease: true,
+        pinching: true,
+      }),
+    ).toBe("ray-drag");
+    expect(
+      resolvePointerUpOwner({
+        ...none,
+        anchorDragRelease: true,
+        pinching: true,
+      }),
+    ).toBe("anchor-drag");
+    expect(resolvePointerUpOwner({ ...none, pinching: true })).toBe("pinch");
   });
 });

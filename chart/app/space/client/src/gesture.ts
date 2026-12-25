@@ -136,3 +136,37 @@ export function ohlcLevelsAtY(
     y: priceToY(price),
   }));
 }
+
+// ---- Touch owner (5.5, first slice) ----
+// One owner per touch on release: picking, then drawing aim,
+// then inspecting, ray drag, anchor drag, pinch, generic.
+// The flags are the exact branch conditions App.tsx used
+// inline (owner/last-finger and pointer-match rules stay at
+// the call site); this only fixes the priority order in one
+// tested place. Later slices move each owner's cleanup
+// behind the same resolution, one gesture per commit.
+export type PointerUpOwner =
+  | "picking"
+  | "drawing"
+  | "inspecting"
+  | "ray-drag"
+  | "anchor-drag"
+  | "pinch"
+  | "generic";
+
+export function resolvePointerUpOwner(flags: {
+  pricePick: boolean;
+  drawAim: boolean;
+  inspectingRelease: boolean;
+  rayDragRelease: boolean;
+  anchorDragRelease: boolean;
+  pinching: boolean;
+}): PointerUpOwner {
+  if (flags.pricePick) return "picking";
+  if (flags.drawAim) return "drawing";
+  if (flags.inspectingRelease) return "inspecting";
+  if (flags.rayDragRelease) return "ray-drag";
+  if (flags.anchorDragRelease) return "anchor-drag";
+  if (flags.pinching) return "pinch";
+  return "generic";
+}

@@ -32,6 +32,7 @@ import {
   ohlcLevelsAtY,
   pinchBegin,
   pinchRange,
+  resolvePointerUpOwner,
   SNAP_MOUSE_PX,
   SNAP_TOUCH_PX,
   snapToLevels,
@@ -4283,7 +4284,7 @@ export function App() {
         /* capture is best-effort */
       }
     }
-    if (S.rayDrag && e.pointerId === S.rayDrag.pointerId) {
+    if (upOwner === "ray-drag" && S.rayDrag) {
       if (
         Math.hypot(e.clientX - S.rayDrag.x0, e.clientY - S.rayDrag.y0) > 10
       ) {
@@ -4372,7 +4373,17 @@ export function App() {
       }
     }
     if (owner || pointersRef.current.size === 0) clearLongPress();
-    if (S.inspecting && touch && (owner || pointersRef.current.size === 0)) {
+    const upOwner = resolvePointerUpOwner({
+      pricePick: false,
+      drawAim: false,
+      inspectingRelease:
+        S.inspecting && touch && (owner || pointersRef.current.size === 0),
+      rayDragRelease: !!S.rayDrag && e.pointerId === S.rayDrag.pointerId,
+      anchorDragRelease:
+        !!S.drag && (owner || pointersRef.current.size === 0),
+      pinching: S.pinching,
+    });
+    if (upOwner === "inspecting") {
       debugLog("inspect-release", debugEventDetail(e));
       // Release stays: sticky cursor + OHLC remain (core).
       S.inspecting = false;
@@ -4413,7 +4424,7 @@ export function App() {
       draw();
       return;
     }
-    if (S.drag && (owner || pointersRef.current.size === 0)) {
+    if (upOwner === "anchor-drag") {
       debugLog("anchor-drag-end", debugEventDetail(e));
       const d = S.drag ? S.drawings[S.drag.idx] : undefined;
       const before = S.dragBefore?.before;
@@ -4434,7 +4445,7 @@ export function App() {
       draw();
       return;
     }
-    if (S.pinching) {
+    if (upOwner === "pinch") {
       // One finger left: pinch ends but the chart stays
       // locked until it lifts too, so the remaining finger
       // cannot jump-scroll from the library's stale start.
