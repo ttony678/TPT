@@ -29,6 +29,7 @@ type Any = any;
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), "utf8");
 export const APP_SRC = read("../app/space/client/src/App.tsx");
+export const CONTROLS_SRC = read("../app/space/client/src/controls.tsx");
 export const TICKERPANE_SRC = read("../app/space/client/src/tickerpane.tsx");
 export const TPTLINK_SRC = read("../app/space/client/src/tptlink.tsx");
 export const THEME = JSON.parse(read("../core/theme.json"));
