@@ -11,7 +11,6 @@
 // Storage/sync rules: chart/README.md in the TPT repo.
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {

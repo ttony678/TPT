@@ -5,6 +5,8 @@
 // unit-tests like perf.ts; scheduling lives in App.tsx.
 // Constants mirror core HISTORY_* in analysis_chart.py.
 
+import { clampZoomWidth } from "./gesture";
+
 export const HISTORY_CHUNK_BARS = 180;
 export const HISTORY_MAX_BARS = 1980;
 export const HISTORY_EDGE_BARS = 30;
@@ -173,7 +175,7 @@ export function currentBarsRange(
   isMobile: boolean,
 ): LogicalRange {
   const width = range
-    ? Math.max(4, Math.min(500, range.to - range.from))
+    ? clampZoomWidth(range.to - range.from)
     : defaultVisibleBars(isMobile, loaded) +
       CURRENT_RIGHT_OFFSET_BARS;
   const to = loaded + CURRENT_RIGHT_OFFSET_BARS;

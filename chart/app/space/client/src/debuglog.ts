@@ -11,6 +11,8 @@
 // so nothing is silently sampled out. The cap holds a full
 // repro at full rate: pointer + raw touch at ~120 lines/s
 // combined is ~25s of gesture before the oldest drops.
+import { LONG_PRESS_MS } from "./gesture";
+
 export const DEBUG_LOG_CAP = 3000;
 export const DEBUG_MOVE_MS = 120;
 
@@ -150,8 +152,9 @@ export function moveDebugGesture(
 // Same thresholds the app itself uses: >10px is a drag (glide
 // / pick threshold), >=450ms still is a hold (long-press).
 export function debugGestureKind(heldMs: number, maxDist: number): string {
-  if (maxDist > 10) return heldMs >= 450 ? "hold-drag" : "drag";
-  return heldMs >= 450 ? "hold" : "tap";
+  if (maxDist > 10)
+    return heldMs >= LONG_PRESS_MS ? "hold-drag" : "drag";
+  return heldMs >= LONG_PRESS_MS ? "hold" : "tap";
 }
 
 // One-line release summary, e.g.
