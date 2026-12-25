@@ -7,7 +7,7 @@
 // app_paint.test.ts; module behavior in client/src/*.test.ts.
 // No browser, no network. Run: bun test chart/tests
 import { describe, expect, test } from "bun:test";
-import { APP_SRC, THEME, TICKERPANE_SRC, helpers } from "./app_harness";
+import { APP_SRC, CONTROLS_SRC, THEME, TICKERPANE_SRC, helpers } from "./app_harness";
 import { DEFAULT_TOGGLES, selectedIndicatorGroups } from "../app/space/client/src/prefs";
 import {
   CURRENT_RIGHT_OFFSET_BARS, RETURN_BUTTON_AFTER_BARS, isScrolledBack,
@@ -107,8 +107,10 @@ describe("make setup (was test_make_setup)", () => {
   test("form fields, segmented pickers, exit radios, expiry chips", () => {
     has('id="su-tp"', 'id="su-sl"', 'aria-label="Entry price"',
       'aria-label="Quantity"', 'aria-label="Margin"', 'aria-label="Leverage"',
-      'role="radiogroup"', "Exit trigger", "Existing ray", "draw_t",
+      "<RadioGroup", "Exit trigger", "Existing ray", "draw_t",
       "2 Days", "1 Week", "Blank = not in position", "Filled = live");
+    // Radio markup moved out of App.tsx, Epic 6.1.
+    expect(CONTROLS_SRC).toContain('role="radiogroup"');
   });
   test("validation and spec copy; never creates a trade itself", () => {
     has("Pick Spot or Futures.", "Quantity must be a number above 0.",
