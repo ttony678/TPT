@@ -17,6 +17,7 @@ import * as history from "../app/space/client/src/history";
 import * as live from "../app/space/client/src/live";
 import * as manage from "../app/space/client/src/manage";
 import * as paintindicators from "../app/space/client/src/paint-indicators";
+import * as paintrays from "../app/space/client/src/paint-rays";
 import * as perf from "../app/space/client/src/perf";
 import * as pick from "../app/space/client/src/pick";
 import * as prefs from "../app/space/client/src/prefs";
@@ -45,7 +46,7 @@ export const FIXTURE = JSON.parse(read("./fixtures/eth-1d4h-20261218.json"));
 const noop = () => {};
 const MODULES: Record<string, unknown> = {
   ...axislabels, ...cursor, ...debuglog, ...drawaim, ...history,
-  ...live, ...manage, ...paintindicators, ...perf, ...pick, ...prefs, ...quickswitch,
+  ...live, ...manage, ...paintindicators, ...paintrays, ...perf, ...pick, ...prefs, ...quickswitch,
   ...raydrag, ...rsi, ...setupform, ...tickersearch, ...undo,
   debugLog: noop,
   debugLogThrottled: noop,
