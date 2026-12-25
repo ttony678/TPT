@@ -5,6 +5,7 @@ import {
   computeMidDots,
   exactIdx,
   fractionalIdx,
+  midDotsKey,
   MidDotsCache,
   nearestIdx,
   switchFadeClear,
@@ -182,6 +183,55 @@ describe("MidDotsCache (lazy midpoints)", () => {
     cache.ensure(true, "BTCUSDT", "4h", "bar2", data);
     expect(cache.computations).toBe(4);
     expect(cache.size).toBe(4);
+  });
+
+  test("history prepend does not serve stale dots after toggle", () => {
+    const cache = new MidDotsCache();
+    const sym = "BTCUSDT";
+    const tf = "1d";
+    const bar = "bar1";
+
+    // 180-bar initial load
+    const data180 = walk(180, 42);
+    const epoch0_180 = 1000;
+    const key180 = midDotsKey(bar, 180, epoch0_180);
+    const dots180 = cache.ensure(true, sym, tf, key180, data180);
+    expect(dots180).toEqual(computeMidDots(data180));
+    expect(cache.computations).toBe(1);
+
+    // Toggle flip (indicator on/off/on): hits the 180 entry
+    cache.ensure(false, sym, tf, key180, data180);
+    const dots180again = cache.ensure(true, sym, tf, key180, data180);
+    expect(dots180again).toBe(dots180);
+    expect(cache.hits).toBe(1);
+    expect(cache.computations).toBe(1);
+
+    // History prepend to 360 bars: older 180 bars prepended
+    const older180 = walk(180, 99);
+    const data360 = [...older180, ...data180];
+    const epoch0_360 = 500;
+    const key360 = midDotsKey(bar, 360, epoch0_360);
+    const dots360 = cache.ensure(true, sym, tf, key360, data360);
+    expect(dots360).toEqual(computeMidDots(data360));
+    expect(cache.computations).toBe(2);
+
+    // 180 and 360 dots must differ (indexes shifted)
+    expect(dots360).not.toEqual(dots180);
+
+    // Toggle flip after prepend: must use 360-bar entry, not stale 180
+    cache.ensure(false, sym, tf, key360, data360);
+    const dots360again = cache.ensure(true, sym, tf, key360, data360);
+    expect(dots360again).toBe(dots360);
+    expect(dots360again).toEqual(computeMidDots(data360));
+    expect(cache.hits).toBe(2);
+    expect(cache.computations).toBe(2);
+  });
+
+  test("midDotsKey varies by count and first epoch, stable for same inputs", () => {
+    expect(midDotsKey("b", 180, 1000)).toBe("b:hist180:1000");
+    expect(midDotsKey("b", 360, 1000)).not.toBe(midDotsKey("b", 180, 1000));
+    expect(midDotsKey("b", 180, 500)).not.toBe(midDotsKey("b", 180, 1000));
+    expect(midDotsKey("b", 180, 1000)).toBe(midDotsKey("b", 180, 1000));
   });
 
   test("bounded: oldest entry evicts", () => {
