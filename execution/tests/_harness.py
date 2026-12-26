@@ -437,6 +437,13 @@ class FakeBroker:
         self.calls.append(("order_detail", order_id))
         return dict(self.order_details.get(order_id, {"status": "NEW_"}))
 
+    def pending_orders(self, symbol=None):
+        self.calls.append(("pending_orders", symbol))
+        rows = list(getattr(self, "pending_entry_orders", []))
+        if symbol:
+            rows = [r for r in rows if r.get("symbol") == symbol]
+        return rows
+
     def pending_tpsl(self, symbol):
         self.calls.append(("pending_tpsl", symbol))
         return list(self.pending)

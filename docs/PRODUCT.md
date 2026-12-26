@@ -124,9 +124,11 @@ Dec 25, 2026; revisit only on the owner's word:
   pending setups' triggers and levels, leverage, notes and reviews, and test trades by direct route, and verbatim monitor detail by
   message ID; tightening that
   is deferred, not forgotten ([SECURITY.md](SECURITY.md)).
-- No kill switch yet: no automatic halt and no manual
-  close-all; single-setup close only. No incident-response
-  procedure is written yet either.
+- No automatic halt and no loss limit. The manual close-all
+  kill switch is built (Dec 25, 2026, ADR-0043): dry-run
+  listing by default, exact confirmation phrase to execute,
+  Bitunix only in v1. The incident procedure is
+  [INCIDENT.md](INCIDENT.md).
 - Not a signal service: published messages report entries,
   exits, and waiting setups; they never recommend a trade.
 - Not multi-user execution: one deployment, one person, own

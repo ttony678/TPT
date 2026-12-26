@@ -557,7 +557,9 @@ Caveats that bite:
   pieces (category is asked, never defaulted; stop is none by
   default; no-TP is normal).
 - There is no daily loss limit and no automatic kill switch;
-  the kill switch is manual, on the owner's word. A blind
+  the kill switch is manual, on the owner's word
+  (execution/kill_switch.py, dry-run listing first, exact
+  confirmation phrase to execute, Bitunix only in v1). A blind
   position with no stop has uncapped downside. Say so before
   the first live setup, and start small enough to verify the
   whole path (entry, TP/SL attach, exit, journal, publishing).
