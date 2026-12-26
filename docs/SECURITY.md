@@ -86,13 +86,11 @@ owner's real setup files, absent from this repo) or the
 chart client suites (those run in another repo). The owner
 chose a hard block with no bypass (Dec 25, 2026) and created
 an active ruleset on the default branch the same day: pull
-request required, deletion and force-push blocked, bypass
-actors empty. Verified via the hosting API Dec 25, 2026.
-The ruleset does not yet carry a required-status-checks
-rule, so nothing server-side requires CI to pass before a
-merge; adding the `python` check (strict, branch up to
-date) needs the owner's GitHub administration action, since
-the agent token cannot edit rulesets.
+request required, the `python` status check required with
+strict up-to-date branches, deletion and force-push blocked,
+bypass actors empty. Verified via the hosting API Dec 25,
+2026: the hard block is server-enforced, so a merge with CI
+pending or failing is blocked, with no bypass.
 There is also no independent human code review;
 pretending otherwise would be the real risk. Revisit when
 the system holds money the owner cannot afford to lose, when another
@@ -163,9 +161,9 @@ that does not exist; each changes only on the owner's word
   alone is largely neutralized but root control still
   trades.
 - LLM-centric CI/CD with no independent human review;
-  branch ruleset requires a PR with no bypass but does not
-  yet require CI to pass, mitigated as above; revisit
-  triggers named there.
+  branch ruleset hard-blocks merges until CI passes, with
+  no bypass, mitigated as above; revisit triggers named
+  there.
 - No loss limit, no automatic kill switch, manual close-all
   not yet built; blind feed plus no exchange stop means
   uncapped downside while the strategy is built out.
