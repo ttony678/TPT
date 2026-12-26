@@ -757,3 +757,12 @@ Delete, right-click variant included) flips and clamps
 within the chart pane so it never covers either anchor
 (menuposition.ts, 16px clearance); closest clear spot to
 the tap wins.
+Live candle stale extremes (Dec 26 2026, Tony LTC 1d
+screenshot): dataset cache freshness was period-long, so a
+payload fetched early in the day served for hours and the
+1s tick + latest-30m reconcile never restored sub-bar
+extremes that closed while the page was unwatched (low
+41.77 shown, Bitunix had printed 41.52). Freshness now ends
+at the next 30m boundary in client staleTime, server
+chartcache, and core _cached_fresh; a tick that finds whole
+30m closes missed invalidates the dataset.

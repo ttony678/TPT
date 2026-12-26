@@ -644,7 +644,7 @@ async function readChartCache(
     // lives on the shadow tree and can vanish between
     // invokes, which made repeat opens refetch candles from
     // Bitunix inside the same period. putCache writes every
-    // fetched payload here too; a period-fresh DB row serves
+    // fetched payload here too; a sub-period-fresh DB row serves
     // exactly like a file-cache hit (chartcache.ts mirrors
     // core freshness), an older row stays stale-while-error.
     try {

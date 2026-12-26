@@ -9,6 +9,7 @@ import {
   chartRetryDelayMs,
   LIVE_TICK_MAX_BACKOFF_MS,
   LIVE_TICK_MS,
+  msUntilDatasetStale,
   msUntilNextPeriod,
   needsFullRetry,
   periodStart,
@@ -30,6 +31,13 @@ describe("period math mirrors core with_live", () => {
   });
   test("ms until next period", () => {
     expect(msUntilNextPeriod("30m", NOW * 1000)).toBe(27 * 60 * 1000);
+  });
+  test("dataset goes stale at the next 30m boundary, not period end", () => {
+    // NOW is 08:03 UTC: 27m to the 08:30 sub-bar close even
+    // on 1d/1w, so a reopened page refetches live extremes.
+    expect(msUntilDatasetStale("1d", NOW * 1000)).toBe(27 * 60 * 1000);
+    expect(msUntilDatasetStale("1w", NOW * 1000)).toBe(27 * 60 * 1000);
+    expect(msUntilDatasetStale("30m", NOW * 1000)).toBe(27 * 60 * 1000);
   });
 });
 
