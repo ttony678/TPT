@@ -3,7 +3,9 @@
 Bitunix signs every private REST request with a per-request SHA256
 signature, which Muse's Secure Vault flow cannot reproduce on egress,
 so there is no vault connector for Bitunix. Instead a small signing
-helper runs on hobby-vm, where the secret lives and never leaves.
+helper runs on hobby-vm, where the secret lives in normal
+operation; root access to that host can still copy it, and a
+copied key must be revoked on Bitunix (see Revocation).
 
 ## Layout
 
@@ -46,5 +48,7 @@ logged. Invoked from the Muse VM over SSH as root, directly:
 
 ## Revocation
 
-Delete the API key on Bitunix (API Management) or delete
-`/opt/bitunix/credentials.json`. Either kills the signer's access.
+Delete the API key on Bitunix (API Management) to revoke it;
+deleting `/opt/bitunix/credentials.json` only kills the signer's
+access and does not un-copy a copied key. Any suspected copy
+means the key itself is revoked on Bitunix.

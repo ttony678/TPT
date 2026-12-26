@@ -1,6 +1,6 @@
 # Architecture decision records
 
-Why this system is the way it is. The README says what the system is now, `skill.md` says how the assistant acts, `docs/PRODUCT.md` / `docs/DESIGN.md` / `docs/SECURITY.md` hold principles, map/invariants, and threat model (ADR-0042), and these records say why each load-bearing choice was made, what was discarded, and which tradeoffs were accepted.
+Why this system is the way it is. The README says what the system is now, `skill.md` says how the assistant acts, `docs/PRODUCT.md` / `docs/DESIGN.md` / `docs/SECURITY.md` hold principles, experience intent plus map/invariants, and threat model (ADR-0042), and these records say why each load-bearing choice was made, what was discarded, and which tradeoffs were accepted.
 
 ## How to use them
 

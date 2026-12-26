@@ -13,7 +13,10 @@ restated. Procedure lives in the
 
 The chart is the owner's analysis surface, used in short
 bursts, often on a phone, between other things. It should
-be simple, very performant, and minimally customizable.
+be simple, very performant
+([perf batches](../chart/docs/adr/perf-batches.md),
+[lazy indicators](../chart/docs/adr/lazy-indicators.md)),
+and minimally customizable.
 Efficiency and speed beat configurability: the fastest path
 from opening the chart to a judged read to a stated setup
 wins, and every feature pays rent against that path.
@@ -139,9 +142,9 @@ anchor pairs and never venue, size, or P&L
 ([ADR-0030](adr/0030-published-anchor-pairs.md)); outcome
 tags are price-based
 ([ADR-0018](adr/0018-price-based-outcome-classification.md)).
-The verbatim monitor report is private content; where it
-is reachable anyway is stated in
-[SECURITY.md](SECURITY.md), not hidden here.
+The verbatim monitor report is private content that is
+publicly readable by message ID anyway; that exposure is
+stated in [SECURITY.md](SECURITY.md), not hidden here.
 
 ### Ops
 
@@ -173,9 +176,10 @@ Dec 25, 2026; revisit only on the owner's word:
   entitlement and auth controls are owned by the hosting
   repo, not designed or verified here.
 - Journal exposure is accepted as built: the public journal
-  may show size, P&L, stops, targets, and images, and
-  message-level routes are not filtered to published
-  content only. Filtering is deferred design work.
+  shows size, P&L, stops, targets, and images, and verbatim
+  monitor detail is publicly readable by message ID through
+  unfiltered message-level routes. Filtering is deferred
+  design work.
 - The signer host also serves the public journal by default;
   separating them is deferred.
 - No kill switch and no written incident procedure yet;

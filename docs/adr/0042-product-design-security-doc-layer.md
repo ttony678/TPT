@@ -14,9 +14,10 @@ so a proposal could violate one without any single file saying so.
 ## Decision
 Three short files own that layer, one home per question:
 `docs/PRODUCT.md` (principles and non-goals a change is judged
-against), `docs/DESIGN.md` (one map with subsystem sections:
-trading engine, chart, journal/publishing, ops; invariants and
-non-goals, linking ADRs for why instead of restating it), and
+against), `docs/DESIGN.md` (experience intent first, then one
+map with subsystem sections: trading engine, chart, journal/publishing,
+ops; invariants and non-goals, linking ADRs for why instead of
+restating it), and
 `docs/SECURITY.md` (threat model, boundaries, accepted risks).
 README remains the behavior spec and skill.md the assistant
 rulebook; README's Principles list is replaced by a pointer here

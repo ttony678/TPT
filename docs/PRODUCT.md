@@ -16,8 +16,8 @@ they should not have to.
 
 TPT is set-and-forget trading with the ability to update as
 conditions change. The owner states a trade idea once, with
-its trigger, target, stop, and expiry. Deterministic code
-watches every candle close and executes exactly that idea,
+its trigger and expiry, and a target or stop when it has
+one. Deterministic code watches every candle close and executes exactly that idea,
 or reports honestly why it did not. When conditions change,
 the owner edits the idea; the system never improvises a new
 one.
@@ -57,9 +57,12 @@ crypto-only.
    ([ADR-0004](adr/0004-log-scale-exact-ohlc-anchors.md)).
 5. **Deterministic execution, fuzzy conversation.** Words
    to setup is assistant work; triggers, orders, and
-   reconciliation are deterministic code, no LLM in the
-   execution loop
+   reconciliation are deterministic code, no LLM decides a
+   trade
    ([ADR-0002](adr/0002-deterministic-polling-monitor.md)).
+   An unattended LLM agent launches the monitor on its
+   schedule; that dependence is named in
+   [SECURITY.md](SECURITY.md).
 6. **The owner has the final call.** Argue against a likely
    mistake plainly, before acting, then execute the owner's
    decision without relitigating it.
@@ -75,7 +78,8 @@ crypto-only.
 9. **Silence is a feature.** Interrupt the owner only for
    decisions, errors, and results; routine monitor reports
    go to their channel, not the owner. The report format is
-   frozen; it changes only on the owner's word.
+   frozen; it changes only on the owner's word, with any
+   proposed change presented as at least three options.
 10. **Analysis earns trust with evidence.** A chart read
     shows its computed work anchored to source candles, so
     the owner can judge it like a trade.
@@ -102,9 +106,12 @@ Dec 25, 2026; revisit only on the owner's word:
 - Not multi-user execution: one deployment, one person, own
   machine and credentials. Sharing the chart never shares
   trading.
-- No same-direction adds, equities, or options until each
-  is designed and built; unbuilt classes refuse loudly
-  ([ADR-0013](adr/0013-same-direction-adds-locked-out.md)).
+- No same-direction adds
+  ([ADR-0013](adr/0013-same-direction-adds-locked-out.md)),
+  and no equities or options until each is designed and
+  built
+  ([ADR-0007](adr/0007-instrument-broker-entry-abstractions.md));
+  unbuilt classes refuse loudly.
   Equities remain the end state, not a current claim.
 
 A proposal that conflicts with a principle changes to fit,

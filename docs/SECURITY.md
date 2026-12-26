@@ -28,7 +28,11 @@ end with the trigger that would revisit them.
   withdrawals off, and its IP allowlist is empty, so a
   copied key works from anywhere and outlives cleanup.
   Trading alone can still lose the account balance.
-  Widening the key needs the owner's word.
+  Widening the key needs the owner's word. An available
+  control is not yet taken: allowlisting the signer host's
+  static IP on the key, since signed requests originate
+  there, would largely neutralize a copied key; enabling
+  it is the owner's call.
 - **Setup files and venue state** live outside the repo and
   change only through locking CLIs; other stores keep their
   own locks. The setup file is the only trade
@@ -49,28 +53,42 @@ publishing credentials reachable from that machine. The
 CLI boundary is convention, not enforcement
 ([ADR-0011](adr/0011-agent-boundary-cli-mutations.md)).
 Any suspected compromise means the key is revoked, because
-cleanup cannot un-copy it. A non-root or forced-command
-signer login would be a real control; that is the owner's
-call, not yet taken.
+cleanup cannot un-copy it. Real controls not yet taken,
+both the owner's call: allowlisting the signer host's
+static IP on the key, and a non-root or forced-command
+signer login.
 
 **LLM-centric CI/CD is a known questionable practice,
 accepted openly.** Agents write code, open PRs, review
-each other's work, and deploy on the owner's word. The
-mitigations are the owner's merge gate, head-SHA
-re-verification, tests that must stay green, phone gates
+each other's work, and deploy on the owner's word. An
+unattended LLM agent also runs the monitor every
+30 minutes ([ADR-0014](adr/0014-lean-monitor-runbook.md)):
+it launches the deterministic monitor, loads publishing
+credentials, and refreshes the journal mirror, on the
+machine with root access to the signer. Trade decisions
+are deterministic, so no LLM decides a trade; whether
+execution happens at all still depends on that agent, and
+a hijacked or prompt-injected run inherits the authority
+above. The mitigations are the owner's merge gate, head-SHA
+re-verification, the test suites that run, phone gates
 for feel, and this threat model being written down where
-an agent must read it. There is no independent human code
-review and no server-enforced branch protection; pretending
-otherwise would be the real risk. Revisit when the system
-holds money the owner cannot afford to lose, when another
+an agent must read it. Named gaps: CI runs only the chart
+and execution suites, not the journal, outbox, or chart
+client suites (the last run in another repo); it tests the
+branch tip, not the merge result; and with no
+server-enforced branch protection, nothing requires it to
+pass. There is also no independent human code review;
+pretending otherwise would be the real risk. Revisit when
+the system holds money the owner cannot afford to lose, when another
 person's money or data is involved, or when equities go
 live, whichever comes first.
 
 **Unauthorized or duplicated orders.** Ambiguous venue
 outcomes fail closed for the owner, never retry blind
 ([ADR-0016](adr/0016-placement-idempotency-clientid-intent.md)).
-There is no daily loss limit and no automatic kill switch,
-and the manual close-all kill switch is **not yet built**;
+The one hard exposure bound is the cap of 10 positions
+per venue. There is no daily loss limit and no automatic
+kill switch, and the manual close-all kill switch is **not yet built**;
 only single-setup close exists. No response may assume a
 close-all path
 ([ADR-0003](adr/0003-manual-kill-switch-no-loss-limit.md)).
@@ -103,8 +121,10 @@ and images shown there; only published messages strip
 venue, size, and P&L
 ([ADR-0030](adr/0030-published-anchor-pairs.md)).
 Message-level journal routes are not filtered to published
-content only, so verbatim monitor detail may be reachable
-there; the owner accepts this for now (exclusions below).
+content only: once synced, verbatim monitor detail is
+publicly readable by message ID, stepping through
+`/message/1..N`; the owner accepts this real exposure for
+now (exclusions below).
 The verbatim monitor report includes unrealized P&L and
 shares one Telegram destination with the published
 messages, so the whole destination must be private;
@@ -120,7 +140,8 @@ that does not exist; each changes only on the owner's word
 (owner-set Dec 25, 2026):
 
 - Agent-machine control means order authority and a copyable
-  key; trade-only, withdrawals off, empty IP allowlist.
+  key; trade-only, withdrawals off, empty IP allowlist
+  (signer-host allowlisting available, not yet enabled).
 - LLM-centric CI/CD with no independent human review and no
   server-enforced branch protection, mitigated as above;
   revisit triggers named there.
@@ -128,7 +149,8 @@ that does not exist; each changes only on the owner's word
   not yet built; blind feed plus no exchange stop means
   uncapped downside while the strategy is built out.
 - Journal exposure above is deliberate and public for now,
-  including size, P&L, stops, targets, images, and
+  including size, P&L, stops, targets, images, and verbatim
+  monitor detail publicly readable by message ID through
   unfiltered message-level routes. Filtering is deferred.
 - The signer host also serves the public journal by
   default; host separation is deferred. Key files are
@@ -152,9 +174,12 @@ Suspected credential exposure, unauthorized order, or
 entitlement leak stops the line and escalates to the owner
 before cleanup. No step-by-step incident procedure is
 written yet (exclusion above); until it is, the principles
-are: automation is stopped and positions are secured from
-a trusted device before credentials that closing may still
-need are revoked, and a suspect machine is never the tool
-used to fix itself. Fixes land through the normal PR path,
+are: the trading key is revoked first, because a copied
+key with an empty IP allowlist keeps trading against any
+close until it is dead; then automation is stopped; then
+positions are secured from a trusted device using the
+exchange's own login, not the API key. A suspect machine
+is never the tool used to fix itself. Fixes land through the normal PR
+path,
 with an incident eval when production behavior was wrong
 ([ADR-0021](adr/0021-incident-revert-eval.md)).
