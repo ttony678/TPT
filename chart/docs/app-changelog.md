@@ -750,3 +750,10 @@ bar refetches computing only the selection. Midpoints
 compute client-side only while selected, cached per
 symbol/tf/barKey (perf.ts MidDotsCache). Core-first,
 template synced same PR. ADR lazy-indicators.
+
+Drawing popup anchor avoidance (Dec 26 2026, Tony):
+the selected drawing menu (Make setup / Copy anchors /
+Delete, right-click variant included) flips and clamps
+within the chart pane so it never covers either anchor
+(menuposition.ts, 16px clearance); closest clear spot to
+the tap wins.
