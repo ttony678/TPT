@@ -68,7 +68,7 @@ export interface HandRayPaint {
 
 // Hand drawings
 export function paintHandRays({
-  ctx, libLabels, chart, candles, drawings, setups, selectedId,
+  ctx, libLabels, candles, drawings, setups, selectedId,
   selectedIdx, candidateIdx, pickHoverId, drawAim, pick, pp, limited,
   t, C, w, axisW, paneH, sp, xAtFractionalLogical,
 }: HandRayPaint): void {

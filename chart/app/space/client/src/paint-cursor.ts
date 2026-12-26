@@ -266,7 +266,7 @@ export function paintPickCursor({
 }
 
 export function paintAimCursor({
-  ctx, axisLabels, chart, candles, aim, pick, precision, epochLabel,
+  ctx, axisLabels, candles, aim, pick, precision, epochLabel,
   fmtPrice, xAtFractionalLogical, C, w, axisW, paneW, paneH,
 }: AimCursorPaint): void {
   // Drawing aim cursor (drawaim.ts): its own cursor, always
