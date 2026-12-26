@@ -43,8 +43,9 @@ logged. Invoked from the Muse VM over SSH as root, directly:
   returned code 0 Success (available ~1312.63 USDT, no open positions,
   position mode HEDGE). Signing works end to end.
 - Key is Trade-only, no withdrawals; IP list left empty on creation
-  because the Muse VM egress IP rotates. Optionally whitelist
-  <your-static-ip> on Bitunix so the key only works from hobby-vm.
+  (the Muse VM egress IP rotates, but signed requests leave from
+  hobby-vm). Optionally whitelist <your-static-ip> on Bitunix so
+  the key only works from hobby-vm; owner's call, not yet done.
 
 ## Revocation
 

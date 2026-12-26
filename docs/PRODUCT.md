@@ -120,8 +120,9 @@ Explicitly out of scope or accepted for now, owner-set
 Dec 25, 2026; revisit only on the owner's word:
 
 - Journal privacy is not a product promise. The public
-  journal exposes size, P&L, stops, targets, images, and
-  verbatim monitor detail by message ID; tightening that
+  journal exposes size, P&L, stops, targets, images,
+  pending setups' triggers and levels, leverage, notes and reviews, and test trades by direct route, and verbatim monitor detail by
+  message ID; tightening that
   is deferred, not forgotten ([SECURITY.md](SECURITY.md)).
 - No kill switch yet: no automatic halt and no manual
   close-all; single-setup close only. No incident-response

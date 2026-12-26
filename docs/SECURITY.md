@@ -34,7 +34,7 @@ end with the trigger that would revisit them.
   there, would largely neutralize a copied key; enabling
   it is the owner's call.
 - **Setup files and venue state** live outside the repo and
-  change only through locking CLIs; other stores keep their
+  are meant to change only through locking CLIs; other stores keep their
   own locks. The setup file is the only trade
   authorization; nothing invents or widens a trade.
 - **Publishing credentials** live outside the repo and are
@@ -126,7 +126,7 @@ proxy; a direct route is an identity bypass.
 
 **Public journal, private report.** The journal is public,
 including entry/exit prices, size, P&L, stops, targets,
-and images shown there; only published messages strip
+images, pending setups' triggers and levels, leverage, notes and reviews, and test trades by direct route; only published messages strip
 venue, size, and P&L
 ([ADR-0030](adr/0030-published-anchor-pairs.md)).
 Message-level journal routes are not filtered to published
@@ -158,7 +158,8 @@ that does not exist; each changes only on the owner's word
   not yet built; blind feed plus no exchange stop means
   uncapped downside while the strategy is built out.
 - Journal exposure above is deliberate and public for now,
-  including size, P&L, stops, targets, images, and verbatim
+  including size, P&L, stops, targets, images, pending setups' triggers and levels, leverage, notes and reviews, and test trades by direct route,
+  and verbatim
   monitor detail publicly readable by message ID through
   unfiltered message-level routes. Filtering is deferred.
 - The signer host also serves the public journal by

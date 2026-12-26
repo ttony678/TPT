@@ -194,7 +194,8 @@ Dec 25, 2026; revisit only on the owner's word:
   entitlement and auth controls are owned by the hosting
   repo, not designed or verified here.
 - Journal exposure is accepted as built: the public journal
-  shows size, P&L, stops, targets, and images, and verbatim
+  shows size, P&L, stops, targets, images, pending setups' triggers and levels, leverage, notes and reviews, and test trades by direct route,
+  and verbatim
   monitor detail is publicly readable by message ID through
   unfiltered message-level routes. Filtering is deferred
   design work.
