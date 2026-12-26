@@ -2,7 +2,8 @@
 Date: 2026-12-25 · Status: accepted
 
 ## Context
-ADR-0009 split behavior (README) from assistant rules (skill.md),
+This extends ADR-0009, which split behavior (README) from
+assistant rules (skill.md),
 with ADRs holding rationale. Nothing held the layer an agent
 checks before proposing anything: what the product is for, how
 the subsystems fit and which invariants must not break, and what

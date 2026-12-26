@@ -47,8 +47,7 @@ The publishing and journal layer is a separate add-on on top of the trading core
 
 ## Principles
 
-Product principles live in [`docs/PRODUCT.md`](docs/PRODUCT.md), the design map and invariants in [`docs/DESIGN.md`](docs/DESIGN.md), and the threat model in [`docs/SECURITY.md`](docs/SECURITY.md) (ADR-0042); an agent checks them before proposing anything. This README stays the behavior spec: when code and README disagree, the code is fixed to match the README.
-- **Decisions are recorded.** [`docs/adr/`](docs/adr/README.md) holds the architecture decision records: why each load-bearing choice was made, what was discarded, and which tradeoffs were accepted. Before proposing or building in an area, read the index and the records touching that area; a proposal either fits them or explicitly supersedes one with a new record. Coding agents also read [`AGENTS.md`](AGENTS.md) at the repo root.
+Product principles live in [`docs/PRODUCT.md`](docs/PRODUCT.md), the design map and invariants in [`docs/DESIGN.md`](docs/DESIGN.md), and the threat model in [`docs/SECURITY.md`](docs/SECURITY.md) (ADR-0042); an agent checks them before proposing anything. This README stays the behavior spec: when code and README disagree, the code is fixed to match the README. Decisions are recorded in [`docs/adr/`](docs/adr/README.md); coding agents also read [`AGENTS.md`](AGENTS.md).
 
 ## Features
 
