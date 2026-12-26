@@ -8,7 +8,7 @@
 // painted exit geometry earlier (computed trends need both), and
 // paints the axis labels collected here. The hand ray under a
 // setup is in paint-rays.ts.
-import type { IChartApi, ISeriesApi, Logical } from "lightweight-charts";
+import type { IChartApi, ISeriesApi } from "lightweight-charts";
 import type { api, ApiResponse } from "./api";
 import type { LocalDrawing } from "./drawingstate";
 import {
@@ -110,12 +110,12 @@ export function paintSetups({
       if (d.type === "h" || !d.b) {
         const y = candles.priceToCoordinate(d.a.price * factor);
         if (y === null) return null;
-        const x = chart.timeScale().logicalToCoordinate(d.a.idx as Logical);
+        const x = xAtFractionalLogical(d.a.idx);
         return [x === null ? 0 : x, y, rx, y];
       }
-      const x1 = chart.timeScale().logicalToCoordinate(d.a.idx as Logical);
+      const x1 = xAtFractionalLogical(d.a.idx);
       const y1 = candles.priceToCoordinate(d.a.price * factor);
-      const x2 = chart.timeScale().logicalToCoordinate(d.b.idx as Logical);
+      const x2 = xAtFractionalLogical(d.b.idx);
       const y2 = candles.priceToCoordinate(d.b.price * factor);
       if (x1 === null || y1 === null || x2 === null || y2 === null) return null;
       const slope =

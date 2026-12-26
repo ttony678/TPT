@@ -766,3 +766,18 @@ extremes that closed while the page was unwatched (low
 at the next 30m boundary in client staleTime, server
 chartcache, and core _cached_fresh; a tick that finds whole
 30m closes missed invalidates the dataset.
+Cross-timeframe drawing anchors (Dec 26 2026, Tony bug:
+30m-drawn trend anchor snapped to the wrong 4h bar):
+drawing idx is now the fractional intrabar position of
+the exact stored anchor time on every timeframe
+(perf.ts anchorLogicalIdx, neighbor interpolation,
+extrapolation outside the window, future capped at the
+projection horizon), and paint/hit-test/anchor-grab/menu
+placement all resolve x through xAtFractionalLogical.
+Slope denominator is fractional, so the extrapolated
+right-edge price matches linePriceAtEpoch. Body drag
+shifts anchor times by whole bars, preserving intrabar
+offsets; direct anchor drag still snaps to the current
+timeframe's bar (an explicit edit). Cursor/sticky keep
+integer bar slots. No storage change: stored time+price
+were already exact.

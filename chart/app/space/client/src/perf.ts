@@ -112,6 +112,57 @@ export function fractionalIdx(epochs: number[], epoch: number): number {
   return end > start ? i + (epoch - start) / (end - start) : i;
 }
 
+// Fractional logical index for a persisted drawing anchor
+// (Tony Dec 26 2026 cross-timeframe bug): the stored anchor
+// time is exact (drawn on a smaller timeframe, e.g. a 30m
+// 02:30 high), so on a larger timeframe it paints at its
+// real intrabar position, never snapped to the nearest bar
+// start (which displaced it up to half a larger bar and
+// changed the slope). Inside the loaded window it
+// interpolates between the containing bars; outside it
+// extrapolates by the edge spacing (tfSecs fallback), so a
+// line anchored before the window still crosses at the
+// right slope, capped at maxIdx on the future side (the
+// future-slot horizon). Same linear time->x convention as
+// manage.ts epochLogical (bar starts at bar centers), so a
+// hand ray and an imported overlay on the same anchors
+// paint identical geometry. Session gaps (MES/SPY later)
+// interpolate across the gap interval; revisit with grids.
+export function anchorLogicalIdx(
+  epochs: number[],
+  epoch: number,
+  tfSecs: number,
+  maxIdx: number,
+): number {
+  const n = epochs.length;
+  if (n === 0) return 0;
+  const first = epochs[0] ?? 0;
+  const last = epochs[n - 1] ?? first;
+  if (epoch < first) {
+    const spacing =
+      n > 1 && (epochs[1] ?? first) > first
+        ? (epochs[1] ?? first) - first
+        : tfSecs;
+    return (epoch - first) / spacing;
+  }
+  if (epoch >= last) {
+    const prev = epochs[n - 2];
+    const spacing = prev !== undefined && last > prev ? last - prev : tfSecs;
+    return Math.min(n - 1 + (epoch - last) / spacing, maxIdx);
+  }
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const m = (lo + hi) >> 1;
+    if ((epochs[m] ?? Infinity) <= epoch) lo = m + 1;
+    else hi = m;
+  }
+  const i = lo - 1;
+  const start = epochs[i] ?? first;
+  const end = epochs[i + 1] ?? start + tfSecs;
+  return end > start ? i + (epoch - start) / (end - start) : i;
+}
+
 // Exact bar index for an epoch, -1 when the epoch is not a
 // bar in this dataset (FVG/trend anchors outside the loaded
 // window paint nothing, same as timeToCoordinate null).

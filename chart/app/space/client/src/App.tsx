@@ -129,6 +129,7 @@ LastViewSaver,
 midDotsKey,
 MidDotsCache,
 nearestIdx,
+  anchorLogicalIdx,
 switchFadeClearDelayMs,
 switchFadeDimOnPick,
 switchFadeStyle,
@@ -2301,6 +2302,7 @@ export function App() {
       selectedId: S.selectedId, selectedIdx: S.selectedIdx,
       candidateIdx: S.candidateIdx, pickHoverId: S.pickHoverId,
       drawAim: S.drawAim, pick, pp, t, C, w, axisW, paneH, sp, libLabels,
+      xAtFractionalLogical,
     });
 
     // Setup overlay
@@ -2476,9 +2478,9 @@ export function App() {
         const ly = candles.priceToCoordinate(d.a.price);
         if (ly !== null) dist = Math.abs(ly - y);
       } else if (d.b) {
-        const x1 = chart.timeScale().logicalToCoordinate(d.a.idx as Logical);
+        const x1 = xAtFractionalLogical(d.a.idx);
         const y1 = candles.priceToCoordinate(d.a.price);
-        const x2 = chart.timeScale().logicalToCoordinate(d.b.idx as Logical);
+        const x2 = xAtFractionalLogical(d.b.idx);
         const y2 = candles.priceToCoordinate(d.b.price);
         if (x1 !== null && y1 !== null && x2 !== null && y2 !== null && x2 !== x1) {
           dist = Math.abs(y1 + ((y2 - y1) * (x - x1)) / (x2 - x1) - y);
@@ -2506,9 +2508,23 @@ export function App() {
     );
   }
 
+  // Drawing anchors keep their exact stored time on every
+  // timeframe (Tony Dec 26 2026): idx is the fractional
+  // intrabar position, never the nearest bar start, so
+  // switching timeframe moves neither anchor nor slope.
+  // Cursor/sticky times keep idxForTime's integer slot.
+  function drawingIdxForTime(time: number): number {
+    return anchorLogicalIdx(
+      S.dataEpochs,
+      time,
+      TF_SECS[S.tf],
+      S.data.length - 1 + FUTURE_BARS,
+    );
+  }
+
   function remapIdx(d: LocalDrawing) {
     for (const an of d.type === "h" || !d.b ? [d.a] : [d.a, d.b]) {
-      an.idx = idxForTime(an.time);
+      an.idx = drawingIdxForTime(an.time);
     }
   }
 
@@ -3035,7 +3051,7 @@ export function App() {
     // aim reaching here is always the same view.
     if (S.drawAim) {
       const aim = S.drawAim;
-      if (aim.first) aim.first.idx = idxForTime(aim.first.time);
+      if (aim.first) aim.first.idx = drawingIdxForTime(aim.first.time);
       if (aim.cursor) {
         const best = idxForTime(aim.cursor.time);
         const shift = best - aim.cursor.idx;
@@ -3941,8 +3957,8 @@ export function App() {
       dLogical,
       ratio,
       snap,
-      // Future slots date by extrapolation (Dec 23 2026).
-      (idx) => epochAtBarIdx(S.dataEpochs, idx, TF_SECS[S.tf]),
+      // Whole-bar shift preserves intrabar offset (Dec 26 2026).
+      TF_SECS[S.tf],
       S.data.length,
       S.data.length - 1 + FUTURE_BARS,
     );
@@ -4170,7 +4186,7 @@ export function App() {
         const anchors: ["a" | "b", Anchor][] =
           d.type === "h" || !d.b ? [["a", d.a]] : [["a", d.a], ["b", d.b]];
         for (const [k, an] of anchors) {
-          const ax = S.chart.timeScale().logicalToCoordinate(an.idx as Logical);
+          const ax = xAtFractionalLogical(an.idx);
           const ay = S.series.priceToCoordinate(an.price);
           if (
             ax !== null &&
@@ -5350,9 +5366,7 @@ export function App() {
     const anchors: MenuPoint[] = [];
     if (hit && rect && S.chart && S.series) {
       for (const an of hit.type === "h" || !hit.b ? [hit.a] : [hit.a, hit.b]) {
-        const ax = S.chart
-          .timeScale()
-          .logicalToCoordinate(an.idx as Logical);
+        const ax = xAtFractionalLogical(an.idx);
         const ay = S.series.priceToCoordinate(an.price);
         if (ax !== null && ay !== null) {
           anchors.push({ x: rect.left + ax, y: rect.top + ay });
