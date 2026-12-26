@@ -59,10 +59,10 @@ export interface HandRayPaint {
   readonly paneH: number;
   // Bar spacing in pixels.
   readonly sp: number;
-  // Fractional anchor idx -> x (Tony Dec 26 2026): drawing
-  // anchors keep their exact time on every timeframe, so
-  // idx is fractional and the library's logicalToCoordinate
-  // (0 for non-integers) cannot place them.
+  // Anchor idx -> x: idx is the containing bar's center
+  // slot on this timeframe (anchorLogicalIdx, Tony
+  // Dec 26 2026); the fractional helper also covers
+  // extrapolated future slots past the loaded bars.
   readonly xAtFractionalLogical: (logical: number) => number | null;
 }
 

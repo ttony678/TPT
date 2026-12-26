@@ -2508,10 +2508,12 @@ export function App() {
     );
   }
 
-  // Drawing anchors keep their exact stored time on every
-  // timeframe (Tony Dec 26 2026): idx is the fractional
-  // intrabar position, never the nearest bar start, so
-  // switching timeframe moves neither anchor nor slope.
+  // Drawing anchors keep their exact stored time, but
+  // paint at the center of the candle bar whose start
+  // swallows that time (containing bar, Tony Dec 26
+  // 2026): a 30m anchor at :30 sits on the containing
+  // 1h/4h candle's wick, never nearest (next bar) and
+  // never fractional intrabar (half a bar right).
   // Cursor/sticky times keep idxForTime's integer slot.
   function drawingIdxForTime(time: number): number {
     return anchorLogicalIdx(

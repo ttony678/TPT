@@ -452,6 +452,17 @@ describe("anchorLogicalIdx (cross-timeframe drawings, Dec 26 2026)", () => {
     expect(anchorLogicalIdx(epochs4h, bar0, tf4h, 503)).toBe(1);
   });
 
+  test("30m anchor at :30 inside a 1h bar maps to that 1h candle", () => {
+    // Tony's Dec 26 2026 screenshot: BTC trend anchor
+    // 1798194600 (Dec 25 02:30 PT, the 30m high) sat right
+    // of the 1h wick; the containing 1h bar starts
+    // 1798192800 (02:00 PT) and carries that same high.
+    const epochs1h = [1798189200, 1798192800, 1798196400, 1798200000];
+    expect(anchorLogicalIdx(epochs1h, 1798194600, 3600, 679)).toBe(1);
+    expect(nearestIdx(epochs1h, 1798194600)).toBe(1); // tie keeps earlier
+    expect(fractionalIdx(epochs1h, 1798194600)).toBe(1.5); // the old offset
+  });
+
   test("timeframe roundtrip leaves stored time/price untouched", () => {
     // Drawn on 30m (bar start), viewed on 4h (containing
     // bar), back on 30m: remap only
