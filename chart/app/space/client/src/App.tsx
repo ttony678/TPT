@@ -46,6 +46,7 @@ useQuickSwitch,
 useQuickSwitchInterrupt,
 } from "./quickswitchview";
 import {
+barLabel,
 epochAtBarIdx,
 futureBarTimes,
 futureIdxAtEpoch,
@@ -278,10 +279,6 @@ function rgba(theme: Theme, name: string): string {
   const b = parseInt(h.slice(4, 6), 16);
   return `rgba(${r},${g},${b},${c.opacity})`;
 }
-// Date formatters are expensive to construct; barLabel runs
-// per paint while the cursor is up (batch 3).
-const barFormatters: Record<string, Intl.DateTimeFormat> = {};
-
 interface Store {
   chart: IChartApi | null;
   series: ISeriesApi<"Candlestick"> | null;
@@ -2339,33 +2336,10 @@ export function App() {
     ctx.restore();
   }
 
-  // Bar-start label for a snapped bar slot, real or future
-  // (Dec 23 2026): intraday TFs read PT with the start time,
-  // 1d/1w read the UTC date only, matching core candle times
-  // (epoch intraday, ISO date daily/weekly).
+  // Bar-start label: shared barLabel (cursor.ts) so the
+  // main pill and the RSI pane crosshair label agree.
   function epochLabel(epoch: number): string {
-    const intraday = S.tf !== "1d" && S.tf !== "1w";
-    const tz = intraday ? "America/Los_Angeles" : "UTC";
-    const parts: Record<string, string> = {};
-    (barFormatters[tz] ??= new Intl.DateTimeFormat("en-US", {
-      timeZone: tz,
-      weekday: "short",
-      day: "2-digit",
-      month: "short",
-      year: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: true,
-    }))
-      .formatToParts(new Date(epoch * 1000))
-      .forEach((x) => {
-        parts[x.type] = x.value;
-      });
-    let base = `${parts.weekday} ${parts.day} ${parts.month} '${parts.year}`;
-    if (intraday) {
-      base += ` ${parts.hour}${parts.minute === "00" ? "" : `:${parts.minute}`} ${parts.dayPeriod}`;
-    }
-    return base;
+    return barLabel(epoch, S.tf);
   }
 
   function scheduleDraw() {
