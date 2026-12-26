@@ -195,6 +195,7 @@ class RunContext:
         # regular poll.
         self.feed_down_reasons = []
         self.main_notes = []        # main-chat one-liners
+        self.catch_up = []          # missed-trigger outcomes (ADR-0044)
         self.errors = []            # {setup_id, what, detail}
         self.setups_changed = []    # {setup_id, old_status, new_status}
         self.dry_run_actions = []   # actions the script WOULD take (dry-run)
@@ -423,6 +424,48 @@ def _process_setup(ctx, setup, path, blind=False, exit_blind=False):
     # position past max_wait does not auto-close; max_wait ends the watch.
     # Expiry runs before pending_op repair: an expired watch cancels its
     # resting order, so a pending entry move is moot and is cleared.
+    # Catch-up exception (ADR-0044): a line/price trigger setup past
+    # max_wait is evaluated before expiring. A hit that closed inside
+    # max_wait enters late (or closes past-target); anything else
+    # expires with the missed trigger named. While blind, expiry is
+    # deferred: no resting order exists to strand, and expiring blind
+    # would seal a trigger that may have fired inside the window.
+    if expired and store.entry_type(setup) in ("line", "price") \
+            and setup.get("pending_op") is None:
+        if blind:
+            ctx.log("%s: past max_wait but blind; expiry deferred "
+                    "until the feed returns (catch-up)" % sid)
+            return _flag_ibkr_partial(
+                ctx, setup, _lifecycle_fill(ctx, setup))
+        checker_out = checker_runner.run_checker_cached(ctx, sid)
+        outcome = entry.catch_up_expiry_outcome(setup, checker_out)
+        if outcome in ("enter", "past_target"):
+            new_status = entry.entry_for(setup).watch(
+                ctx, setup, checker_out)
+            return _flag_ibkr_partial(ctx, setup, new_status)
+        reason = "Expired"
+        if outcome == "incomplete_expire":
+            reason = ("Expired; trigger evaluation incomplete and "
+                      "coverage impossible, missed trigger "
+                      "unprovable; not entered")
+            ctx.log("%s: %s (%s)" % (
+                sid, reason,
+                checker_out.get("trigger_evaluation_incomplete")))
+        text = entry.record_catch_up(ctx, setup, checker_out, outcome)
+        if text:
+            if outcome == "invalidated":
+                invalidated = checker_out.get(
+                    "invalidated_after_trigger") or {}
+                reason = ("Expired; %s, invalidated by %s before "
+                          "recovery; not entered"
+                          % (text, invalidated.get("kind")))
+            elif outcome == "after_deadline":
+                reason = ("Expired; %s after max_wait; not entered"
+                          % text)
+        new_status = position_mgr.expire(ctx, setup, reason)
+        if new_status in store.TERMINAL_STATUSES:
+            setup.pop("pending_op", None)
+        return new_status
     if expired:
         new_status = position_mgr.expire(ctx, setup)
         if new_status in store.TERMINAL_STATUSES:
@@ -1184,6 +1227,7 @@ def _run_inner(now, dry_run=False, setup_dir=None, out_dir=None, force_down=None
         "run_time": now.astimezone(PT).isoformat(),
         "report": report_text,
         "main_notes": ctx.main_notes,
+        "catch_up": ctx.catch_up,
         "heartbeat": hb,
         "errors": ctx.errors,
         "log_path": log_path,

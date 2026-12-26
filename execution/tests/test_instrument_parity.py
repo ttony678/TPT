@@ -8,7 +8,10 @@ lib/instrument.py. Each test re-runs the same scenario (same setup,
 same faked bars/prices, same frozen clock) against the current
 checkers and asserts the JSON output is IDENTICAL (every field, every
 value). Never regenerate the golden to make a failing parity test
-pass: a diff here is a behavior change.
+pass: a diff here is a behavior change. Regenerated once for
+ADR-0044 (missed-trigger catch-up) after reviewing every diff:
+additive catch_up fields, first-hit evaluated bars, and the IBKR
+creation-bar walk.
 
 All exchange/gateway calls are faked; no network.
 

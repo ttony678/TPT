@@ -22,6 +22,8 @@ Two kinds of goldens:
 
 Regenerate (ONLY against code whose output is known-good):
     REGEN_GOLDENS=1 python3 tests/test_report_goldens.py
+ADR-0044: expired trigger setups run the checker before
+expiring, so the e2e scenarios mock them; report text unchanged.
 
 Run from the trading goal dir: python3 tests/test_report_goldens.py
 """
@@ -400,6 +402,7 @@ class TestEndToEndGoldens(unittest.TestCase):
             "d-in-trade": co("no_trigger", 90400.0, exit_hit=False),
             "e-in-trade-exit": co("no_trigger", 92100.0, exit_hit=True,
                                   exit_close=92150.0),
+            "f-expired": co("no_trigger", 90000.0),
             "g-past-target": co("past_target", 99500.0),
             "h-line-limit": co("no_trigger", 60000.0, line_limit_price=61000.5),
             "h-line-limit:anchor-check": {"status": "anchor_ok"},
@@ -500,6 +503,7 @@ class TestEndToEndGoldens(unittest.TestCase):
         cm = {
             "v-limit-fill": co("no_trigger", 87990.0),
             "w-tp-closed": co("no_trigger", 92050.0, exit_hit=False),
+            "x-expired": co("no_trigger", 90000.0),
             "y-price-wait": co("no_trigger", 93000.0),
         }
         fb = FakeBroker(

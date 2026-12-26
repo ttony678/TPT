@@ -2041,6 +2041,36 @@ def _guard_target(ctx, setup, checker_out, want):
     return "closed_past_target"
 
 
+def _guard_catch_up_stop(ctx, setup, checker_out, want):
+    """Catch-up validity on fresh price (ADR-0044): a stale trigger
+    does not enter when current price is already at/beyond the stop,
+    even if no closed bar crossed it. Scoped to catch-up hits so
+    normal-trigger semantics are unchanged. want.current is the
+    fresh price _guard_target just read."""
+    if not checker_out.get("stale_hit"):
+        return None
+    stop = store.stop_of(setup)
+    if stop is None or want.current is None:
+        return None
+    direction = store.direction_of(setup)
+    crossed = (want.current <= stop if direction == "long"
+               else want.current >= stop)
+    if not crossed:
+        return None
+    label = "Missed" if checker_out.get("catch_up") else "Stale"
+    report.collect_skip(
+        ctx, setup,
+        "%s trigger invalidated by stop: current %s at/beyond "
+        "stop %s; not entered" % (label, want.current, stop),
+        want.current)
+    ctx.main_notes.append(
+        "%s %s trigger invalidated by stop at current price; "
+        "not entered" % (setup["id"], label.lower()))
+    ctx.log("%s catch-up stop guard: current %s, stop %s; not entered"
+            % (setup["id"], want.current, stop))
+    return "watching"
+
+
 def _guard_direction_free(ctx, setup, checker_out, want):
     """Same-direction lockout (Item 6, widened): another live setup
     already claims this (venue, symbol, direction), whatever its size.
@@ -2098,7 +2128,8 @@ _FIRST_LIMIT = (_guard_not_placed, _guard_pairing, _guard_target,
                 _guard_direction_free, _guard_cap, _guard_account)
 GUARDS = {
     "market": (_guard_timeframe, _guard_not_placed, _guard_pairing,
-               _guard_market_open, _guard_target, _guard_direction_free,
+               _guard_market_open, _guard_target, _guard_catch_up_stop,
+               _guard_direction_free,
                _guard_cap, _guard_account, _guard_trigger_entry),
     "limit": _FIRST_LIMIT,
     "line_limit": _FIRST_LIMIT,

@@ -187,13 +187,18 @@ def parse_max_wait(value, timeframe):
     return MAX_WAIT_DEFAULTS[tf]
 
 
-def max_wait_expired(setup, now):
-    """True if the setup is past max_wait, measured from `created` (§4 step 2)."""
+def max_wait_deadline(setup):
+    """The instant max_wait runs out, measured from `created`."""
     created = parse_iso(setup.get("created"))
     if created is None:
         raise SetupError("setup has no parsable `created` timestamp")
     wait = parse_max_wait(setup.get("max_wait"), setup.get("timeframe"))
-    return now > created + wait
+    return created + wait
+
+
+def max_wait_expired(setup, now):
+    """True if the setup is past max_wait, measured from `created` (§4 step 2)."""
+    return now > max_wait_deadline(setup)
 
 
 # --- Setup file IO ---------------------------------------------------------
