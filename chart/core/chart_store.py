@@ -678,16 +678,23 @@ class Store:
 
     @staticmethod
     def _cached_fresh(tf, as_of_ms, data, now_ms):
-        """A dataset fetched inside the current period stays correct
-        until bar close (computed lines decide on closed candles;
-        the live candle rides the 1s tick), provided it is
+        """A dataset fetched inside the current 30m sub-period
+        stays correct until that sub-bar closes: computed lines
+        decide on closed candles, and the live candle's high/low
+        aggregate closed 30m bars plus tick sampling. A payload
+        fetched earlier in the period misses sub-bar extremes
+        that closed while nobody watched (Tony Dec 26 2026: LTC
+        1d low 41.77 served hours after Bitunix printed 41.52),
+        and the tick reconcile only exacts the latest closed
+        30m bar, so crossing a 30m boundary refetches. Also
         contiguous: a boundary-race gap (synthesized live candle
         over a missing just-closed bar) must refetch, never serve.
         Weekly normal gap is 10d, a missing week 17d: 1.5 periods
         separates both."""
         secs = TF_SECS.get(tf, 86400)
         period_start = (now_ms // 1000 // secs) * secs
-        if as_of_ms / 1000 < period_start:
+        sub_start = (now_ms // 1000 // 1800) * 1800
+        if as_of_ms / 1000 < max(period_start, sub_start):
             return False
         if not data:
             return False

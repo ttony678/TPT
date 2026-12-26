@@ -332,6 +332,15 @@ class StoreTest(unittest.TestCase):
         row = self.call("cacheGet",
                         {"key": "BTCUSDT:1d", "tf": "1d"})["row"]
         self.assertTrue(row["fresh"])
+        # Fetched earlier in the period but before the latest
+        # 30m close: live high/low miss closed sub-bar extremes
+        # (Tony Dec 26 2026 LTC 1d tail), so it refetches.
+        data = [{"time": period - 86400}, {"time": period}]
+        later = (period + 5 * 3600 + 600) * 1000
+        self.assertFalse(cs.Store._cached_fresh(
+            "1d", (period + 3600) * 1000, data, later))
+        self.assertTrue(cs.Store._cached_fresh(
+            "1d", (period + 5 * 3600 + 60) * 1000, data, later))
         # Boundary gap: missing just-closed bar is never fresh.
         gapped = json.dumps({"dataset": {"data": [
             {"time": period - 3 * 86400}, {"time": period}]}})

@@ -116,6 +116,7 @@ applyTick,
 candleCountdownText,
 chartRetryDelayMs,
 COUNTDOWN_TICK_MS,
+msUntilDatasetStale,
 msUntilNextPeriod,
 needsFullRetry,
 TF_SECS,
@@ -1321,13 +1322,15 @@ export function App() {
   // serving the stale cache. The 1s tick is last price only,
   // pauses while hidden/backgrounded, and backs off on errors.
   // Dataset cache (batch 4): computed lines decide on closed
-  // candles, so a payload fetched inside the current period
-  // stays correct until bar close (live candle rides the 1s
-  // tick). staleTime to period end makes symbol/TF round
-  // trips instant with no refetch; bar-close/gap-retry
-  // invalidations and manual Refresh (force) still fetch,
-  // and the server likewise serves its period-current cache
-  // unless forced. Stale-cache payloads keep the 30s retry.
+  // candles, but the live candle's high/low aggregate closed
+  // 30m bars, so a payload fetched before the latest 30m
+  // close can miss extremes printed while unwatched (Tony
+  // Dec 26 2026 LTC 1d tail). staleTime to the next 30m
+  // boundary keeps symbol/TF round trips instant inside it;
+  // bar-close/gap-retry invalidations and manual Refresh
+  // (force) still fetch, and the server likewise serves its
+  // sub-period-current cache unless forced. Stale-cache
+  // payloads keep the 30s retry.
   const forceChartRef = useRef(false);
   // Lazy indicators: the query carries only selected server
   // groups; toggling a group on refetches (server computes
@@ -1340,12 +1343,12 @@ export function App() {
   // prefetches, so a warmed payload lands under the exact key
   // (symbol + TF + global indicator selection) the switch
   // will read. Indicators are global, never per ticker/TF,
-  // so warming a TF once serves it until its bar closes.
+  // so warming a TF once serves it until the next 30m boundary.
   const chartOptions = (sym: string, t: Timeframe) => ({
     queryKey: ["chart", sym, t, indicatorKey] as const,
     queryFn: () =>
       api.getChart({ symbol: sym, tf: t, force: false, indicators: indicatorGroups }),
-    staleTime: () => msUntilNextPeriod(t, Date.now()),
+    staleTime: () => msUntilDatasetStale(t, Date.now()),
     gcTime: 30 * 60_000,
     retry: false as const,
   });
@@ -1651,8 +1654,17 @@ export function App() {
       // Reconcile once per 30m close (first tick included: it
       // also exacts a stale-cache payload's live high/low).
       const boundary = Math.floor(Date.now() / 1_800_000);
-      const reconcile = reconcileBoundaryRef.current !== boundary;
+      const prevBoundary = reconcileBoundaryRef.current;
+      const reconcile = prevBoundary !== boundary;
       reconcileBoundaryRef.current = boundary;
+      // Missed whole 30m closes (backgrounded/closed page):
+      // reconcile only exacts the latest closed sub-bar, so
+      // extremes from the skipped ones need the full dataset
+      // (server cache refetches across the boundary too).
+      if (prevBoundary !== null && boundary - prevBoundary > 1) {
+        debugLog("tick-gap", `${symbol} ${tf} missed=${boundary - prevBoundary - 1}`);
+        queryClient.invalidateQueries({ queryKey: ["chart", symbol, tf] });
+      }
       const tick = await api.getLivePrice({ symbol, reconcile });
       // A refused tick comes back price null (no server 500);
       // throwing here keeps it a failed query, so the backoff

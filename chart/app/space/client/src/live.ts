@@ -78,6 +78,18 @@ export function msUntilNextPeriod(tf: LiveTimeframe, nowMs: number): number {
   return (periodStart(tf, nowMs / 1000) + secs) * 1000 - nowMs;
 }
 
+// Dataset freshness horizon: the live candle's high/low
+// aggregate closed 30m bars, so a payload fetched before the
+// latest 30m close can miss extremes that printed while the
+// page was closed/backgrounded (Tony Dec 26 2026 LTC 1d tail).
+// The client cache goes stale at the next 30m boundary (or
+// bar close, whichever first), mirroring server cache
+// freshness in chartcache.ts / core _cached_fresh.
+export function msUntilDatasetStale(tf: LiveTimeframe, nowMs: number): number {
+  const subMs = 1_800_000;
+  return Math.min(msUntilNextPeriod(tf, nowMs), subMs - (nowMs % subMs));
+}
+
 // Candle-close countdown (Tony Dec 20 2026, TradingView
 // style; core render() candleCountdownText, same name/shape
 // as the template): time left in the forming bar from the

@@ -5,11 +5,17 @@
 // refetch candles from Bitunix through core even inside the
 // same period. loadChart now also writes each fetched payload
 // to the Space DB chart_cache table and serves it while
-// period-fresh. This mirrors core _cached_fresh exactly: a
-// dataset fetched inside the current period stays correct
-// until bar close (computed lines decide on closed candles;
-// the live candle rides the 1s tick), provided it is
-// contiguous (a boundary-race gap must refetch, never serve).
+// sub-period-fresh. This mirrors core _cached_fresh exactly: a
+// dataset fetched inside the current 30m sub-period stays
+// correct until that sub-bar closes (computed lines decide
+// on closed candles; the live candle's high/low aggregate
+// closed 30m bars plus tick sampling). Earlier in the period
+// it misses sub-bar extremes that closed while nobody
+// watched (Tony Dec 26 2026: LTC 1d low 41.77 served hours
+// after Bitunix printed 41.52), and the tick reconcile only
+// exacts the latest closed 30m bar, so crossing a 30m
+// boundary refetches. Provided it is contiguous (a
+// boundary-race gap must refetch, never serve).
 export const TF_SECS: Record<string, number> = {
   "30m": 1800,
   "1h": 3600,
@@ -30,7 +36,8 @@ export function cachedChartFresh(
 ): boolean {
   const secs = TF_SECS[tf] ?? 86400;
   const periodStart = Math.floor(nowMs / 1000 / secs) * secs;
-  if (asOfMs / 1000 < periodStart) return false;
+  const subStart = Math.floor(nowMs / 1000 / 1800) * 1800;
+  if (asOfMs / 1000 < Math.max(periodStart, subStart)) return false;
   if (data.length === 0) return false;
   const last = epoch(data[data.length - 1]?.time ?? 0);
   if (last !== periodStart) return false;
