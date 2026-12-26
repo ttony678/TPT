@@ -69,6 +69,7 @@ fmtDebugXY,
 import {
 AXIS_LABEL_LEFT,
 AXIS_LABEL_TEXT_LEFT,
+axisMinimumWidth,
 } from "./axislabels";
 import {
 anchorsEqual,
@@ -250,6 +251,23 @@ function hex(theme: Theme, name: string): string {
 // Mirrors core render() fmtPrice/PRECISION.
 function fmtPrice(price: number, precision: number): string {
   return price.toFixed(precision);
+}
+
+// Measured axis minimum for a timeframe (axislabels.ts
+// axisMinimumWidth): widest countdown text at the 12px
+// axis font, so sub-weekly timeframes reclaim the fixed
+// 78px weekly reserve (Tony Dec 25 2026 screenshot).
+function measureAxisMinimumWidth(tf: string): number {
+  const template = tf === "1w" ? "6d 23:59:59" : "23:59:59";
+  try {
+    const ctx = document.createElement("canvas").getContext("2d");
+    if (!ctx) return 78;
+    ctx.font =
+      "12px -apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif";
+    return axisMinimumWidth(ctx.measureText(template).width);
+  } catch {
+    return 78;
+  }
 }
 function rgba(theme: Theme, name: string): string {
   const c = theme[name] ?? FALLBACK_THEME[name];
@@ -844,7 +862,7 @@ export function App() {
     pinching: false,
     lastClick: 0,
     lastPlaceKey: "",
-    axisW: 84,
+    axisW: 66,
     fitKey: "",
     raf: 0,
     midDots: [],
@@ -2060,11 +2078,11 @@ export function App() {
     const w = chartEl.clientWidth;
     const h = chartEl.clientHeight;
     if (w === 0 || h === 0) return;
-    let axisW = 84;
+    let axisW = 66;
     try {
-      axisW = chart.priceScale("right").width() || 84;
+      axisW = chart.priceScale("right").width() || 66;
     } catch {
-      axisW = 84;
+      axisW = 66;
     }
     S.axisW = axisW;
     // RSI pane axis matches the main price axis width so the
@@ -2580,15 +2598,12 @@ export function App() {
       },
       rightPriceScale: {
         mode: PriceScaleMode.Logarithmic,
-        // Wider axis for the two-line current-price label
-        // (Tony Dec 20 2026: countdown inside the price axis
-        // "even if it takes more chart real estate"): 78px
-        // on every timeframe so the pane never jumps width
-        // switching TF; the box hugs its longer line at the
-        // library label geometry (Dec 21 screenshot), and a
-        // weekly countdown shrinks a font step to fit. Long
-        // prices still widen the axis past the minimum.
-        minimumWidth: 78,
+        // Axis minimum sized to the measured countdown
+        // box for this timeframe (Tony Dec 25 2026: fixed
+        // 78px weekly reserve wasted gutter on 1h); weekly
+        // still caps at 78 and shrinks a font step. Long
+        // prices widen past the minimum via the library.
+        minimumWidth: measureAxisMinimumWidth(S.tf),
         // Tighter default vertical margins (Tony Dec 19 2026):
         // library default top 20% / bottom 10% wastes pane
         // height; 5%/5% makes candles taller, wicks still clear
@@ -2932,6 +2947,11 @@ export function App() {
     S.chart.applyOptions({
       layout: { textColor: hex(theme, "text") },
       grid: { vertLines: { color: hex(theme, "grid") } },
+      // TF switch resizes the axis minimum to that
+      // timeframe's countdown (axislabels.ts).
+      rightPriceScale: {
+        minimumWidth: measureAxisMinimumWidth(payload.tf),
+      },
     });
     S.series.applyOptions({
       upColor: hex(theme, "candle_bull"),

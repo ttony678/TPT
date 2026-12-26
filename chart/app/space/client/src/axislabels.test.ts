@@ -5,6 +5,7 @@ import { describe, expect, test } from "bun:test";
 import {
   alignLibraryLabels,
   axisLabelBoxWidth,
+  axisMinimumWidth,
   axisBoundaryX,
   AXIS_LABEL_LEFT,
   AXIS_LABEL_TEXT_LEFT,
@@ -369,5 +370,21 @@ describe("alignLibraryLabels / planLibraryLabels", () => {
     const plan = planLibraryLabels(labels, 600);
     expect(plan.demoted).toEqual([]);
     expect(plan.kept.map((l) => l.center)).toEqual([200, 260, 340]);
+  });
+});
+
+describe("axisMinimumWidth", () => {
+  test("sub-weekly countdown reclaims the fixed 78 reserve", () => {
+    // HH:MM:SS ~50px at 12px: box 66, not 78.
+    expect(axisMinimumWidth(50)).toBe(66);
+    expect(axisMinimumWidth(50.2)).toBe(68);
+  });
+  test("weekly countdown caps at 78, font shrinks instead", () => {
+    expect(axisMinimumWidth(68)).toBe(78);
+    expect(axisMinimumWidth(90)).toBe(78);
+  });
+  test("floor keeps tick labels readable, result even", () => {
+    expect(axisMinimumWidth(10)).toBe(56);
+    expect(axisMinimumWidth(51)).toBe(68);
   });
 });
