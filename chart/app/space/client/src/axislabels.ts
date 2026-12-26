@@ -84,6 +84,27 @@ export function axisBoundaryX(containerWidth: number, axisW: number): number {
 
 // Box width for a label whose widest line measures
 // textWidth, capped inside the axis.
+// Axis minimum width (Tony Dec 25 2026 screenshot: wide
+// gutter, labels left-aligned in unused space). The fixed
+// 78px minimum reserved room for the weekly countdown on
+// every timeframe; only the countdown pill needs more than
+// the library's own tick-label width, so the minimum is
+// the measured countdown box for the current timeframe
+// (HH:MM:SS box ~66px), capped at the old 78 where the
+// weekly text shrinks a font step instead. Long prices
+// still widen past this via the library optimal width.
+// Even, matching the library's suggestPriceScaleWidth.
+export const AXIS_MIN_WIDTH_FLOOR = 56;
+export const AXIS_MIN_WIDTH_CAP = 78;
+export function axisMinimumWidth(countdownTextWidth: number): number {
+  const box = Math.ceil(countdownTextWidth) + AXIS_LABEL_BOX_EXTRA;
+  const clamped = Math.max(
+    AXIS_MIN_WIDTH_FLOOR,
+    Math.min(AXIS_MIN_WIDTH_CAP, box),
+  );
+  return clamped + (clamped % 2);
+}
+
 export function axisLabelBoxWidth(textWidth: number, axisW: number): number {
   return Math.max(
     0,

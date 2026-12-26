@@ -607,8 +607,8 @@ export function useRsiPaneChart({
       rightPriceScale: {
         mode: PriceScaleMode.Normal,
         // Matched to the main price axis in paint() so bar
-        // slots align; 78 is the main axis minimum.
-        minimumWidth: Math.max(78, S.axisW),
+        // slots align with the measured main axis.
+        minimumWidth: S.axisW,
         scaleMargins: { top: 0.08, bottom: 0.08 },
         // Autoscaled to the visible bars (provider below,
         // Tony Dec 24 2026: fixed 0-100 smushed the line);
