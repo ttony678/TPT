@@ -42,10 +42,13 @@ logged. Invoked from the Muse VM over SSH as root, directly:
   himself, then `GET /api/v1/futures/account --params marginCoin=USDT`
   returned code 0 Success (available ~1312.63 USDT, no open positions,
   position mode HEDGE). Signing works end to end.
-- Key is Trade-only, no withdrawals; IP list left empty on creation
-  (the Muse VM egress IP rotates, but signed requests leave from
-  hobby-vm). Optionally whitelist <your-static-ip> on Bitunix so
-  the key only works from hobby-vm; owner's call, not yet done.
+- Key is Trade-only, no withdrawals. IP allowlist enabled by the
+  owner Dec 25, 2026 with the signer host's static IP, so the key
+  only works from hobby-vm (signed requests leave from there, not
+  from the Muse VM, whose egress IP rotates). Signed account and
+  position reads from the signer verified working after enabling.
+  If the host IP changes, update the allowlist or signed requests
+  fail.
 
 ## Revocation
 
