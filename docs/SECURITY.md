@@ -25,14 +25,15 @@ end with the trigger that would revisit them.
   the agent machine reaches the signer host over SSH as
   root, so whoever controls it can read and copy the key,
   and place real-money orders. The key is trade-only with
-  withdrawals off, and its IP allowlist is empty, so a
-  copied key works from anywhere and outlives cleanup.
-  Trading alone can still lose the account balance.
-  Widening the key needs the owner's word. An available
-  control is not yet taken: allowlisting the signer host's
-  static IP on the key, since signed requests originate
-  there, would largely neutralize a copied key; enabling
-  it is the owner's call.
+  withdrawals off, and its IP allowlist is enabled with
+  the signer host's static IP (owner enabled it Dec 25,
+  2026; signed account and position reads from the signer
+  verified working after), so a copied key alone does not
+  work from elsewhere. Root control of the signer host
+  still trades. Trading alone can still lose the account
+  balance. Widening the key needs the owner's word. If
+  the signer host's IP changes, signed requests fail until
+  the allowlist is updated.
 - **Setup files and venue state** live outside the repo and
   are meant to change only through locking CLIs; other stores keep their
   own locks. The setup file is the only trade
@@ -53,9 +54,9 @@ publishing credentials reachable from that machine. The
 CLI boundary is convention, not enforcement
 ([ADR-0011](adr/0011-agent-boundary-cli-mutations.md)).
 Any suspected compromise means the key is revoked, because
-cleanup cannot un-copy it. Real controls not yet taken,
-both the owner's call: allowlisting the signer host's
-static IP on the key, and a non-root or forced-command
+cleanup cannot un-copy it. The signer-host IP allowlist
+is enabled (above); a remaining real control not yet
+taken, the owner's call, is a non-root or forced-command
 signer login.
 
 **LLM-centric CI/CD is a known questionable practice,
@@ -149,8 +150,10 @@ that does not exist; each changes only on the owner's word
 (owner-set Dec 25, 2026):
 
 - Agent-machine control means order authority and a copyable
-  key; trade-only, withdrawals off, empty IP allowlist
-  (signer-host allowlisting available, not yet enabled).
+  key; trade-only, withdrawals off, IP allowlist enabled
+  for the signer host only (Dec 25, 2026), so the copy
+  alone is largely neutralized but root control still
+  trades.
 - LLM-centric CI/CD with no independent human review and no
   server-enforced branch protection, mitigated as above;
   revisit triggers named there.
@@ -185,7 +188,7 @@ entitlement leak stops the line and escalates to the owner
 before cleanup. No step-by-step incident procedure is
 written yet (exclusion above); until it is, the principles
 are: the trading key is revoked first, because a copied
-key with an empty IP allowlist keeps trading against any
+key plus signer-host access keeps trading against any
 close until it is dead; then automation is stopped; then
 positions are secured from a trusted device using the
 exchange's own login, not the API key. A suspect machine
