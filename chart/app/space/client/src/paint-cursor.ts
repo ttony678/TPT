@@ -11,8 +11,7 @@
 import type {
   IChartApi,
   IPriceLine,
-  ISeriesApi,
-  Logical,
+  ISeriesApi
 } from "lightweight-charts";
 import type { api, ApiResponse } from "./api";
 import {
@@ -349,7 +348,7 @@ export function paintAimCursor({
     // Trend anchor 1 already confirmed: solid dot on it, preview
     // the ray through the aim cursor to the axis.
     if (aim.first) {
-      const ax = chart.timeScale().logicalToCoordinate(aim.first.idx as Logical);
+      const ax = xAtFractionalLogical(aim.first.idx);
       const ay = candles.priceToCoordinate(aim.first.price);
       if (ax !== null && ay !== null) {
         ctx.beginPath();

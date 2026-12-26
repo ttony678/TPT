@@ -112,6 +112,49 @@ export function fractionalIdx(epochs: number[], epoch: number): number {
   return end > start ? i + (epoch - start) / (end - start) : i;
 }
 
+// Logical index for a persisted drawing anchor (Tony
+// Dec 26 2026 cross-timeframe bug, revised same day): the
+// stored anchor time is exact (drawn on a smaller
+// timeframe, e.g. a 30m high inside a 1h/4h bar), and on a
+// larger timeframe it paints at the center of the candle
+// bar whose start time swallows the anchor (containing
+// bar, floor), never nearest (displaced right past the
+// wick) and never fractional intrabar (also right of the
+// containing candle's wick). Outside the loaded window it
+// extrapolates by whole bars at the edge spacing (tfSecs
+// fallback), capped at maxIdx on the future side.
+export function anchorLogicalIdx(
+  epochs: number[],
+  epoch: number,
+  tfSecs: number,
+  maxIdx: number,
+): number {
+  const n = epochs.length;
+  if (n === 0) return 0;
+  const first = epochs[0] ?? 0;
+  const last = epochs[n - 1] ?? first;
+  if (epoch < first) {
+    const spacing =
+      n > 1 && (epochs[1] ?? first) > first
+        ? (epochs[1] ?? first) - first
+        : tfSecs;
+    return Math.floor((epoch - first) / spacing);
+  }
+  if (epoch >= last) {
+    const prev = epochs[n - 2];
+    const spacing = prev !== undefined && last > prev ? last - prev : tfSecs;
+    return Math.min(n - 1 + Math.floor((epoch - last) / spacing), maxIdx);
+  }
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const m = (lo + hi) >> 1;
+    if ((epochs[m] ?? Infinity) <= epoch) lo = m + 1;
+    else hi = m;
+  }
+  return lo - 1;
+}
+
 // Exact bar index for an epoch, -1 when the epoch is not a
 // bar in this dataset (FVG/trend anchors outside the loaded
 // window paint nothing, same as timeToCoordinate null).

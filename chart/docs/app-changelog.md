@@ -766,3 +766,16 @@ extremes that closed while the page was unwatched (low
 at the next 30m boundary in client staleTime, server
 chartcache, and core _cached_fresh; a tick that finds whole
 30m closes missed invalidates the dataset.
+Cross-timeframe drawing anchors (Dec 26 2026, Tony bug:
+30m-drawn trend anchor snapped to the wrong 4h bar;
+revised same day after fractional intrabar sat right of
+the 1h wick): drawing idx is the containing candle bar
+whose start time swallows the exact stored anchor time
+(perf.ts anchorLogicalIdx floor, whole-bar extrapolation
+outside the window, future capped at projection horizon),
+painted at that bar's center on its wick. Paint/hit-test/
+anchor-grab/menu placement resolve the same idx. Body
+drag shifts anchor times by whole bars, preserving
+intrabar offsets in storage; direct anchor drag still
+snaps to the current timeframe's bar (explicit edit).
+Cursor/sticky keep integer bar slots. No storage change.

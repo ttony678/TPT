@@ -4,7 +4,10 @@
 // price only, anchor bar/time unchanged (TradingView). Trend
 // ray: both anchors translate by the same integer bar shift
 // and the same price ratio, so slope/shape are preserved on
-// the log scale. Relative from the drag-start anchors every
+// the log scale. The shift moves each anchor's exact time by
+// whole bars (Tony Dec 26 2026), preserving any intrabar
+// offset from a smaller timeframe; it never rewrites the
+// time to the larger timeframe's bar start. Relative from the drag-start anchors every
 // move (data-space origin), never absolute to the finger, so
 // the ray does not jump to where it was grabbed. The dragged
 // price snaps to the OHLC+M level of the candle under the
@@ -54,7 +57,7 @@ export function translateRay(
   dLogical: number,
   priceRatio: number,
   snapPrice: number | null,
-  epochAt: (idx: number) => number,
+  tfSecs: number,
   barCount: number,
   // Right clamp: last future bar slot when projecting
   // (cursor.ts FUTURE_BARS), so a trend ray can drag into
@@ -79,11 +82,15 @@ export function translateRay(
   // so the b/a ratio (log slope) survives the snap.
   const factor = snapPrice !== null && aRaw > 0 ? snapPrice / aRaw : 1;
   return {
-    a: { idx: ai, price: snapPrice ?? aRaw, time: epochAt(ai) },
+    a: {
+      idx: ai,
+      price: snapPrice ?? aRaw,
+      time: before.a.time + (ai - before.a.idx) * tfSecs,
+    },
     b: {
       idx: bi,
       price: before.b.price * priceRatio * factor,
-      time: epochAt(bi),
+      time: before.b.time + (bi - before.b.idx) * tfSecs,
     },
   };
 }

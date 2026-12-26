@@ -7,7 +7,7 @@
 // paints with the cursor in paint(); setup lines and pills paint
 // in the setup overlay. paint() keeps the canvas setup and pane
 // clip, and turns libLabels into the library price lines.
-import type { IChartApi, ISeriesApi, Logical } from "lightweight-charts";
+import type { IChartApi, ISeriesApi } from "lightweight-charts";
 import type { api, ApiResponse } from "./api";
 import type { LocalDrawing } from "./drawingstate";
 import type { Toggles } from "./prefs";
@@ -59,13 +59,18 @@ export interface HandRayPaint {
   readonly paneH: number;
   // Bar spacing in pixels.
   readonly sp: number;
+  // Anchor idx -> x: idx is the containing bar's center
+  // slot on this timeframe (anchorLogicalIdx, Tony
+  // Dec 26 2026); the fractional helper also covers
+  // extrapolated future slots past the loaded bars.
+  readonly xAtFractionalLogical: (logical: number) => number | null;
 }
 
 // Hand drawings
 export function paintHandRays({
   ctx, libLabels, chart, candles, drawings, setups, selectedId,
   selectedIdx, candidateIdx, pickHoverId, drawAim, pick, pp, limited,
-  t, C, w, axisW, paneH, sp,
+  t, C, w, axisW, paneH, sp, xAtFractionalLogical,
 }: HandRayPaint): void {
   const suByDrawing = new Map(setups.map((x) => [x.drawingId, x]));
   // Selection/candidate are index identity: id equality
@@ -128,14 +133,14 @@ export function paintHandRays({
     if (d.type === "h") {
       const y = candles.priceToCoordinate(d.a.price);
       if (y !== null) {
-        const x = chart.timeScale().logicalToCoordinate(d.a.idx as Logical);
+        const x = xAtFractionalLogical(d.a.idx);
         ctx.moveTo(x === null ? 0 : x, y);
         ctx.lineTo(w - axisW, y);
       }
     } else if (d.b) {
-      const x1 = chart.timeScale().logicalToCoordinate(d.a.idx as Logical);
+      const x1 = xAtFractionalLogical(d.a.idx);
       const y1 = candles.priceToCoordinate(d.a.price);
-      const x2 = chart.timeScale().logicalToCoordinate(d.b.idx as Logical);
+      const x2 = xAtFractionalLogical(d.b.idx);
       const y2 = candles.priceToCoordinate(d.b.price);
       if (x1 !== null && y1 !== null && x2 !== null && y2 !== null) {
         ctx.moveTo(x1, y1);
@@ -193,7 +198,7 @@ export function paintHandRays({
     }
     if (isCand || (selected && !limited && !drawAim)) {
       for (const a of d.type === "h" || !d.b ? [d.a] : [d.a, d.b]) {
-        const ax = chart.timeScale().logicalToCoordinate(a.idx as Logical);
+        const ax = xAtFractionalLogical(a.idx);
         const ay = candles.priceToCoordinate(a.price);
         if (ax !== null && ay !== null) {
           // Solid dot, no inner color (Tony Dec 20 2026):

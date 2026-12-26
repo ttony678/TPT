@@ -7,6 +7,7 @@ import {
   fractionalIdx,
   midDotsKey,
   MidDotsCache,
+  anchorLogicalIdx,
   nearestIdx,
   switchFadeClear,
   switchFadeClearDelayMs,
@@ -432,5 +433,91 @@ describe("LastViewSaver (close BTC, reopen BTC)", () => {
     await Promise.resolve();
     expect(errors).toBe(1);
     expect(sent).toEqual(["LTCUSDT", "BTCUSDT"]);
+  });
+});
+
+describe("anchorLogicalIdx (cross-timeframe drawings, Dec 26 2026)", () => {
+  // Tony's case: trend anchor drawn on 30m at the Dec 25 2026
+  // 02:30 PT high; on 4h nearest snapped to 04:00 and
+  // fractional sat right of the wick. Revised: containing
+  // bar center (the 00:00 bar whose start swallows 02:30).
+  const tf4h = 4 * 3600;
+  const bar0 = 1798185600; // arbitrary 4h bar start epoch
+  const epochs4h = [bar0 - tf4h, bar0, bar0 + tf4h, bar0 + 2 * tf4h];
+  const anchorTime = bar0 + 9000; // 02:30 into the bar0 bar
+
+  test("30m anchor inside a 4h bar maps to containing bar, not nearest", () => {
+    expect(anchorLogicalIdx(epochs4h, anchorTime, tf4h, 503)).toBe(1);
+    expect(nearestIdx(epochs4h, anchorTime)).toBe(2); // the old bug
+    expect(anchorLogicalIdx(epochs4h, bar0, tf4h, 503)).toBe(1);
+  });
+
+  test("30m anchor at :30 inside a 1h bar maps to that 1h candle", () => {
+    // Tony's Dec 26 2026 screenshot: BTC trend anchor
+    // 1798194600 (Dec 25 02:30 PT, the 30m high) sat right
+    // of the 1h wick; the containing 1h bar starts
+    // 1798192800 (02:00 PT) and carries that same high.
+    const epochs1h = [1798189200, 1798192800, 1798196400, 1798200000];
+    expect(anchorLogicalIdx(epochs1h, 1798194600, 3600, 679)).toBe(1);
+    expect(nearestIdx(epochs1h, 1798194600)).toBe(1); // tie keeps earlier
+    expect(fractionalIdx(epochs1h, 1798194600)).toBe(1.5); // the old offset
+  });
+
+  test("timeframe roundtrip leaves stored time/price untouched", () => {
+    // Drawn on 30m (bar start), viewed on 4h (containing
+    // bar), back on 30m: remap only
+    // ever rewrites idx, from the exact stored time.
+    const epochs30m = Array.from(
+      { length: 16 },
+      (_, i) => bar0 - 1800 + i * 1800,
+    );
+    const anchor = { idx: 0, price: 50685, time: anchorTime };
+    anchor.idx = anchorLogicalIdx(epochs30m, anchor.time, 1800, 515);
+    expect(anchor.idx).toBe(6); // 02:30 bar start on 30m
+    anchor.idx = anchorLogicalIdx(epochs4h, anchor.time, tf4h, 503);
+    expect(anchor.idx).toBe(1);
+    anchor.idx = anchorLogicalIdx(epochs30m, anchor.time, 1800, 515);
+    expect(anchor.idx).toBe(6);
+    expect(anchor.time).toBe(anchorTime);
+    expect(anchor.price).toBe(50685);
+  });
+
+  test("containing-bar slope: same-offset anchors keep exact spacing", () => {
+    // Anchors 02:30 (50685) and next day 02:30 (52000) on 4h:
+    // 6 bars apart exactly, so log slope per bar is
+    // log(52000/50685)/6 and the price 3 bars past b follows.
+    const a = {
+      idx: anchorLogicalIdx(epochs4h, anchorTime, tf4h, 503),
+      price: 50685,
+    };
+    const bTime = anchorTime + 86400;
+    const b = {
+      idx: anchorLogicalIdx(epochs4h, bTime, tf4h, 503),
+      price: 52000,
+    };
+    expect(b.idx - a.idx).toBeCloseTo(6, 10);
+    const slope = (Math.log(b.price) - Math.log(a.price)) / (b.idx - a.idx);
+    const edge = b.price * Math.exp(slope * 3);
+    // Same value linePriceAtEpoch (manage.ts) gives by epoch.
+    const byEpoch =
+      a.price *
+      Math.exp(
+        ((Math.log(b.price) - Math.log(a.price)) / 86400) *
+          (bTime + 3 * tf4h - anchorTime),
+      );
+    expect(edge).toBeCloseTo(byEpoch, 6);
+  });
+
+  test("outside the window extrapolates, future capped at horizon", () => {
+    // Before first loaded bar: containing extrapolated bar.
+    expect(anchorLogicalIdx(epochs4h, bar0 - tf4h - 7200, tf4h, 503)).toBe(-1);
+    // Past the live bar: containing future bar.
+    expect(anchorLogicalIdx(epochs4h, bar0 + 2 * tf4h + 3600, tf4h, 503)).toBe(3);
+    // Far future caps at the horizon, never Infinity.
+    expect(anchorLogicalIdx(epochs4h, bar0 + 99999 * tf4h, tf4h, 503)).toBe(
+      503,
+    );
+    expect(anchorLogicalIdx([], anchorTime, tf4h, 503)).toBe(0);
+    expect(anchorLogicalIdx([bar0], anchorTime, tf4h, 500)).toBe(0);
   });
 });

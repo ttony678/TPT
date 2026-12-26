@@ -8,22 +8,22 @@
 // painted exit geometry earlier (computed trends need both), and
 // paints the axis labels collected here. The hand ray under a
 // setup is in paint-rays.ts.
-import type { IChartApi, ISeriesApi, Logical } from "lightweight-charts";
+import type { IChartApi, ISeriesApi } from "lightweight-charts";
 import type { api, ApiResponse } from "./api";
 import type { LocalDrawing } from "./drawingstate";
+import { FUTURE_BARS } from "./cursor";
 import {
   entryAnchorEpoch,
   entryStartX,
   epochLogical,
   isDuplicateLocalSetup,
-  linePriceAtEpoch,
-  logicalEpoch,
   setupBadgeX,
+  timeframeSeconds,
   type TptOverlayLine,
   type TptSetupOverlay,
 } from "./manage";
 import type { RayAxisLabel } from "./paint-rays";
-import { fractionalIdx } from "./perf";
+import { anchorLogicalIdx, fractionalIdx } from "./perf";
 import type { Toggles } from "./prefs";
 import { expiryMs } from "./setupform.js";
 import type { TptSetup } from "./tpttypes";
@@ -110,12 +110,12 @@ export function paintSetups({
       if (d.type === "h" || !d.b) {
         const y = candles.priceToCoordinate(d.a.price * factor);
         if (y === null) return null;
-        const x = chart.timeScale().logicalToCoordinate(d.a.idx as Logical);
+        const x = xAtFractionalLogical(d.a.idx);
         return [x === null ? 0 : x, y, rx, y];
       }
-      const x1 = chart.timeScale().logicalToCoordinate(d.a.idx as Logical);
+      const x1 = xAtFractionalLogical(d.a.idx);
       const y1 = candles.priceToCoordinate(d.a.price * factor);
-      const x2 = chart.timeScale().logicalToCoordinate(d.b.idx as Logical);
+      const x2 = xAtFractionalLogical(d.b.idx);
       const y2 = candles.priceToCoordinate(d.b.price * factor);
       if (x1 === null || y1 === null || x2 === null || y2 === null) return null;
       const slope =
@@ -504,20 +504,41 @@ export function paintSetups({
     // invented from order-check/created times. No size/P&L
     // exists in the geometry, so none can paint.
     const rightLogical = fractionalLogicalAt(rx);
-    const rightEpoch =
-      rightLogical === null
-        ? null
-        : logicalEpoch(dataEpochs, rightLogical, tf);
+    // Trend anchors paint at the center of the candle bar
+    // whose start swallows the anchor time (containing
+    // bar, Tony Dec 26 2026), same as hand rays
+    // (anchorLogicalIdx): a 30m anchor at :30 inside a 1h
+    // bar sits on that 1h candle's wick, never half a bar
+    // right at its exact intrabar time. Slope is per
+    // containing bar, so an overlay line coincides with
+    // the hand ray drawn on the same anchors.
     const overlayLinePoints = (
       line: TptOverlayLine,
       factor = 1,
     ): [number, number, number, number] | null => {
-      const logical = epochLogical(dataEpochs, line.a.time, tf);
-      if (logical === null || rightEpoch === null) return null;
-      const x1 = xAtFractionalLogical(logical);
+      if (rightLogical === null || dataEpochs.length === 0) return null;
+      const maxIdx = dataEpochs.length - 1 + FUTURE_BARS;
+      const aIdx = anchorLogicalIdx(
+        dataEpochs,
+        line.a.time,
+        timeframeSeconds(tf),
+        maxIdx,
+      );
+      const bIdx = anchorLogicalIdx(
+        dataEpochs,
+        line.b.time,
+        timeframeSeconds(tf),
+        maxIdx,
+      );
+      const x1 = xAtFractionalLogical(aIdx);
       const y1 = candles.priceToCoordinate(line.a.price * factor);
+      const slope =
+        bIdx === aIdx
+          ? 0
+          : (Math.log(line.b.price) - Math.log(line.a.price)) /
+            (bIdx - aIdx);
       const y2 = candles.priceToCoordinate(
-        linePriceAtEpoch(line, rightEpoch, factor),
+        line.a.price * factor * Math.exp(slope * (rightLogical - aIdx)),
       );
       if (x1 === null || y1 === null || y2 === null) return null;
       return [x1, y1, rx, y2];
@@ -576,10 +597,20 @@ export function paintSetups({
             entryLine: ov.entryLine,
             fallbackEpoch: anchorRay?.a.time,
           });
+          // Exact fill time paints inside its bar
+          // (fractional, like local setups); a drawing
+          // anchor paints at its containing bar's center.
           const anchorLogical =
             anchorEpoch === null
               ? null
-              : epochLogical(dataEpochs, anchorEpoch, tf);
+              : ov.entryTime && anchorEpoch === ov.entryTime
+                ? epochLogical(dataEpochs, anchorEpoch, tf)
+                : anchorLogicalIdx(
+                    dataEpochs,
+                    anchorEpoch,
+                    timeframeSeconds(tf),
+                    dataEpochs.length - 1 + FUTURE_BARS,
+                  );
           startX = entryStartX(
             anchorLogical === null
               ? null
