@@ -45,6 +45,13 @@ def catch_up_text(checker_out):
     output carries no catch-up hit."""
     if not checker_out or not checker_out.get("catch_up"):
         return None
+    return hit_text(checker_out)
+
+
+def hit_text(checker_out):
+    """hit naming for any stale hit, creation bar included."""
+    if not checker_out or not checker_out.get("trigger_hit_bar"):
+        return None
     hit = checker_out.get("trigger_hit_bar") or {}
     close_utc = checker_out.get("trigger_hit_close_utc")
     when = close_utc or hit.get("open_utc") or "?"

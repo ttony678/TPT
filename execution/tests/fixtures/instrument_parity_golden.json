@@ -118,6 +118,7 @@
     "window": "5:00 AM - 6:00 AM"
    },
    "setup": "p5",
+   "stale_hit": true,
    "status": "trigger",
    "target": 80000,
    "timeframe": "1h",
@@ -261,6 +262,7 @@
     "window": "4:00 AM - 8:00 AM"
    },
    "setup": "p1",
+   "stale_hit": true,
    "status": "trigger",
    "target": 95000,
    "timeframe": "1h",
@@ -460,6 +462,7 @@
     "window": "4:00 PM - 4:00 PM"
    },
    "setup": "p6",
+   "stale_hit": false,
    "status": "trigger",
    "target": 80000,
    "timeframe": "1d",
@@ -527,6 +530,7 @@
     "window": "11/29-12/06, 4PM"
    },
    "setup": "p7",
+   "stale_hit": false,
    "status": "trigger",
    "target": 95000,
    "timeframe": "1w",
@@ -604,6 +608,7 @@
     "window": "4:00 AM - 8:00 AM"
    },
    "setup": "p2",
+   "stale_hit": true,
    "status": "trigger",
    "target": 95000,
    "timeframe": "30m",
@@ -672,10 +677,11 @@
    "multiplier": 5.0,
    "now_price": 6860.5,
    "report_bar": {
-    "timeframe": "4h",
-    "window": "3:00 AM - 7:00 AM"
+    "timeframe": "1h",
+    "window": "9:00 AM - 10:00 AM"
    },
    "setup": "i6",
+   "stale_hit": true,
    "status": "trigger",
    "target": 6500,
    "timeframe": "1h",
@@ -770,6 +776,7 @@
     "window": "3:00 AM - 7:00 AM"
    },
    "setup": "i7",
+   "stale_hit": false,
    "status": "no_trigger",
    "target": 7000,
    "timeframe": "1h",
@@ -838,6 +845,7 @@
     "window": "9:00 AM - 10:00 AM"
    },
    "setup": "i1",
+   "stale_hit": false,
    "status": "no_trigger",
    "target": 7000,
    "timeframe": "1h",
@@ -937,6 +945,7 @@
     "window": "9:00 AM - 10:00 AM"
    },
    "setup": "i3",
+   "stale_hit": false,
    "status": "trigger",
    "target": 7000,
    "timeframe": "1d",
@@ -1033,6 +1042,7 @@
     "window": "9:00 AM - 10:00 AM"
    },
    "setup": "i4",
+   "stale_hit": true,
    "status": "trigger",
    "target": 7000,
    "timeframe": "30m",
@@ -1126,6 +1136,7 @@
     "window": "3:00 AM - 7:00 AM"
    },
    "setup": "i2",
+   "stale_hit": false,
    "status": "trigger",
    "target": 7000,
    "timeframe": "4h",

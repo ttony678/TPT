@@ -606,6 +606,10 @@ def _normalized_trigger_series(timeframe, bars, now):
     if timeframe == "4h":
         for bk in bars:
             if not _bucket_complete(bk, now):
+                if _bucket_end_et(bk) <= now.astimezone(ET):
+                    # Elapsed but short: a data hole in the walk,
+                    # never silently skipped (ADR-0044).
+                    series.append({"incomplete_bucket": bk})
                 continue
             open_utc = bk["start_et"].astimezone(dt.timezone.utc)
             series.append({
@@ -622,18 +626,24 @@ def _normalized_trigger_series(timeframe, bars, now):
         close_utc = (_GRID.session_close_after_open(open_utc)
                      if timeframe == "1d"
                      else open_utc + dt.timedelta(seconds=secs))
+        close_et = close_utc.astimezone(ET)
         series.append({"open_utc": open_utc, "close_utc": close_utc,
                        "close": b["close"], "raw": b,
-                       "timeframe": timeframe})
+                       "timeframe": timeframe,
+                       "manual_only": close_et.hour == 17
+                       and close_et.minute == 0})
     return series
 
 
 def _run_ibkr_trigger_walk(setup, timeframe, series, level_fn,
-                           direction, target, stop):
+                           direction, target, stop,
+                           cover_exhausted=False):
     """Missed-trigger walk over a normalized series (ADR-0044).
     level_fn(candidate) gives the trigger level at that bar.
     Returns (walk, fields); coverage that cannot reach the first
     unevaluated bar is incomplete, never a truncated walk."""
+    holes = [b for b in series if "incomplete_bucket" in b]
+    series = [b for b in series if "incomplete_bucket" not in b]
     newest = series[-1]
     created_dt = parse_instant(setup.get("created"))
     stored_raw = (setup.get("watermarks") or {}).get(timeframe)
@@ -661,6 +671,7 @@ def _run_ibkr_trigger_walk(setup, timeframe, series, level_fn,
                 % (stored_raw, timeframe,
                    series[0]["open_utc"].strftime(
                        "%Y-%m-%dT%H:%M:%SZ")))
+            impossible = cover_exhausted
     elif created_dt is not None:
         creation_idx = None
         for i, b in enumerate(series):
@@ -676,6 +687,7 @@ def _run_ibkr_trigger_walk(setup, timeframe, series, level_fn,
                    timeframe,
                    series[0]["open_utc"].strftime(
                        "%Y-%m-%dT%H:%M:%SZ")))
+            impossible = cover_exhausted
         else:
             chosen = series[creation_idx:]
     else:
@@ -688,7 +700,14 @@ def _run_ibkr_trigger_walk(setup, timeframe, series, level_fn,
                                  newest["open_utc"]):
         walk = dict(walk, status="no_trigger",
                     evaluated=candidates[-1], hit=None, catch_up=False,
+                    stale_hit=False,
                     invalidated=None)
+    if holes and incomplete is None and \
+            setup.get("status") != "in_trade":
+        incomplete = (
+            "trigger evaluation incomplete: an elapsed 4h bucket "
+            "in the walk is short of its expected 1h bars; "
+            "refusing to skip it (NEEDS AGENT)")
     fields = catch_up_fields(timeframe, walk)
     if incomplete is not None:
         fields["trigger_evaluation_incomplete"] = incomplete
@@ -699,29 +718,34 @@ def _run_ibkr_trigger_walk(setup, timeframe, series, level_fn,
 
 def _cover_trigger_series(conid, timeframe, bars, anchor_dt):
     """Widen a trigger series to reach anchor_dt (watermark or
-    creation). Returns bars unchanged when already covering or when
-    the covering fetch fails; the walk then reports incomplete."""
+    creation). Returns (bars, exhausted): bars unchanged when
+    already covering or when the covering fetch fails (the walk
+    then reports incomplete); exhausted is True only when the
+    covering fetch proved the anchor older than the longest
+    fetchable history, so past max_wait expiry is not wedged."""
     if anchor_dt is None or not bars:
-        return bars
+        return bars, False
     if timeframe == "4h":
         first_ts = int(bars[0]["start_et"].timestamp()) \
             if "start_et" in bars[0] else bars[0]["open_ts"]
     else:
         first_ts = bars[0]["open_ts"]
     if first_ts <= anchor_dt.timestamp():
-        return bars
+        return bars, False
     try:
         if timeframe == "30m":
-            return covering_30m(conid, anchor_dt.timestamp(), bars)
+            return covering_30m(conid, anchor_dt.timestamp(), bars), False
         if timeframe == "1d":
-            return covering_1d(conid, anchor_dt.timestamp(), bars)
+            return covering_1d(conid, anchor_dt.timestamp(), bars), False
         covered_1h = covering_1h(
             conid, anchor_dt.timestamp(),
             bars if timeframe == "1h" else None)
-        return aggregate_4h(covered_1h) if timeframe == "4h" \
-            else covered_1h
+        return (aggregate_4h(covered_1h) if timeframe == "4h"
+                else covered_1h), False
+    except RuntimeError as e:
+        return bars, "older than the longest fetchable" in str(e)
     except Exception:
-        return bars
+        return bars, False
 
 
 def anchor_check(setup):
@@ -1297,11 +1321,13 @@ def main():
         eval_open, eval_close = last_closed_start, close
         walk = None
         if not locals().get("evaluated_on_settlement"):
-            series_raw = _cover_trigger_series(
+            series_raw, cover_exhausted = _cover_trigger_series(
                 conid, timeframe, trigger_bars_raw,
                 _trigger_anchor_dt)
-            series = _normalized_trigger_series(
+            series = [b for b in _normalized_trigger_series(
                 timeframe, series_raw, now)
+                if "incomplete_bucket" in b
+                or b["open_utc"] <= last_closed_start]
             if line_tf == timeframe:
                 def _level_fn(cand, _level=line_level,
                               _count=count_list):
@@ -1316,13 +1342,13 @@ def main():
                          "close": cand["close"]}, _bars)
             walk, walk_fields = _run_ibkr_trigger_walk(
                 setup, timeframe, series, _level_fn, direction,
-                target, stop)
+                target, stop, cover_exhausted=cover_exhausted)
             out.update(walk_fields)
             eval_open = walk["evaluated"]["open_utc"]
             eval_close = walk["evaluated"]["close"]
             line_value = walk["evaluated"]["level"]
             status = walk["status"]
-            if walk["hit"] is not None and not walk["catch_up"]:
+            if walk["hit"] is not None and not walk["stale_hit"]:
                 trigger_close_dt = walk["hit"]["close_utc"]
         else:
             if direction == "short":
@@ -1479,18 +1505,20 @@ def main():
         eval_open, eval_close = last_closed_start, close
         walk = None
         if not evaluated_on_settlement:
-            series_raw = _cover_trigger_series(
+            series_raw, cover_exhausted = _cover_trigger_series(
                 conid, timeframe, trigger_bars, _trigger_anchor_dt)
-            series = _normalized_trigger_series(
+            series = [b for b in _normalized_trigger_series(
                 timeframe, series_raw, now)
+                if "incomplete_bucket" in b
+                or b["open_utc"] <= last_closed_start]
             walk, walk_fields = _run_ibkr_trigger_walk(
                 setup, timeframe, series,
                 lambda cand: float(trigger_price), direction, target,
-                stop)
+                stop, cover_exhausted=cover_exhausted)
             out.update(walk_fields)
             eval_open = walk["evaluated"]["open_utc"]
             eval_close = walk["evaluated"]["close"]
-            if walk["hit"] is not None and not walk["catch_up"]:
+            if walk["hit"] is not None and not walk["stale_hit"]:
                 trigger_close_dt = walk["hit"]["close_utc"]
         _newest_pair = (last_closed_start, close)
         if timeframe == "1d" and evaluated_on_settlement:
@@ -1599,10 +1627,10 @@ def main():
 
         catch_up_walk_after = (
             parse_instant(out.get("trigger_hit_close_utc"))
-            if out.get("catch_up") else None)
+            if out.get("stale_hit") else None)
         cover_anchor_dt = stored_dt
         if catch_up_walk_after is not None:
-            walk_anchor = catch_up_walk_after - dt.timedelta(days=2)
+            walk_anchor = catch_up_walk_after - dt.timedelta(hours=36)
             cover_anchor_dt = (walk_anchor if cover_anchor_dt is None
                                else min(cover_anchor_dt, walk_anchor))
 
@@ -1883,9 +1911,14 @@ def main():
     # else the trigger bar). The monitor renders it as
     # "Bar: {timeframe}, {window} PT". The exit evaluation above is
     # untouched; only this label changes.
-    report_dt = (trigger_close_dt if out.get("catch_up")
-                 else exit_close_dt if exit_close_dt is not None
-                 else trigger_close_dt)
+    if out.get("stale_hit"):
+        # Newest of trigger/exit close; never the stale hit bar.
+        report_dt = max(
+            [d for d in (trigger_close_dt, exit_close_dt)
+             if d is not None], default=None)
+    else:
+        report_dt = (exit_close_dt if exit_close_dt is not None
+                     else trigger_close_dt)
     if report_dt is None:
         # No exit bar and no trigger bar (a market-entry or limit-entry
         # setup with no exit): anchor on the newest closed 1h bar the

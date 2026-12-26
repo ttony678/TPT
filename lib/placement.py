@@ -2042,12 +2042,12 @@ def _guard_target(ctx, setup, checker_out, want):
 
 
 def _guard_catch_up_stop(ctx, setup, checker_out, want):
-    """Catch-up validity on fresh price (ADR-0044): a missed trigger
+    """Catch-up validity on fresh price (ADR-0044): a stale trigger
     does not enter when current price is already at/beyond the stop,
     even if no closed bar crossed it. Scoped to catch-up hits so
     normal-trigger semantics are unchanged. want.current is the
     fresh price _guard_target just read."""
-    if not checker_out.get("catch_up"):
+    if not checker_out.get("stale_hit"):
         return None
     stop = store.stop_of(setup)
     if stop is None or want.current is None:
@@ -2057,14 +2057,15 @@ def _guard_catch_up_stop(ctx, setup, checker_out, want):
                else want.current >= stop)
     if not crossed:
         return None
+    label = "Missed" if checker_out.get("catch_up") else "Stale"
     report.collect_skip(
         ctx, setup,
-        "Missed trigger invalidated by stop: current %s at/beyond "
-        "stop %s; not entered" % (want.current, stop),
+        "%s trigger invalidated by stop: current %s at/beyond "
+        "stop %s; not entered" % (label, want.current, stop),
         want.current)
     ctx.main_notes.append(
-        "%s missed trigger invalidated by stop at current price; "
-        "not entered" % setup["id"])
+        "%s %s trigger invalidated by stop at current price; "
+        "not entered" % (setup["id"], label.lower()))
     ctx.log("%s catch-up stop guard: current %s, stop %s; not entered"
             % (setup["id"], want.current, stop))
     return "watching"

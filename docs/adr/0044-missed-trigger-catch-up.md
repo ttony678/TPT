@@ -27,6 +27,15 @@ and at/after creation is a missed trigger: the checker reports
 SKIP/ERROR reason otherwise), in the main notes, the run log,
 and a handoff `catch_up` outcome list.
 
+Validity applies to every stale hit, creation bar included: a
+setup created after its trigger bar closed and then blind through
+the stop does not enter on recovery. A hit invalidated by the
+stop does not consume a later fresh trigger (the walk resumes
+after the invalidation bar), an IBKR session-end hit yields to a
+later ordinary trigger, and past-target never overrides an
+invalidation (a stopped-out would-have trade is consumed, not a
+mental winner).
+
 A missed trigger enters late only while the setup is still
 valid: newest close and fresh current price not past target, no
 stop close crossed and no exit hit at/after the trigger bar
@@ -84,8 +93,14 @@ advances the watermark past unevaluated bars.
 - Coverage beyond the fetch cap (Bitunix 500 bars, IBKR covering
   history) wedges loudly NEEDS AGENT rather than entering from a
   partial walk; past max_wait, impossible trigger coverage
-  (span beyond the cap, unparseable watermark) expires loudly
+  (span beyond the cap, IBKR anchor older than the longest
+  fetchable history, unparseable watermark) expires loudly
   with the missed trigger unprovable instead of wedging forever.
+  A persistent deterministic checker failure past max_wait still
+  wedges NEEDS AGENT (fail closed; the owner cancels).
+- Re-arming a trigger_failed setup replays its hit subject to
+  the same validity checks; the watermark is not seeded on
+  re-arm.
 
 ## Consequences
 

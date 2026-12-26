@@ -519,6 +519,7 @@ def _run_trigger_walk(config, chronological_bars, level):
         # no hit to report (Batch C item 8, unchanged).
         walk = dict(walk, status="no_trigger",
                     evaluated=candidates[-1], hit=None, catch_up=False,
+                    stale_hit=False,
                     invalidated=None)
     fields = catch_up_fields(config.timeframe, walk)
     if incomplete is not None:
@@ -1033,7 +1034,8 @@ def evaluate_entry(config, bars, now_price, now,
     # is a missed trigger (catch_up) and fires late when still valid.
     entry_ctx = {"trigger_close_dt": trigger_close_dt,
                  "last_closed_start": last_closed_start, "close": close,
-                 "catch_up": False, "trigger_hit_close_dt": None}
+                 "catch_up": False, "stale_hit": False,
+                 "trigger_hit_close_dt": None}
     # Level sources take the fetched series oldest first; the checker
     # fetches newest first.
     chronological_bars = list(reversed(bars))
@@ -1157,10 +1159,11 @@ def evaluate_entry(config, bars, now_price, now,
         # evaluation and the trigger watermark both use the newest
         # bar. The report Bar line stays on the newest bar for a
         # catch-up hit, so recovery does not drag it to the old bar.
-        if not walk["catch_up"]:
+        if not walk["stale_hit"]:
             entry_ctx["trigger_close_dt"] = _GRID.bar_close(
                 eval_open, config.timeframe)
         entry_ctx["catch_up"] = walk["catch_up"]
+        entry_ctx["stale_hit"] = walk["stale_hit"]
         if walk["hit"] is not None:
             entry_ctx["trigger_hit_close_dt"] = walk["hit"]["close_utc"]
         out = base_output(config, status, eval_open, eval_close,
@@ -1510,7 +1513,7 @@ def main():
         if now_price_error is not None:
             out["now_price_error"] = now_price_error
         walk_after = (entry_ctx["trigger_hit_close_dt"]
-                      if entry_ctx["catch_up"] else None)
+                      if entry_ctx["stale_hit"] else None)
         exit_fields, exit_close_dt = evaluate_exit(
             config, bars, entry_ctx["last_closed_start"],
             entry_ctx["close"], now=now,
@@ -1537,10 +1540,16 @@ def main():
         # Report Bar line: the most significant timeframe whose bar
         # closed at the bar this block is about (the exit bar when
         # there is one, else the trigger bar).
-        report_dt = (entry_ctx["trigger_close_dt"]
-                     if entry_ctx["catch_up"]
-                     else exit_close_dt if exit_close_dt is not None
-                     else entry_ctx["trigger_close_dt"])
+        if entry_ctx["stale_hit"]:
+            # Newest of trigger/exit close; never the stale hit bar
+            # (a price-exit hit bar can be old).
+            report_dt = max(
+                [d for d in (entry_ctx["trigger_close_dt"],
+                             exit_close_dt) if d is not None],
+                default=None)
+        else:
+            report_dt = (exit_close_dt if exit_close_dt is not None
+                         else entry_ctx["trigger_close_dt"])
         rb = report_bar(report_dt)
         if rb is not None:
             out["report_bar"] = rb

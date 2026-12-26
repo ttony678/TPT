@@ -197,6 +197,19 @@ class CatchUpWorldTests(WorldCase):
                         ["Missed trigger invalidated by stop",
                          "missed 30m trigger"])
 
+    def test_creation_bar_hit_blind_stop_invalidates(self):
+        # Hit closed before creation; blind through the stop. A
+        # stale hit gets the same validity checks as a missed one.
+        with TradeWorld() as w:
+            w.close_bar(47150.0)
+            w.write_setup(trigger_price=47100.0)
+            self.blind_close(w, 45900.0)  # stop crossed
+            self.blind_close(w, 47050.0)
+            w.venue.hidden_bars = set()
+            w.run_monitor()
+            self.stands(w, 0, "watching", [],
+                        ["Stale trigger invalidated by stop"])
+
     def test_line_trigger_catch_up(self):
         with TradeWorld() as w:
             w.write_setup(line=flat_line(price=47000.0),
@@ -282,6 +295,36 @@ class CatchUpCheckerTests(unittest.TestCase):
         del out["trigger_coverage_impossible"]
         with self.assertRaises(SetupError):
             entry_lib.catch_up_expiry_outcome(setup, out)
+
+    def test_creation_bar_stale_hit_stop_invalidated(self):
+        out = self.evaluate(
+            bitunix_setup(created="2026-12-15T12:01:00+00:00",
+                          watermarks={}),
+            [47050.0, 45900.0, 47150.0])
+        # Creation bar 11:30 triggered; 12:00 close crossed stop.
+        self.assertTrue(out["stale_hit"])
+        self.assertFalse(out["catch_up"])
+        self.assertEqual(out["invalidated_after_trigger"]["kind"],
+                         "stop")
+
+    def test_retrigger_after_stop_invalidation_wins(self):
+        out = self.evaluate(
+            bitunix_setup(watermarks={"30m": "2026-12-15T10:30:00Z"}),
+            [47150.0, 47050.0, 45900.0, 47150.0])
+        # Newest bar re-triggers after the stop close: fresh hit.
+        self.assertEqual(out["status"], "trigger")
+        self.assertFalse(out["stale_hit"])
+        self.assertIsNone(out["invalidated_after_trigger"])
+        self.assertEqual(out["trigger_hit_bar"]["open_utc"],
+                         "2026-12-15T12:30:00Z")
+
+    def test_past_target_after_stop_is_not_mental_winner(self):
+        out = self.evaluate(
+            bitunix_setup(watermarks={"30m": "2026-12-15T11:00:00Z"}),
+            [48050.0, 45900.0, 47150.0])
+        self.assertEqual(out["status"], "trigger")
+        self.assertEqual(out["invalidated_after_trigger"]["kind"],
+                         "stop")
 
     def test_ibkr_price_walk_and_market_close_hit(self):
         base = dt.datetime(2026, 11, 26, 20, 0, tzinfo=UTC)  # 15 ET

@@ -230,45 +230,76 @@ def evaluate_trigger_walk(direction, target, candidates, newest_open_utc,
     """Walk unevaluated trigger candidates oldest-first.
 
     Returns a dict: status, evaluated (the candidate the verdict is
-    about), hit (first triggering candidate or None), catch_up (the
-    hit closed before the newest bar and at/after creation, so a run
-    should have seen it: the monitor was down or blind), and
-    invalidated (first candidate at/after the hit whose close crossed
-    the stop, catch-up only, else None).
+    about), hit (the triggering candidate that counts, or None),
+    catch_up (the hit closed before the newest bar and at/after
+    creation, so a run should have seen it: the monitor was down or
+    blind), stale_hit (the hit is older than the newest bar, creation
+    bar included: validity checks apply either way), and invalidated
+    (first candidate at/after the hit whose close crossed the stop,
+    stale hits only, else None).
 
     Past-target is judged on the newest close only (Dec 22, 2026 ETH
     rule): an earlier bar beyond the target falls through when price
     came back inside it. A hit older than the newest bar still fires
     even when the newest close retraced back across the level, the
     creation-bar precedent, unless the stop was crossed meanwhile;
-    the placement guard re-judges target and stop on fresh price."""
+    the placement guard re-judges target and stop on fresh price.
+    A hit invalidated by the stop does not consume a later fresh
+    trigger: the walk resumes after the invalidation bar. A
+    manual_only hit (IBKR session end) likewise yields to a later
+    ordinary trigger. Past-target never overrides an invalidation:
+    a stopped-out would-have trade is consumed, not a mental winner."""
     newest = candidates[-1]
+
+    def triggers_from(start):
+        return [cand for cand in candidates[start:]
+                if classify_trigger_close(
+                    direction, cand["close"], cand["level"],
+                    target) == "trigger"]
+
     hit = None
-    for cand in candidates:
-        if classify_trigger_close(direction, cand["close"],
-                                  cand["level"], target) == "trigger":
-            hit = cand
-            break
-    catch_up = bool(
-        hit is not None and hit["open_utc"] < newest_open_utc
-        and (created_dt is None or hit["close_utc"] >= created_dt))
     invalidated = None
-    if catch_up and stop is not None:
-        for cand in candidates:
-            if cand["open_utc"] >= hit["open_utc"] and stop_crossed(
-                    direction, cand["close"], stop):
-                invalidated = {"kind": "stop", "candidate": cand,
-                               "level": stop}
-                break
-    if classify_trigger_close(direction, newest["close"],
-                              newest["level"], target) == "past_target":
+    search_from = 0
+    while True:
+        triggers = triggers_from(search_from)
+        if not triggers:
+            hit, invalidated = None, None
+            break
+        hit = triggers[0]
+        if hit.get("manual_only"):
+            ordinary = [c for c in triggers if not c.get("manual_only")]
+            if ordinary:
+                hit = ordinary[0]
+        invalidated = None
+        if stop is not None and hit["open_utc"] < newest_open_utc:
+            for cand in candidates:
+                if cand["open_utc"] >= hit["open_utc"] and stop_crossed(
+                        direction, cand["close"], stop):
+                    invalidated = {"kind": "stop", "candidate": cand,
+                                   "level": stop}
+                    break
+        if invalidated is None:
+            break
+        resume = candidates.index(invalidated["candidate"]) + 1
+        if not triggers_from(resume):
+            break
+        search_from = resume
+    stale_hit = bool(hit is not None
+                     and hit["open_utc"] < newest_open_utc)
+    catch_up = bool(
+        stale_hit
+        and (created_dt is None or hit["close_utc"] >= created_dt))
+    if invalidated is None and classify_trigger_close(
+            direction, newest["close"], newest["level"],
+            target) == "past_target":
         status, evaluated = "past_target", newest
     elif hit is not None:
         status, evaluated = "trigger", hit
     else:
         status, evaluated = "no_trigger", newest
     return {"status": status, "evaluated": evaluated, "hit": hit,
-            "catch_up": catch_up, "invalidated": invalidated,
+            "catch_up": catch_up, "stale_hit": stale_hit,
+            "invalidated": invalidated,
             "unevaluated_bars": len(candidates)}
 
 
@@ -289,6 +320,7 @@ def catch_up_fields(timeframe, walk):
                                   if hit is not None else None),
         "trigger_level": hit["level"] if hit is not None else None,
         "catch_up": walk["catch_up"],
+        "stale_hit": walk["stale_hit"],
         "unevaluated_bars": walk["unevaluated_bars"],
         "invalidated_after_trigger": (
             {"kind": invalidated["kind"],

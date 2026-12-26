@@ -35,6 +35,33 @@ class Entry:
     setup has exactly one entry mechanism."""
     entry_type = None
 
+    def _invalidated(self, ctx, setup, checker_out, invalidated):
+        """A stale hit whose would-have trade already stopped/exited
+        before recovery: do not enter a consumed setup. The trigger
+        event is evaluated, so the watermark advances and the setup
+        keeps watching for a future trigger."""
+        sid = setup["id"]
+        bar = invalidated.get("bar") or {}
+        missed = checker_out.get("catch_up")
+        reason = (
+            "%s trigger invalidated by %s: %s; %s bar "
+            "closed %s at %s (level %s); not entered"
+            % ("Missed" if missed else "Stale",
+               invalidated.get("kind"),
+               report.hit_text(checker_out),
+               bar.get("timeframe"), invalidated.get("close_utc"),
+               bar.get("close"), invalidated.get("level")))
+        report.collect_skip(ctx, setup, reason,
+                            checker_out.get("now_price"))
+        record_catch_up(ctx, setup, checker_out, "invalidated")
+        ctx.main_notes.append(
+            "%s %s trigger invalidated by %s; not entered"
+            % (sid, "missed" if missed else "stale",
+               invalidated.get("kind")))
+        setup["entry_attempts"] = 0
+        store.advance_watermark(setup, checker_out)
+        return "watching"
+
     def watch(self, ctx, setup, checker_out=None):
         raise NotImplementedError
 
@@ -96,7 +123,7 @@ def catch_up_expiry_outcome(setup, checker_out):
         if checker_out.get("trigger_coverage_impossible"):
             return "incomplete_expire"
         raise SetupError(incomplete)
-    if checker_out.get("catch_up") and checker_out.get(
+    if checker_out.get("stale_hit") and checker_out.get(
             "exit_evaluation_incomplete"):
         raise SetupError(checker_out["exit_evaluation_incomplete"])
     hit_close = checker_out.get("trigger_hit_close_utc")
@@ -105,12 +132,13 @@ def catch_up_expiry_outcome(setup, checker_out):
     hit_dt = store.parse_iso(hit_close)
     if hit_dt > store.max_wait_deadline(setup):
         return "after_deadline"
+    if checker_out.get("stale_hit") and checker_out.get(
+            "invalidated_after_trigger"):
+        # Stopped/exited out before recovery: never a mental winner.
+        return "invalidated"
     if checker_out.get("status") == "past_target":
         return "past_target"
     if checker_out.get("status") == "trigger":
-        if checker_out.get("catch_up") and checker_out.get(
-                "invalidated_after_trigger"):
-            return "invalidated"
         return "enter"
     return "expire"
 
@@ -131,7 +159,7 @@ class TriggerEntry(Entry):
                 "trigger_evaluation_incomplete")
             if incomplete:
                 raise SetupError(incomplete)
-            if checker_out.get("catch_up") and checker_out.get(
+            if checker_out.get("stale_hit") and checker_out.get(
                     "exit_evaluation_incomplete"):
                 raise SetupError(
                     checker_out["exit_evaluation_incomplete"])
@@ -170,6 +198,10 @@ class TriggerEntry(Entry):
                 store.advance_watermark(setup, checker_out)
             return "watching"
         if cstatus == "past_target":
+            invalidated = checker_out.get("invalidated_after_trigger")
+            if checker_out.get("stale_hit") and invalidated:
+                return self._invalidated(ctx, setup, checker_out,
+                                         invalidated)
             report.collect_skip(ctx, setup, "TP exceeded",
                                 checker_out.get("now_price")
                                 or checker_out.get("close"))
@@ -188,28 +220,9 @@ class TriggerEntry(Entry):
             return "closed_past_target"
         if cstatus == "trigger":
             invalidated = checker_out.get("invalidated_after_trigger")
-            if checker_out.get("catch_up") and invalidated:
-                # The would-have trade already stopped/exited while
-                # blind: do not enter a consumed setup. The trigger
-                # event is evaluated, so the watermark advances and
-                # the setup keeps watching for a future trigger.
-                bar = invalidated.get("bar") or {}
-                reason = (
-                    "Missed trigger invalidated by %s: %s; %s bar "
-                    "closed %s at %s (level %s); not entered"
-                    % (invalidated.get("kind"),
-                       report.catch_up_text(checker_out),
-                       bar.get("timeframe"), invalidated.get("close_utc"),
-                       bar.get("close"), invalidated.get("level")))
-                report.collect_skip(ctx, setup, reason,
-                                    checker_out.get("now_price"))
-                record_catch_up(ctx, setup, checker_out, "invalidated")
-                ctx.main_notes.append(
-                    "%s missed trigger invalidated by %s; not entered"
-                    % (sid, invalidated.get("kind")))
-                setup["entry_attempts"] = 0
-                store.advance_watermark(setup, checker_out)
-                return "watching"
+            if checker_out.get("stale_hit") and invalidated:
+                return self._invalidated(ctx, setup, checker_out,
+                                         invalidated)
             return self.place(ctx, setup, checker_out)
         if cstatus == "error":
             raise SetupError("checker error: %s"
