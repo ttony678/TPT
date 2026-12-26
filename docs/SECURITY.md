@@ -83,11 +83,14 @@ suites plus the fixture-only outbox feed suite against the
 exact PR merge commit (fork code included), but not the
 journal or remaining outbox suites (they render the
 owner's real setup files, absent from this repo) or the
-chart client suites (those run in another repo); and with no server-enforced branch
-protection yet, nothing requires it to pass. The owner
-chose a hard block with no bypass (Dec 25, 2026); enabling
-it needs the owner's GitHub administration action, since
-the agent token cannot set branch protection.
+chart client suites (those run in another repo). The owner
+chose a hard block with no bypass (Dec 25, 2026) and created
+an active ruleset on the default branch the same day: pull
+request required, the `python` status check required with
+strict up-to-date branches, deletion and force-push blocked,
+bypass actors empty. Verified via the hosting API Dec 25,
+2026: the hard block is server-enforced, so a merge with CI
+pending or failing is blocked, with no bypass.
 There is also no independent human code review;
 pretending otherwise would be the real risk. Revisit when
 the system holds money the owner cannot afford to lose, when another
@@ -157,9 +160,10 @@ that does not exist; each changes only on the owner's word
   for the signer host only (Dec 25, 2026), so the copy
   alone is largely neutralized but root control still
   trades.
-- LLM-centric CI/CD with no independent human review and no
-  server-enforced branch protection, mitigated as above;
-  revisit triggers named there.
+- LLM-centric CI/CD with no independent human review;
+  branch ruleset hard-blocks merges until CI passes, with
+  no bypass, mitigated as above; revisit triggers named
+  there.
 - No loss limit, no automatic kill switch, manual close-all
   not yet built; blind feed plus no exchange stop means
   uncapped downside while the strategy is built out.
