@@ -22,6 +22,7 @@ chat/account IDs, or hostnames: env var names only.
 ## The order
 
 1. **Clone and read.** `README.md` (the spec), `AGENTS.md`,
+   `docs/PRODUCT.md`, `docs/DESIGN.md`, `docs/SECURITY.md`,
    `skill.md` (setup rulebook), `monitor-runbook.md`,
    `docs/adr/` index + records touching your area,
    `chart/README.md` before chart/Space work. Changes build on a

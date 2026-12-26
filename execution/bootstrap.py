@@ -331,6 +331,7 @@ Warnings:
 
 Clone the repo to a code-only checkout and read, in this order:
 `README.md` (the spec; code is fixed to match it), `AGENTS.md`,
+`docs/PRODUCT.md`, `docs/DESIGN.md`, `docs/SECURITY.md`,
 `skill.md` (the operative rulebook for creating/editing setups),
 `monitor-runbook.md` (the lean periodic-job instructions),
 `docs/adr/README.md` plus the ADRs touching your area, and

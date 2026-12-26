@@ -3,13 +3,15 @@
 Bitunix signs every private REST request with a per-request SHA256
 signature, which Muse's Secure Vault flow cannot reproduce on egress,
 so there is no vault connector for Bitunix. Instead a small signing
-helper runs on hobby-vm, where the secret lives and never leaves.
+helper runs on hobby-vm, where the secret lives in normal
+operation; root access to that host can still copy it, and a
+copied key must be revoked on Bitunix (see Revocation).
 
 ## Layout
 
 - Script (local copy): `~/workspace/bitunix/bitunix.py`
-- Deployed: `/opt/bitunix/bitunix.py` (0750, apps:apps)
-- Credentials: `/opt/bitunix/credentials.json` (0600, apps:apps)
+- Deployed: `/opt/bitunix/bitunix.py` (0700, root:root)
+- Credentials: `/opt/bitunix/credentials.json` (0600, root:root)
   `{"apiKey": "...", "secretKey": "..."}`
 - hobby-vm public IP: <your-static-ip> (static; usable on the Bitunix IP whitelist)
 
@@ -41,10 +43,13 @@ logged. Invoked from the Muse VM over SSH as root, directly:
   returned code 0 Success (available ~1312.63 USDT, no open positions,
   position mode HEDGE). Signing works end to end.
 - Key is Trade-only, no withdrawals; IP list left empty on creation
-  because the Muse VM egress IP rotates. Optionally whitelist
-  <your-static-ip> on Bitunix so the key only works from hobby-vm.
+  (the Muse VM egress IP rotates, but signed requests leave from
+  hobby-vm). Optionally whitelist <your-static-ip> on Bitunix so
+  the key only works from hobby-vm; owner's call, not yet done.
 
 ## Revocation
 
-Delete the API key on Bitunix (API Management) or delete
-`/opt/bitunix/credentials.json`. Either kills the signer's access.
+Delete the API key on Bitunix (API Management) to revoke it;
+deleting `/opt/bitunix/credentials.json` only kills the signer's
+access and does not un-copy a copied key. Any suspected copy
+means the key itself is revoked on Bitunix.

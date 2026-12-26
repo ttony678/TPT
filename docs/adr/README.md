@@ -1,6 +1,6 @@
 # Architecture decision records
 
-Why this system is the way it is. The README says what the system is now, `skill.md` says how the assistant acts, and these records say why each load-bearing choice was made, what was discarded, and which tradeoffs were accepted.
+Why this system is the way it is. The README says what the system is now, `skill.md` says how the assistant acts, `docs/PRODUCT.md` / `docs/DESIGN.md` / `docs/SECURITY.md` hold principles, experience intent plus map/invariants, and threat model (ADR-0042), and these records say why each load-bearing choice was made, what was discarded, and which tradeoffs were accepted.
 
 ## How to use them
 
@@ -66,3 +66,4 @@ Keep records short and concrete. Engineering reasoning only: no hostnames, accou
 | [0039](0039-one-lost-order-settlement.md) | One function settles a lost order | 2026-12-22 | accepted |
 | [0040](0040-one-path-for-every-entry-order.md) | One path for every entry order; the guards that differ are a table | 2026-12-22 | accepted |
 | [0041](0041-tpt-repo-env.md) | TPT_REPO names the clone; TPT_HOME names user files | 2026-12-21 | accepted |
+| [0042](0042-product-design-security-doc-layer.md) | PRODUCT, DESIGN, SECURITY doc layer above README and skill | 2026-12-25 | accepted |

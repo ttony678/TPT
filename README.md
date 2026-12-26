@@ -47,15 +47,7 @@ The publishing and journal layer is a separate add-on on top of the trading core
 
 ## Principles
 
-- **The setup file is the contract.** It is the pre-authorization for a trade. The monitor never asks the assistant whether to enter or exit; it reads the file and the candles.
-- **Candle-close evaluation only.** Triggers and exits fire on closed bars, never on live prices.
-- **The report format is frozen.** It changes only on the user's word, and any proposed change comes as at least three options to pick from.
-- **The journal is read-only and public.** No login, no write paths, no secrets in the app. It is a mirror.
-- **Secrets never live in this repo.** Exchange keys, webhook URLs, and bot tokens live in secure storage on the machines that use them.
-- **Runtime state lives outside the repo.** Setup files, run logs, and the outbox database live under `TPT_HOME` (env override, else `~/tpt_user_files`; ADR-0025), never in this repo, so `git clean -fdx` in the clone cannot remove user files. Credentials stay in secure storage, outside both. A friend's copy starts with zero setups and creates their own.
-- **Correctness first.** Speed and resilience are layered on top later.
-- **The agent boundary.** Agents read freely and write their own artifacts, but mutations of shared runtime state or venue state go through a CLI that locks, validates, executes, and reports. The assistant supplies intent; deterministic code enforces invariants. Setup edits are the working example: `execution/edit_setup.py` is the one path that changes a live setup, so an edit can never race a monitor run or silently diverge from a resting order.
-- **Decisions are recorded.** [`docs/adr/`](docs/adr/README.md) holds the architecture decision records: why each load-bearing choice was made, what was discarded, and which tradeoffs were accepted. Before proposing or building in an area, read the index and the records touching that area; a proposal either fits them or explicitly supersedes one with a new record. Coding agents also read [`AGENTS.md`](AGENTS.md) at the repo root.
+Product principles live in [`docs/PRODUCT.md`](docs/PRODUCT.md), the experience intent, design map, and invariants in [`docs/DESIGN.md`](docs/DESIGN.md), and the threat model in [`docs/SECURITY.md`](docs/SECURITY.md) (ADR-0042); an agent checks them before proposing anything. This README stays the behavior spec: when code and README disagree, the code is fixed to match the README. Decisions are recorded in [`docs/adr/`](docs/adr/README.md); coding agents also read [`AGENTS.md`](AGENTS.md).
 
 ## Features
 
@@ -64,7 +56,7 @@ The publishing and journal layer is a separate add-on on top of the trading core
 | Area | What it does |
 |---|---|
 | Entry types | Five, one per setup: limit, line limit, line trigger, price trigger, market. |
-| Monitor | Deterministic, every 30 minutes, candle-close evaluation only. See [How the monitor works](#how-the-monitor-works). |
+| Monitor | Deterministic, every 30 minutes, close-based trigger/exit evaluation. See [How the monitor works](#how-the-monitor-works). |
 | Entry guards | Idempotency, pairing, market-close trigger, placement guard, same-direction lockout, position cap, account state, in that order. |
 | Exits | Take-profit, stop-loss, close-based exit, max wait; closes reconcile from exchange history. |
 | Report | Frozen format, 20:01 heartbeat, silence when nothing is watching, in trade, or wrong. See [The report](#the-report). |
@@ -170,7 +162,7 @@ A Bitunix `now_price` fetch failure reports `now_price: null` (and `now_price_as
 
 `execution/monitor.py`, run by a cron every 30 minutes at :01 and :31. It checks venue connectivity first, runs the checkers as subprocesses, walks the state machine (watching, in trade, closed, expired), places entries and closes through the venue pipes, reconciles closes from the exchange's own history (close price and realized P&L come from the fill, never from a live price), archives finished setups, and writes two artifacts: a human report and a machine handoff (`$TPT_HOME/state/last-run.json`) plus a run log.
 
-The CLIs, and who calls them (no CLI calls another CLI; each is a door into shared `lib/` code):
+The CLIs, and who calls them (no CLI shells out to another CLI; each is a door into shared `lib/` code, which a CLI may also call in-process):
 
 | CLI | Caller | Job |
 |---|---|---|
@@ -188,7 +180,7 @@ The monitor also emits a heartbeat at the 20:01 run ("alive, N watching, M in tr
 
 ### Venue access (the pipes to the exchanges)
 
-The monitor never talks to an exchange directly from the agent VM. It goes through thin pipes to a second machine (the signer host):
+Signed and order traffic never goes to an exchange directly from the agent VM; it goes through thin pipes to a second machine (the signer host). Public market data is fetched directly from the agent VM:
 
 - **Bitunix (real money, no paper mode).** A signer script on the signer host signs requests with the exchange API keys. Position mode is HEDGE. TP/SL attach to the position by position ID. Close orders use the position side plus `tradeSide: CLOSE`.
 - **IBKR (paper account).** A gateway on the signer host, reached over SSH. It needs a daily re-login from a desktop. Currently paused (an ignore flag the monitor reads at startup); the Bitunix side runs normally while it is set.
@@ -522,7 +514,7 @@ There is no fallback feed. **Perp exception:** a setup may declare `"bar_source"
 
 #### Signing
 
-Bitunix signs every private request with a per-request SHA256 signature that Muse cannot reproduce on egress. A signing helper runs on hobby-vm, where the secret lives and never leaves: `/opt/bitunix/bitunix.py METHOD PATH [--params k=v...] [--data '{...}'] [--public]`. Credentials live at `/opt/bitunix/credentials.json` (0600, root:root); the SSH session lands as root and runs the signer directly, no sudo hop; the key is trade-only, withdrawals off. The IP list is left empty because the Muse VM egress IP rotates; hobby-vm's static IP is `<your-static-ip>` and can optionally be whitelisted. Revocation is deleting the API key on Bitunix, or deleting the credentials file. **No demo/paper mode has been found on Bitunix. Every order there is real money.**
+Bitunix signs every private request with a per-request SHA256 signature that Muse cannot reproduce on egress. A signing helper runs on hobby-vm, where the secret lives in normal operation (root access to that host can still copy it; see `docs/SECURITY.md`): `/opt/bitunix/bitunix.py METHOD PATH [--params k=v...] [--data '{...}'] [--public]`. Credentials live at `/opt/bitunix/credentials.json` (0600, root:root); the SSH session lands as root and runs the signer directly, no sudo hop; the key is trade-only, withdrawals off. The IP list is left empty for now; signed requests leave from hobby-vm's static IP `<your-static-ip>`, which can optionally be whitelisted (owner's call, see `docs/SECURITY.md`). Revocation is deleting the API key on Bitunix; deleting the credentials file only kills the signer's access and does not un-copy a copied key. **No demo/paper mode has been found on Bitunix. Every order there is real money.**
 
 ### IBKR (index futures, paper)
 
