@@ -1,5 +1,7 @@
 # Monitor runbook
 
+
+Incident (suspected compromise, unauthorized order): stop and follow [docs/INCIDENT.md](docs/INCIDENT.md); do not re-run the monitor.
 Lean instructions for the periodic `trading-monitor` job, and nothing else. The full rulebook is `skill.md` (setup schema, creation flow, safety invariants); the human-readable spec is `README.md`; why decisions were made is in `docs/adr/`. A routine run needs only this file. Read `skill.md` when a run escalates, as described below.
 
 ## The run

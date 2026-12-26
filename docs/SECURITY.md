@@ -175,8 +175,6 @@ that does not exist; each changes only on the owner's word
 - Pre-existing personal identifiers elsewhere in this
   public repo are known; scrubbing them and rewriting
   history is deferred. The rule above governs new content.
-- No written incident-response procedure exists yet; the
-  reporting principles below are not a procedure.
 - A crash after sending can duplicate a published message.
 - IBKR is paused; paper-only is enforced fail-closed, the
   pause itself is a flag file.
@@ -185,14 +183,11 @@ that does not exist; each changes only on the owner's word
 
 Suspected credential exposure, unauthorized order, or
 entitlement leak stops the line and escalates to the owner
-before cleanup. No step-by-step incident procedure is
-written yet (exclusion above); until it is, the principles
-are: the trading key is revoked first, because a copied
-key plus signer-host access keeps trading against any
-close until it is dead; then automation is stopped; then
-positions are secured from a trusted device using the
-exchange's own login, not the API key. A suspect machine
-is never the tool used to fix itself. Fixes land through the normal PR
-path,
-with an incident eval when production behavior was wrong
+before cleanup. The step-by-step procedure is
+[INCIDENT.md](INCIDENT.md): revoke the trading key first,
+stop automation in the named order, secure positions from
+a trusted device using the exchange's own login. A suspect
+machine is never the tool used to fix itself. Fixes land
+through the normal PR path, with an incident eval when
+production behavior was wrong
 ([ADR-0021](adr/0021-incident-revert-eval.md)).
