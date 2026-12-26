@@ -47,7 +47,7 @@ The publishing and journal layer is a separate add-on on top of the trading core
 
 ## Principles
 
-Product principles live in [`docs/PRODUCT.md`](docs/PRODUCT.md), the design map and invariants in [`docs/DESIGN.md`](docs/DESIGN.md), and the threat model in [`docs/SECURITY.md`](docs/SECURITY.md) (ADR-0042); an agent checks them before proposing anything. This README stays the behavior spec: when code and README disagree, the code is fixed to match the README. Decisions are recorded in [`docs/adr/`](docs/adr/README.md); coding agents also read [`AGENTS.md`](AGENTS.md).
+Product principles live in [`docs/PRODUCT.md`](docs/PRODUCT.md), the experience intent, design map, and invariants in [`docs/DESIGN.md`](docs/DESIGN.md), and the threat model in [`docs/SECURITY.md`](docs/SECURITY.md) (ADR-0042); an agent checks them before proposing anything. This README stays the behavior spec: when code and README disagree, the code is fixed to match the README. Decisions are recorded in [`docs/adr/`](docs/adr/README.md); coding agents also read [`AGENTS.md`](AGENTS.md).
 
 ## Features
 
@@ -514,7 +514,7 @@ There is no fallback feed. **Perp exception:** a setup may declare `"bar_source"
 
 #### Signing
 
-Bitunix signs every private request with a per-request SHA256 signature that Muse cannot reproduce on egress. A signing helper runs on hobby-vm, where the secret lives and never leaves: `/opt/bitunix/bitunix.py METHOD PATH [--params k=v...] [--data '{...}'] [--public]`. Credentials live at `/opt/bitunix/credentials.json` (0600, root:root); the SSH session lands as root and runs the signer directly, no sudo hop; the key is trade-only, withdrawals off. The IP list is left empty because the Muse VM egress IP rotates; hobby-vm's static IP is `<your-static-ip>` and can optionally be whitelisted. Revocation is deleting the API key on Bitunix, or deleting the credentials file. **No demo/paper mode has been found on Bitunix. Every order there is real money.**
+Bitunix signs every private request with a per-request SHA256 signature that Muse cannot reproduce on egress. A signing helper runs on hobby-vm, where the secret lives in normal operation (root access to that host can still copy it; see `docs/SECURITY.md`): `/opt/bitunix/bitunix.py METHOD PATH [--params k=v...] [--data '{...}'] [--public]`. Credentials live at `/opt/bitunix/credentials.json` (0600, root:root); the SSH session lands as root and runs the signer directly, no sudo hop; the key is trade-only, withdrawals off. The IP list is left empty because the Muse VM egress IP rotates; hobby-vm's static IP is `<your-static-ip>` and can optionally be whitelisted. Revocation is deleting the API key on Bitunix; deleting the credentials file only kills the signer's access and does not un-copy a copied key. **No demo/paper mode has been found on Bitunix. Every order there is real money.**
 
 ### IBKR (index futures, paper)
 

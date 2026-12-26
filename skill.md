@@ -247,7 +247,7 @@ Summary. The full venue detail lives in the README (Venues in depth); the implem
 - **TP and stop are bound to the position**, not separate orders: attach at entry or after the fact via the TP/SL endpoint (`positionId`), modify with `modify_order` (re-assert both sides, verify by re-reading). There are no OCA groups on Bitunix; the position binding is the OCA equivalent.
 - **Exit close:** side is the position's side (a long closes with side BUY plus `tradeSide: CLOSE`), `positionId` required, HEDGE mode.
 - **Bar source is spot**, the price charted on TradingView. Perp only when the setup declares `"bar_source": "perp"` (XAGUSDT, which has no spot). Never Yahoo, never a silent fallback.
-- **Signing:** a helper runs on hobby-vm, where the secret lives and never leaves (`/opt/bitunix/bitunix.py`, credentials `/opt/bitunix/credentials.json`). Hobby-vm's static IP is `<your-static-ip>` and can optionally be whitelisted.
+- **Signing:** a helper runs on hobby-vm, where the secret lives in normal operation (root access to that host can still copy it; a copied key must be revoked on Bitunix) (`/opt/bitunix/bitunix.py`, credentials `/opt/bitunix/credentials.json`). Hobby-vm's static IP is `<your-static-ip>` and can optionally be whitelisted.
 
 ---
 

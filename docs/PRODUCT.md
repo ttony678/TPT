@@ -29,6 +29,18 @@ active positions drawn in context, so the owner sees the
 trade they authorized against the price action that will
 judge it. Stating a setup in words and stating it on the
 chart are the same act, producing the same setup file.
+Today the chart saves a chart-local copy or a spec for the
+assistant, and only the assistant CLIs create or edit setup
+files; direct chart creation and editing is tracked
+follow-up work toward this vision, not a current claim.
+
+Future vision, not current: when the chart is connected to
+the trading engine, it also gets a place to view existing
+positions and close them, maybe manage them entirely, so
+the surface that stated the trade can also end it. Until
+that connection is designed and built, positions are
+managed through the existing CLIs, and the hosted chart
+stays fenced with no trading linkage (exclusions below).
 
 Crypto first, for convenience: markets that never close,
 small sizes, fast iteration. US equities are always the end
@@ -103,9 +115,9 @@ Explicitly out of scope or accepted for now, owner-set
 Dec 25, 2026; revisit only on the owner's word:
 
 - Journal privacy is not a product promise. The public
-  journal may expose size, P&L, stops, targets, images, and
-  message-level detail; tightening that is deferred, not
-  forgotten ([SECURITY.md](SECURITY.md)).
+  journal exposes size, P&L, stops, targets, images, and
+  verbatim monitor detail by message ID; tightening that
+  is deferred, not forgotten ([SECURITY.md](SECURITY.md)).
 - No kill switch yet: no automatic halt and no manual
   close-all; single-setup close only. No incident-response
   procedure is written yet either.

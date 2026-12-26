@@ -28,7 +28,17 @@ wins, and every feature pays rent against that path.
   target, stop, exit) drawn against the candles. That
   creation lives in the owner's Space; the hosted chart's
   Make-setup stays inert with no trading linkage
-  (exclusions below).
+  (exclusions below). Today the chart saves a chart-local
+  copy or a spec and only the assistant CLIs write setup
+  files; direct chart writing is follow-up toward this
+  intent, never implied as built.
+- **Future: positions on the chart.** When the chart is
+  connected to the trading engine, it gets a place to view
+  existing positions and close them, maybe manage them
+  entirely. Future vision only: no such surface exists
+  today, and the hosted chart remains fenced with no
+  trading linkage unless and until it is connected by
+  design (exclusions below).
 - **Minimal indicators, by request only.** Only the
   indicators necessary to trade this system exist. A new
   indicator must be requested by the owner and justified

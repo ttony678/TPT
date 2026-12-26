@@ -64,8 +64,11 @@ each other's work, and deploy on the owner's word. An
 unattended LLM agent also runs the monitor every
 30 minutes ([ADR-0014](adr/0014-lean-monitor-runbook.md)):
 it launches the deterministic monitor, loads publishing
-credentials, and refreshes the journal mirror, on the
-machine with root access to the signer. Trade decisions
+credentials, and refreshes the Chart Space setup mirror,
+on the machine with root access to the signer. Other
+unattended agent jobs (outbox worker, sync, watcher,
+digest, feed retry) are the same class: scheduled LLM
+runs with standing authority, not one-off chats. Trade decisions
 are deterministic, so no LLM decides a trade; whether
 execution happens at all still depends on that agent, and
 a hijacked or prompt-injected run inherits the authority
@@ -87,7 +90,9 @@ live, whichever comes first.
 outcomes fail closed for the owner, never retry blind
 ([ADR-0016](adr/0016-placement-idempotency-clientid-intent.md)).
 The one hard exposure bound is the cap of 10 positions
-per venue. There is no daily loss limit and no automatic
+per venue; it bounds count, not size, is counted from
+setup files and resting orders, and binds neither a
+copied key nor manual exchange positions. There is no daily loss limit and no automatic
 kill switch, and the manual close-all kill switch is **not yet built**;
 only single-setup close exists. No response may assume a
 close-all path
