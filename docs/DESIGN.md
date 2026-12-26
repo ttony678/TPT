@@ -34,7 +34,8 @@ Setup files are the contract; finished setups archive, never
 delete. Checkers judge closed bars; the monitor places and
 reconciles orders and writes the frozen report. Signed and
 order traffic goes through a signer on a separate host;
-public market data is fetched directly.
+public market data is fetched directly, except IBKR bars,
+which come through its gateway.
 
 Invariants future-us will be tempted to undo:
 
@@ -125,8 +126,21 @@ SECURITY principles, map, threat model
 ([ADR-0042](adr/0042-product-design-security-doc-layer.md)).
 Code and README disagree: fix the code.
 
-## Non-goals
+## Exclusions and non-goals
+
+Explicitly out of scope or accepted for now, owner-set
+Dec 25, 2026; revisit only on the owner's word:
 
 - No second client, calculation source, or forked wrapper.
 - No trading linkage from the hosted chart until a designed
-  pipeline exists; Make-setup there is inert.
+  pipeline exists; Make-setup there is inert. Hosted
+  entitlement and auth controls are owned by the hosting
+  repo, not designed or verified here.
+- Journal exposure is accepted as built: the public journal
+  may show size, P&L, stops, targets, and images, and
+  message-level routes are not filtered to published
+  content only. Filtering is deferred design work.
+- The signer host also serves the public journal by default;
+  separating them is deferred.
+- No kill switch and no written incident procedure yet;
+  neither may be assumed by a design.

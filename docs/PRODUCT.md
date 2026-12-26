@@ -43,15 +43,27 @@ the design without driving features.
    data, ambiguous venue state, and invalid setups surface
    as named errors. Never invent a price, side, or fill.
 8. **Silence is a feature.** Interrupt the owner only for
-   decisions, errors, and results. The monitor report format
-   is frozen; it changes only on the owner's word.
+   decisions, errors, and results; routine monitor reports
+   go to their channel, not the owner. The report format is
+   frozen; it changes only on the owner's word.
 9. **Analysis earns trust with evidence.** A chart read shows
    its computed work anchored to source candles, so the
    owner can judge it like a trade.
 10. **Small, owned, reversible.** Less code, one owner per
     concern, changes that can be rolled back.
 
-## Non-goals
+## Exclusions and non-goals
+
+Explicitly out of scope or accepted for now, owner-set
+Dec 25, 2026; revisit only on the owner's word:
+
+- Journal privacy is not a product promise. The public
+  journal may expose size, P&L, stops, targets, images, and
+  message-level detail; tightening that is deferred, not
+  forgotten ([SECURITY.md](SECURITY.md)).
+- No kill switch yet: no automatic halt and no manual
+  close-all; single-setup close only. No incident-response
+  procedure is written yet either.
 
 - Not a signal service: published messages report entries,
   exits, and waiting setups; they never recommend a trade.

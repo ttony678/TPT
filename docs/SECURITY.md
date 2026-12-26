@@ -20,9 +20,10 @@ here, in chat, or in logs. When in doubt, generalize.
   from anywhere and outlives cleanup. Trading alone can
   still lose the account balance. Widening the key needs
   the owner's word.
-- **Setup files and state** live outside the repo and change
-  only through locking CLIs. The setup file is the only
-  trade authorization; nothing invents or widens a trade.
+- **Setup files and venue state** live outside the repo and
+  change only through locking CLIs; other stores keep their
+  own locks. The setup file is the only trade
+  authorization; nothing invents or widens a trade.
 - **Publishing credentials** live in secure storage and are
   never printed. Secrets never enter the repo, setup files,
   published messages, or logs; a credential pasted into
@@ -34,7 +35,8 @@ here, in chat, or in logs. When in doubt, generalize.
 
 **Agent-machine compromise is the primary threat.** A
 prompt-injected or hijacked agent inherits root authority
-over the signer: order placement and key copying both. The
+over the signer: order placement, key copying, and any
+publishing credentials reachable from that machine. The
 CLI boundary is convention, not enforcement
 ([ADR-0011](adr/0011-agent-boundary-cli-mutations.md)).
 Any suspected compromise means the key is revoked, because
@@ -74,28 +76,45 @@ header, so it must be reachable only through the auth
 proxy; a direct route is an identity bypass.
 
 **Public journal, private report.** The journal is public,
-including entry/exit prices, size, and P&L shown there;
-only published messages strip venue, size, and P&L
-([ADR-0030](adr/0030-published-anchor-pairs.md)). The
-verbatim monitor report includes unrealized P&L and shares
-one Telegram destination with the published messages, so
-the whole destination must be private; publishable messages
-do not make the channel shareable.
+including entry/exit prices, size, P&L, stops, targets,
+and images shown there; only published messages strip
+venue, size, and P&L
+([ADR-0030](adr/0030-published-anchor-pairs.md)).
+Message-level journal routes are not filtered to published
+content only, so verbatim monitor detail may be reachable
+there; the owner accepts this for now (exclusions below).
+The verbatim monitor report includes unrealized P&L and
+shares one Telegram destination with the published
+messages, so the whole destination must be private;
+publishable messages do not make the channel shareable.
 
 **Stale truth.** One truth per data kind, mirrors verified
 and labeled STALE when behind, deploys never land mid-run.
 
-## Accepted risks
+## Exclusions and accepted risks
 
-Named so nobody "fixes" them silently; each changes only on
-the owner's word:
+Named so nobody "fixes" them silently or assumes a control
+that does not exist; each changes only on the owner's word
+(owner-set Dec 25, 2026):
 
 - Agent-machine control means order authority and a copyable
   key; trade-only, withdrawals off, empty IP allowlist.
 - No loss limit, no automatic kill switch, manual close-all
   not yet built; blind feed plus no exchange stop means
   uncapped downside while the strategy is built out.
-- Journal exposure above is deliberate and public.
+- Journal exposure above is deliberate and public for now,
+  including size, P&L, stops, targets, images, and
+  unfiltered message-level routes. Filtering is deferred.
+- The signer host also serves the public journal by
+  default; host separation is deferred.
+- Hosted entitlement and auth controls are owned and
+  verified by the hosting repo, not this one; only the
+  identity-header assumption above is stated here.
+- Pre-existing personal identifiers elsewhere in this
+  public repo are known; scrubbing them and rewriting
+  history is deferred. The rule above governs new content.
+- No written incident-response procedure exists yet; the
+  reporting principles below are not a procedure.
 - A crash after sending can duplicate a published message.
 - IBKR is paused and paper-only, enforced fail-closed.
 
@@ -103,11 +122,12 @@ the owner's word:
 
 Suspected credential exposure, unauthorized order, or
 entitlement leak stops the line and escalates to the owner
-before cleanup. Order of operations matters and lives in
-the runbook: automation is stopped and positions are
-secured from a trusted device before credentials that
-closing may still need are revoked, and a suspect machine
-is never the tool used to fix itself. Fixes land through
+before cleanup. No step-by-step incident procedure is
+written yet (exclusion above); until it is, the principles
+are: automation is stopped and positions are secured from
+a trusted device before credentials that closing may still
+need are revoked, and a suspect machine is never the tool
+used to fix itself. Fixes land through
 the normal PR path, with an incident eval when production
 behavior was wrong
 ([ADR-0021](adr/0021-incident-revert-eval.md)).
