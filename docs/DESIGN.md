@@ -1,18 +1,52 @@
 # Design
 
-The map: what each subsystem is, how they fit, and the
-invariants a change must not break. Principles:
-[PRODUCT.md](PRODUCT.md). Threat model:
-[SECURITY.md](SECURITY.md). Behavior: [README](../README.md).
-Assistant rules: [skill.md](../skill.md). Why: the
-[ADRs](adr/README.md) and [chart ADRs](../chart/docs/adr/),
-linked here, never restated. Procedure lives in the
+How TPT should feel to use, and the map underneath that
+feeling. Principles: [PRODUCT.md](PRODUCT.md). Threat
+model: [SECURITY.md](SECURITY.md). Behavior:
+[README](../README.md). Assistant rules:
+[skill.md](../skill.md). Why: the [ADRs](adr/README.md) and
+[chart ADRs](../chart/docs/adr/), linked here, never
+restated. Procedure lives in the
 [monitor runbook](../monitor-runbook.md), not here.
 
-One file with subsystem sections: the boundaries between
-subsystems are the design, and one map keeps them visible. A
-subsystem earns its own DESIGN.md when its section outgrows
-this file.
+## Experience intent
+
+The chart is the owner's analysis surface, used in short
+bursts, often on a phone, between other things. It should
+be simple, very performant, and minimally customizable.
+Efficiency and speed beat configurability: the fastest path
+from opening the chart to a judged read to a stated setup
+wins, and every feature pays rent against that path.
+
+- **Minimal indicators, by request only.** Only the
+  indicators necessary to trade this system exist. A new
+  indicator must be requested by the owner and justified
+  against the system; it is never added because it is
+  available or fashionable.
+- **No custom script indicators.** No user scripting
+  language, no plugin indicators. What the chart computes,
+  the system owns, tests, and can explain.
+- **Minimal customization.** Settings exist where the
+  owner's workflow genuinely differs, not as a surface for
+  preference. Defaults are the design.
+- **Locked chrome.** The bottom bar is locked; ask before
+  changing it. The indicators popover is indicators only.
+  New areas of the app go in the ellipsis Manage hub
+  ([manage hub](../chart/docs/adr/manage-hub.md)).
+- **Feel is verified on the phone.** Gesture and layout
+  changes are phone-gated by the owner; a probe pass is not
+  a feel pass.
+- **Honest state.** Stale data labels itself STALE, blind
+  feeds say so, and the live candle never decides
+  ([live candle](../chart/docs/adr/live-candle-never-decides.md)).
+  The UI never presents a guess as a fact.
+
+The same intent governs the rest of the system: one setup
+language across instruments, as similar an interface as
+possible, venue differences explicit rather than hidden
+([PRODUCT.md](PRODUCT.md)).
+
+## The map
 
 ```text
 chat words -> setup file -> deterministic monitor -> venue
@@ -27,11 +61,16 @@ into files, deterministic code executes files, the journal
 only reads copies. Publishing and journal are an add-on;
 either can vanish and trading continues
 ([ADR-0006](adr/0006-journal-readonly-outbox-addon.md)).
+One file with subsystem sections: the boundaries between
+subsystems are the design, and one map keeps them visible.
+A subsystem earns its own DESIGN.md when its section
+outgrows this file.
 
-## Trading engine
+### Trading engine
 
-Setup files are the contract; finished setups archive, never
-delete. Checkers judge closed bars; the monitor places and
+Setup files are the contract; finished setups archive,
+never delete. Checkers judge closed bars on each
+instrument's own timeframe grid; the monitor places and
 reconciles orders and writes the frozen report. Signed and
 order traffic goes through a signer on a separate host;
 public market data is fetched directly, except IBKR bars,
@@ -39,9 +78,10 @@ which come through its gateway.
 
 Invariants future-us will be tempted to undo:
 
-- Setup-file and venue mutations go through a CLI that locks,
-  validates, executes, and reports, holding the monitor run
-  lock ([ADR-0011](adr/0011-agent-boundary-cli-mutations.md)).
+- Setup-file and venue mutations go through a CLI that
+  locks, validates, executes, and reports, holding the
+  monitor run lock
+  ([ADR-0011](adr/0011-agent-boundary-cli-mutations.md)).
   Other stores keep their own locks.
 - Placement is idempotent where the venue allows it, and
   fails stop where it does not; an ambiguous outcome never
@@ -73,46 +113,40 @@ Invariants future-us will be tempted to undo:
   ([ADR-0035](adr/0035-end-to-end-fake-venue.md),
   [ADR-0021](adr/0021-incident-revert-eval.md)).
 
-## Chart
+### Chart
 
-One calculation source (`chart/core/`), one UI source shared
-byte-identical by template, Space wrapper, and hosted chart.
-No standalone client, no forked wrapper
+One calculation source (`chart/core/`), one UI source
+shared byte-identical by template, Space wrapper, and
+hosted chart. No standalone client, no forked wrapper
 ([render removal](../chart/docs/adr/render-removal.md),
 [space wraps core](../chart/docs/adr/space-wraps-core.md));
 hosted syncs from a pinned commit.
 
-One truth per data kind: the durable DB owns drawings, chart
-setup copies, prefs, last view, and watchlist; files are a
-hash-verified export, never read back over the DB. TPT setup
-files stay truth for trades; a stale mirror labels itself
-STALE ([ADR-0028](adr/0028-setup-mirror-auto-refresh.md)).
-
-UI invariants, owner-set: bottom bar locked, ask before
-changing it; indicators popover is indicators only, new
-areas go in the ellipsis Manage hub
-([manage hub](../chart/docs/adr/manage-hub.md)); log scale
-always, live candle never decides
-([live candle](../chart/docs/adr/live-candle-never-decides.md));
-gesture math has one owner and feel changes are phone-gated;
-one per-user watchlist
+One truth per data kind: the durable DB owns drawings,
+chart setup copies, prefs, last view, and watchlist; files
+are a hash-verified export, never read back over the DB
+except through the guarded import. TPT setup files stay
+truth for trades; a stale mirror labels itself STALE
+([ADR-0028](adr/0028-setup-mirror-auto-refresh.md)).
+Gesture math has one owner; one per-user watchlist
 ([slide to pick](../chart/docs/adr/slide-to-pick.md)).
 
-## Journal and publishing
+### Journal and publishing
 
 The journal is a public, read-only mirror: no login, no
-write endpoints, no secrets. Published messages carry anchor
-pairs and never venue, size, or P&L
+write endpoints, no secrets. Published messages carry
+anchor pairs and never venue, size, or P&L
 ([ADR-0030](adr/0030-published-anchor-pairs.md)); outcome
 tags are price-based
 ([ADR-0018](adr/0018-price-based-outcome-classification.md)).
-The verbatim monitor report is not publishable content; see
-[SECURITY.md](SECURITY.md).
+The verbatim monitor report is private content; where it
+is reachable anyway is stated in
+[SECURITY.md](SECURITY.md), not hidden here.
 
-## Ops
+### Ops
 
-Repo is source of truth, live runs from main, user files and
-credentials live outside the clone
+Repo is source of truth, live runs from main, user files
+and credentials live outside the clone
 ([ADR-0008](adr/0008-repo-is-source-of-truth.md),
 [ADR-0025](adr/0025-tpt-home-user-files.md)). Deploys pull
 main under the monitor run lock; no lock, no pull. A fresh
@@ -122,7 +156,7 @@ no enabled monitor
 
 One home per question: README behavior, skill.md assistant
 rules, runbook procedure, ADRs rationale, PRODUCT/DESIGN/
-SECURITY principles, map, threat model
+SECURITY principles, intent and map, threat model
 ([ADR-0042](adr/0042-product-design-security-doc-layer.md)).
 Code and README disagree: fix the code.
 
@@ -132,6 +166,8 @@ Explicitly out of scope or accepted for now, owner-set
 Dec 25, 2026; revisit only on the owner's word:
 
 - No second client, calculation source, or forked wrapper.
+- No custom script indicators, plugin system, or
+  customization surface beyond requested settings.
 - No trading linkage from the hosted chart until a designed
   pipeline exists; Make-setup there is inert. Hosted
   entitlement and auth controls are owned by the hosting

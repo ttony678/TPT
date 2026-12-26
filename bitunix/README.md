@@ -8,8 +8,8 @@ helper runs on hobby-vm, where the secret lives and never leaves.
 ## Layout
 
 - Script (local copy): `~/workspace/bitunix/bitunix.py`
-- Deployed: `/opt/bitunix/bitunix.py` (0750, apps:apps)
-- Credentials: `/opt/bitunix/credentials.json` (0600, apps:apps)
+- Deployed: `/opt/bitunix/bitunix.py` (0700, root:root)
+- Credentials: `/opt/bitunix/credentials.json` (0600, root:root)
   `{"apiKey": "...", "secretKey": "..."}`
 - hobby-vm public IP: <your-static-ip> (static; usable on the Bitunix IP whitelist)
 

@@ -2,29 +2,38 @@
 
 The threat model: what must never happen, what is not
 trusted, and where the boundaries are. Principles:
-[PRODUCT.md](PRODUCT.md). Map: [DESIGN.md](DESIGN.md). Why:
-the [ADRs](adr/README.md). Procedure: the
-[monitor runbook](../monitor-runbook.md). This repo is
-public: secrets and personal identifiers must not be added
-here, in chat, or in logs. When in doubt, generalize.
+[PRODUCT.md](PRODUCT.md). Intent and map:
+[DESIGN.md](DESIGN.md). Why: the [ADRs](adr/README.md).
+Procedure: the [monitor runbook](../monitor-runbook.md).
+This repo is public: secrets and personal identifiers must
+not be added here, in chat, or in logs. When in doubt,
+generalize.
+
+Best practices are the aim, stated honestly where practice
+falls short. A control that does not exist is named as
+missing, never implied. Accepted risks are listed at the
+end with the trigger that would revisit them.
 
 ## Boundaries
 
-- **Exchange keys** live on the signer host, root-only, and
-  stay off the agent machine in normal operation. That
-  separation is not key protection: the agent machine
-  reaches the signer host over SSH as root, so whoever
-  controls it can read and copy the key, and place
-  real-money orders. The key is trade-only with withdrawals
-  off, and its IP allowlist is empty, so a copied key works
-  from anywhere and outlives cleanup. Trading alone can
-  still lose the account balance. Widening the key needs
-  the owner's word.
+- **Exchange keys** live on the signer host, root-only:
+  verified on the host Dec 25, 2026, signer directory
+  root:root mode 700, credentials file root:root mode 600.
+  The journal and other apps-user services on that host
+  cannot read them. Keys stay off the agent machine in
+  normal operation. That separation is not key protection:
+  the agent machine reaches the signer host over SSH as
+  root, so whoever controls it can read and copy the key,
+  and place real-money orders. The key is trade-only with
+  withdrawals off, and its IP allowlist is empty, so a
+  copied key works from anywhere and outlives cleanup.
+  Trading alone can still lose the account balance.
+  Widening the key needs the owner's word.
 - **Setup files and venue state** live outside the repo and
   change only through locking CLIs; other stores keep their
   own locks. The setup file is the only trade
   authorization; nothing invents or widens a trade.
-- **Publishing credentials** live in secure storage and are
+- **Publishing credentials** live outside the repo and are
   never printed. Secrets never enter the repo, setup files,
   published messages, or logs; a credential pasted into
   chat is not recorded or repeated.
@@ -43,6 +52,19 @@ Any suspected compromise means the key is revoked, because
 cleanup cannot un-copy it. A non-root or forced-command
 signer login would be a real control; that is the owner's
 call, not yet taken.
+
+**LLM-centric CI/CD is a known questionable practice,
+accepted openly.** Agents write code, open PRs, review
+each other's work, and deploy on the owner's word. The
+mitigations are the owner's merge gate, head-SHA
+re-verification, tests that must stay green, phone gates
+for feel, and this threat model being written down where
+an agent must read it. There is no independent human code
+review and no server-enforced branch protection; pretending
+otherwise would be the real risk. Revisit when the system
+holds money the owner cannot afford to lose, when another
+person's money or data is involved, or when equities go
+live, whichever comes first.
 
 **Unauthorized or duplicated orders.** Ambiguous venue
 outcomes fail closed for the owner, never retry blind
@@ -69,8 +91,8 @@ entitlement grant per user, user-isolated data, no bypass,
 no act-as, no trading linkage; Make-setup is inert and no
 hosted path reaches setup files, credentials, or a venue.
 Those controls are the hosting repo's responsibility; this
-repo backs the identity header, per-user rows, and no TPT
-linkage ([hosted user id](../chart/docs/adr/hosted-user-id.md)).
+repo provides per-user rows and no TPT linkage
+([hosted user id](../chart/docs/adr/hosted-user-id.md)).
 Load-bearing assumption: the app trusts its identity
 header, so it must be reachable only through the auth
 proxy; a direct route is an identity bypass.
@@ -99,6 +121,9 @@ that does not exist; each changes only on the owner's word
 
 - Agent-machine control means order authority and a copyable
   key; trade-only, withdrawals off, empty IP allowlist.
+- LLM-centric CI/CD with no independent human review and no
+  server-enforced branch protection, mitigated as above;
+  revisit triggers named there.
 - No loss limit, no automatic kill switch, manual close-all
   not yet built; blind feed plus no exchange stop means
   uncapped downside while the strategy is built out.
@@ -106,7 +131,9 @@ that does not exist; each changes only on the owner's word
   including size, P&L, stops, targets, images, and
   unfiltered message-level routes. Filtering is deferred.
 - The signer host also serves the public journal by
-  default; host separation is deferred.
+  default; host separation is deferred. Key files are
+  root-only (verified above), so journal compromise alone
+  does not read the key; root compromise does.
 - Hosted entitlement and auth controls are owned and
   verified by the hosting repo, not this one; only the
   identity-header assumption above is stated here.
@@ -116,7 +143,8 @@ that does not exist; each changes only on the owner's word
 - No written incident-response procedure exists yet; the
   reporting principles below are not a procedure.
 - A crash after sending can duplicate a published message.
-- IBKR is paused and paper-only, enforced fail-closed.
+- IBKR is paused; paper-only is enforced fail-closed, the
+  pause itself is a flag file.
 
 ## Reporting
 
@@ -127,7 +155,6 @@ written yet (exclusion above); until it is, the principles
 are: automation is stopped and positions are secured from
 a trusted device before credentials that closing may still
 need are revoked, and a suspect machine is never the tool
-used to fix itself. Fixes land through
-the normal PR path, with an incident eval when production
-behavior was wrong
+used to fix itself. Fixes land through the normal PR path,
+with an incident eval when production behavior was wrong
 ([ADR-0021](adr/0021-incident-revert-eval.md)).
