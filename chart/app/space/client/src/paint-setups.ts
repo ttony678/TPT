@@ -95,7 +95,7 @@ export function fmtExpiryShort(ms: number): string {
 }
 
 export function paintSetups({
-  ctx, libLabels, axisLabels, chart, candles, fractionalLogicalAt,
+  ctx, libLabels, axisLabels, candles, fractionalLogicalAt,
   xAtFractionalLogical, limited, data, dataEpochs, tf, drawings,
   setups, imported, tptStale, t, C, w, axisW, paneH, sp,
 }: SetupPaint): void {
