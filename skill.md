@@ -198,8 +198,8 @@ Summary. The full lifecycle lives in the README (How the monitor works); the imp
 | `closed_past_target` | Terminal: the trigger fired at or beyond the target, no trade |
 | `closed_exit` | Terminal: closed on the exit |
 | `closed_tp` | Terminal: closed at the take-profit |
-| `closed_other` | Terminal: closed another way (stop, kill switch, unknown) |
-| `closed_manual` | Terminal: closed at market on the user's word through the close CLI |
+| `closed_other` | Terminal: closed another way (stop, unknown) |
+| `closed_manual` | Terminal: closed at market on the user's word through the close or kill-switch CLI |
 | `trigger_failed` | Terminal: entry failed after retries; the user re-arms by resetting to `watching` |
 | `expired` | Terminal: `max_wait` elapsed with no trigger or fill |
 | `discarded` | Terminal: the user abandoned the setup |
@@ -321,7 +321,7 @@ Creation: the creation flow runs `python3 execution/create_setup.py -` with the 
 5. **IBKR paper until proven**, enforced fail-closed in the broker account check and health.
 6. **Max 10 concurrent positions per venue** (Bitunix 10, IBKR 10; raised from 5 Nov 26, the user's word), resting entry orders included. Enforced in the entry flow (see README, How the monitor works).
 7. **No daily loss limit and no automatic kill switch** (the user's decision Nov 24). The kill switch is manual only — see §8.
-8. **Blind timeframe + no stop = uncapped downside (Nov 25, accepted).** If a position is open with no exchange-side stop and its timeframe goes blind (bar feed unreachable or stale), the close-based exit cannot fire and there is no loss limit on that position. The user accepted this risk Nov 25 while the strategy is being built out; revisit with the kill switch (§8). Deferred, same as the kill switch.
+8. **Blind timeframe + no stop = uncapped downside (Nov 25, accepted).** If a position is open with no exchange-side stop and its timeframe goes blind (bar feed unreachable or stale), the close-based exit cannot fire and there is no loss limit on that position. The user accepted this risk Nov 25 while the strategy is being built out; revisit with the kill switch (§8). The manual kill switch (§8) is the owner's remedy; there is still no automatic one.
 9. **Blindness is loud.** A timeframe whose bar feed is unreachable or stale evaluates no bars (order lifecycle still runs) and is reported on every run it stays blind, with the duration; an open position on it renders in ERROR and the monitor retries every five minutes until the next poll (ADR-0036). Never silently skip a blind timeframe; fresh timeframes on the same venue still process.
 
 ---
@@ -332,13 +332,12 @@ Manual only, triggered by the user's words in chat. It closes positions at marke
 
 | the user says | Meaning |
 |---|---|
-| `close all` | Close every open position on **both** venues |
-| `close ibkr` | Close every open position on **IBKR** only |
-| `close bitunix` | Close every open position on **Bitunix** only |
+| `close all` | Cancel every resting entry and close every open position |
+| `close bitunix` | Same switch; Bitunix is the only live venue in v1 |
+| `close ibkr` | No execution path in v1; refuse loudly, IBKR is paused/paper |
 
 - The kill switch fires only on his word. There is no loss-based trigger for it (§7 invariant 7).
-- After a kill-switch close, the monitor reconciles each closed setup from history on its next run: the position is gone, so it reports the close price and realized P&L and sets `closed_other`.
-- Implementation status (Nov 24): the close-all execution path is not yet built. The semantics above are the spec the build follows.
+- Built Dec 25, 2026 (ADR-0043): run `python3 execution/kill_switch.py` first (dry-run listing, sends and writes nothing), show him the listing, then execute only on his word with `--confirm "CLOSE ALL"` (add `--reason "<his words>"`). It locks, validates every active setup and venue row before any write (unattributed rows, pending intents, watching partials, and any active IBKR setup refuse the whole run), cancels resting entries first (archived `discarded`, kill-switch cancelled), closes each position like the manual close CLI (`closed_manual`, archived, exit published), and reports per-setup results as JSON. A `partial` result names each failure; never retry a failed step blind, re-running the CLI re-validates and reconciles from history. Refresh the Chart mirror same turn and verify the hash (§4 setup mirror refresh).
 - Closing ONE named setup on his word ("close out BTC") is built (Dec 20, 2026): run `python3 execution/close.py $TPT_HOME/setups/bitunix/<setup>.json --reason "<his words>"` from the Trade Assistant chat. It locks, validates the exact position and scoped TP/SL, cancels scoped legs, closes the exact quantity, verifies, records `closed_manual`, archives, and queues the published exit. Never hand-drive broker calls for a manual close, never edit the exit to force one. A `pending_reconciliation` result means the intent is on file: re-run the CLI later or let the monitor reconcile; never re-close blind. A trade smaller than the setup size closes at what filled (ADR-0038). Bitunix only in v1; IBKR and a partial still `watching` refuse loudly (the next monitor run takes it as the trade). After a successful close, refresh the Chart mirror same turn and verify the hash (§4 setup mirror refresh).
 
 ---

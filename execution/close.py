@@ -14,9 +14,9 @@ It takes the monitor run lock before reading the setup and holds it
 across validate, venue close, verify, writeback, and archive.
 Bitunix only in v1: IBKR is paused/paper and its bracket close is
 unproven live, so an IBKR setup refuses loudly instead of guessing.
-The multi-position kill switch (close all / close <venue>, skill
-section 8) stays separate and unbuilt; this CLI never closes more
-than the one named setup, and never cancels symbol-wide.
+The multi-position kill switch (close all, skill section 8) is
+execution/kill_switch.py; this CLI never closes more than the
+one named setup, and never cancels symbol-wide.
 
 Guards, all fail-closed before any venue write: setup validates,
 status is in_trade (a watching partial refuses: the next monitor

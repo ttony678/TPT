@@ -201,5 +201,8 @@ Dec 25, 2026; revisit only on the owner's word:
   design work.
 - The signer host also serves the public journal by default;
   separating them is deferred.
-- No kill switch and no written incident procedure yet;
-  neither may be assumed by a design.
+- No automatic kill switch or loss limit; the manual
+  close-all is a CLI with a dry-run listing and an exact
+  confirmation phrase (ADR-0043), and the incident procedure
+  is written ([INCIDENT.md](INCIDENT.md)). No design may
+  assume an automatic halt.

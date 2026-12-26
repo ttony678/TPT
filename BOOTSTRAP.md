@@ -92,7 +92,8 @@ chat/account IDs, or hostnames: env var names only.
    and `execution/monitor.py --dry-run` shows the expected
    state: enabling it is enabling live trading.
 8. **First trade small.** Setups only through
-   `execution/create_setup.py` / `edit_setup.py` / `close.py`.
+   `execution/create_setup.py` / `edit_setup.py` / `close.py` /
+   `kill_switch.py` (close-all, dry-run first).
    No daily loss limit, no automatic kill switch; say so before
    the first live setup.
 

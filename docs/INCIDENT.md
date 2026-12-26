@@ -68,9 +68,12 @@ Still on the trusted device, in the exchange UI:
       the UI. Close-based exits do not run with the key
       revoked and the monitor off; no exchange stop
       means close it or set a stop in the UI now.
-- [ ] There is no close-all kill switch and single-setup
-      close needs the revoked API key, so the exchange
-      UI is the close path during an incident.
+- [ ] The close-all kill switch and single-setup close both
+      need the revoked API key, so the exchange UI is the
+      close path during an incident. Do not run the kill
+      switch from the suspect machine or before the key is
+      revoked: it races a copied key and trusts setup files
+      the suspect machine could have written.
 - [ ] An unrecognized position or order is evidence:
       record it before closing it.
 
@@ -117,6 +120,7 @@ Walk this page without touching anything real:
       `ssh-config-guard` first in the scheduler.
 - [ ] Owner can find positions in the exchange UI and
       set a stop there.
-- [ ] Everyone agrees: no close-all exists, UI close is
-      the incident path, suspect machine fixes nothing.
+- [ ] Everyone agrees: the kill switch is for a reachable
+      owner with a trusted machine, UI close is the incident
+      path, suspect machine fixes nothing.
 - [ ] Gaps found are written into this page the same day.

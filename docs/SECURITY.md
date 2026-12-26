@@ -104,10 +104,14 @@ The one hard exposure bound is the cap of 10 positions
 per venue; it bounds count, not size, is counted from
 setup files and resting orders, and binds neither a
 copied key nor manual exchange positions. There is no daily loss limit and no automatic
-kill switch, and the manual close-all kill switch is **not yet built**;
-only single-setup close exists. No response may assume a
-close-all path
-([ADR-0003](adr/0003-manual-kill-switch-no-loss-limit.md)).
+kill switch. The manual close-all kill switch is built
+(Dec 25, 2026, [ADR-0043](adr/0043-manual-kill-switch-cli.md)):
+dry-run by default, exact confirmation phrase, monitor lock,
+validate-everything-before-any-write with unattributed venue
+rows refusing the whole run, Bitunix only in v1. It is a
+reachable-owner remedy, not a compromise response: with a
+copied key live, closing positions races the attacker, so
+[INCIDENT.md](INCIDENT.md) still revokes the key first.
 
 **Agent overreach.** Roles stay separate: the chat that
 writes setups is not the chat that builds the system or
@@ -164,9 +168,10 @@ that does not exist; each changes only on the owner's word
   branch ruleset hard-blocks merges until CI passes, with
   no bypass, mitigated as above; revisit triggers named
   there.
-- No loss limit, no automatic kill switch, manual close-all
-  not yet built; blind feed plus no exchange stop means
-  uncapped downside while the strategy is built out.
+- No loss limit and no automatic kill switch (manual
+  close-all built, ADR-0043, Bitunix only in v1); blind feed
+  plus no exchange stop means uncapped downside while the
+  strategy is built out.
 - Journal exposure above is deliberate and public for now,
   including size, P&L, stops, targets, images, pending setups' triggers and levels, leverage, notes and reviews, and test trades by direct route,
   and verbatim
