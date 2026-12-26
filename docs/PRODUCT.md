@@ -22,6 +22,14 @@ or reports honestly why it did not. When conditions change,
 the owner edits the idea; the system never improvises a new
 one.
 
+The chart is where the idea is stated and revised, not just
+where it is analyzed: chart-based creation and editing of
+setups, with visualization overlays for waiting setups and
+active positions drawn in context, so the owner sees the
+trade they authorized against the price action that will
+judge it. Stating a setup in words and stating it on the
+chart are the same act, producing the same setup file.
+
 Crypto first, for convenience: markets that never close,
 small sizes, fast iteration. US equities are always the end
 state. Every design choice is judged against whether it

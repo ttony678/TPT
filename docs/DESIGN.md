@@ -21,6 +21,14 @@ Efficiency and speed beat configurability: the fastest path
 from opening the chart to a judged read to a stated setup
 wins, and every feature pays rent against that path.
 
+- **Setups are created and edited on the chart.** The path
+  from a judged read to a stated setup stays on the chart:
+  create and edit setups there, with visualization overlays
+  for waiting setups and active positions (trigger, entry,
+  target, stop, exit) drawn against the candles. That
+  creation lives in the owner's Space; the hosted chart's
+  Make-setup stays inert with no trading linkage
+  (exclusions below).
 - **Minimal indicators, by request only.** Only the
   indicators necessary to trade this system exist. A new
   indicator must be requested by the owner and justified
