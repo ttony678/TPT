@@ -286,6 +286,68 @@ class KillSwitchCase(unittest.TestCase):
                   if c[0] == "close_market"]
         self.assertEqual(len(closes), 1)
 
+    def test_definitive_rejection_rerun_still_closes(self):
+        # Review HIGH (Dec 25): a coded venue rejection strips
+        # TP/SL and clears the intent; the re-run must still
+        # flatten the naked position, not refuse on the missing
+        # declared legs.
+        self.broker.close_error = RuntimeError(
+            '{"code": 30001, "msg": "rejected"}')
+        code, out = self.run_ks(confirm="CLOSE ALL")
+        self.assertEqual(code, 2, out)
+        self.assertEqual(out["result"], "partial")
+        self.assertEqual(self.broker.pending, [])
+        self.broker.close_error = None
+        code, out = self.run_ks(confirm="CLOSE ALL")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["result"], "closed_all")
+        entry = self.by_id(out)["btc-long"]
+        self.assertTrue(any("bracket state noted" in n
+                            for n in entry["notes"]), entry)
+
+    def test_bracket_drift_noted_still_closes(self):
+        self.broker.pending[0]["tpPrice"] = "47000"
+        code, out = self.run_ks(confirm="CLOSE ALL")
+        self.assertEqual(code, 0, out)
+        entry = self.by_id(out)["btc-long"]
+        self.assertTrue(any("bracket state noted" in n
+                            for n in entry["notes"]), entry)
+
+    def test_fill_during_cancel_not_archived(self):
+        orig = self.broker.cancel_order
+        def cancel_with_fill(ctx, setup, order_id, reason):
+            result = orig(ctx, setup, order_id, reason)
+            self.broker.order_details[order_id] = {
+                "status": "CANCELED", "tradeQty": "0.2"}
+            return result
+        self.broker.cancel_order = cancel_with_fill
+        code, out = self.run_ks(confirm="CLOSE ALL")
+        self.assertEqual(code, 2, out)
+        entry = self.by_id(out)["eth-long"]
+        self.assertEqual(entry["result"], "failed")
+        self.assertIn("NOT archived", entry["error"])
+        self.assertTrue(os.path.exists(os.path.join(
+            self.home, "setups", "bitunix", "eth-long.json")))
+
+    def test_archive_failure_after_close_reported(self):
+        import unittest.mock as mock
+        with mock.patch.object(
+                kill_switch.store, "move_to_completed",
+                side_effect=OSError("disk full")):
+            code, out = self.run_ks(confirm="CLOSE ALL")
+        self.assertEqual(code, 2, out)
+        entry = self.by_id(out)["btc-long"]
+        self.assertEqual(entry["result"], "closed_unrecorded")
+        self.assertEqual(entry["close_price"], 46500)
+        self.assertIn("closed at 46500", entry["error"])
+
+    def test_leftover_tpsl_fails_final_verify(self):
+        self.broker.cancel_tpsl = lambda ctx, setup:             self.broker.calls.append(("cancel_tpsl", setup["id"]))
+        code, out = self.run_ks(confirm="CLOSE ALL")
+        self.assertEqual(code, 2, out)
+        self.assertTrue(any("tpsl tp-1" in e
+                            for e in out["errors"]), out)
+
     def test_lock_held_refuses(self):
         fd = runlock.acquire(os.path.join(self.home, "state"),
                              timeout=0)

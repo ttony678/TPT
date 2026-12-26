@@ -296,8 +296,11 @@ def _validate_venue(ctx, brk, plans, out):
                  "symbol": row.get("symbol")
                  if isinstance(row, dict) else None})
             refuse("venue position %s (%s) is not attributed to "
-                   "an in_trade setup; kill switch refused, "
-                   "nothing closed around it (NEEDS AGENT)"
+                   "an in_trade setup (a limit that filled "
+                   "since the last monitor run reads this way: "
+                   "run the monitor once, then retry); kill "
+                   "switch refused, nothing closed around it "
+                   "(NEEDS AGENT)"
                    % (pid, row.get("symbol")
                       if isinstance(row, dict) else "?"))
             continue
@@ -438,12 +441,35 @@ def _validate_venue(ctx, brk, plans, out):
                            "next run (NEEDS AGENT if it persists)"
                            % (setup["id"], pid))
                 continue
+            size = close_cli._num(setup.get("size"))
+            filled = close_cli._num(setup.get("filled_qty"))
+            if size is not None and filled is not None \
+                    and filled > size + 1e-9:
+                refuse("%s filled_qty %s is more than size %s; "
+                       "kill switch refused (NEEDS AGENT)"
+                       % (setup["id"], setup["filled_qty"],
+                          setup["size"]))
+            legs = legs_by_pid.get(str(pid), [])
+            if any(not (leg.get("id") or leg.get("orderId"))
+                   for leg in legs):
+                refuse("%s has a scoped TP/SL row with no order "
+                       "id; it cannot be cancelled, kill switch "
+                       "refused (NEEDS AGENT)" % setup["id"])
+            # Deliberate difference from close.py: bracket drift
+            # or a missing declared leg does not refuse the
+            # switch. The legs are scoped to this positionId and
+            # the owner wants flat; refusing would strand a
+            # possibly naked position (e.g. after a definitive
+            # close rejection stripped the legs and cleared the
+            # intent) behind a guard meant for discretionary
+            # single closes. Drift is noted in the report.
             err = close_cli._check_scoped_legs(
-                setup, legs_by_pid.get(str(pid), []),
-                plan["qty"] or 0,
-                allow_missing=plan["intent"] is not None)
+                setup, legs, plan["qty"] or 0,
+                allow_missing=False)
             if err:
-                refuse("%s: %s" % (setup["id"], err))
+                entry["notes"].append(
+                    "bracket state noted, closing anyway: %s"
+                    % err)
         else:
             entry["action"] = "cancel_resting_and_archive"
             if setup.get("position_id") or placement.holds_fill(setup):
@@ -546,8 +572,15 @@ def _execute_in_trade(ctx, brk, plan, lock_dir, now, reason,
     pid = setup["position_id"]
     ks_reason = "kill switch%s" % (": " + reason if reason else "")
     if entry["action"] == "reconcile_manual_close":
-        hist = brk.history_positions(setup["symbol"], ctx=ctx,
-                                     setup_id=setup["id"])
+        try:
+            hist = brk.history_positions(setup["symbol"], ctx=ctx,
+                                         setup_id=setup["id"])
+        except Exception as e:
+            entry["result"] = "pending_reconciliation"
+            raise RuntimeError(
+                "manual close intent on file, position gone, "
+                "history read failed: %s; retry later, do not "
+                "re-close blind" % str(e)[:300])
         rec = store.find_by_position_id(hist, pid)
         if rec is None:
             entry["result"] = "pending_reconciliation"
@@ -555,10 +588,14 @@ def _execute_in_trade(ctx, brk, plan, lock_dir, now, reason,
                 "manual close intent on file, position %s gone "
                 "but not in history yet (%d rows); retry later, "
                 "do not re-close blind" % (pid, len(hist)))
-        fill = store.require_positive_fill(rec.get("closePrice"),
-                                           "history close")
-        realized = round(store.require_finite_realized(
-            rec.get("realizedPNL"), "history close"), 2)
+        try:
+            fill = store.require_positive_fill(
+                rec.get("closePrice"), "history close")
+            realized = round(store.require_finite_realized(
+                rec.get("realizedPNL"), "history close"), 2)
+        except store.SetupError as e:
+            entry["result"] = "pending_reconciliation"
+            raise RuntimeError(str(e))
         close_reason = ("Manual close at %s (kill switch "
                         "reconciled the manual intent from "
                         "history)" % fill)
@@ -601,13 +638,24 @@ def _execute_in_trade(ctx, brk, plan, lock_dir, now, reason,
     holder = {"status": None, "close_price": None,
               "realized_pnl": None, "close_reason": None,
               "archived_to": None, "handoff_queued": None}
-    close_cli._record_and_archive(ctx, setup, path, lock_dir, now,
-                                  fill, realized, close_reason,
-                                  holder)
+    entry["close_price"] = fill
+    entry["realized_pnl"] = realized
+    try:
+        close_cli._record_and_archive(
+            ctx, setup, path, lock_dir, now, fill, realized,
+            close_reason, holder)
+    except Exception as e:
+        mutated.append(setup["id"])
+        entry["archived_to"] = holder["archived_to"]
+        entry["result"] = "closed_unrecorded"
+        raise RuntimeError(
+            "position %s closed at %s but recording/archiving "
+            "failed: %s; the terminal file self-heals into "
+            "completed/ next monitor run, the exit may not "
+            "publish until then (NEEDS AGENT)"
+            % (pid, fill, str(e)[:300]))
     mutated.append(setup["id"])
     entry["archived_to"] = holder["archived_to"]
-    entry["close_price"] = holder["close_price"]
-    entry["realized_pnl"] = holder["realized_pnl"]
     entry["result"] = "closed"
 
 
@@ -679,6 +727,14 @@ def _locked(home, effective_dry, wrong_phrase, reason, now,
                 + [("resting_order",
                     str(r.get("orderId") or r.get("id")))
                    for r in left_orders if isinstance(r, dict)])
+        symbols = {p["setup"]["symbol"] for p in plans}
+        for symbol in sorted(symbols):
+            for leg in brk.pending_tpsl(symbol) or []:
+                if isinstance(leg, dict):
+                    item = ("tpsl", str(leg.get("id")
+                                        or leg.get("orderId")))
+                    if item not in left:
+                        left.append(item)
         if left:
             failures += 1
             out["errors"].append(

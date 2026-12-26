@@ -198,8 +198,8 @@ Summary. The full lifecycle lives in the README (How the monitor works); the imp
 | `closed_past_target` | Terminal: the trigger fired at or beyond the target, no trade |
 | `closed_exit` | Terminal: closed on the exit |
 | `closed_tp` | Terminal: closed at the take-profit |
-| `closed_other` | Terminal: closed another way (stop, kill switch, unknown) |
-| `closed_manual` | Terminal: closed at market on the user's word through the close CLI |
+| `closed_other` | Terminal: closed another way (stop, unknown) |
+| `closed_manual` | Terminal: closed at market on the user's word through the close or kill-switch CLI |
 | `trigger_failed` | Terminal: entry failed after retries; the user re-arms by resetting to `watching` |
 | `expired` | Terminal: `max_wait` elapsed with no trigger or fill |
 | `discarded` | Terminal: the user abandoned the setup |

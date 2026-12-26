@@ -62,7 +62,7 @@ The first live non-BTC line trigger, and it worked exactly as designed. The mode
 ## Appendix: open questions
 
 - No defined behaviour when the monitor misses one or more runs while a position is open.
-- Kill-switch execution path not yet built (§8 defines the semantics; the build is still to do).
+- Kill-switch execution built Dec 25, 2026 (`execution/kill_switch.py`, ADR-0043; Bitunix only in v1).
 - The `created` backfill for the long setup used the file's birth time (Nov 24 15:01 PT); the short setup used its entry time (Nov 24 15:56 PT). Both are full timestamps now.
 - **1w triggers (follow-up, not built).** Weekly bars are calendar-aligned (Monday 00:00 UTC), not session-aligned (Monday 18:00 ET to Friday 17:00 ET), so 1w needs a separate alignment decision. Leave it as a follow-up.
 - **Native 4h bars (Nov 25, tested, NOT switched).** The gateway's `bar=4h` is on a UTC grid and does not align to the ET session grid (alignment check: 0 matches, 4 mismatches, 20 missing). The 4h source stays as aggregated 1h bars; the 4h line cap stays at ~2 months. Do not re-propose the switch without re-running the alignment check.

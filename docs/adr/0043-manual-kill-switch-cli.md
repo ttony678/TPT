@@ -30,9 +30,20 @@ intent persisted first, scoped TP/SL cancel, exact-quantity
 market close bound to positionId, verify gone, fill/realized
 from history, `closed_manual`, archive, outbox handoff). A
 partway failure is reported per setup (`partial`, exit 2) and
-the rest still execute; nothing retries blind, and a re-run
-re-validates from venue state, reconciling a kept manual intent
-from history. A final venue re-read names anything still open
+the rest still execute (a failed resting-entry cancel does not
+stop position closes; getting flat wins, and the final re-read
+names anything still resting); nothing retries blind, and a
+re-run re-validates from venue state, reconciling a kept manual
+intent from history. Deliberate difference from `close.py`:
+bracket drift or a missing declared TP/SL leg is noted in the
+report, not a refusal, because the legs are scoped to the
+positionId and refusing would strand a possibly naked position
+(a definitive close rejection strips the legs and clears the
+intent, so the re-run must still be able to close). Two ordinary
+between-runs states refuse with the remedy named: a position
+already closed by TP/SL (monitor reconciles next run) and a
+limit that filled unprocessed, which reads as an unattributed
+position (run the monitor once, then retry). A final venue re-read names anything still open
 or resting. Bitunix only in v1: any active IBKR setup refuses
 the whole run loudly (paused/paper, bracket close unproven
 live, ADR-0024's stance), so `close ibkr` has no execution path
