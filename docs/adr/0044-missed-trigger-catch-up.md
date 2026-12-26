@@ -43,7 +43,14 @@ stop close crossed and no exit hit at/after the trigger bar
 fresh current price not at/beyond the stop (a catch-up-scoped
 placement guard), and every existing placement guard passes.
 Retracing back across the trigger level does not by itself
-invalidate, matching the creation-bar precedent. An invalidated
+invalidate, matching the creation-bar precedent. An intermediate
+bar reaching the target likewise does not consume the trigger
+when the newest close and fresh price are back inside it, and
+stop invalidation is judged on closes, not wicks: validity is
+about whether the setup's terms still hold at recovery, not
+about reconstructing the would-have trade's P&L. IBKR setups
+skipped while the venue is paused catch up on unpause under the
+same validity rules. An invalidated
 missed trigger is reported, consumed, and the setup keeps
 watching for a future trigger. Guard refusals keep the existing
 watermark-advance semantics and name the consumed trigger;

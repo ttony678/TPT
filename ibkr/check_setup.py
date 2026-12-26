@@ -1140,9 +1140,12 @@ def main():
     # the most significant timeframe at the end of main().
     trigger_close_dt = None
     exit_close_dt = None
-    _trigger_anchor_dt = (
-        parse_instant((setup.get("watermarks") or {}).get(timeframe))
-        or parse_instant(setup.get("created")))
+    _trigger_anchor_dt = None
+    if setup.get("status") != "in_trade":
+        _trigger_anchor_dt = (
+            parse_instant(
+                (setup.get("watermarks") or {}).get(timeframe))
+            or parse_instant(setup.get("created")))
 
     # --- Trigger evaluation (line, on the trigger timeframe) ---
     # Generic within TRIGGER_TIMEFRAMES: each branch only fetches its
@@ -1812,6 +1815,22 @@ def main():
                 >= catch_up_walk_after
                 and (exit_tf != "4h"
                      or _bucket_complete(item, now))]
+            if exit_tf == "4h":
+                for item, o in zip(walk_series, series_opens):
+                    if o <= newest_open \
+                            and _exit_close_dt(item, o) \
+                            >= catch_up_walk_after \
+                            and _bucket_end_et(item) \
+                            <= now.astimezone(ET) \
+                            and not _bucket_complete(item, now):
+                        exit_incomplete = exit_incomplete or (
+                            "exit evaluation incomplete: 4h bucket "
+                            "%s in the catch-up exit walk holds %d "
+                            "of %d expected 1h bars; refusing to "
+                            "skip it (NEEDS AGENT)"
+                            % (item["start_et"].strftime(
+                                   "%Y-%m-%d %H:%M %Z"), item["count"],
+                               four_h_expected_bars(item["start_et"])))
             if series_opens and series_opens[0] \
                     > catch_up_walk_after:
                 exit_incomplete = exit_incomplete or (

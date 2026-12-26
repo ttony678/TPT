@@ -353,6 +353,50 @@ class CatchUpCheckerTests(unittest.TestCase):
         # Hit bar closed 22:00 UTC = 17:00 ET: session end, manual.
         self.assertTrue(out["market_close_trigger"])
 
+    def test_ibkr_catch_up_short_4h_exit_bucket_incomplete(self):
+        import types
+        from zoneinfo import ZoneInfo
+        et = ZoneInfo("America/New_York")
+        closes = {6: 7200.0, 7: 7210.0, 8: 7220.0, 9: 7310.0,
+                  10: 7280.0, 11: 7270.0, 13: 7250.0, 14: 7280.0,
+                  15: 7290.0, 16: 7295.0}  # 12:00 ET bar missing
+        bars = []
+        for hour, close in sorted(closes.items()):
+            open_et = dt.datetime(2026, 12, 9, hour, tzinfo=et)
+            bars.append({"open_ts": int(open_et.timestamp()),
+                         "open": close, "high": close, "low": close,
+                         "close": close})
+        now = dt.datetime(2026, 12, 9, 17, 30, tzinfo=et)
+
+        class FrozenDateTime(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now if tz is None else now.astimezone(tz)
+        older = [{"open_ts": bars[0]["open_ts"] - 3600 * i,
+                  "open": 7200.0, "high": 7200.0, "low": 7200.0,
+                  "close": 7200.0} for i in range(48, 0, -1)]
+        setup = {"id": "t", "symbol": "MES", "direction": "long",
+                 "timeframe": "1h", "trigger_price": 7300.0,
+                 "target": 7500.0, "stop": 7200.0,
+                 "exit": {"price": 7260.0, "timeframe": "4h"},
+                 "created": "2026-12-09T13:15:00+00:00",
+                 "watermarks": {"1h": "2026-12-09T13:00:00Z"}}
+        out = run_checker(IBKR, setup, {
+            "resolve_front_month": lambda symbol: (1, 5),
+            "fetch_1h_bars": lambda conid, period="5d": (
+                (bars if period == "5d" else older + bars), 7295.0),
+            "fetch_30m_bars": lambda conid, period="1d": (bars, 7295.0),
+            "fetch_1d_bars": lambda conid, period="1y": (bars, 7295.0,
+                                                         None),
+            "dt": types.SimpleNamespace(
+                datetime=FrozenDateTime, timedelta=dt.timedelta,
+                timezone=dt.timezone, time=dt.time, date=dt.date),
+        })
+        self.assertTrue(out["catch_up"])
+        self.assertIn("exit_evaluation_incomplete", out)
+        self.assertIn("catch-up exit walk",
+                      out["exit_evaluation_incomplete"])
+
     def test_entry_incomplete_raises_without_advancing(self):
         import types
         ctx = types.SimpleNamespace(
