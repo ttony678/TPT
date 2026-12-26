@@ -44,14 +44,10 @@ jobs:
         run: python -m pytest chart/tests -q -p no:cacheprovider
       - name: execution tests
         run: python -m pytest execution/tests -q -p no:cacheprovider
-      # journal/tests and outbox/tests are script-style suites
-      # (exit code is the verdict); verified fixture-only, they
-      # run as scripts, not under pytest.
-      - name: journal tests
-        run: |
-          python journal/tests/test_journal.py
-          python journal/tests/test_lib.py
-      - name: outbox tests
-        run: |
-          python outbox/tests/test_outbox.py
-          python outbox/tests/test_feed.py
+      # outbox/tests/test_feed.py is fixture-only and runs here.
+      # journal/tests and outbox/tests/test_outbox.py render the
+      # owner's real setup files (not in this repo), so they
+      # cannot run in CI until converted to fixtures; named
+      # exclusion, backlog 3.1.
+      - name: outbox feed tests
+        run: python outbox/tests/test_feed.py

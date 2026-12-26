@@ -78,10 +78,12 @@ a hijacked or prompt-injected run inherits the authority
 above. The mitigations are the owner's merge gate, head-SHA
 re-verification, the test suites that run, phone gates
 for feel, and this threat model being written down where
-an agent must read it. Named gaps: CI runs the chart, execution,
-journal, and outbox suites against the exact PR merge commit (fork code
-included), but not the chart client suites (those run in
-another repo); and with no server-enforced branch
+an agent must read it. Named gaps: CI runs the chart and execution
+suites plus the fixture-only outbox feed suite against the
+exact PR merge commit (fork code included), but not the
+journal or remaining outbox suites (they render the
+owner's real setup files, absent from this repo) or the
+chart client suites (those run in another repo); and with no server-enforced branch
 protection yet, nothing requires it to pass. The owner
 chose a hard block with no bypass (Dec 25, 2026); enabling
 it needs the owner's GitHub administration action, since
