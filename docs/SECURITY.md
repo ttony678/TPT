@@ -66,9 +66,11 @@ unattended LLM agent also runs the monitor every
 it launches the deterministic monitor, loads publishing
 credentials, and refreshes the Chart Space setup mirror,
 on the machine with root access to the signer. Other
-unattended agent jobs (outbox worker, sync, watcher,
-digest, feed retry) are the same class: scheduled LLM
-runs with standing authority, not one-off chats. Trade decisions
+unattended agent jobs, including outbox worker, sync,
+watcher, digest, feed retry, hourly and nightly guards,
+and chart-triggered agent tasks from the Chart Space, are
+the same class: LLM runs with standing authority, not
+one-off chats. Trade decisions
 are deterministic, so no LLM decides a trade; whether
 execution happens at all still depends on that agent, and
 a hijacked or prompt-injected run inherits the authority
@@ -78,7 +80,9 @@ for feel, and this threat model being written down where
 an agent must read it. Named gaps: CI runs only the chart
 and execution suites, not the journal, outbox, or chart
 client suites (the last run in another repo); it tests the
-branch tip, not the merge result; and with no
+branch tip, not the merge result, and fetches that tip
+from the base repository, so a fork PR can show green
+without running the fork's code; and with no
 server-enforced branch protection, nothing requires it to
 pass. There is also no independent human code review;
 pretending otherwise would be the real risk. Revisit when
