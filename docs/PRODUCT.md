@@ -36,8 +36,9 @@ does not drive features.
 4. **No silent substitution.** Never swap the owner's stated
    order type, level, timeframe, or terms for a nearby
    equivalent. The only sanctioned adjustment is tick rounding
-   of a stated price by at most one venue tick, never to a worse
-   level, always reported as stated -> placed
+   of a stated plain limit, TP, or SL price by at most one venue
+   tick, never to a worse level, always reported as stated ->
+   placed; close-based levels and anchors are never tick-rounded
    ([ADR-0023](adr/0023-stated-price-tick-rounding.md)).
 5. **Deterministic execution, fuzzy conversation.** Turning
    words into a setup is assistant work; evaluating triggers,
@@ -47,11 +48,12 @@ does not drive features.
    [ADR-0002](adr/0002-deterministic-polling-monitor.md)). If
    the assistant vanished, existing setups would still trade
    exactly as written.
-6. **Candle closes decide.** Triggers and exits evaluate on
-   closed bars, never on live prices, and log scale is always
-   the chart and line-math scale
+6. **Candle closes decide.** Close-based triggers and exits
+   evaluate closed bars only. Resting venue orders (limit, line
+   limit, TP, SL) fill on touch by design, and market entries
+   and the placement guard use the current price. Log scale is
+   always the chart and line-math scale
    ([ADR-0004](adr/0004-log-scale-exact-ohlc-anchors.md)).
-   Intrabar excitement is not a signal this system trades.
 7. **Loud failure over quiet guessing.** Blind feeds, stale
    data, ambiguous venue state, and invalid setups surface as
    errors with names and durations. The system stops, flags
@@ -66,10 +68,7 @@ does not drive features.
    midpoints, candidate lines) anchored to source candles, so
    the owner can judge it like a trade, not take it on faith.
 10. **Small, owned, reversible.** Prefer less code, one owner
-    per concern, and changes that can be rolled back. Backlog
-    work is planned as features with acceptance criteria before
-    building; audits report findings and stop for the owner's
-    pick.
+    per concern, and changes that can be rolled back.
 
 ## Non-goals
 
@@ -80,9 +79,6 @@ does not drive features.
   chart with friends does not share trading.
 - Not a scale-in system yet: same-direction adds are refused
   until designed ([ADR-0013](adr/0013-same-direction-adds-locked-out.md)).
-- No daily loss limit and no automatic kill switch; risk
-  controls the owner has not chosen are not smuggled in
-  ([ADR-0003](adr/0003-manual-kill-switch-no-loss-limit.md)).
 - No equities or options until their instrument, checker, and
   order flow are built; unbuilt classes refuse loudly.
 

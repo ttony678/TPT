@@ -7,10 +7,10 @@ invariants a change must not break. Product principles live in
 [README](../README.md), assistant rules in
 [skill.md](../skill.md), and the *why* behind each load-bearing
 choice in the [ADRs](adr/README.md) and
-[chart ADRs](../chart/docs/adr/). This file links those records;
-it never restates their reasoning. If a line here would make
+[chart ADRs](../chart/docs/adr/). This file links those records
+instead of copying their reasoning; if a line here would make
 future-us ask "why is it like this?", the answer is one link
-away, not copied here.
+away.
 
 One file with subsystem sections, deliberately: TPT is several
 projects in one repo, but the boundaries between them are the
@@ -45,15 +45,26 @@ question per setup (did the trigger or exit fire on a closed
 bar?) and hold no state beyond watermarks. The monitor runs on
 a 30-minute cron, evaluates candle closes, places and
 reconciles orders, and writes the frozen report plus a machine
-handoff. Venue access goes through signer pipes on a separate
-host; the monitor never talks to an exchange directly from the
-agent machine.
+handoff. Signed and order traffic goes through signer pipes on
+a separate host; public market data is fetched directly from
+the agent machine.
 
 Invariants future-us will be tempted to undo:
 
 - Mutations of shared runtime or venue state go through a CLI
-  that locks, validates, executes, and reports; no CLI calls
-  another CLI ([ADR-0011](adr/0011-agent-boundary-cli-mutations.md)).
+  that locks, validates, executes, and reports; every mutator
+  holds the monitor run lock, and no CLI shells out to another
+  CLI (shared `lib/` code in-process is the door)
+  ([ADR-0011](adr/0011-agent-boundary-cli-mutations.md)).
+- Placement writes intent ahead and queries by `clientId`
+  before any re-place; the venue does not deduplicate, so
+  query-before-retry adoption is the only guard. IBKR has no
+  equivalent and fails stop
+  ([ADR-0016](adr/0016-placement-idempotency-clientid-intent.md)).
+- An invalid setup fails closed and no field is defaulted into
+  a trade.
+- Reconciliation serves trading; the outbox serves publishing
+  only ([ADR-0010](adr/0010-reconciliation-outbox-write-ahead-intent.md)).
 - One order-submit path, one lost-order settlement, exit
   coverage by role, and the first partial fill is the whole
   trade ([ADR-0034](adr/0034-one-order-submit-path.md),
@@ -62,9 +73,12 @@ Invariants future-us will be tempted to undo:
   [ADR-0038](adr/0038-first-partial-fill-is-the-whole-trade.md)).
 - Bars are named by role, never by list position; freshness
   and past-target are judged from the newest closed bar and a
-  fresh price ([ADR-0031](adr/0031-candle-contract.md)).
+  fresh price, and watermarks are monotonic
+  ([ADR-0031](adr/0031-candle-contract.md)).
 - Above-1h close triggers are Bitunix-only; crypto triggers
-  and exits evaluate on spot closes
+  and exits evaluate on spot closes, except a setup declaring
+  `bar_source: "perp"` for a symbol with no spot market
+  (XAGUSDT)
   ([ADR-0005](adr/0005-above-1h-triggers-bitunix-only.md)).
 - A blind feed evaluates no bars, is reported every run, and
   retries until the next poll; entries never catch up after a
@@ -88,7 +102,7 @@ is no standalone HTML client
 Space is a lightweight wrapper that syncs core verbatim and
 never forks
 ([space wraps core](../chart/docs/adr/space-wraps-core.md));
-hosted syncs only from merged main, pinned to a commit.
+hosted syncs from a pinned commit.
 
 State has one truth per kind: the durable DB owns drawings,
 chart setup copies, indicator prefs, last view, and watchlist;
@@ -99,7 +113,7 @@ than going quietly wrong
 ([ADR-0028](adr/0028-setup-mirror-auto-refresh.md),
 [ADR-0029](adr/0029-setup-overlay-import.md)).
 
-UI invariants, owner-set Dec 25, 2026:
+UI invariants, owner-set:
 
 - The bottom bar is locked down; ask before changing it.
 - The indicators popover is for indicators only. New areas of
@@ -110,15 +124,15 @@ UI invariants, owner-set Dec 25, 2026:
 - Gesture math has one owner (`gesture.ts`): one pinch, one
   snap, one lock/timing. Tested gesture modules are protected;
   feel changes are phone-gated by the owner.
-- Watchlist replaces favorites: one per-user list, prices
-  refresh only while visible, slide-to-pick shows the top of
-  the list nearest the thumb
+- Watchlist replaces favorites: one per-user list
   ([slide to pick](../chart/docs/adr/slide-to-pick.md)).
 
 ## Journal and publishing
 
 The outbox is a SQLite queue: watcher turns monitor handoffs
-into rows, worker delivers at-least-once per channel, digest
+into rows, worker delivers per channel (at-least-once only
+across crash recovery; an ordinary send failure settles as
+failed and is never resent), digest
 summarizes at 20:00, feed publishes the monitor report and
 heartbeat to Telegram only, sync mirrors setups, images, and
 the outbox to the journal host. The journal app is a read-only
@@ -136,10 +150,10 @@ a clone of main; user files live under `TPT_HOME`, code under
 `TPT_REPO`, credentials outside both
 ([ADR-0008](adr/0008-repo-is-source-of-truth.md),
 [ADR-0025](adr/0025-tpt-home-user-files.md),
-[ADR-0041](adr/0041-tpt-repo-env.md)). Changes branch in a
-worktree, land by PR and squash merge on the owner's word, and
-deploy by pulling main under the monitor run lock; no lock, no
-pull. A fresh copy bootstraps through `BOOTSTRAP.md` and the
+[ADR-0041](adr/0041-tpt-repo-env.md)). Deploys pull main under
+the monitor run lock; no lock, no pull (change process:
+[AGENTS.md](../AGENTS.md)). A fresh copy bootstraps through
+`BOOTSTRAP.md` and the
 bootstrap CLI, which creates layout only: no credentials, no
 schedules, no enabled monitor
 ([ADR-0027](adr/0027-bootstrap-ai-brief.md)).
@@ -148,19 +162,13 @@ Documentation has one home per question: README is behavior,
 skill.md is the assistant rulebook, monitor-runbook.md is the
 lean per-run procedure, ADRs are decision rationale, and
 PRODUCT/DESIGN/SECURITY are principles, map, and threat model
-([ADR-0009](adr/0009-readme-spec-skill-rulebook.md),
+([ADR-0042](adr/0042-product-design-security-doc-layer.md),
 [ADR-0014](adr/0014-lean-monitor-runbook.md)). When code and
 README disagree, the code is fixed to match the README.
 
 ## Non-goals
 
-- No rewrite and no all-at-once split of a large file; split
-  by responsibility domain in batches, behavior unchanged.
 - No second client, second calculation source, or forked
   wrapper for any surface.
 - No trading linkage from the hosted chart: Make-setup there
   is inert until a designed pipeline exists.
-- No several watchlists, alerts, or per-ticker undo until use
-  proves the need.
-- No test deletion without proven existing strong coverage and
-  the owner's explicit approval.
