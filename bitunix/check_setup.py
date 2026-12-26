@@ -82,11 +82,16 @@ closed bar's open to the stored watermark and reports `new` or `same`
 per timeframe, plus `missed_bars` for the exit timeframe (bars after
 the stored watermark, oldest first, so an exit can walk them in
 order). The monitor writes the new open back after evaluating. The
-normal fetch is 10 bars; when the exit watermark is farther behind,
-the exit fetch widens to cover the gap (capped at the API's 500-bar
-limit). If even that cannot reach the first unevaluated bar, the
-output carries `exit_evaluation_incomplete` so the in-trade path can
-flag NEEDS AGENT instead of advancing past bars it never evaluated.
+normal fetch is 10 bars; when a trigger or exit watermark (or the
+creation bar on a first run) is farther behind, the fetch widens to
+cover the gap (capped at the API's 500-bar limit). Entry evaluation
+walks every unevaluated trigger bar oldest-first (ADR-0044): a
+trigger that closed while the monitor was down or blind is reported
+as `catch_up` with its hit bar and level, and fires late unless the
+stop or exit was hit meanwhile. If the fetch cannot reach the first
+unevaluated bar, the output carries `trigger_evaluation_incomplete`
+or `exit_evaluation_incomplete` so the monitor flags NEEDS AGENT
+instead of advancing past bars it never evaluated.
 
 Anchor check: `check_setup.py --anchor-check <setup.json>` verifies
 the pairing (spec core rules 1-2): the setup's `chart_feed` must be
@@ -147,8 +152,9 @@ import level as level_lib  # noqa: E402  (shared Level abstraction)
 from checker_common import (  # noqa: E402,F401  (shared checker helpers)
     CATEGORIES, ENTRY_TYPE_FIELDS, IMAGE_ROLES, PT, REVIEW_DIRECTIONS,
     REVIEW_EXITS, _reject_json_constant, _short_time, bar_ref,
-    candle_fields, checked_direction,
-    err, extract_anchors, format_report_window, iso_z, load_setup_file,
+    candle_fields, catch_up_fields, checked_direction,
+    err, evaluate_trigger_walk, extract_anchors, format_report_window,
+    iso_z, load_setup_file, parse_instant,
     present_entry_types, pt_window, trigger_already_evaluated,
     validate_category_review, validate_images,
     validate_single_entry_type, watermark_status)
@@ -405,6 +411,142 @@ def creation_bar(setup, bars, tf_secs):
         if b_open + dt.timedelta(seconds=tf_secs) <= created_dt:
             return (b_open, b.get("close"))
     return None
+
+
+def _creation_candidate_open(config, created_dt):
+    """Open of the creation bar: the last bar closed at creation."""
+    return current_bar_open(
+        created_dt - dt.timedelta(seconds=config.tf_secs),
+        config.timeframe)
+
+
+def _trigger_walk_inputs(config, chronological_bars, level):
+    """Candidates for the missed-trigger walk (ADR-0044).
+
+    Returns (candidates, incomplete_reason, created_dt, impossible).
+    Candidates
+    are every closed bar after the stored trigger watermark, or from
+    the creation bar on a first run, oldest first, each with its
+    trigger level. Coverage must reach the first unevaluated bar:
+    a truncated walk reports incomplete instead of silently skipping
+    bars the watermark would then advance past. An in-trade setup
+    evaluates only the newest bar (its entry already fired)."""
+    newest = chronological_bars[-1]
+    created_dt = parse_instant(config.setup.get("created"))
+    status = config.setup.get("status")
+    stored_raw = (config.setup.get("watermarks") or {}).get(
+        config.timeframe)
+    stored_dt = parse_instant(stored_raw) if stored_raw else None
+    incomplete = None
+    impossible = False
+    if status == "in_trade":
+        chosen = [newest]
+    elif stored_raw and stored_dt is None:
+        chosen = [newest]
+        incomplete = (
+            "trigger evaluation incomplete: trigger watermark %r is "
+            "unparseable; refusing to guess which bars were evaluated "
+            "(NEEDS AGENT)" % (stored_raw,))
+        impossible = True
+    elif stored_dt is not None and stored_dt >= newest["open_utc"]:
+        chosen = [newest]
+    elif stored_dt is not None:
+        first_needed = stored_dt + dt.timedelta(seconds=config.tf_secs)
+        chosen = [b for b in chronological_bars
+                  if b["open_utc"] > stored_dt]
+        if chronological_bars[0]["open_utc"] > first_needed:
+            incomplete = (
+                "trigger evaluation incomplete: trigger watermark %s "
+                "is behind the oldest fetched %s bar %s; the fetch "
+                "cannot reach the first unevaluated bar %s, so the "
+                "trigger walk would skip bars (NEEDS AGENT)"
+                % (stored_raw, config.timeframe,
+                   chronological_bars[0]["open_utc"].strftime(
+                       "%Y-%m-%dT%H:%M:%SZ"),
+                   first_needed.strftime("%Y-%m-%dT%H:%M:%SZ")))
+            impossible = _coverage_impossible(
+                config, first_needed, newest)
+    elif created_dt is not None:
+        first_needed = _creation_candidate_open(config, created_dt)
+        chosen = [b for b in chronological_bars
+                  if b["open_utc"] >= first_needed] or [newest]
+        if chronological_bars[0]["open_utc"] > first_needed:
+            incomplete = (
+                "trigger evaluation incomplete: creation bar %s is "
+                "behind the oldest fetched %s bar %s; the fetch "
+                "cannot reach the first unevaluated bar, so the "
+                "trigger walk would skip bars (NEEDS AGENT)"
+                % (first_needed.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   config.timeframe,
+                   chronological_bars[0]["open_utc"].strftime(
+                       "%Y-%m-%dT%H:%M:%SZ")))
+            impossible = _coverage_impossible(
+                config, first_needed, newest)
+    else:
+        chosen = [newest]
+    candidates = [{
+        "open_utc": b["open_utc"],
+        "close_utc": _GRID.bar_close(b["open_utc"], config.timeframe),
+        "close": b["close"],
+        "level": level.value_at(b, chronological_bars),
+        "timeframe": config.timeframe,
+    } for b in chosen]
+    return candidates, incomplete, created_dt, impossible
+
+
+def _coverage_impossible(config, first_needed, newest):
+    """True when the unevaluated span exceeds the API's bar cap, so
+    no fetch can ever reach the first unevaluated bar: past max_wait
+    the setup expires loudly instead of wedging NEEDS AGENT forever
+    (ADR-0044). A shorter span is a transient short fetch: retry."""
+    span = int((newest["open_utc"] - first_needed).total_seconds()
+               // config.tf_secs) + 1
+    return span > MAX_BAR_LIMIT
+
+
+def _run_trigger_walk(config, chronological_bars, level):
+    """The walk verdict plus its output fields for one level source."""
+    candidates, incomplete, created_dt, impossible = \
+        _trigger_walk_inputs(config, chronological_bars, level)
+    walk = evaluate_trigger_walk(
+        config.direction, config.target, candidates,
+        chronological_bars[-1]["open_utc"], created_dt=created_dt,
+        stop=config.stop)
+    if trigger_already_evaluated(
+            config.setup, config.timeframe,
+            chronological_bars[-1]["open_utc"]):
+        # Already evaluated: silent no_trigger on the newest bar,
+        # no hit to report (Batch C item 8, unchanged).
+        walk = dict(walk, status="no_trigger",
+                    evaluated=candidates[-1], hit=None, catch_up=False,
+                    invalidated=None)
+    fields = catch_up_fields(config.timeframe, walk)
+    if incomplete is not None:
+        fields["trigger_evaluation_incomplete"] = incomplete
+        if impossible:
+            fields["trigger_coverage_impossible"] = True
+    return walk, fields
+
+
+def _trigger_fetch_limit(config, now):
+    """Fetch width so the trigger walk can reach its first
+    unevaluated bar: gap from the watermark (or creation bar) to
+    now, capped at the API maximum. Normal setups keep 10."""
+    if config.line is None and config.trigger_price is None:
+        return DEFAULT_BAR_LIMIT
+    if config.setup.get("status") == "in_trade":
+        return DEFAULT_BAR_LIMIT
+    stored_raw = (config.setup.get("watermarks") or {}).get(
+        config.timeframe)
+    anchor = parse_instant(stored_raw) if stored_raw else None
+    if anchor is None and not stored_raw:
+        created_dt = parse_instant(config.setup.get("created"))
+        if created_dt is not None:
+            anchor = _creation_candidate_open(config, created_dt)
+    if anchor is None:
+        return DEFAULT_BAR_LIMIT
+    gap = int((now - anchor).total_seconds() // config.tf_secs) + 2
+    return max(DEFAULT_BAR_LIMIT, min(MAX_BAR_LIMIT, gap))
 
 
 def anchor_check(setup):
@@ -670,6 +812,15 @@ def validate(setup):
     cfg.line_limit = setup.get("line_limit")
     cfg.limit_price = setup.get("limit_price")
     cfg.trigger_price = setup.get("trigger_price")
+    stop = setup.get("stop")
+    cfg.stop = None if stop in (None, "none") else stop
+    if cfg.stop is not None and (
+            not isinstance(cfg.stop, (int, float))
+            or isinstance(cfg.stop, bool)
+            or not math.isfinite(cfg.stop) or cfg.stop <= 0):
+        raise CheckerError(
+            "stop must be a finite positive number, got %r" % (stop,),
+            cfg.setup_id)
 
     cfg.timeframe = (setup.get("timeframe") or "1h").lower()
     if cfg.timeframe not in INTERVALS:
@@ -876,17 +1027,13 @@ def evaluate_entry(config, bars, now_price, now,
     # Close instant for the report Bar line (the trigger bar's close;
     # the exit bar's close overrides it when there is an exit).
     trigger_close_dt = _GRID.bar_close(last_closed_start, config.timeframe)
-    # Candidate bars (option a, Nov 26): the creation-time bar first
-    # (when this is the first run and it differs from the newest bar),
-    # then the newest bar. The trigger is evaluated on each in order;
-    # the first one that triggers (or is past-target) wins.
-    _cb = creation_bar(config.setup, bars, config.tf_secs)
-    candidates = []
-    if _cb is not None and _cb[0] != last_closed_start:
-        candidates.append(_cb)
-    candidates.append((last_closed_start, close))
+    # Candidate bars (ADR-0044): every unevaluated closed bar
+    # oldest-first, from the trigger watermark or the creation bar.
+    # The first triggering bar wins; a hit older than the newest bar
+    # is a missed trigger (catch_up) and fires late when still valid.
     entry_ctx = {"trigger_close_dt": trigger_close_dt,
-                 "last_closed_start": last_closed_start, "close": close}
+                 "last_closed_start": last_closed_start, "close": close,
+                 "catch_up": False, "trigger_hit_close_dt": None}
     # Level sources take the fetched series oldest first; the checker
     # fetches newest first.
     chronological_bars = list(reversed(bars))
@@ -997,27 +1144,29 @@ def evaluate_entry(config, bars, now_price, now,
         # trigger. Crypto is 24/7, so the market-close rule never
         # applies.
         price_level = level_lib.FixedPriceLevel(config.trigger_price)
-        status, eval_open, eval_close, level_value = \
-            first_triggering_candidate(
-                candidates, config.direction, config.target, price_level,
-                chronological_bars)
-        if trigger_already_evaluated(
-                config.setup, config.timeframe, last_closed_start):
-            status = "no_trigger"
-            eval_open, eval_close = last_closed_start, close
-            level_value = config.trigger_price
+        walk, walk_fields = _run_trigger_walk(
+            config, chronological_bars, price_level)
+        status = walk["status"]
+        eval_open = walk["evaluated"]["open_utc"]
+        eval_close = walk["evaluated"]["close"]
+        level_value = walk["evaluated"]["level"]
         gap = eval_close - level_value
-        # The evaluated bar is the trigger bar for the report Bar line
-        # (and for the output's close/closed_bar_utc, which the monitor
-        # uses as the placement-guard price). The local `close` /
+        # The evaluated bar is the hit bar (the output's
+        # close/closed_bar_utc); the local `close` /
         # `last_closed_start` stay on the newest bar: the exit
-        # evaluation and the trigger watermark both use the newest bar,
-        # so a creation-bar trigger does not shift them.
-        entry_ctx["trigger_close_dt"] = _GRID.bar_close(
-            eval_open, config.timeframe)
+        # evaluation and the trigger watermark both use the newest
+        # bar. The report Bar line stays on the newest bar for a
+        # catch-up hit, so recovery does not drag it to the old bar.
+        if not walk["catch_up"]:
+            entry_ctx["trigger_close_dt"] = _GRID.bar_close(
+                eval_open, config.timeframe)
+        entry_ctx["catch_up"] = walk["catch_up"]
+        if walk["hit"] is not None:
+            entry_ctx["trigger_hit_close_dt"] = walk["hit"]["close_utc"]
         out = base_output(config, status, eval_open, eval_close,
                           now_price, bars,
                           now_price_asof=now_price_asof or now)
+        out.update(walk_fields)
         out["trigger_price"] = config.trigger_price
         out["gap"] = gap
         out["target"] = config.target
@@ -1043,26 +1192,25 @@ def evaluate_entry(config, bars, now_price, now,
     forming_line = line_level.current_value(
         forming_bar, chronological_bars)
 
-    # Evaluate the candidate bars in order (creation-time bar first
-    # when present, then the newest bar). The first one that triggers
-    # (or is past-target) wins; otherwise the output refers to the
-    # newest bar.
-    status, eval_open, eval_close, line_value = first_triggering_candidate(
-        candidates, config.direction, config.target, line_level,
-        chronological_bars)
-    if trigger_already_evaluated(
-            config.setup, config.timeframe, last_closed_start):
-        status = "no_trigger"
-        eval_open, eval_close = last_closed_start, close
-        line_value = line_level.value_at(
-            {"open_utc": eval_open, "close": eval_close},
-            chronological_bars)
+    # Walk the unevaluated bars oldest-first (ADR-0044); the first
+    # triggering bar wins, otherwise the output refers to the newest.
+    walk, walk_fields = _run_trigger_walk(
+        config, chronological_bars, line_level)
+    status = walk["status"]
+    eval_open = walk["evaluated"]["open_utc"]
+    eval_close = walk["evaluated"]["close"]
+    line_value = walk["evaluated"]["level"]
     gap = eval_close - line_value
-    entry_ctx["trigger_close_dt"] = _GRID.bar_close(
-        eval_open, config.timeframe)
+    if not walk["catch_up"]:
+        entry_ctx["trigger_close_dt"] = _GRID.bar_close(
+            eval_open, config.timeframe)
+    entry_ctx["catch_up"] = walk["catch_up"]
+    if walk["hit"] is not None:
+        entry_ctx["trigger_hit_close_dt"] = walk["hit"]["close_utc"]
     out = base_output(config, status, eval_open, eval_close,
                       now_price, bars,
                       now_price_asof=now_price_asof or now)
+    out.update(walk_fields)
     out["line"] = round(line_value, 1)
     out["gap"] = round(gap, 1)
     out["target"] = config.target
@@ -1099,7 +1247,8 @@ def _parse_exit_watermark(stored, setup_id):
     return stored_dt
 
 
-def evaluate_exit(config, bars, last_closed_start, close, now=None):
+def evaluate_exit(config, bars, last_closed_start, close, now=None,
+                  walk_after_close_dt=None):
     """Evaluate the exit (price level or line, on the exit timeframe).
     Returns (exit_fields, exit_close_dt): `exit_fields` is the exit
     part of the checker output (exit_timeframe, the contract roles
@@ -1136,14 +1285,23 @@ def evaluate_exit(config, bars, last_closed_start, close, now=None):
     # window), and the watermark then advanced past bars that were
     # never evaluated. When the gap exceeds the normal window,
     # refetch wide enough to include the watermark bar itself
-    # (gap + 1 bars), capped at the API maximum. Entry evaluation
-    # above is untouched: triggers still evaluate the newest bar
-    # (plus the creation bar) by design.
+    # (gap + 1 bars), capped at the API maximum. A catch-up entry
+    # (ADR-0044) also walks exit bars closing at/after the missed
+    # trigger bar, so an exit that already fired consumes the
+    # would-have trade instead of being seeded past.
     stored = (config.setup.get("watermarks") or {}).get(config.exit_tf)
     stored_dt = (_parse_exit_watermark(stored, config.setup_id)
                  if stored else None)
-    if stored_dt is not None:
-        gap_bars = int((exit_bar - stored_dt).total_seconds()
+    anchor_dt = stored_dt
+    if walk_after_close_dt is not None:
+        first_needed = current_bar_open(
+            walk_after_close_dt - dt.timedelta(seconds=exit_secs),
+            config.exit_tf)
+        walk_anchor = first_needed - dt.timedelta(seconds=exit_secs)
+        anchor_dt = (walk_anchor if anchor_dt is None
+                     else min(anchor_dt, walk_anchor))
+    if anchor_dt is not None:
+        gap_bars = int((exit_bar - anchor_dt).total_seconds()
                        // exit_secs)
         if gap_bars > DEFAULT_BAR_LIMIT:
             fetch_limit = min(MAX_BAR_LIMIT, gap_bars + 1)
@@ -1159,25 +1317,37 @@ def evaluate_exit(config, bars, last_closed_start, close, now=None):
             # every unevaluated bar is actually present. A gap over
             # the API maximum cannot be covered by construction;
             # do not enumerate it.
-            gap_bars = int((exit_bar - stored_dt).total_seconds()
+            gap_bars = int((exit_bar - anchor_dt).total_seconds()
                            // exit_secs)
             covered = False
             if exit_bar >= initial_exit_bar and 0 < gap_bars <= MAX_BAR_LIMIT:
                 fetched_opens = {b["open_utc"] for b in exit_bars}
                 covered = all(
-                    stored_dt + dt.timedelta(seconds=exit_secs * i)
+                    anchor_dt + dt.timedelta(seconds=exit_secs * i)
                     in fetched_opens
                     for i in range(1, gap_bars + 1))
             if not covered:
                 fields["exit_evaluation_incomplete"] = (
-                    "exit evaluation incomplete: exit watermark %s is "
-                    "%d %s bars behind newest closed bar %s; the "
+                    "exit evaluation incomplete: exit walk anchor %s "
+                    "is %d %s bars behind newest closed bar %s; the "
                     "%d-bar fetch cannot reach the first unevaluated "
                     "bar, so the exit walk would skip bars "
                     "(NEEDS AGENT)"
-                    % (stored, gap_bars, config.exit_tf,
+                    % (anchor_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       gap_bars, config.exit_tf,
                        exit_bar.strftime("%Y-%m-%dT%H:%M:%SZ"),
                        fetch_limit))
+    if walk_after_close_dt is not None and \
+            "exit_evaluation_incomplete" not in fields and \
+            exit_bars[-1]["open_utc"] > first_needed:
+        fields["exit_evaluation_incomplete"] = (
+            "exit evaluation incomplete: oldest fetched %s bar %s "
+            "does not reach the first exit bar closing at/after the "
+            "missed trigger %s, so the exit walk would skip bars "
+            "(NEEDS AGENT)"
+            % (config.exit_tf,
+               exit_bars[-1]["open_utc"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+               walk_after_close_dt.strftime("%Y-%m-%dT%H:%M:%SZ")))
     if stored_dt is not None and stored_dt > exit_bar:
         fields["exit_evaluation_incomplete"] = (
             "exit evaluation incomplete: exit watermark %s is "
@@ -1191,6 +1361,18 @@ def evaluate_exit(config, bars, last_closed_start, close, now=None):
     exit_close_dt = _GRID.bar_close(exit_bar, config.exit_tf)
     wm = watermark_status(config.setup, config.exit_tf, exit_bar)
     fields["watermark"] = {"exit": wm}
+    # missed_bars keeps its legacy meaning (bars after the exit
+    # watermark); a catch-up validity walk searches its own list
+    # (exit bars closing at/after the missed trigger) for the hit.
+    if walk_after_close_dt is not None:
+        hit_candidates = [
+            {"open_utc": b["open_utc"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "close": b["close"]}
+            for b in reversed(exit_bars)
+            if _GRID.bar_close(b["open_utc"], config.exit_tf)
+            >= walk_after_close_dt]
+    else:
+        hit_candidates = None
     if stored_dt is not None:
         missed = [{"open_utc": b["open_utc"].strftime("%Y-%m-%dT%H:%M:%SZ"),
                    "close": b["close"]}
@@ -1218,8 +1400,13 @@ def evaluate_exit(config, bars, last_closed_start, close, now=None):
         return (b["close"] > lv if config.direction == "short"
                 else b["close"] < lv)
 
-    hit = next((b for b in missed if exit_hit_bar(b)), None)
+    hit = next((b for b in (hit_candidates
+                            if hit_candidates is not None else missed)
+                if exit_hit_bar(b)), None)
     fields["exit_hit"] = hit is not None
+    fields["exit_hit_level"] = (
+        exit_level.value_at(hit, chronological_exit_bars)
+        if hit is not None else None)
     # Candle contract (ADR-0031): newest and hit are distinct roles.
     # exit_newest_bar is always the newest closed exit bar (the
     # watermark identity); exit_hit_bar is the first missed bar that
@@ -1288,9 +1475,10 @@ def main():
     # exactly as the old inline code did.
     try:
         config = validate(setup)
+        fetch_limit = _trigger_fetch_limit(config, _utcnow())
         try:
             bars = fetch_bars(config.symbol, config.timeframe,
-                              config.bar_source, limit=DEFAULT_BAR_LIMIT)
+                              config.bar_source, limit=fetch_limit)
         except Exception as e:
             raise CheckerError(
                 "bitunix %s unreachable: %s" % (config.bar_source, e),
@@ -1321,18 +1509,37 @@ def main():
             now_price_asof=now_price_asof)
         if now_price_error is not None:
             out["now_price_error"] = now_price_error
+        walk_after = (entry_ctx["trigger_hit_close_dt"]
+                      if entry_ctx["catch_up"] else None)
         exit_fields, exit_close_dt = evaluate_exit(
             config, bars, entry_ctx["last_closed_start"],
-            entry_ctx["close"], now=now)
+            entry_ctx["close"], now=now,
+            walk_after_close_dt=walk_after)
         # Merge the exit watermark into the trigger watermark
         # base_output already set; the other exit fields join the out
         # dict as-is.
         out["watermark"].update(exit_fields.pop("watermark", {}))
         out.update(exit_fields)
+        if walk_after is not None and out.get("exit_hit") \
+                and out.get("exit_hit_bar"):
+            hit_open = parse_instant(out["exit_hit_bar"]["open_utc"])
+            exit_invalidated = {
+                "kind": "exit",
+                "bar": out["exit_hit_bar"],
+                "close_utc": iso_z(_GRID.bar_close(
+                    hit_open, config.exit_tf)),
+                "level": out.get("exit_hit_level"),
+            }
+            existing = out.get("invalidated_after_trigger")
+            if existing is None or exit_invalidated["close_utc"] \
+                    < existing["close_utc"]:
+                out["invalidated_after_trigger"] = exit_invalidated
         # Report Bar line: the most significant timeframe whose bar
         # closed at the bar this block is about (the exit bar when
         # there is one, else the trigger bar).
-        report_dt = (exit_close_dt if exit_close_dt is not None
+        report_dt = (entry_ctx["trigger_close_dt"]
+                     if entry_ctx["catch_up"]
+                     else exit_close_dt if exit_close_dt is not None
                      else entry_ctx["trigger_close_dt"])
         rb = report_bar(report_dt)
         if rb is not None:

@@ -1058,7 +1058,7 @@ def close(ctx, setup, new_status, close_price, checker_out,
     return new_status
 
 
-def expire(ctx, setup):
+def expire(ctx, setup, skip_reason="Expired"):
     """max_wait expiry (§4 step 2, W7) for a watching / trigger_retry
     setup: cancel a resting limit or line-limit order through the
     Broker, record the SKIP ("Expired"), and return "expired" (the
@@ -1145,9 +1145,9 @@ def expire(ctx, setup):
         report.collect_error(ctx, setup, reason)
         ctx.error(sid, "partial position on expiry", reason)
         return "watching"
-    # SKIP with Reason "Expired": the setup reached a terminal
-    # non-entry outcome. No Current is available here (the checker
-    # has not run for this setup yet this run), so it is omitted.
-    report.collect_skip(ctx, setup, "Expired")
+    # SKIP with Reason "Expired" (or the catch-up expiry reason
+    # naming a missed trigger, ADR-0044): the setup reached a
+    # terminal non-entry outcome.
+    report.collect_skip(ctx, setup, skip_reason)
     ctx.main_notes.append("%s expired" % sid)
     return "expired"

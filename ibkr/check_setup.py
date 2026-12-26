@@ -68,6 +68,13 @@ closed bar's open to the stored watermark and reports `new` or `same`
 per timeframe, plus `missed_bars` for the exit timeframe (bars after
 the stored watermark, oldest first, so an exit can walk them in
 order). The monitor writes the new open back after evaluating.
+Entry evaluation walks every unevaluated trigger bar oldest-first
+(ADR-0044): a trigger that closed while the monitor was down or
+blind is reported as `catch_up` with its hit bar and level, and
+fires late unless the stop or exit was hit meanwhile or the hit bar
+closed at the session end (market-close manual entry still applies).
+Coverage that cannot reach the first unevaluated bar reports
+`trigger_evaluation_incomplete` instead of skipping bars.
 
 Exit: a price level or a line (Nov 25). A line exit evaluates the
 entry line's math on the exit timeframe: for each missed bar, the line
@@ -107,9 +114,9 @@ import level as level_lib  # noqa: E402  (shared Level abstraction)
 from checker_common import (  # noqa: E402,F401  (shared checker helpers)
     CATEGORIES, IMAGE_ROLES, PT, REVIEW_DIRECTIONS, REVIEW_EXITS,
     _reject_json_constant, _short_time, bar_ref, candle_fields,
-    checked_direction, err,
+    catch_up_fields, checked_direction, err, evaluate_trigger_walk,
     extract_anchors, format_report_window, iso_z, load_setup_file,
-    pt_window,
+    parse_instant, pt_window,
     trigger_already_evaluated, validate_category_review,
     validate_images, watermark_status)
 
@@ -591,6 +598,132 @@ def creation_bar_ibkr(setup, bars, bar_secs):
     return None
 
 
+def _normalized_trigger_series(timeframe, bars, now):
+    """Closed trigger bars oldest-first as {open_utc, close_utc,
+    close, raw}. 4h input is aggregated buckets (only complete
+    elapsed buckets count); 1d close is the session end."""
+    series = []
+    if timeframe == "4h":
+        for bk in bars:
+            if not _bucket_complete(bk, now):
+                continue
+            open_utc = bk["start_et"].astimezone(dt.timezone.utc)
+            series.append({
+                "open_utc": open_utc,
+                "close_utc": _bucket_end_et(bk).astimezone(
+                    dt.timezone.utc),
+                "close": bk["close"], "raw": bk,
+                "timeframe": timeframe})
+        return series
+    secs = TRIGGER_BAR_SECONDS[timeframe]
+    for b in bars:
+        open_utc = dt.datetime.fromtimestamp(
+            b["open_ts"], tz=dt.timezone.utc)
+        close_utc = (_GRID.session_close_after_open(open_utc)
+                     if timeframe == "1d"
+                     else open_utc + dt.timedelta(seconds=secs))
+        series.append({"open_utc": open_utc, "close_utc": close_utc,
+                       "close": b["close"], "raw": b,
+                       "timeframe": timeframe})
+    return series
+
+
+def _run_ibkr_trigger_walk(setup, timeframe, series, level_fn,
+                           direction, target, stop):
+    """Missed-trigger walk over a normalized series (ADR-0044).
+    level_fn(candidate) gives the trigger level at that bar.
+    Returns (walk, fields); coverage that cannot reach the first
+    unevaluated bar is incomplete, never a truncated walk."""
+    newest = series[-1]
+    created_dt = parse_instant(setup.get("created"))
+    stored_raw = (setup.get("watermarks") or {}).get(timeframe)
+    stored_dt = parse_instant(stored_raw) if stored_raw else None
+    incomplete = None
+    impossible = False
+    if setup.get("status") == "in_trade":
+        chosen = [newest]
+    elif stored_raw and stored_dt is None:
+        chosen = [newest]
+        incomplete = (
+            "trigger evaluation incomplete: trigger watermark %r is "
+            "unparseable; refusing to guess which bars were evaluated "
+            "(NEEDS AGENT)" % (stored_raw,))
+        impossible = True
+    elif stored_dt is not None and stored_dt >= newest["open_utc"]:
+        chosen = [newest]
+    elif stored_dt is not None:
+        chosen = [b for b in series if b["open_utc"] > stored_dt]
+        if series[0]["open_utc"] > stored_dt:
+            incomplete = (
+                "trigger evaluation incomplete: trigger watermark %s "
+                "is older than the oldest fetched %s bar %s; the "
+                "trigger walk would skip bars (NEEDS AGENT)"
+                % (stored_raw, timeframe,
+                   series[0]["open_utc"].strftime(
+                       "%Y-%m-%dT%H:%M:%SZ")))
+    elif created_dt is not None:
+        creation_idx = None
+        for i, b in enumerate(series):
+            if b["close_utc"] <= created_dt:
+                creation_idx = i
+        if creation_idx is None:
+            chosen = [newest]
+            incomplete = (
+                "trigger evaluation incomplete: creation bar at %s "
+                "is older than the oldest fetched %s bar %s; the "
+                "trigger walk would skip bars (NEEDS AGENT)"
+                % (created_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   timeframe,
+                   series[0]["open_utc"].strftime(
+                       "%Y-%m-%dT%H:%M:%SZ")))
+        else:
+            chosen = series[creation_idx:]
+    else:
+        chosen = [newest]
+    candidates = [dict(b, level=level_fn(b)) for b in chosen]
+    walk = evaluate_trigger_walk(
+        direction, target, candidates, newest["open_utc"],
+        created_dt=created_dt, stop=stop)
+    if trigger_already_evaluated(setup, timeframe,
+                                 newest["open_utc"]):
+        walk = dict(walk, status="no_trigger",
+                    evaluated=candidates[-1], hit=None, catch_up=False,
+                    invalidated=None)
+    fields = catch_up_fields(timeframe, walk)
+    if incomplete is not None:
+        fields["trigger_evaluation_incomplete"] = incomplete
+        if impossible:
+            fields["trigger_coverage_impossible"] = True
+    return walk, fields
+
+
+def _cover_trigger_series(conid, timeframe, bars, anchor_dt):
+    """Widen a trigger series to reach anchor_dt (watermark or
+    creation). Returns bars unchanged when already covering or when
+    the covering fetch fails; the walk then reports incomplete."""
+    if anchor_dt is None or not bars:
+        return bars
+    if timeframe == "4h":
+        first_ts = int(bars[0]["start_et"].timestamp()) \
+            if "start_et" in bars[0] else bars[0]["open_ts"]
+    else:
+        first_ts = bars[0]["open_ts"]
+    if first_ts <= anchor_dt.timestamp():
+        return bars
+    try:
+        if timeframe == "30m":
+            return covering_30m(conid, anchor_dt.timestamp(), bars)
+        if timeframe == "1d":
+            return covering_1d(conid, anchor_dt.timestamp(), bars)
+        covered_1h = covering_1h(
+            conid, anchor_dt.timestamp(),
+            bars if timeframe == "1h" else None)
+        return aggregate_4h(covered_1h) if timeframe == "4h" \
+            else covered_1h
+    except Exception:
+        return bars
+
+
 def anchor_check(setup):
     """Verify the pairing: chart_feed matches the bar source, and each
     anchor price matches an exact OHLC value on its own bar, to the
@@ -893,6 +1026,14 @@ def main():
             or not math.isfinite(target) or target <= 0):
         err("target must be a finite positive number, got %r"
             % (target,), setup=setup.get("id"))
+    stop = setup.get("stop")
+    stop = None if stop in (None, "none") else stop
+    if stop is not None and (
+            not isinstance(stop, (int, float))
+            or isinstance(stop, bool)
+            or not math.isfinite(stop) or stop <= 0):
+        err("stop must be a finite positive number, got %r" % (stop,),
+            setup=setup.get("id"))
 
     bad = validate_category_review(setup)
     if bad is not None:
@@ -975,6 +1116,9 @@ def main():
     # the most significant timeframe at the end of main().
     trigger_close_dt = None
     exit_close_dt = None
+    _trigger_anchor_dt = (
+        parse_instant((setup.get("watermarks") or {}).get(timeframe))
+        or parse_instant(setup.get("created")))
 
     # --- Trigger evaluation (line, on the trigger timeframe) ---
     # Generic within TRIGGER_TIMEFRAMES: each branch only fetches its
@@ -1014,6 +1158,7 @@ def main():
                 err("no closed 30m bars in gateway history",
                     setup=setup.get("id"))
             closed_bar = bars_tf[-1]
+            trigger_bars_raw = bars_tf
             last_closed_start = dt.datetime.fromtimestamp(
                 closed_bar["open_ts"], tz=dt.timezone.utc)
             bar_id = bar_identity_30m(closed_bar)
@@ -1031,6 +1176,7 @@ def main():
             # closed-only, oldest first, so the last element is the
             # most recent closed bar.
             closed_bar = bars_1h[-1]
+            trigger_bars_raw = bars_1h
             last_closed_start = dt.datetime.fromtimestamp(
                 closed_bar["open_ts"], tz=dt.timezone.utc)
             last_closed_ts = int(last_closed_start.timestamp())
@@ -1069,6 +1215,7 @@ def main():
                 evaluated_on_settlement = True
             else:
                 closed_bar = bars_1d[-1]
+            trigger_bars_raw = bars_1d
             last_closed_start = dt.datetime.fromtimestamp(
                 closed_bar["open_ts"], tz=dt.timezone.utc)
             bar_id = bar_identity_1d(closed_bar)
@@ -1091,6 +1238,7 @@ def main():
             out["evaluated_on_settlement"] = evaluated_on_settlement
         else:  # 4h
             bars_4h = aggregate_4h(bars_1h)
+            trigger_bars_raw = bars_4h
             bucket = _latest_complete_4h(bars_4h, now,
                                          setup.get("id"), "trigger")
             bucket_start = bucket["start_et"]
@@ -1143,9 +1291,58 @@ def main():
                 {"instant": trigger_close_dt, "close": close}, line_bars)
             forming_line = line_level.current_value(
                 {"instant": now}, line_bars)
-        gap = close - line_value
-        out["closed_bar_utc"] = last_closed_start.strftime("%Y-%m-%d %H:%M")
-        out["close"] = close
+        # Missed-trigger walk (ADR-0044): every unevaluated bar
+        # oldest-first, line level at each bar. The gated settlement
+        # path keeps its newest-only evaluation.
+        eval_open, eval_close = last_closed_start, close
+        walk = None
+        if not locals().get("evaluated_on_settlement"):
+            series_raw = _cover_trigger_series(
+                conid, timeframe, trigger_bars_raw,
+                _trigger_anchor_dt)
+            series = _normalized_trigger_series(
+                timeframe, series_raw, now)
+            if line_tf == timeframe:
+                def _level_fn(cand, _level=line_level,
+                              _count=count_list):
+                    return _level.value_at(
+                        {"open_ts": int(cand["open_utc"].timestamp()),
+                         "close": cand["close"]}, _count)
+            else:
+                def _level_fn(cand, _level=line_level,
+                              _bars=line_bars):
+                    return _level.value_at(
+                        {"instant": cand["close_utc"],
+                         "close": cand["close"]}, _bars)
+            walk, walk_fields = _run_ibkr_trigger_walk(
+                setup, timeframe, series, _level_fn, direction,
+                target, stop)
+            out.update(walk_fields)
+            eval_open = walk["evaluated"]["open_utc"]
+            eval_close = walk["evaluated"]["close"]
+            line_value = walk["evaluated"]["level"]
+            status = walk["status"]
+            if walk["hit"] is not None and not walk["catch_up"]:
+                trigger_close_dt = walk["hit"]["close_utc"]
+        else:
+            if direction == "short":
+                status = ("past_target"
+                          if target is not None and close < line_value
+                          and close <= target
+                          else "trigger" if close < line_value
+                          else "no_trigger")
+            else:
+                status = ("past_target"
+                          if target is not None and close > line_value
+                          and close >= target
+                          else "trigger" if close > line_value
+                          else "no_trigger")
+            if trigger_already_evaluated(setup, timeframe,
+                                         last_closed_start):
+                status = "no_trigger"
+        gap = eval_close - line_value
+        out["closed_bar_utc"] = eval_open.strftime("%Y-%m-%d %H:%M")
+        out["close"] = eval_close
         out["line"] = round(line_value, 1)
         out["gap"] = round(gap, 1)
         out["target"] = target
@@ -1155,8 +1352,8 @@ def main():
         out["watermark"] = {
             "trigger": watermark_status(setup, timeframe, last_closed_start),
         }
-        # Candle contract: evaluated is the bar judged above; newest
-        # closed differs only on the gated settlement path, where the
+        # Candle contract: evaluated is the hit bar; newest closed
+        # differs only on the gated settlement path, where the
         # evaluated bar is the forming daily bar and the newest
         # CLOSED bar is the last session-ended daily bar.
         _newest_pair = (last_closed_start, close)
@@ -1168,25 +1365,8 @@ def main():
                                           tz=dt.timezone.utc),
                 _nb["close"])
         _apply_candle_contract(out, timeframe,
-                               (last_closed_start, close),
+                               (eval_open, eval_close),
                                _newest_pair, recent_bars)
-        if direction == "short":
-            if target is not None and close < line_value and close <= target:
-                status = "past_target"
-            elif close < line_value:
-                status = "trigger"
-            else:
-                status = "no_trigger"
-        else:
-            if target is not None and close > line_value and close >= target:
-                status = "past_target"
-            elif close > line_value:
-                status = "trigger"
-            else:
-                status = "no_trigger"
-        if trigger_already_evaluated(setup, timeframe,
-                                     last_closed_start):
-            status = "no_trigger"
         out["status"] = status
         # Market-close flag (Nov 25, skill §4 entry flow step 3):
         # if the triggering bar's close coincides with the market
@@ -1196,20 +1376,21 @@ def main():
         # settlement close while the market is open, but the gate is
         # off (pending the Nov 30 test), so a session-end trigger is
         # always flagged for now.
-        if status == "trigger" and trigger_close_dt is not None:
-            close_et = trigger_close_dt.astimezone(ET)
+        _hit_close_dt = (walk["hit"]["close_utc"]
+                         if walk is not None and walk["hit"] is not None
+                         else trigger_close_dt)
+        if status == "trigger" and _hit_close_dt is not None:
+            close_et = _hit_close_dt.astimezone(ET)
             is_session_end = close_et.hour == 17 and close_et.minute == 0
             out["market_close_trigger"] = bool(is_session_end)
         else:
             out["market_close_trigger"] = False
     elif trigger_price is not None:
         # Close-based price entry (Nov 25): enter long on a bar close
-        # above trigger_price, short on a close below it. Evaluates
-        # only the newest closed bar on the trigger timeframe (same
-        # as the line trigger; it does NOT walk missed bars for an
-        # entry). Past-target and the market-close rule apply, same
-        # as for a line trigger. The 1d line rule does NOT apply
-        # (there is no line).
+        # above trigger_price, short on a close below it. Walks every
+        # unevaluated bar oldest-first (ADR-0044), same as the line
+        # trigger. Past-target and the market-close rule apply. The
+        # 1d line rule does NOT apply (there is no line).
         trigger_bars = bars_1h
         if timeframe == "30m":
             buckets, _ = fetch_30m_bars(conid)
@@ -1291,48 +1472,26 @@ def main():
                 setup=setup.get("id"))
         close = closed_bar["close"]
         price_level = level_lib.FixedPriceLevel(trigger_price)
-        # Creation-time bar (option a, Nov 26): on the first run, the
-        # trigger may have fired on the bar most recent at setup
-        # creation. 1h only here (bars_1h is always fetched); 30m/4h/1d
-        # still evaluate only the newest bar (known gap, follow-up).
-        # When the creation bar triggers, it becomes the trigger bar for
-        # the output's close/closed_bar_utc (the monitor's placement
-        # guard price), the report Bar line, and the market-close flag.
-        # The watermark still uses the newest bar.
+        # Missed-trigger walk (ADR-0044): from the watermark or the
+        # creation bar, oldest first. Past-target is judged only on
+        # the newest close (Dec 22, 2026 ETH incident). The gated
+        # settlement path keeps newest-only evaluation.
         eval_open, eval_close = last_closed_start, close
-        if timeframe == "1h":
-            _cb = creation_bar_ibkr(setup, bars_1h, 3600)
-            if _cb is not None and _cb[0] != last_closed_start:
-                _c_open, _c_close = _cb
-                _c_level = price_level.value_at(
-                    {"open_utc": _c_open, "close": _c_close}, trigger_bars)
-                if direction == "short":
-                    _st = ("past_target"
-                           if target is not None and _c_close < _c_level and _c_close <= target
-                           else "trigger" if _c_close < _c_level
-                           else "no_trigger")
-                else:
-                    _st = ("past_target"
-                           if target is not None and _c_close > _c_level and _c_close >= target
-                           else "trigger" if _c_close > _c_level
-                           else "no_trigger")
-                # Past-target is judged only on the newest (trigger)
-                # close, never the creation/prior bar (Dec 22, 2026
-                # ETH incident): a creation bar beyond the target
-                # falls through to the newest bar below, and the
-                # placement guard closes only a genuinely
-                # past-target current price.
-                _n_level = price_level.value_at(
-                    {"open_utc": last_closed_start, "close": close},
-                    trigger_bars)
-                _newest_past = target is not None and (
-                    (direction == "short" and close < _n_level
-                     and close <= target)
-                    or (direction != "short" and close > _n_level
-                        and close >= target))
-                if _st == "trigger" and not _newest_past:
-                    eval_open, eval_close = _c_open, _c_close
-                    trigger_close_dt = _c_open + dt.timedelta(hours=1)
+        walk = None
+        if not evaluated_on_settlement:
+            series_raw = _cover_trigger_series(
+                conid, timeframe, trigger_bars, _trigger_anchor_dt)
+            series = _normalized_trigger_series(
+                timeframe, series_raw, now)
+            walk, walk_fields = _run_ibkr_trigger_walk(
+                setup, timeframe, series,
+                lambda cand: float(trigger_price), direction, target,
+                stop)
+            out.update(walk_fields)
+            eval_open = walk["evaluated"]["open_utc"]
+            eval_close = walk["evaluated"]["close"]
+            if walk["hit"] is not None and not walk["catch_up"]:
+                trigger_close_dt = walk["hit"]["close_utc"]
         _newest_pair = (last_closed_start, close)
         if timeframe == "1d" and evaluated_on_settlement:
             _nb = bars_1d[-1]
@@ -1357,26 +1516,29 @@ def main():
         # closed is always the last closed bar fetched.
         _apply_candle_contract(out, timeframe, (eval_open, eval_close),
                                _newest_pair, recent_bars)
-        if direction == "short":
-            if target is not None and close < level_value and close <= target:
-                status = "past_target"
-            elif close < level_value:
-                status = "trigger"
-            else:
-                status = "no_trigger"
+        if walk is not None:
+            status = walk["status"]
+        elif direction == "short":
+            status = ("past_target"
+                      if target is not None and close < level_value
+                      and close <= target
+                      else "trigger" if close < level_value
+                      else "no_trigger")
         else:
-            if target is not None and close > level_value and close >= target:
-                status = "past_target"
-            elif close > level_value:
-                status = "trigger"
-            else:
-                status = "no_trigger"
-        if trigger_already_evaluated(setup, timeframe,
-                                     last_closed_start):
+            status = ("past_target"
+                      if target is not None and close > level_value
+                      and close >= target
+                      else "trigger" if close > level_value
+                      else "no_trigger")
+        if walk is None and trigger_already_evaluated(
+                setup, timeframe, last_closed_start):
             status = "no_trigger"
         out["status"] = status
-        if status == "trigger" and trigger_close_dt is not None:
-            close_et = trigger_close_dt.astimezone(ET)
+        _hit_close_dt = (walk["hit"]["close_utc"]
+                         if walk is not None and walk["hit"] is not None
+                         else trigger_close_dt)
+        if status == "trigger" and _hit_close_dt is not None:
+            close_et = _hit_close_dt.astimezone(ET)
             is_session_end = close_et.hour == 17 and close_et.minute == 0
             out["market_close_trigger"] = bool(is_session_end)
         else:
@@ -1435,18 +1597,29 @@ def main():
         series_opens = []
         newest_open = None
 
+        catch_up_walk_after = (
+            parse_instant(out.get("trigger_hit_close_utc"))
+            if out.get("catch_up") else None)
+        cover_anchor_dt = stored_dt
+        if catch_up_walk_after is not None:
+            walk_anchor = catch_up_walk_after - dt.timedelta(days=2)
+            cover_anchor_dt = (walk_anchor if cover_anchor_dt is None
+                               else min(cover_anchor_dt, walk_anchor))
+
         def _cover(series, cover_fn, label):
-            """Widen `series` to reach the stored watermark; a
-            fetch that cannot reach it marks the walk incomplete
-            instead of silently truncating it."""
+            """Widen `series` to reach the stored watermark (or the
+            missed trigger, for catch-up exit validity); a fetch
+            that cannot reach it marks the walk incomplete instead
+            of silently truncating it."""
             nonlocal exit_incomplete
-            if stored_dt is None or not series:
+            if cover_anchor_dt is None or not series:
                 return series
             first_ts = series[0]["open_ts"]
-            if first_ts <= stored_dt.timestamp():
+            if first_ts <= cover_anchor_dt.timestamp():
                 return series
             try:
-                return cover_fn(conid, stored_dt.timestamp(), series)
+                return cover_fn(conid, cover_anchor_dt.timestamp(),
+                                series)
             except Exception as e:
                 exit_incomplete = (
                     "exit evaluation incomplete: exit watermark "
@@ -1509,6 +1682,7 @@ def main():
             last_closed_open = newest_open
             series_opens = [dt.datetime.fromtimestamp(
                 b["open_ts"], tz=dt.timezone.utc) for b in series]
+            walk_series = series
             if stored_dt is not None:
                 missed = [{"open_utc": o.strftime("%Y-%m-%dT%H:%M:%SZ"),
                            "close": b["close"]}
@@ -1560,6 +1734,7 @@ def main():
                 hours=four_h_expected_bars(bucket_start))
             series_opens = [bk["start_et"].astimezone(dt.timezone.utc)
                             for bk in buckets]
+            walk_series = buckets
             if stored_dt is not None:
                 # Only complete elapsed buckets are evaluated;
                 # the forming bucket never enters missed.
@@ -1587,6 +1762,39 @@ def main():
         else:
             err("exit timeframe %s not supported yet (30m, 1h, 4h, 1d)"
                 % exit_tf, setup=setup.get("id"))
+        # missed_bars keeps its legacy meaning (bars after the exit
+        # watermark); a catch-up validity walk searches its own list
+        # (exit bars closing at/after the missed trigger) for the hit.
+        hit_candidates = None
+        if catch_up_walk_after is not None:
+            def _exit_close_dt(item, open_utc):
+                if exit_tf == "4h":
+                    return _bucket_end_et(item).astimezone(
+                        dt.timezone.utc)
+                if exit_tf == "1d":
+                    return _GRID.session_close_after_open(open_utc)
+                return open_utc + dt.timedelta(
+                    seconds=TRIGGER_BAR_SECONDS[exit_tf])
+            hit_candidates = [
+                {"open_utc": o.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                 "close": item["close"]}
+                for item, o in zip(walk_series, series_opens)
+                if o <= newest_open
+                and _exit_close_dt(item, o)
+                >= catch_up_walk_after
+                and (exit_tf != "4h"
+                     or _bucket_complete(item, now))]
+            if series_opens and series_opens[0] \
+                    > catch_up_walk_after:
+                exit_incomplete = exit_incomplete or (
+                    "exit evaluation incomplete: oldest fetched %s "
+                    "bar %s does not reach the missed trigger %s; "
+                    "refusing to evaluate a partial window "
+                    "(NEEDS AGENT)"
+                    % (exit_tf,
+                       series_opens[0].strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       catch_up_walk_after.strftime(
+                           "%Y-%m-%dT%H:%M:%SZ")))
         wm = watermark_status(setup, exit_tf, newest_open)
         if stored_dt is not None and exit_incomplete is None:
             if stored_dt > newest_open:
@@ -1622,7 +1830,10 @@ def main():
             lv = exit_level.value_at(b, level_bars)
             return b["close"] > lv if direction == "short" else b["close"] < lv
 
-        _hit = next((b for b in missed if exit_hit_bar(b)), None)
+        _hit = next((b for b in (hit_candidates
+                                 if hit_candidates is not None
+                                 else missed)
+                     if exit_hit_bar(b)), None)
         out["exit_hit"] = _hit is not None
         # Candle contract (ADR-0031): exit_newest_bar is the newest
         # closed exit bar (watermark identity; legacy exit_close is
@@ -1643,13 +1854,38 @@ def main():
             out["exit_line"] = round(exit_level.value_at(
                 {"open_utc": last_closed_open, "close": out["exit_close"]},
                 level_bars), 1)
+        out["exit_hit_level"] = (
+            exit_level.value_at(_hit, level_bars)
+            if _hit is not None else None)
+        if catch_up_walk_after is not None and _hit is not None:
+            hit_open = dt.datetime.fromisoformat(
+                _hit["open_utc"].replace("Z", "+00:00"))
+            if exit_tf == "4h":
+                hit_close_dt = hit_open + dt.timedelta(
+                    hours=four_h_expected_bars(
+                        hit_open.astimezone(ET)))
+            elif exit_tf == "1d":
+                hit_close_dt = _GRID.session_close_after_open(hit_open)
+            else:
+                hit_close_dt = hit_open + dt.timedelta(
+                    seconds=TRIGGER_BAR_SECONDS[exit_tf])
+            exit_invalidated = {
+                "kind": "exit", "bar": out["exit_hit_bar"],
+                "close_utc": iso_z(hit_close_dt),
+                "level": out["exit_hit_level"]}
+            existing = out.get("invalidated_after_trigger")
+            if existing is None or exit_invalidated["close_utc"] \
+                    < existing["close_utc"]:
+                out["invalidated_after_trigger"] = exit_invalidated
 
     # Report Bar line: the most significant timeframe whose bar closed
     # at the bar this block is about (the exit bar when there is one,
     # else the trigger bar). The monitor renders it as
     # "Bar: {timeframe}, {window} PT". The exit evaluation above is
     # untouched; only this label changes.
-    report_dt = exit_close_dt if exit_close_dt is not None else trigger_close_dt
+    report_dt = (trigger_close_dt if out.get("catch_up")
+                 else exit_close_dt if exit_close_dt is not None
+                 else trigger_close_dt)
     if report_dt is None:
         # No exit bar and no trigger bar (a market-entry or limit-entry
         # setup with no exit): anchor on the newest closed 1h bar the

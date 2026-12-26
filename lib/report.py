@@ -39,6 +39,43 @@ def fmt_num(x):
     return str(x)
 
 
+def catch_up_text(checker_out):
+    """One-line naming of a missed trigger (ADR-0044): timeframe,
+    bar close in PT, close, and trigger level. None when the checker
+    output carries no catch-up hit."""
+    if not checker_out or not checker_out.get("catch_up"):
+        return None
+    hit = checker_out.get("trigger_hit_bar") or {}
+    close_utc = checker_out.get("trigger_hit_close_utc")
+    when = close_utc or hit.get("open_utc") or "?"
+    try:
+        when = store.parse_iso(when).astimezone(PT).strftime(
+            "%b %-d %-I:%M %p PT")
+    except (ValueError, TypeError, AttributeError):
+        pass
+    return ("missed %s trigger closed %s at %s (level %s)"
+            % (hit.get("timeframe") or checker_out.get("timeframe"),
+               when, fmt_num(hit.get("close")),
+               fmt_num(checker_out.get("trigger_level"))))
+
+
+def annotate_catch_up(ctx, setup, checker_out, outcome):
+    """Append the missed-trigger naming to this setup's SKIP/ERROR
+    reason from this run (guard refusal, past target, expiry), so a
+    consumed catch-up trigger is never silent. Returns the text."""
+    text = catch_up_text(checker_out)
+    if text is None:
+        return None
+    suffix = "; %s, %s" % (text, outcome)
+    for entries in (ctx.skipped, ctx.error_items):
+        for entry in reversed(entries):
+            if entry.get("setup_id") == setup["id"] \
+                    and suffix not in entry.get("reason", ""):
+                entry["reason"] = entry.get("reason", "") + suffix
+                return text
+    return text
+
+
 def signed_distance(current, level):
     """Signed distance from current price to a level (§4 Details): positive =
     the level is above the current price, negative = below it."""
@@ -766,6 +803,11 @@ def render_block(entry, kind):
         else:
             lines.append("**%s %s — %s**" % (ticker, direction, venue))
         lines.append("Entry: %s" % fmt_num(entry.get("entry")))
+        if entry.get("catch_up"):
+            # ADR-0044: only a catch-up entry carries this line;
+            # ordinary LIVE blocks render byte-identical.
+            lines.append("Catch-up: %s; entered late"
+                         % entry["catch_up"])
         now = entry.get("now_price")
         if now is not None:
             lines.append("Current: %s" % fmt_num(now))
@@ -1281,6 +1323,7 @@ def collect_entered(ctx, setup, venue, path):
         "unrealized": 0.0,
         "unrealized_unit": realized_unit(venue),
         "now_price": (ctx.checker_cache.get(path) or {}).get("now_price"),
+        "catch_up": catch_up_text(ctx.checker_cache.get(path)),
         "unverified": False,
         "leverage": setup.get("position_leverage"),
         "margin_mode": setup.get("position_margin_mode"),

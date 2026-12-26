@@ -68,3 +68,4 @@ Keep records short and concrete. Engineering reasoning only: no hostnames, accou
 | [0041](0041-tpt-repo-env.md) | TPT_REPO names the clone; TPT_HOME names user files | 2026-12-21 | accepted |
 | [0042](0042-product-design-security-doc-layer.md) | PRODUCT, DESIGN, SECURITY doc layer above README and skill | 2026-12-25 | accepted |
 | [0043](0043-manual-kill-switch-cli.md) | Manual close-all kill switch is a CLI, Bitunix v1 | 2026-12-25 | accepted |
+| [0044](0044-missed-trigger-catch-up.md) | Missed triggers catch up when still valid | 2026-12-25 | accepted |

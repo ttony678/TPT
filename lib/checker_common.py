@@ -176,6 +176,132 @@ def trigger_already_evaluated(setup, timeframe, newest_open_utc):
         setup, timeframe, newest_open_utc)["status"] == "same"
 
 
+# --- Missed-trigger catch-up (ADR-0044) ------------------------------------
+# Entry evaluation walks every unevaluated closed bar oldest-first,
+# the trigger-side twin of the exit walk. Candidates are dicts with
+# open_utc / close_utc (aware datetimes), close, and level (the
+# trigger level at that bar: fixed price, or the line's value there).
+
+def parse_instant(value):
+    """ISO-8601 stamp -> aware datetime, or None when unparseable.
+    A naive stamp is read as UTC (watermarks are written in UTC)."""
+    if not value:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(
+            str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed
+
+
+def classify_trigger_close(direction, close, level, target):
+    """trigger / past_target / no_trigger for one close vs a level.
+    Long triggers above the level, short below; at or beyond the
+    target is past-target. Unknown direction raises, never defaults."""
+    if direction not in ("long", "short"):
+        raise ValueError("direction must be long|short, got %r"
+                         % (direction,))
+    if direction == "short":
+        if close < level:
+            if target is not None and close <= target:
+                return "past_target"
+            return "trigger"
+        return "no_trigger"
+    if close > level:
+        if target is not None and close >= target:
+            return "past_target"
+        return "trigger"
+    return "no_trigger"
+
+
+def stop_crossed(direction, close, stop):
+    """True when a close is at or beyond the stop (the would-have
+    position would already be stopped out). No stop, never crossed."""
+    if stop is None:
+        return False
+    return close <= stop if direction == "long" else close >= stop
+
+
+def evaluate_trigger_walk(direction, target, candidates, newest_open_utc,
+                          created_dt=None, stop=None):
+    """Walk unevaluated trigger candidates oldest-first.
+
+    Returns a dict: status, evaluated (the candidate the verdict is
+    about), hit (first triggering candidate or None), catch_up (the
+    hit closed before the newest bar and at/after creation, so a run
+    should have seen it: the monitor was down or blind), and
+    invalidated (first candidate at/after the hit whose close crossed
+    the stop, catch-up only, else None).
+
+    Past-target is judged on the newest close only (Dec 22, 2026 ETH
+    rule): an earlier bar beyond the target falls through when price
+    came back inside it. A hit older than the newest bar still fires
+    even when the newest close retraced back across the level, the
+    creation-bar precedent, unless the stop was crossed meanwhile;
+    the placement guard re-judges target and stop on fresh price."""
+    newest = candidates[-1]
+    hit = None
+    for cand in candidates:
+        if classify_trigger_close(direction, cand["close"],
+                                  cand["level"], target) == "trigger":
+            hit = cand
+            break
+    catch_up = bool(
+        hit is not None and hit["open_utc"] < newest_open_utc
+        and (created_dt is None or hit["close_utc"] >= created_dt))
+    invalidated = None
+    if catch_up and stop is not None:
+        for cand in candidates:
+            if cand["open_utc"] >= hit["open_utc"] and stop_crossed(
+                    direction, cand["close"], stop):
+                invalidated = {"kind": "stop", "candidate": cand,
+                               "level": stop}
+                break
+    if classify_trigger_close(direction, newest["close"],
+                              newest["level"], target) == "past_target":
+        status, evaluated = "past_target", newest
+    elif hit is not None:
+        status, evaluated = "trigger", hit
+    else:
+        status, evaluated = "no_trigger", newest
+    return {"status": status, "evaluated": evaluated, "hit": hit,
+            "catch_up": catch_up, "invalidated": invalidated,
+            "unevaluated_bars": len(candidates)}
+
+
+def catch_up_fields(timeframe, walk):
+    """Checker-output fields for a trigger walk (additive contract):
+    trigger_hit_bar / trigger_hit_close_utc / trigger_level name the
+    first triggering bar, catch_up marks a missed trigger, and
+    invalidated_after_trigger names a stop/exit hit that consumed
+    the would-have trade before recovery. All inert (None/False)
+    when nothing triggered."""
+    hit = walk["hit"]
+    invalidated = walk["invalidated"]
+    return {
+        "trigger_hit_bar": (bar_ref(timeframe, hit["open_utc"],
+                                    hit["close"])
+                            if hit is not None else None),
+        "trigger_hit_close_utc": (iso_z(hit["close_utc"])
+                                  if hit is not None else None),
+        "trigger_level": hit["level"] if hit is not None else None,
+        "catch_up": walk["catch_up"],
+        "unevaluated_bars": walk["unevaluated_bars"],
+        "invalidated_after_trigger": (
+            {"kind": invalidated["kind"],
+             "bar": bar_ref(invalidated["candidate"].get(
+                                "timeframe", timeframe),
+                            invalidated["candidate"]["open_utc"],
+                            invalidated["candidate"]["close"]),
+             "close_utc": iso_z(invalidated["candidate"]["close_utc"]),
+             "level": invalidated["level"]}
+            if invalidated is not None else None),
+    }
+
+
 CATEGORIES = ("thesis", "reps")
 ORIGINS = ("user", "ai")
 REVIEW_DIRECTIONS = ("right", "wrong")

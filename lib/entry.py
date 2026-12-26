@@ -57,6 +57,64 @@ class Entry:
             "entry type %r has no replacement" % (self.entry_type,))
 
 
+def record_catch_up(ctx, setup, checker_out, outcome):
+    """Record a missed-trigger outcome on the run (ADR-0044): the
+    handoff `catch_up` list and the run log name the hit bar and
+    level; the report carries it via the LIVE Catch-up line or the
+    SKIP/ERROR reason. Returns the naming text or None."""
+    text = report.catch_up_text(checker_out)
+    if text is None:
+        return None
+    entries = getattr(ctx, "catch_up", None)
+    if entries is None:
+        entries = ctx.catch_up = []
+    entry = {"setup_id": setup["id"], "outcome": outcome,
+             "trigger_hit_bar": checker_out.get("trigger_hit_bar"),
+             "trigger_hit_close_utc":
+                 checker_out.get("trigger_hit_close_utc"),
+             "trigger_level": checker_out.get("trigger_level"),
+             "unevaluated_bars": checker_out.get("unevaluated_bars")}
+    if entry not in entries:
+        entries.append(entry)
+    ctx.log("%s: catch-up %s: %s" % (setup["id"], outcome, text))
+    return text
+
+
+def catch_up_expiry_outcome(setup, checker_out):
+    """Past max_wait, does a trigger event still count (ADR-0044)?
+    Trigger-time validity: a hit that closed at/before the deadline
+    enters late on the first evaluating run; past-target at/before
+    the deadline is the mental winner; an invalidated in-window hit
+    and any after-deadline hit expire with the missed trigger named.
+    Raises SetupError when evaluation is incomplete, so expiry is
+    deferred rather than sealing an unproven walk, unless coverage
+    is impossible by construction (span beyond the fetch cap, or an
+    unparseable watermark): then it expires loudly instead of
+    wedging NEEDS AGENT forever on a dead setup."""
+    incomplete = checker_out.get("trigger_evaluation_incomplete")
+    if incomplete:
+        if checker_out.get("trigger_coverage_impossible"):
+            return "incomplete_expire"
+        raise SetupError(incomplete)
+    if checker_out.get("catch_up") and checker_out.get(
+            "exit_evaluation_incomplete"):
+        raise SetupError(checker_out["exit_evaluation_incomplete"])
+    hit_close = checker_out.get("trigger_hit_close_utc")
+    if not hit_close:
+        return "expire"
+    hit_dt = store.parse_iso(hit_close)
+    if hit_dt > store.max_wait_deadline(setup):
+        return "after_deadline"
+    if checker_out.get("status") == "past_target":
+        return "past_target"
+    if checker_out.get("status") == "trigger":
+        if checker_out.get("catch_up") and checker_out.get(
+                "invalidated_after_trigger"):
+            return "invalidated"
+        return "enter"
+    return "expire"
+
+
 class TriggerEntry(Entry):
     """Close trigger ("line", "price"): a MARKET order on a close over a
     condition (get in quickly)."""
@@ -66,6 +124,17 @@ class TriggerEntry(Entry):
         sid = setup["id"]
         status = setup.get("status")
         cstatus = checker_out.get("status")
+        # Incomplete walk: never advance the watermark past bars
+        # that were not evaluated (ADR-0044, exit-walk twin).
+        if store.entry_type(setup) in ("line", "price"):
+            incomplete = checker_out.get(
+                "trigger_evaluation_incomplete")
+            if incomplete:
+                raise SetupError(incomplete)
+            if checker_out.get("catch_up") and checker_out.get(
+                    "exit_evaluation_incomplete"):
+                raise SetupError(
+                    checker_out["exit_evaluation_incomplete"])
         # Per-action run logging (Dec 18, 2026): every trigger
         # evaluation records its verdict and the close/level it
         # judged, hit or not.
@@ -104,10 +173,43 @@ class TriggerEntry(Entry):
             report.collect_skip(ctx, setup, "TP exceeded",
                                 checker_out.get("now_price")
                                 or checker_out.get("close"))
-            ctx.main_notes.append("%s past target; closed" % sid)
+            text = record_catch_up(ctx, setup, checker_out,
+                                   "past_target")
+            if text:
+                report.annotate_catch_up(
+                    ctx, setup, checker_out,
+                    "past target; closed (mental winner)")
+                ctx.main_notes.append(
+                    "%s past target; closed (mental winner); %s"
+                    % (sid, text))
+            else:
+                ctx.main_notes.append("%s past target; closed" % sid)
             ctx.log("%s past target (checker); closed" % sid)
             return "closed_past_target"
         if cstatus == "trigger":
+            invalidated = checker_out.get("invalidated_after_trigger")
+            if checker_out.get("catch_up") and invalidated:
+                # The would-have trade already stopped/exited while
+                # blind: do not enter a consumed setup. The trigger
+                # event is evaluated, so the watermark advances and
+                # the setup keeps watching for a future trigger.
+                bar = invalidated.get("bar") or {}
+                reason = (
+                    "Missed trigger invalidated by %s: %s; %s bar "
+                    "closed %s at %s (level %s); not entered"
+                    % (invalidated.get("kind"),
+                       report.catch_up_text(checker_out),
+                       bar.get("timeframe"), invalidated.get("close_utc"),
+                       bar.get("close"), invalidated.get("level")))
+                report.collect_skip(ctx, setup, reason,
+                                    checker_out.get("now_price"))
+                record_catch_up(ctx, setup, checker_out, "invalidated")
+                ctx.main_notes.append(
+                    "%s missed trigger invalidated by %s; not entered"
+                    % (sid, invalidated.get("kind")))
+                setup["entry_attempts"] = 0
+                store.advance_watermark(setup, checker_out)
+                return "watching"
             return self.place(ctx, setup, checker_out)
         if cstatus == "error":
             raise SetupError("checker error: %s"
@@ -133,6 +235,33 @@ class TriggerEntry(Entry):
             # the 3-attempt cap bounds it.
             if result.status == "watching":
                 store.advance_watermark(setup, checker_out)
+                text = record_catch_up(ctx, setup, checker_out,
+                                       "guard_refused")
+                if text:
+                    report.annotate_catch_up(
+                        ctx, setup, checker_out,
+                        "not entered (guard refusal); trigger consumed")
+                    ctx.main_notes.append(
+                        "%s missed trigger consumed by guard refusal; %s"
+                        % (sid, text))
+            elif result.status in ("trigger_retry", "trigger_failed"):
+                text = record_catch_up(ctx, setup, checker_out,
+                                       "placement_failed")
+                if text:
+                    report.annotate_catch_up(
+                        ctx, setup, checker_out,
+                        "entry failed; %s"
+                        % ("will retry the same missed trigger"
+                           if result.status == "trigger_retry"
+                           else "retries exhausted"))
+            elif result.status == "closed_past_target":
+                text = record_catch_up(ctx, setup, checker_out,
+                                       "past_target")
+                if text:
+                    report.annotate_catch_up(
+                        ctx, setup, checker_out,
+                        "past target at placement; closed "
+                        "(mental winner)")
             return result.status
         if result.adopted:
             # A late fill (ADR-0033): the adoption seeded the exit
@@ -148,9 +277,16 @@ class TriggerEntry(Entry):
         if ctx.dry_run and seeded:
             ctx.would(sid, "seed the exit watermark to %s" % seeded)
         placement.count_in_trade_transition(ctx, setup)
-        ctx.main_notes.append("%s entered %s %s"
-                              % (sid, setup.get("direction"),
-                                 setup.get("symbol")))
+        text = record_catch_up(ctx, setup, checker_out, "entered_late")
+        if text:
+            ctx.main_notes.append(
+                "%s entered late %s %s; %s"
+                % (sid, setup.get("direction"), setup.get("symbol"),
+                   text))
+        else:
+            ctx.main_notes.append("%s entered %s %s"
+                                  % (sid, setup.get("direction"),
+                                     setup.get("symbol")))
         return result.status
 
     def detect_fill(self, ctx, setup, checker_out):
