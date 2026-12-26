@@ -408,14 +408,7 @@ class BitunixBroker(Broker):
         OrderUnknownError, never None (ADR-0035)."""
         d = self.signer("GET", "/api/v1/futures/trade/get_pending_orders",
                         params={"symbol": symbol, "clientId": client_id})
-        data = d.get("data") if isinstance(d, dict) else None
-        rows = data.get("orderList") if isinstance(data, dict) else None
-        if not isinstance(rows, list) \
-                or not all(isinstance(r, dict) for r in rows):
-            raise RuntimeError(
-                "get_pending_orders returned unexpected shape: %s"
-                % json.dumps(d)[:200])
-        self._check_total(data, rows, "get_pending_orders")
+        rows = self._pending_order_rows(d)
         matches = []
         for row in rows:
             row_client = row.get("clientId")
@@ -490,6 +483,12 @@ class BitunixBroker(Broker):
             params["symbol"] = symbol
         d = self.signer("GET", "/api/v1/futures/trade/get_pending_orders",
                         params=params)
+        return self._pending_order_rows(d)
+
+    def _pending_order_rows(self, d):
+        """The proven get_pending_orders shape (live Dec 13, 2026):
+        data.orderList rows, data.total checked; anything else
+        raises, never a guessed partial read."""
         data = d.get("data") if isinstance(d, dict) else None
         rows = data.get("orderList") if isinstance(data, dict) else None
         if not isinstance(rows, list) \

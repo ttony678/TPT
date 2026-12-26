@@ -348,6 +348,23 @@ class KillSwitchCase(unittest.TestCase):
         self.assertTrue(any("tpsl tp-1" in e
                             for e in out["errors"]), out)
 
+    def test_verify_read_failure_pending_reconciliation(self):
+        orig_positions = self.broker.positions
+        calls = {"n": 0}
+        def flaky(symbol=None, ctx=None):
+            calls["n"] += 1
+            if symbol == "BTCUSDT" and calls["n"] > 1:
+                raise RuntimeError("read timeout")
+            return orig_positions(symbol, ctx=ctx)
+        self.broker.positions = flaky
+        code, out = self.run_ks(confirm="CLOSE ALL")
+        self.assertEqual(code, 2, out)
+        entry = self.by_id(out)["btc-long"]
+        self.assertEqual(entry["result"],
+                         "pending_reconciliation")
+        self.assertIn("close order close-1 submitted",
+                      entry["error"])
+
     def test_lock_held_refuses(self):
         fd = runlock.acquire(os.path.join(self.home, "state"),
                              timeout=0)

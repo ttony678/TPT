@@ -119,7 +119,10 @@ def kill_switch(home=None, confirm=None, dry_run=False, reason=None,
     lock_dir = lock_dir or paths.state_dir(home=home)
     try:
         os.makedirs(lock_dir, exist_ok=True)
-        lock_fd = runlock.acquire(lock_dir, timeout=timeout)
+        lock_fd = runlock.acquire(
+            lock_dir, timeout=timeout,
+            filename=(runlock.DRY_LOCK_FILENAME if effective_dry
+                      else runlock.LOCK_FILENAME))
     except (runlock.LockError, OSError) as e:
         out["errors"].append(
             "cannot acquire monitor lock in %s: %s; not running "
@@ -561,9 +564,18 @@ def _execute_watching(ctx, brk, plan, lock_dir, now, reason,
     store.save_setup(path, setup, False)
     mutated.append(setup["id"])
     entry["archived_to"] = store.move_to_completed(path, False)
-    store.move_setup_images(path, setup, False, ctx, setup["id"])
-    _queue_cancel_handoff(lock_dir, setup, old_status, now, home)
     entry["result"] = "cancelled"
+    try:
+        store.move_setup_images(path, setup, False, ctx, setup["id"])
+        _queue_cancel_handoff(lock_dir, setup, old_status, now,
+                              home)
+    except Exception as e:
+        raise RuntimeError(
+            "setup cancelled and archived to %s but the "
+            "handoff/images step failed: %s; the cancellation "
+            "may not publish without watcher backfill "
+            "(NEEDS AGENT)" % (entry["archived_to"],
+                               str(e)[:300]))
 
 
 def _execute_in_trade(ctx, brk, plan, lock_dir, now, reason,
@@ -614,7 +626,15 @@ def _execute_in_trade(ctx, brk, plan, lock_dir, now, reason,
                 "%s; no blind retry, re-run the kill switch or "
                 "let the monitor reconcile" % str(e)[:400])
         mutated.append(setup["id"])
-        remaining = brk.positions(setup["symbol"])
+        try:
+            remaining = brk.positions(setup["symbol"])
+        except Exception as e:
+            entry["result"] = "pending_reconciliation"
+            raise RuntimeError(
+                "close order %s submitted but the verify read "
+                "failed: %s; intent kept, reconcile from "
+                "history, do not re-close blind"
+                % (close_oid, str(e)[:300]))
         if any(close_cli._row_pid(p) == str(pid)
                for p in remaining or []):
             entry["result"] = "pending_reconciliation"
@@ -648,12 +668,32 @@ def _execute_in_trade(ctx, brk, plan, lock_dir, now, reason,
         mutated.append(setup["id"])
         entry["archived_to"] = holder["archived_to"]
         entry["result"] = "closed_unrecorded"
+        if holder["archived_to"]:
+            aftermath = ("archived to %s but the handoff step "
+                         "failed; the exit will not publish "
+                         "without watcher backfill"
+                         % holder["archived_to"])
+        else:
+            try:
+                on_disk = store.load_setup(
+                    path, validate=False).get("status")
+            except Exception:
+                on_disk = None
+            if on_disk in store.TERMINAL_STATUSES:
+                aftermath = ("terminal file still at the top "
+                             "level; the monitor archives it "
+                             "next run but queues no transition, "
+                             "so the exit will not publish "
+                             "without watcher backfill")
+            else:
+                aftermath = ("file still %s with the manual "
+                             "intent; re-running the kill "
+                             "switch or the monitor reconciles "
+                             "it from history" % on_disk)
         raise RuntimeError(
             "position %s closed at %s but recording/archiving "
-            "failed: %s; the terminal file self-heals into "
-            "completed/ next monitor run, the exit may not "
-            "publish until then (NEEDS AGENT)"
-            % (pid, fill, str(e)[:300]))
+            "failed: %s; %s (NEEDS AGENT)"
+            % (pid, fill, str(e)[:300], aftermath))
     mutated.append(setup["id"])
     entry["archived_to"] = holder["archived_to"]
     entry["result"] = "closed"
