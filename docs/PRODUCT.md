@@ -17,8 +17,9 @@ they should not have to.
 TPT is set-and-forget trading with the ability to update as
 conditions change. The owner states a trade idea once, with
 its trigger and expiry, and a target or stop when it has
-one. Deterministic code watches every candle close and executes exactly that idea,
-or reports honestly why it did not. Today entries evaluate
+one. Deterministic code watches every candle close and
+executes exactly that idea, or reports honestly why it
+did not. Today entries evaluate
 only the newest closed bar and do not catch up on closes
 missed while the monitor could not see; catch-up or
 missed-trigger reporting is tracked follow-up work toward
