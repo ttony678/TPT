@@ -87,6 +87,7 @@ undoRedoAction,
 } from "./undo";
 import type { AimCursor, DrawG, DrawKind } from "./drawaim";
 import { mergeServerDrawings } from "./drawmerge";
+import { placeMenuAvoidingAnchors, type MenuPoint } from "./menuposition";
 import { useDrawingState, type Anchor, type LocalDrawing } from "./drawingstate";
 import { DEBUG_LOG_ACTIVE, DebugPanel, useDebugLog } from "./debugpanel";
 import { ManagePane, type ManagePaneId } from "./managepane";
@@ -5298,6 +5299,61 @@ export function App() {
   const slColor = "#ff5252";
   // Magnet (snap override) for TP/SL pick.
   const snapOff = pricePick?.snapOff ?? false;
+  // Drawing popup placement (Tony Dec 26 2026): never block
+  // either anchor of the selected drawing. Preferred spot is
+  // where the tap/right-click put it; menuposition flips and
+  // clamps within the chart pane to clear both anchors.
+  const menuSpot = (() => {
+    if (!menu) return null;
+    const hit =
+      menu.hitId === null
+        ? undefined
+        : S.drawings[
+            resolveDrawingIndex(S.drawings, S.selectedId, S.selectedIdx)
+          ];
+    const isTrend = hit?.type === "t";
+    // Exact rendered size: 44px buttons + p-1 + border; the
+    // right-click Reset View row adds another 44px.
+    const size =
+      menu.hitId === null
+        ? { width: 220, height: menu.viaContext ? 98 : 54 }
+        : {
+            width: isTrend ? 142 : 98,
+            height: menu.viaContext ? 98 : 54,
+          };
+    const rect = chartElRef.current?.getBoundingClientRect();
+    const bounds = rect
+      ? {
+          left: rect.left,
+          top: rect.top,
+          right: rect.right,
+          bottom: rect.bottom,
+        }
+      : {
+          left: 0,
+          top: 0,
+          right: window.innerWidth,
+          bottom: window.innerHeight,
+        };
+    const anchors: MenuPoint[] = [];
+    if (hit && rect && S.chart && S.series) {
+      for (const an of hit.type === "h" || !hit.b ? [hit.a] : [hit.a, hit.b]) {
+        const ax = S.chart
+          .timeScale()
+          .logicalToCoordinate(an.idx as Logical);
+        const ay = S.series.priceToCoordinate(an.price);
+        if (ax !== null && ay !== null) {
+          anchors.push({ x: rect.left + ax, y: rect.top + ay });
+        }
+      }
+    }
+    return placeMenuAvoidingAnchors(
+      { x: menu.x, y: menu.y },
+      size,
+      bounds,
+      anchors,
+    );
+  })();
   const magnetButton = isMobile ? (
     <button
       type="button"
@@ -5951,15 +6007,8 @@ export function App() {
         <div
           className="fixed z-[99] rounded-xl border border-[#2a2e39] bg-[#131722] p-1 shadow-2xl"
           style={{
-            left: Math.min(
-              menu.x,
-              window.innerWidth -
-                (menu.viaContext || menu.hitId === null ? 220 : 140),
-            ),
-            top: Math.min(
-              menu.y,
-              window.innerHeight - (menu.viaContext ? 160 : 104),
-            ),
+            left: menuSpot?.x ?? menu.x,
+            top: menuSpot?.y ?? menu.y,
           }}
           role="menu"
           aria-label="Drawing menu"

@@ -116,7 +116,6 @@ export function loadFns(names: string[], scope: Record<string, unknown> = {}): A
 // paint-setups.ts, Epic 6.7.
 const HELPER_NAMES = [
   "TIMEFRAMES", "TF_SLIDE_ROWS", "FALLBACK_THEME", "hex", "rgba", "fmtPrice",
-  "barFormatters",
 ];
 let HELPERS: Any = {};
 HELPERS = load(
