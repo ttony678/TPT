@@ -7,6 +7,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   axisLabelCenterY,
+  barLabel,
   dateLabelTop,
   epochAtBarIdx,
   futureBarTimes,
@@ -401,5 +402,23 @@ describe("isEdgeOrigin", () => {
   test("custom threshold", () => {
     expect(isEdgeOrigin(25, 30)).toBe(true);
     expect(isEdgeOrigin(30, 30)).toBe(false);
+  });
+});
+
+describe("barLabel (Dec 25 2026 RSI crosshair regression)", () => {
+  test("intraday carries weekday, date, PT start hour", () => {
+    // Fri Dec 25 2026 20:00 PT = Sat Dec 26 04:00 UTC, the
+    // 4h bar in Tony's screenshot (countdown 00:40 at 23:19).
+    const epoch = Date.parse("2026-12-26T04:00:00Z") / 1000;
+    expect(barLabel(epoch, "4h")).toBe("Fri 25 Dec '26 08 PM");
+  });
+  test("30m keeps minutes", () => {
+    const epoch = Date.parse("2026-12-26T04:30:00Z") / 1000;
+    expect(barLabel(epoch, "30m")).toBe("Fri 25 Dec '26 08:30 PM");
+  });
+  test("daily/weekly date only, UTC", () => {
+    const epoch = Date.parse("2026-12-26T00:00:00Z") / 1000;
+    expect(barLabel(epoch, "1d")).toBe("Sat 26 Dec '26");
+    expect(barLabel(epoch, "1w")).toBe("Sat 26 Dec '26");
   });
 });

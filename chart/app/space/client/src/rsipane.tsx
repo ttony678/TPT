@@ -23,7 +23,7 @@ import {
   type UTCTimestamp,
 } from "lightweight-charts";
 import type { api, ApiResponse } from "./api";
-import { epochAtBarIdx, futureBarTimes, snapBarIdx } from "./cursor";
+import { barLabel, epochAtBarIdx, futureBarTimes, snapBarIdx } from "./cursor";
 import { LONG_PRESS_MS, pinchBegin, pinchRange } from "./gesture";
 import { fmtDebugXY } from "./debuglog";
 import { TF_SECS } from "./live";
@@ -596,6 +596,21 @@ export function useRsiPaneChart({
     if (!el) return;
     const theme = S.theme;
     const chart = createChart(el, {
+      // Crosshair date label carries the bar start like the
+      // main pill (Tony Dec 25 2026 screenshot: library
+      // default showed "26 Dec '26" only, losing weekday and
+      // the 4h bar's PT start hour). S.tf read live so a TF
+      // switch while expanded reformats correctly; daily/
+      // weekly times arrive as ISO date strings.
+      localization: {
+        timeFormatter: (time: number | string) =>
+          barLabel(
+            typeof time === "string"
+              ? Date.parse(`${time}T00:00:00Z`) / 1000
+              : time,
+            S.tf,
+          ),
+      },
       layout: {
         background: { color: "transparent" },
         textColor: hex(theme, "text"),

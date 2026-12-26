@@ -137,6 +137,38 @@ export function futureBarTimes(
   return out;
 }
 
+// Bar-start label for a snapped bar slot, real or future
+// (Dec 23 2026; shared Dec 25 2026 after the RSI pane's
+// library crosshair label showed date only, losing the bar
+// hour): intraday TFs read PT with the start time, 1d/1w
+// read the UTC date only, matching core candle times
+// (epoch intraday, ISO date daily/weekly).
+const barFormatters: Record<string, Intl.DateTimeFormat> = {};
+export function barLabel(epoch: number, tf: string): string {
+  const intraday = tf !== "1d" && tf !== "1w";
+  const tz = intraday ? "America/Los_Angeles" : "UTC";
+  const parts: Record<string, string> = {};
+  (barFormatters[tz] ??= new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    weekday: "short",
+    day: "2-digit",
+    month: "short",
+    year: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true,
+  }))
+    .formatToParts(new Date(epoch * 1000))
+    .forEach((x) => {
+      parts[x.type] = x.value;
+    });
+  let base = `${parts.weekday} ${parts.day} ${parts.month} '${parts.year}`;
+  if (intraday) {
+    base += ` ${parts.hour}${parts.minute === "00" ? "" : `:${parts.minute}`} ${parts.dayPeriod}`;
+  }
+  return base;
+}
+
 // Cursor label placement (same video: snap labels overlap
 // OHLC, date labels overlap). The date pill sat IN the
 // time-axis row, half-covering tick labels at its edges; it
